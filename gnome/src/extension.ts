@@ -166,11 +166,11 @@ export default class OmnitilerExtension extends Extension {
         refreshStateAppearance(state);
         // Probe + attach both top-bar pager surfaces BEFORE the
         // client is constructed: the declared nonOverlayPager
-        // capability is the strip attach verdict for the whole
-        // enable. Both surfaces share the one stamp proof (the
-        // accepted-reply binding snapshot) and the one submit
-        // sink (the bounded inline FIFO); neither resolves a
-        // press any other way.
+        // capability is the either-surface mount verdict for the
+        // whole enable (see completeEnable). Both surfaces share
+        // the one stamp proof (the accepted-reply binding
+        // snapshot) and the one submit sink (the bounded inline
+        // FIFO); neither resolves a press any other way.
         const pagerWorkspaceBound = (out: string, wsId: string): boolean => {
             try {
                 if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
@@ -200,6 +200,10 @@ export default class OmnitilerExtension extends Extension {
             generation: pagerGeneration,
             outputGeometries: stripHost.outputGeometries,
             primaryOutput: stripHost.primaryOutput,
+            // The strip host's proved PrimaryOnly reader, shared
+            // so the menu applies the same static-secondary
+            // verdict as the strip (one predicate, both surfaces).
+            primaryOnly: stripHost.primaryOnly,
             // Shared app-menu host facts and presses: status,
             // conflict, current and default tiling read live at
             // every render; the toggle press re-enters the
@@ -314,9 +318,16 @@ export default class OmnitilerExtension extends Extension {
         topBarPager: GnomeTopBarPager,
         pagerStrip: GnomePagerStrip,
     ): void {
-        // nonOverlayPager rides the strip alone (top-bar pager
-        // decision); the menu icon neither grants nor withholds it.
-        let pagerReady = stripReady;
+        // nonOverlayPager rides either successfully mounted
+        // OS-chrome surface: the strip or the menu button alone
+        // suffices, because core only needs one non-overlay
+        // surface that can keep a covered output's ring
+        // addressable. Readiness is judged once, here, after
+        // both attach attempts; the surfaces have no mid-enable
+        // attach/detach lane (visibility and mapped edges keep
+        // the mount, dispose is teardown), so the verdict is
+        // fixed for the enable exactly like the gates beside it.
+        let pagerReady = stripReady || topBarPager.ready;
         try {
             state.presentation = new GnomePresentationAdapter(createPresentationPort(state), topBarPager, {
                 strip: pagerStrip,

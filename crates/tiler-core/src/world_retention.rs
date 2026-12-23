@@ -161,7 +161,25 @@ pub(crate) struct RetainedSnapshot {
     /// primary's rings through the new designation.
     pub(crate) primary_output: Option<OutputId>,
     pub(crate) native_map: BTreeMap<(String, String), String>,
+    /// Retained member homes from the world model. Pinned
+    /// lifetimes keep any home they already have here; no home is
+    /// ever constructed from a pinned fact's native spelling,
+    /// which names the active workspace, not a home.
     pub(crate) homes: BTreeMap<WindowId, DomainKey>,
+    /// Observed `sticky` fact per retained member in `homes`, from
+    /// the snapshot's staged observation. A lifetime absent here was
+    /// not staged at capture. On a mutable roster the proof requires
+    /// the same readable value back: `None` (unreadable) or a flipped
+    /// pin during suspension is contradictory evidence. The static
+    /// secondary path keeps its own rule (`null` admissible, `true`
+    /// only with retained semantic sticky intent).
+    pub(crate) sticky: BTreeMap<WindowId, Option<bool>>,
+    /// Externally pinned lifetimes with no model home (stable id
+    /// -> output), observed at capture. Observed native pin truth
+    /// only: never semantic sticky intent. The proof admits these
+    /// by exact stable id, exact output and still-pinned; they
+    /// never anchor a workspace.
+    pub(crate) pinned: BTreeMap<WindowId, OutputId>,
     pub(crate) workspaces: Vec<RetainedWorkspace>,
     /// Lifetimes with retained semantic sticky intent (keys of
     /// `world.intent.restored_sticky`), primary-only snapshots only.
@@ -278,7 +296,14 @@ fn proved_primary_output(caps: &HostCapabilities, report: &WorldReportV4) -> Opt
     .cloned()
 }
 
-/// Current retained member homes from the world model.
+/// Current retained member homes from the world model. Member
+/// homing skips `sticky: true` facts, so a member later pinned
+/// keeps the home it already had; a raw pinned window never
+/// becomes a member and gets no home here. Its retention lives
+/// in [`snapshot_pinned`] instead: a pinned fact's native
+/// spelling names the active workspace (Mutter
+/// `meta_window_get_workspace()` for on-all windows), so it must
+/// never construct or rewrite a logical home.
 fn snapshot_homes(world: &WorldState) -> BTreeMap<WindowId, DomainKey> {
     let mut homes: BTreeMap<WindowId, DomainKey> = BTreeMap::new();
     for window in world.workspace.members.keys() {
@@ -287,6 +312,55 @@ fn snapshot_homes(world: &WorldState) -> BTreeMap<WindowId, DomainKey> {
         }
     }
     homes
+}
+
+/// Externally pinned lifetimes with no model home: staged
+/// `sticky: true` facts outside `homes`, keyed by stable id to
+/// their observed output. Excluded/own-process facts and facts
+/// naming no output stay out (and read as births at proof,
+/// fail-closed). No native spelling is recorded: it is the
+/// active-workspace proxy, not home or order evidence.
+fn snapshot_pinned(
+    world: &WorldState,
+    homes: &BTreeMap<WindowId, DomainKey>,
+) -> BTreeMap<WindowId, OutputId> {
+    let mut pinned: BTreeMap<WindowId, OutputId> = BTreeMap::new();
+    for (window, fact) in &world.staged.facts {
+        if homes.contains_key(window) || fact.sticky != Some(true) {
+            continue;
+        }
+        if world
+            .staged
+            .derived
+            .get(window)
+            .is_some_and(|derived| derived.excluded || derived.own_excluded)
+        {
+            continue;
+        }
+        if let Some(output) = fact.output.clone() {
+            pinned.insert(window.clone(), output);
+        }
+    }
+    pinned
+}
+
+/// Observed `sticky` fact per retained lifetime, from the staged
+/// observation behind `homes` (capture report at capture time, the
+/// latest staged report at suspend-time rebind).
+fn snapshot_sticky(
+    world: &WorldState,
+    homes: &BTreeMap<WindowId, DomainKey>,
+) -> BTreeMap<WindowId, Option<bool>> {
+    homes
+        .keys()
+        .filter_map(|window| {
+            world
+                .staged
+                .facts
+                .get(window)
+                .map(|fact| (window.clone(), fact.sticky))
+        })
+        .collect()
 }
 
 /// Per-workspace provenance for one snapshot: pristine empties (no home,
@@ -393,6 +467,8 @@ fn capture_snapshot(
         bound_native.get(&(home.output.0.as_str(), home.workspace.0.as_str()))?;
     }
     let workspaces = snapshot_workspaces(world, &homes, default_tiled);
+    let sticky = snapshot_sticky(world, &homes);
+    let pinned = snapshot_pinned(world, &homes);
     let semantic_sticky = if primary_output.is_some() {
         world.intent.restored_sticky.keys().cloned().collect()
     } else {
@@ -404,6 +480,8 @@ fn capture_snapshot(
         primary_output,
         native_map,
         homes,
+        sticky,
+        pinned,
         workspaces,
         semantic_sticky,
     })
@@ -473,8 +551,12 @@ fn rebind_snapshot_to_world(
         }
     }
     let workspaces = snapshot_workspaces(world, &homes, default_tiled);
+    let sticky = snapshot_sticky(world, &homes);
+    let pinned = snapshot_pinned(world, &homes);
     snapshot.native_map = native_map;
     snapshot.homes = homes;
+    snapshot.sticky = sticky;
+    snapshot.pinned = pinned;
     snapshot.workspaces = workspaces;
     snapshot.semantic_sticky = if snapshot.primary_output.is_some() {
         world.intent.restored_sticky.keys().cloned().collect()
@@ -1008,7 +1090,16 @@ impl WorldEngine {
     /// workspace. The ordinary `native_workspace` fact lane plus the
     /// reported native orders express the whole proof; a fact that
     /// cannot name its native workspace is unreadable evidence and
-    /// fails closed here rather than through any new lane.
+    /// fails closed here rather than through any new lane. On a
+    /// mutable roster the observed `sticky` fact must also return
+    /// readable and equal to the snapshot's: a pin gained or lost
+    /// during suspension, or an unreadable pin, is contradictory
+    /// evidence. A lifetime pinned at capture instead proves by
+    /// exact stable id, exact output and still-pinned: its native
+    /// spelling names the active workspace for on-all windows, so
+    /// it is readable-token-required but never home, ordinal or
+    /// anchor evidence, and any existing model home is preserved
+    /// verbatim, never constructed or rewritten from that proxy.
     ///
     /// Primary-only exception (GN5 static-secondary proof): the same
     /// proved primary must hold across lock, and a proved static
@@ -1214,6 +1305,33 @@ impl WorldEngine {
                 anchored.insert(home.clone());
                 continue;
             }
+            // Mutable-roster pin proof: the observed sticky fact must
+            // return readable and unchanged. A pin gained or lost
+            // during suspension moves the lifetime across every
+            // workspace (or back to one), so the retained home can no
+            // longer be proved from this capture; an unreadable pin
+            // proves nothing either. Hosts without native sticky
+            // support carry no pin fact to compare.
+            if caps.native_sticky {
+                let expected_sticky = snapshot.sticky.get(window).copied().ok_or(())?.ok_or(())?;
+                if fact.sticky != Some(expected_sticky) {
+                    return Err(());
+                }
+                if expected_sticky {
+                    // Pinned at capture and still pinned: the model
+                    // home above is preserved as-is, but the fact's
+                    // native spelling is the active-workspace proxy,
+                    // never home evidence, so it is not compared or
+                    // ordinally rechecked here. It must still be
+                    // readable (unreadable native evidence fails
+                    // closed), and a pin never anchors its home
+                    // workspace: only an ordinary member can.
+                    if fact.native_workspace.as_deref().is_none() {
+                        return Err(());
+                    }
+                    continue;
+                }
+            }
             let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
             // Indexed expected-native resolution, then an independent
             // ordinal recheck: the fact must name the expected granted
@@ -1241,9 +1359,28 @@ impl WorldEngine {
             }
             anchored.insert(home.clone());
         }
+        // Externally pinned lifetimes with no model home prove by
+        // exact stable id (the map key, missing above), exact output
+        // and still-pinned only. Their native spelling is the
+        // active-workspace proxy: readable-token required, value
+        // never home evidence. They never anchor a workspace, so a
+        // protected workspace held only by a pin stays unanchored
+        // and fails below.
+        for (window, output) in &snapshot.pinned {
+            if closed.contains(window) {
+                continue;
+            }
+            let fact = facts.get(window).ok_or(())?;
+            if fact.output.as_ref() != Some(output) || fact.sticky != Some(true) {
+                return Err(());
+            }
+            if fact.native_workspace.as_deref().is_none() {
+                return Err(());
+            }
+        }
         // Births during suspension cannot be homed from retained truth.
         for window in facts.keys() {
-            if !snapshot.homes.contains_key(*window) {
+            if !snapshot.homes.contains_key(*window) && !snapshot.pinned.contains_key(*window) {
                 return Err(());
             }
         }

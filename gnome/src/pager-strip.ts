@@ -48,6 +48,7 @@ import { silentLogger, type OmnitilerLogger } from "./log";
 import type { PagerWorkspaceSelectionEntry } from "./pager";
 import {
     buildPagerLayout,
+    isStaticSecondaryWorkspace,
     pagerLayoutsEqual,
     scaleActorUnits,
     PAGER_CELL_WIDTH,
@@ -280,6 +281,8 @@ export class GnomePagerStrip {
     private painted: StripStamp | null = null;
     private sizeSet: { readonly width: number; readonly height: number } | null = null;
     private cachedPalette: MiniaturePalette | null = null;
+    // Layout and scale factor of the last successful bin sync.
+    private lastSuccessfulSync: { readonly layout: PagerLayout; readonly scaleFactor: number } | null = null;
 
     constructor(options: GnomePagerStripOptions = {}) {
         this.logger = options.logger ?? silentLogger;
@@ -877,6 +880,7 @@ export class GnomePagerStrip {
         this.baseHandlerIds = [];
         this.topHandlerIds = [];
         this.slots = new Map();
+        this.lastSuccessfulSync = null;
         this.iconResolutions.clear();
         this.iconResolutionsDirty = true;
         this.emittedOrder = [];
@@ -930,7 +934,10 @@ export class GnomePagerStrip {
     // adopts the new identity for the owed paint; a painted
     // stamp adopts it in place because the screen already shows
     // those pixels (artwork-only changes still sync above, so
-    // the adopted stamp stays truthful for clicks).
+    // the adopted stamp stays truthful for clicks). When the
+    // last successful sync already matches this layout and scale
+    // factor, the palette is live and membership changed nothing,
+    // the sync itself is skipped.
     private process(input: StripInput): void {
         if (!this.pagerEnabled) {
             return;
@@ -947,14 +954,8 @@ export class GnomePagerStrip {
             cellCounts.set(cell.out, (cellCounts.get(cell.out) ?? 0) + 1);
         }
         const actionable = layout.cells.map((cell) => {
-            // PrimaryOnly static secondary: a non-primary output
-            // with one cell has no switchable workspace. An
-            // unproved primary proves no single-cell group.
-            const staticSecondary = primaryOnly
-                && cellCounts.get(cell.out) === 1
-                && (primary === undefined || cell.out !== primary);
             return revValid
-                && !staticSecondary
+                && !isStaticSecondaryWorkspace(primaryOnly, primary, cell.out, cellCounts.get(cell.out) ?? 0)
                 && this.onWorkspaceActivate !== undefined
                 && generationReadable
                 && isOpaqueId(cell.out)
@@ -962,8 +963,19 @@ export class GnomePagerStrip {
                 && this.workspaceIsBound(cell.out, cell.ws);
         });
         const stamp: StripStamp = { layout, rev: input.rev, renderGeneration, actionable, scaleFactor };
-        this.resolveIconMembership(input.rows);
-        this.safeSyncBins(layout, scaleFactor);
+        const membershipChanged = this.resolveIconMembership(input.rows);
+        const lastSync = this.lastSuccessfulSync;
+        // A miniature whose slot creation failed is retried by
+        // the sync, so a missing slot also defeats the skip.
+        const alreadySynced = lastSync !== null
+            && !membershipChanged
+            && this.cachedPalette !== null
+            && lastSync.scaleFactor === scaleFactor
+            && pagerLayoutsEqual(lastSync.layout, layout)
+            && layout.cells.every((cell) => cell.miniatures.every((mini) => this.slots.has(mini.win)));
+        if (!alreadySynced) {
+            this.safeSyncBins(layout, scaleFactor);
+        }
         const base = this.pending ?? this.painted;
         if (base !== null && pagerLayoutsEqual(base.layout, layout)) {
             if (this.pending !== null) {
@@ -1351,8 +1363,10 @@ export class GnomePagerStrip {
     // change, and its resolution is then already cached). Runs
     // only on membership change or invalidation; misses cache as
     // null so drags never re-resolve. Slots for departed windows
-    // are destroyed here.
-    private resolveIconMembership(rows: StripInput["rows"]): void {
+    // are destroyed here. Returns whether any window was
+    // (re)resolved or any slot removed.
+    private resolveIconMembership(rows: StripInput["rows"]): boolean {
+        let changed = false;
         const seen = new Set<string>();
         for (const row of rows) {
             for (const workspace of row.workspaces) {
@@ -1362,6 +1376,7 @@ export class GnomePagerStrip {
                     }
                     seen.add(win);
                     if (this.iconResolutionsDirty || !this.iconResolutions.has(win)) {
+                        changed = true;
                         this.iconResolutions.set(win, this.resolveIconFor(win));
                         const slot = this.slots.get(win);
                         if (slot !== undefined) {
@@ -1381,6 +1396,7 @@ export class GnomePagerStrip {
         this.iconResolutionsDirty = false;
         for (const win of this.iconResolutions.keys()) {
             if (!seen.has(win)) {
+                changed = true;
                 this.iconResolutions.delete(win);
                 const slot = this.slots.get(win);
                 if (slot !== undefined) {
@@ -1389,6 +1405,7 @@ export class GnomePagerStrip {
                 }
             }
         }
+        return changed;
     }
 
     private resolveIconFor(winId: string): ShellAppLike | null {
@@ -1409,13 +1426,16 @@ export class GnomePagerStrip {
 
     private safeSyncBins(layout: PagerLayout, scaleFactor: number): void {
         if (this.viewport === null || this.base === null) {
+            this.lastSuccessfulSync = null;
             return;
         }
         try {
             this.syncBins(layout, scaleFactor);
+            this.lastSuccessfulSync = { layout, scaleFactor };
         } catch (error) {
             void error;
             this.logger.warn("event=pager-strip-icon-sync-failed");
+            this.lastSuccessfulSync = null;
         }
     }
 

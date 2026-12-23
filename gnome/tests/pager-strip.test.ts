@@ -448,6 +448,26 @@ describe("gnome pager strip", () => {
         broken.strip.dispose();
     });
 
+    it("mounts on a late attach once the panel surface appears and detaches terminally on dispose", () => {
+        resetStrip();
+        __setPagerSurfacePresent(false);
+        const rig = makeStrip();
+        assert.equal(rig.strip.attach(), false);
+        assert.equal(rig.strip.ready, false);
+        // A fresh attach after the surface appears mounts for
+        // real; readiness tracks the mount from that point.
+        __setPagerSurfacePresent(true);
+        assert.equal(rig.strip.attach(), true);
+        assert.equal(rig.strip.ready, true);
+        assert.deepEqual(gjsFake.pagerPanelAdds, [
+            { role: PAGER_STRIP_ROLE, position: 0, box: "left" },
+        ]);
+        // Dispose is the terminal detach within this lifetime.
+        rig.strip.dispose();
+        assert.equal(rig.strip.ready, false);
+        assert.equal(rig.strip.attach(), false);
+    });
+
     it("paints accent current cell, dimmed focused fill under a full border, separators and haloed numbers from layout", () => {
         resetStrip();
         const rig = makeStrip();
@@ -860,6 +880,45 @@ describe("gnome pager strip", () => {
         assert.equal(rig.submitted.length, 2);
         assert.equal(rig.submitted[1]?.out, OUT_B);
         assert.equal(rig.submitted[1]?.ws, "ws-c");
+        rig.strip.dispose();
+    });
+
+    it("acts on a positively proved single-cell primary under PrimaryOnly; unproved primary arms no singleton", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.primaryOnly.value = true;
+        const area = attachMapped(rig);
+        const singleRows: WorldPresentationPagerOutput[] = [
+            {
+                out: OUT_A,
+                workspaces: [ws({ id: "ws-a", ordinal: 1, label: "1", current: true, occupied: true })],
+            },
+            {
+                out: OUT_B,
+                workspaces: [ws({ id: "ws-c", ordinal: 1, label: "1" })],
+            },
+        ];
+        rig.strip.updatePresentation(presentation(singleRows, "101"));
+        pressCell(area, 0);
+        assert.equal(rig.submitted.length, 1, "proved primary singleton acts");
+        assert.equal(rig.submitted[0]?.ws, "ws-a");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.length, 1, "secondary singleton stays inert");
+        // No guessed primary: with the primary unproved, no
+        // single-cell group is positively primary.
+        rig.primary.value = undefined;
+        rig.strip.updatePresentation(presentation(singleRows, "102"));
+        pressCell(area, 0);
+        pressCell(area, 1);
+        assert.equal(rig.submitted.length, 1, "unproved primary arms no singleton");
+        // A multi-cell group is never static, even unproved,
+        // while the secondary singleton stays inert.
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "103"));
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.ws, "ws-b");
+        pressCell(area, 2);
+        assert.equal(rig.submitted.length, 2);
         rig.strip.dispose();
     });
 
@@ -2048,6 +2107,286 @@ describe("gnome pager strip", () => {
         assert.equal((Icon.instances[0] as Icon).destroyed, true, "created icon destroyed when add_child throws");
         const bin = binsOf(rig.strip)[0] as Widget;
         assert.equal(bin.children.length, 0, "slot stays iconless");
+        rig.strip.dispose();
+    });
+
+    it("skips bin sync work on equal inputs while adopting fresh stamp identity", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        assert.equal(rig.calls.icon, 1);
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const binStyle = bin.style;
+        const requests = area.repaintRequests;
+        const contexts = area.contexts.length;
+        const geometries = rig.calls.geometries;
+        const themeQueries = area.themeColorQueries.length;
+        const widgets = Widget.instances.length;
+        const icons = Icon.instances.length;
+        // Equal pixels under a bumped revision and host
+        // generation, as fresh row objects: the layout is built
+        // and membership re-walked, but no bin sync follows - no
+        // new actors, styles or repaint. The generation move
+        // first retires the painted stamp.
+        rig.generation.value = 7;
+        pressCell(area, 0);
+        assert.equal(rig.submitted.length, 0, "generation move retired the painted stamp");
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.equal(rig.calls.geometries, geometries + 1, "geometry supplier read for the layout build");
+        assert.equal(rig.calls.icon, 1, "equal inputs re-resolve no icons");
+        assert.equal(area.themeColorQueries.length, themeQueries, "equal inputs skip style setup");
+        assert.equal(Widget.instances.length, widgets, "no new miniature actors");
+        assert.equal(Icon.instances.length, icons, "no new icon actors");
+        assert.equal(bin.style, binStyle);
+        assert.equal(area.repaintRequests, requests, "no repaint queued");
+        assert.equal(area.contexts.length, contexts);
+        // The fresh revision and generation are adopted in
+        // place: the press stamps rev 102 with no repaint.
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102");
+        // Actionability stays fresh under identical pixels: a
+        // binding flip disarms the cell with no repaint.
+        rig.bound.delete(boundKey(OUT_A, "ws-a"));
+        rig.strip.updatePresentation(presentation(rows(), "103", "win-1"));
+        assert.equal(area.repaintRequests, requests);
+        assert.equal(rig.calls.geometries, geometries + 2, "geometry supplier read for the layout build");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.length, 1, "binding flip disarmed the adopted stamp");
+        rig.strip.dispose();
+    });
+
+    it("still resolves an appearing clipped window and destroys a departed clipped slot when emitted pixels are unchanged", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        rig.apps.set("win-2", new FakeApp("icon-b"));
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        assert.equal(rig.calls.icon, 1);
+        const requests = area.repaintRequests;
+        const contexts = area.contexts.length;
+        // win-2 sits wholly outside the 1280-wide monitor: the
+        // emitted layout is unchanged, but membership grew, so
+        // its slot and icon resolve now (for a later clip-in).
+        rig.strip.updatePresentation(presentation(iconRows([
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", [2000, 0, 640, 360]],
+        ]), "102"));
+        assert.equal(rig.calls.icon, 2, "clipped arrival resolves its app");
+        assert.equal(Icon.instances.length, 2, "clipped slot pre-creates its icon actor");
+        assert.equal(binsOf(rig.strip).length, 1, "clipped window still emits no miniature");
+        assert.equal(area.repaintRequests, requests, "clipped-only change queues no repaint");
+        assert.equal(area.contexts.length, contexts);
+        const clippedIcon = Icon.instances[1] as Icon;
+        // Departure cleans the clipped slot up under unchanged
+        // emitted pixels, resolving nothing.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "103"));
+        assert.equal(clippedIcon.destroyed, true, "departed clipped slot is destroyed");
+        assert.equal(rig.calls.icon, 2, "departure re-resolves nothing");
+        assert.equal(area.repaintRequests, requests);
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        rig.strip.dispose();
+    });
+
+    it("still lands tracked-window icon changes and theme scale changes after equal-input updates", () => {
+        resetStrip();
+        const live = installThemeContext(1);
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        // Equal update first, so the lanes below land on a strip
+        // whose last process saw these exact inputs.
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.equal(rig.calls.icon, 1);
+        const bin = binsOf(rig.strip)[0] as Widget;
+        // App-identity lane: the tracker change re-resolves the
+        // retained slot in place despite equal rows.
+        rig.apps.set("win-1", new FakeApp("icon-b"));
+        assert.ok(rig.trackedHandler !== null);
+        (rig.trackedHandler as () => void)();
+        assert.equal(rig.calls.icon, 2, "tracked change re-resolves after an equal update");
+        assert.equal(((bin.children[0] as Icon).gicon), "icon-b");
+        assert.equal(binsOf(rig.strip)[0], bin);
+        // Scale lane: a theme-context factor change re-lays the
+        // retained projection without re-resolving icons.
+        live.scale_factor = 2;
+        live.fireChanged();
+        assert.equal(area.widthValue, PAGER_CELL_WIDTH * 2);
+        assert.equal(area.heightValue, PAGER_HEIGHT * 2);
+        assert.equal(rig.calls.icon, 2, "scale change does not re-resolve icons");
+        rig.strip.dispose();
+        assert.equal(live.handlerCount(), 0);
+    });
+
+    it("re-lays out and re-routes clicks on a geometry-only change under byte-identical rows", () => {
+        resetStrip();
+        type Geo = { x: number; y: number; w: number; h: number };
+        const liveGeometries: { current: ReadonlyMap<string, Geo> } = {
+            current: new Map<string, Geo>([
+                [OUT_A, { x: 0, y: 0, w: 1280, h: 720 }],
+                [OUT_B, { x: 1280, y: 0, w: 1920, h: 1080 }],
+            ]),
+        };
+        let supplierCalls = 0;
+        const rig = makeStrip({
+            outputGeometries: (): ReadonlyMap<string, Geo> => {
+                supplierCalls += 1;
+                return liveGeometries.current;
+            },
+        });
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] => [
+            {
+                out: OUT_A,
+                workspaces: [ws({ id: "ws-a", ordinal: 1, label: "1", current: true, occupied: true })],
+            },
+            {
+                out: OUT_B,
+                workspaces: [ws({ id: "ws-c", ordinal: 1, label: "1" })],
+            },
+        ];
+        rig.strip.updatePresentation(presentation(rows(), "101"));
+        assert.equal(supplierCalls, 1);
+        const requests = area.repaintRequests;
+        const contexts = area.contexts.length;
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.out, OUT_A);
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.out, OUT_B);
+        // Equal fresh rows, same geometries: the layout is
+        // rebuilt, but no repaint lands; the fresh rev adopts.
+        rig.strip.updatePresentation(presentation(rows(), "102"));
+        assert.equal(supplierCalls, 2, "geometry supplier read on the equal update");
+        assert.equal(area.repaintRequests, requests, "no repaint queued");
+        assert.equal(area.contexts.length, contexts);
+        assert.equal(rig.calls.icon, 0);
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102");
+        assert.equal(rig.submitted.at(-1)?.out, OUT_A);
+        // Geometry-only swap: monitor order flips while the rows
+        // stay byte-identical in value. The strip must re-lay
+        // out and route the same cell clicks to the swapped
+        // outputs under the fresh revision.
+        liveGeometries.current = new Map<string, Geo>([
+            [OUT_A, { x: 1280, y: 0, w: 1280, h: 720 }],
+            [OUT_B, { x: 0, y: 0, w: 1920, h: 1080 }],
+        ]);
+        rig.strip.updatePresentation(presentation(rows(), "103"));
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.out, OUT_B, "cell 0 now routes to the left display");
+        assert.equal(rig.submitted.at(-1)?.ws, "ws-c");
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.out, OUT_A);
+        assert.equal(rig.submitted.at(-1)?.ws, "ws-a");
+        rig.strip.dispose();
+    });
+
+    it("re-scales miniatures on a display-size-only geometry change under identical rows", () => {
+        resetStrip();
+        const liveGeometries: { current: ReadonlyMap<string, { x: number; y: number; w: number; h: number }> } = {
+            current: new Map([[OUT_A, { x: 0, y: 0, w: 1280, h: 720 }]]),
+        };
+        const rig = makeStrip({
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> =>
+                liveGeometries.current,
+        });
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.deepEqual([bin.widthValue, bin.heightValue], [46, 26]);
+        // Same rows, same absolute frame; the display shrinks to
+        // 640 wide, so the aspect-fit band and the clipped
+        // miniature shrink with it.
+        liveGeometries.current = new Map([[OUT_A, { x: 0, y: 0, w: 640, h: 720 }]]);
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.deepEqual([bin.widthValue, bin.heightValue], [24, 26], "miniature follows the new display geometry");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102");
+        rig.strip.dispose();
+    });
+
+    it("retries bin sync on the next equal update when the first sync fails", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        const originalSetPosition = Widget.prototype.set_position;
+        Widget.prototype.set_position = function (): never {
+            throw new Error("bin position failed");
+        };
+        try {
+            rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        } finally {
+            Widget.prototype.set_position = originalSetPosition;
+        }
+        // The failed sync inserted no bin, even though the Cairo
+        // layers painted and the stamp armed.
+        assert.deepEqual(binsOf(rig.strip), [], "failed sync placed no bin");
+        assert.equal(rig.calls.icon, 1);
+        // A failed sync clears the last-successful-sync record:
+        // the next equal update retries the sync (resolutions
+        // stay cached).
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.deepEqual(bin.setPositionCalls, [[1, 1]], "retry positions the bin");
+        assert.equal(rig.calls.icon, 1, "retry resyncs without re-resolving");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102");
+        rig.strip.dispose();
+    });
+
+    it("lands same-app artwork and theme-colour updates after an equal-input update", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        const app = new FakeApp("icon-a");
+        rig.apps.set("win-1", app);
+        const area = attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const icon = bin.children[0] as Icon;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        // Equal update: the fast path candidate.
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.equal(rig.calls.icon, 1);
+        assert.equal(bin.children[0], icon, "equal update keeps the live icon actor");
+        // Same-app artwork update rides the app's own icon
+        // binding into the retained actor: no recreation, no
+        // re-resolution.
+        app.setIcon("icon-a2");
+        assert.equal(icon.gicon, "icon-a2");
+        assert.equal(Icon.instances.length, 1);
+        assert.equal(rig.calls.icon, 1);
+        // Theme-colour lane: the accent moves off the stored
+        // highlight, and style-changed restyles the bins under
+        // the unchanged layout.
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        areaOf(rig.strip).emitStyleChanged();
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        void area;
         rig.strip.dispose();
     });
 });

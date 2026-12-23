@@ -2804,8 +2804,8 @@ describe("deferred-commit Wayland layout readback", () => {
     // not land it synchronously, so an immediate readback still
     // showing the pre-write dimensions is provably pre-commit, not
     // a clamp. The adapter reports readback null on the first such
-    // attempt and only real readback once >= 500 ms have elapsed
-    // against the same target/pre-dimensions (matching core's
+    // attempt. With a readable clock, readback for the same
+    // target/pre-dimensions waits >= 500 ms (matching core's
     // transient window), so a slow client settles without core
     // learning the pre-write size as a minimum. XWayland writes land
     // synchronously and always report real readback; move-only
@@ -2923,17 +2923,24 @@ describe("deferred-commit Wayland layout readback", () => {
         );
     });
 
-    it("keeps holding null while the broker clock is zero or moves backwards", () => {
-        const f = fixture({ clock: "0" });
-        assert.equal(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, null);
+    for (const [first, retry] of [["0", "100000"], ["5000", "0"], ["0", "0"]] as const) {
+        it(`reports readback when the broker clock is zero (${first} -> ${retry})`, () => {
+            const f = fixture({ clock: first });
+            const reply = f.shrinkReply([0, 0, 634, 1000]);
+            assert.equal(applyWorldReply(f.host, reply, f.observed, false).frames[0]?.readback, null);
+            f.win.refusePending();
+            f.clock.value = retry;
+            assert.deepEqual(applyWorldReply(f.host, reply, f.observed, false).frames[0]?.readback, [0, 0, 956, 1000]);
+        });
+    }
+
+    it("keeps holding null when a readable broker clock moves backwards", () => {
+        const f = fixture({ clock: "5000" });
+        const reply = f.shrinkReply([0, 0, 634, 1000]);
+        applyWorldReply(f.host, reply, f.observed, false);
         f.win.refusePending();
-        f.clock.value = "100000";
-        assert.equal(applyWorldReply(f.host, f.shrinkReply([0, 0, 634, 1000]), f.observed, false).frames[0]?.readback, null, "zero first stamp never matures");
-        const g = fixture({ clock: "5000" });
-        applyWorldReply(g.host, g.shrinkReply([0, 0, 634, 1000]), g.observed, false);
-        g.win.refusePending();
-        g.clock.value = "4000";
-        assert.equal(applyWorldReply(g.host, g.shrinkReply([0, 0, 634, 1000]), g.observed, false).frames[0]?.readback, null, "backwards clock never matures");
+        f.clock.value = "4000";
+        assert.equal(applyWorldReply(f.host, reply, f.observed, false).frames[0]?.readback, null);
     });
 
     it("reports real readback for XWayland and unreadable client types even when the size stays unchanged", () => {

@@ -14,6 +14,11 @@ import { launchSettingsApp, resolveSettingsAppInfo } from "./settings-launcher.j
 const PLANNER_SERVICE = "com.omnitiler.Planner";
 const MUTTER_SCHEMA = "org.gnome.mutter";
 const NO_VALUE = "Unavailable";
+const SETTINGS_SUBTITLE = {
+    launched: "Full settings app",
+    unavailable: "Not installed",
+    failed: "Could not open OmniTiler Settings",
+};
 
 // One tri-state read: null (absent reader, throw, wrong type) shows
 // as Unavailable instead of failing the window.
@@ -111,14 +116,13 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
         const installed = resolveSettingsAppInfo() !== null;
         const settingsRow = new Adw.ActionRow({
             title: "OmniTiler Settings",
-            subtitle: installed ? "Full settings app" : "Not installed",
+            subtitle: installed ? SETTINGS_SUBTITLE.launched : SETTINGS_SUBTITLE.unavailable,
         });
         const button = new Gtk.Button({ label: "Open Full OmniTiler Settings", sensitive: installed });
         button.connect("clicked", () => {
-            if (launchSettingsApp() !== "launched") {
-                button.sensitive = false;
-                settingsRow.subtitle = NO_VALUE;
-            }
+            const outcome = launchSettingsApp();
+            button.sensitive = outcome !== "unavailable";
+            settingsRow.subtitle = SETTINGS_SUBTITLE[outcome];
         });
         try { settingsRow.add_suffix?.(button); } catch (error) { void error; }
         const settingsGroup = new Adw.PreferencesGroup({ title: "Full settings" });

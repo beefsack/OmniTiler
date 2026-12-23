@@ -41,9 +41,10 @@ function setterOf(ok: boolean, threw: boolean): FrameSetter {
 const WAYLAND_RESIZE_GRACE_MS = 500n;
 
 function waylandGraceElapsed(firstAttemptMs: string, nowMs: string): boolean {
-    return firstAttemptMs !== "0" && nowMs !== "0"
-        && isCanonicalU64(firstAttemptMs) && isCanonicalU64(nowMs)
-        && BigInt(nowMs) - BigInt(firstAttemptMs) >= WAYLAND_RESIZE_GRACE_MS;
+    // Without a clock, do not hold an unchanged readback past the first attempt.
+    return firstAttemptMs === "0" || nowMs === "0"
+        || (isCanonicalU64(firstAttemptMs) && isCanonicalU64(nowMs)
+            && BigInt(nowMs) - BigInt(firstAttemptMs) >= WAYLAND_RESIZE_GRACE_MS);
 }
 
 function memberRef(out: string, ws: string): WorldMemberRef {

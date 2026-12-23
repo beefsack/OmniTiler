@@ -144,7 +144,7 @@ describe("preferences window", () => {
         assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio-unix"]);
     });
 
-    it("falls back to Gio when the GioUnix member is missing and disables itself when launch replies false", () => {
+    it("falls back to Gio and permits a successful retry after launch replies false", () => {
         const window = setupWindow((): void => {
             gjsFake.pagerSettingsUnixMember = false;
             gjsFake.pagerSettingsDesktop = SETTINGS_ID;
@@ -154,10 +154,16 @@ describe("preferences window", () => {
         assert.equal(button.sensitive, true);
         gjsFake.pagerSettingsProbes.length = 0;
         button.__fireClicked();
+        const row = rowByTitle(window, "OmniTiler Settings");
         assert.deepEqual(gjsFake.pagerSettingsProbes, ["gio"]);
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [{ id: SETTINGS_ID, uris: [] }]);
-        assert.equal(button.sensitive, false);
-        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Unavailable");
+        assert.equal(button.sensitive, true);
+        assert.equal(row.subtitle, "Could not open OmniTiler Settings");
+        gjsFake.pagerSettingsLaunchResult = true;
+        button.__fireClicked();
+        assert.equal(gjsFake.pagerSettingsLaunches.length, 2);
+        assert.equal(button.sensitive, true);
+        assert.equal(row.subtitle, "Full settings app");
     });
 
     it("stays insensitive without probing Gio when GioUnix reports the entry absent", () => {
@@ -188,7 +194,7 @@ describe("preferences window", () => {
         assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
     });
 
-    it("disables the launcher without a launch when the launch call throws", () => {
+    it("reports a thrown launch attempt without disabling the launcher", () => {
         const window = setupWindow((): void => {
             gjsFake.pagerSettingsUnixDesktop = SETTINGS_ID;
             gjsFake.pagerSettingsLaunchThrows = true;
@@ -197,8 +203,20 @@ describe("preferences window", () => {
         assert.equal(button.sensitive, true);
         button.__fireClicked();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
+        assert.equal(button.sensitive, true);
+        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Could not open OmniTiler Settings");
+    });
+
+    it("disables the launcher if the desktop entry disappears while preferences is open", () => {
+        const window = setupWindow((): void => {
+            gjsFake.pagerSettingsUnixDesktop = SETTINGS_ID;
+        });
+        const button = openButton();
+        gjsFake.pagerSettingsUnixDesktop = null;
+        button.__fireClicked();
+        assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
         assert.equal(button.sensitive, false);
-        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Unavailable");
+        assert.equal(rowByTitle(window, "OmniTiler Settings").subtitle, "Not installed");
     });
 
     it("tears down the watch and settings handlers when the window closes", () => {

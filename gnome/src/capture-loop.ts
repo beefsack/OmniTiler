@@ -1049,11 +1049,14 @@ function proofPhysicalRoster(
 // Local proof admissibility, checked before anything is sent:
 // a refusal here never consumes the proof slot and never omits
 // a held row by guessing - it retires the resumed binding and
-// rebinds by explicit fresh handshake (the caller path). Home
-// verification itself stays core's: a complete, exact-roster,
-// unambiguous inventory always rides as the proof, even when
-// core will seal it (a lock-time close with empty `closed`).
-const PROOF_HOMABLE_TYPES: Record<string, true> = { normal: true, dialog: true, utility: true, splash: true };
+// rebinds by explicit fresh handshake (the caller path). Only
+// unreadable or ambiguous inventory facts refuse locally (no
+// settled DisplayConfig, incomplete inventory, a roster that does
+// not echo the grant, duplicate ids, a row naming no native
+// workspace). Home, pin and window-kind verification itself stays
+// core's: a complete, exact-roster, unambiguous inventory always
+// rides as the proof, even when core will seal it (a lock-time
+// close with empty `closed`, a pin gained or lost while locked).
 
 function proofRefusalReason(
     state: RuntimeState,
@@ -1087,16 +1090,6 @@ function proofRefusalReason(
         seen.add(row.win);
         if (row.nativeWs === null) {
             return "homeless-window";
-        }
-        // On a static secondary, core proves the retained lifetime and
-        // checks its sticky intent against this capture. Only core can
-        // tell whether a readable true contradicts the retained member.
-        const staticSecondary = primary !== undefined && row.out !== primary;
-        if (!staticSecondary && row.alwaysOnAllWorkspaces !== false) {
-            return "sticky-window";
-        }
-        if (PROOF_HOMABLE_TYPES[row.windowType] !== true) {
-            return "ambiguous-window-kind";
         }
     }
     return null;

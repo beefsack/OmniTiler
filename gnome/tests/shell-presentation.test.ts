@@ -1432,7 +1432,11 @@ describe("extension enable/disable sequencing", () => {
                 await flushMicrotasks();
                 const hs = pendingPlannerBody("DiscoverWorld");
                 const caps = hs.capabilities as { nonOverlayPager: boolean };
-                assert.equal(caps.nonOverlayPager, fails === "app menu");
+                // Either successfully mounted OS-chrome surface
+                // declares the capability on its own: the menu
+                // icon and the strip are both non-overlay pager
+                // surfaces, so the survivor alone suffices.
+                assert.equal(caps.nonOverlayPager, true);
                 assert.deepEqual(gjsFake.pagerPanelAdds.map((add) => add.role), [survivor]);
                 const mounted = panel.statusArea[survivor] as { destroyed: boolean };
                 assert.equal(mounted.destroyed, false);
@@ -1451,4 +1455,134 @@ describe("extension enable/disable sequencing", () => {
             }
         });
     }
+
+    it("M3 lifecycle: with neither pager surface mounted the capability stays false", async () => {
+        const { scope, ext } = m3Setup();
+        try {
+            __setPagerSurfacePresent(false);
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            const hs = pendingPlannerBody("DiscoverWorld");
+            const caps = hs.capabilities as { nonOverlayPager: boolean };
+            assert.equal(caps.nonOverlayPager, false);
+            assert.deepEqual(gjsFake.pagerPanelAdds, []);
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3 lifecycle: disable/re-enable redeclares from the mount verdict of the new enable", async () => {
+        const { scope, ext } = m3Setup();
+        // The handshake of the latest enable is the last recorded
+        // DiscoverWorld call (earlier enables' calls stay in the
+        // fake log, uncompleted).
+        const latestCapabilities = (): { nonOverlayPager: boolean } => {
+            const call = [...gjsFake.plannerCalls].reverse().find((entry) => entry.method === "DiscoverWorld");
+            assert.ok(call !== undefined, "handshake recorded");
+            return (JSON.parse(call.body) as { capabilities: { nonOverlayPager: boolean } }).capabilities;
+        };
+        try {
+            // First life: no panel surface, nothing mounts, the
+            // declaration stays false for the whole enable.
+            __setPagerSurfacePresent(false);
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            assert.equal(latestCapabilities().nonOverlayPager, false);
+            assert.equal(gjsFake.pagerPanelAdds.length, 0);
+            ext.disable();
+            // Second life: the surface became available between
+            // enables, so both surfaces mount and the new fixed
+            // declaration flips true.
+            __setPagerSurfacePresent(true);
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            assert.equal(latestCapabilities().nonOverlayPager, true);
+            assert.deepEqual(
+                gjsFake.pagerPanelAdds.map((add) => add.role),
+                ["omnitiler-pager", "omnitiler-pager-strip"],
+            );
+            ext.disable();
+            assert.equal(panel.statusArea["omnitiler-pager"], undefined);
+            assert.equal(panel.statusArea["omnitiler-pager-strip"], undefined);
+            // Third life: the surface went away again; the new
+            // enable mounts nothing and redeclares false. No
+            // attach retry or polling bridges the lives - the
+            // verdict is simply re-probed at each enable.
+            __setPagerSurfacePresent(false);
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            assert.equal(latestCapabilities().nonOverlayPager, false);
+            assert.equal(gjsFake.pagerPanelAdds.length, 2, "absent surface mounts nothing new");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
+
+    it("M3 lifecycle: menu-only surface declares the pager and projects a suspended fullscreen ring", async () => {
+        const { scope, ext } = m3Setup();
+        try {
+            __setPagerSurfacePresent(true);
+            // The strip cannot mount its drawing surface; the
+            // menu button can. The menu alone must still declare
+            // the capability core needs to keep a fullscreen-
+            // covered output's ring addressable.
+            gjsFake.drawingAreaThrows = true;
+            __appearPlanner(":1.42");
+            ext.enable();
+            await flushMicrotasks();
+            const hs = pendingPlannerBody("DiscoverWorld");
+            const caps = hs.capabilities as { nonOverlayPager?: boolean };
+            assert.equal(caps.nonOverlayPager, true);
+            assert.deepEqual(gjsFake.pagerPanelAdds.map((add) => add.role), ["omnitiler-pager"]);
+            await acceptPlannerBind();
+            // Suspended shape: the covered output keeps its
+            // logical ring row with no window content.
+            const pagerRows: WorldReply["presentation"]["pager"] = [{
+                out: "o0",
+                workspaces: [{
+                    id: "ws-a", ordinal: 1, label: "1", current: true, occupied: true,
+                    containsFocused: false, trailing: false,
+                    windows: [],
+                }],
+            }];
+            delete (pagerRows[0]?.workspaces[0] as unknown as Record<string, unknown>)["trailing"];
+            await acceptCapture({
+                workspaces: replyShell([]).workspaces,
+                outputs: replyShell([]).outputs,
+                windows: [{
+                    win: "71", out: "o0", ws: "ws-a", alloc: null, frame: [10, 20, 200, 150],
+                    frame_auth: "untouched", frame_hold: "", member_auth: "untouched", member_hold: "",
+                    frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                    visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+                }],
+                presentation: {
+                    ...replyShell([]).presentation,
+                    foreground: "71",
+                    suspendedOutput: "o0",
+                    pager: pagerRows,
+                },
+            });
+            await flushMicrotasks();
+            const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }> } } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            const labels = entry.menu.items.map((i) => i.label?.text ?? i.text ?? "");
+            assert.ok(labels.includes("Workspace 1"), `suspended ring projected in menu-only: ${JSON.stringify(labels)}`);
+            assert.ok(!labels.includes("o0"), "wire output id never shown");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            delete scope.window_group;
+            cleanGlobal(scope);
+        }
+    });
 });

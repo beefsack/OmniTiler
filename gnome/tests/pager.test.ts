@@ -119,6 +119,26 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
+    it("mounts on a late attach once the panel surface appears and detaches terminally on dispose", () => {
+        resetPager();
+        const pager = recordingPager(new Set(), []);
+        assert.equal(pager.attach(), false);
+        assert.equal(pager.ready, false);
+        // The surface appears after the first refused attach: a
+        // fresh attach mounts for real (no polling involved).
+        __setPagerSurfacePresent(true);
+        assert.equal(pager.attach(), true);
+        assert.equal(pager.ready, true);
+        assert.deepEqual(gjsFake.pagerPanelAdds, [
+            { role: "omnitiler-pager", position: undefined, box: undefined },
+        ]);
+        // Dispose is the terminal detach within this lifetime:
+        // the surface never reattaches without a new pager.
+        pager.dispose();
+        assert.equal(pager.ready, false);
+        assert.equal(pager.attach(), false);
+    });
+
     it("renders core rows grouped by output with current ornament, inert without activation wiring", () => {
         enablePagerSurface();
         assert.equal(gnomeTopBarPagerReady(), true);
@@ -1018,6 +1038,154 @@ describe("gnome top-bar pager", () => {
         (menu.items[displayIndexes[0]! + 1] as PopupMenuItem).__fireActivate();
         (menu.items[displayIndexes[1]! + 1] as PopupMenuItem).__fireActivate();
         assert.deepEqual(submitted.map((entry) => entry.out), ["HDMI-A-1", "DP-1"]);
+        pager.dispose();
+    });
+
+    it("keeps a PrimaryOnly static secondary workspace listed but inert in the menu", () => {
+        enablePagerSurface();
+        const bound = new Set([
+            boundKey("HDMI-A-1", "ws-a"),
+            boundKey("HDMI-A-1", "ws-b"),
+            boundKey("DP-1", "ws-c"),
+        ]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const primaryOnly = { value: true };
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => new Map([
+                ["HDMI-A-1", { x: 0, y: 0, w: 1920, h: 1080 }],
+                ["DP-1", { x: 1920, y: 0, w: 1920, h: 1080 }],
+            ]),
+            primaryOutput: (): string => "HDMI-A-1",
+            primaryOnly: (): boolean => primaryOnly.value,
+        });
+        assert.equal(pager.attach(), true);
+        const rows: WorldPresentationPagerOutput[] = [
+            {
+                out: "HDMI-A-1",
+                workspaces: [
+                    ws({ id: "ws-a", ordinal: 1, current: true }),
+                    ws({ id: "ws-b", ordinal: 2 }),
+                ],
+            },
+            {
+                out: "DP-1",
+                workspaces: [ws({ id: "ws-c", ordinal: 1 })],
+            },
+        ];
+        pager.update(rows, "11");
+        const menu = menuOf(pager);
+        // The static secondary workspace stays listed under its
+        // display heading, exactly as core projected it.
+        assert.deepEqual(labels(menu), [
+            ...SKELETON_LABELS,
+            "Display 1",
+            "Workspace 1",
+            "Workspace 2",
+            "(separator)",
+            "Display 2",
+            "Workspace 1",
+            "(separator)",
+            "Settings...",
+        ]);
+        const secondary = menu.items[11] as PopupMenuItem;
+        assert.equal(secondary.label.text, "Workspace 1");
+        assert.equal(secondary.params?.["reactive"], false, "static secondary row inert");
+        assert.equal(secondary.params?.["can_focus"], false, "static secondary row unfocusable");
+        secondary.__fireActivate();
+        assert.equal(submitted.length, 0, "static secondary must not select");
+        const primaryRow = menu.items[8] as PopupMenuItem;
+        assert.equal(primaryRow.params?.["reactive"], true, "primary row stays live");
+        primaryRow.__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-b",
+            rendererInput: { rev: "11", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
+        }]);
+        // Control: dropping the PrimaryOnly scope arms the same
+        // secondary row under its fresh rendered revision.
+        primaryOnly.value = false;
+        pager.update(rows, "12");
+        const rearmed = menu.items[11] as PopupMenuItem;
+        assert.equal(rearmed.params?.["reactive"], true, "secondary arms once scope drops");
+        rearmed.__fireActivate();
+        assert.equal(submitted.at(-1)?.out, "DP-1");
+        assert.equal(submitted.at(-1)?.ws, "ws-c");
+        assert.equal(submitted.at(-1)?.rendererInput.rev, "12");
+        pager.dispose();
+    });
+
+    it("acts on a positively proved single-cell primary and on multi-cell groups without a primary proof", () => {
+        enablePagerSurface();
+        const bound = new Set([
+            boundKey("HDMI-A-1", "ws-a"),
+            boundKey("HDMI-A-1", "ws-b"),
+            boundKey("DP-1", "ws-c"),
+        ]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const primary = { value: "HDMI-A-1" as string | undefined };
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => new Map([
+                ["HDMI-A-1", { x: 0, y: 0, w: 1920, h: 1080 }],
+                ["DP-1", { x: 1920, y: 0, w: 1920, h: 1080 }],
+            ]),
+            primaryOutput: (): string | undefined => primary.value,
+            primaryOnly: (): boolean => true,
+        });
+        assert.equal(pager.attach(), true);
+        const singleRows: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1, current: true })] },
+            { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
+        ];
+        pager.update(singleRows, "21");
+        const menu = menuOf(pager);
+        // Indices: skeleton 0-5, Display 1 at 6, its row at 7,
+        // separator 8, Display 2 at 9, its row at 10.
+        const provedPrimary = menu.items[7] as PopupMenuItem;
+        assert.equal(provedPrimary.params?.["reactive"], true, "proved primary singleton acts");
+        provedPrimary.__fireActivate();
+        assert.deepEqual(submitted.map((entry) => entry.ws), ["ws-a"]);
+        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], false);
+        (menu.items[10] as PopupMenuItem).__fireActivate();
+        assert.equal(submitted.length, 1, "secondary singleton stays inert");
+        // No guessed primary: with the primary unproved, no
+        // single-cell group is positively primary, so neither
+        // singleton arms (the strip's proof semantics).
+        primary.value = undefined;
+        pager.update(singleRows, "22");
+        assert.equal((menu.items[7] as PopupMenuItem).params?.["reactive"], false);
+        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], false);
+        (menu.items[7] as PopupMenuItem).__fireActivate();
+        (menu.items[10] as PopupMenuItem).__fireActivate();
+        assert.equal(submitted.length, 1, "unproved primary arms no singleton");
+        // A multi-cell group is never static, even unproved.
+        const multiRows: WorldPresentationPagerOutput[] = [
+            {
+                out: "HDMI-A-1",
+                workspaces: [
+                    ws({ id: "ws-a", ordinal: 1, current: true }),
+                    ws({ id: "ws-b", ordinal: 2 }),
+                ],
+            },
+            { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
+        ];
+        pager.update(multiRows, "23");
+        const multiRow = menu.items[8] as PopupMenuItem;
+        assert.equal(multiRow.params?.["reactive"], true, "multi-cell group acts without primary proof");
+        multiRow.__fireActivate();
+        assert.equal(submitted.at(-1)?.ws, "ws-b");
+        assert.equal(submitted.at(-1)?.rendererInput.rev, "23");
+        assert.equal((menu.items[11] as PopupMenuItem).params?.["reactive"], false);
         pager.dispose();
     });
 

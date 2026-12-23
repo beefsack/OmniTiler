@@ -642,6 +642,430 @@ fn retention_held_member_seals_proof() {
     assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
 }
 
+/// One-window mutable-roster boot (`boot_two_native` shape) with the
+/// window's observed pin set to `boot_sticky`.
+fn boot_sticky_window(capabilities: HostCapabilities, boot_sticky: bool) -> WorldEngine {
+    let mut engine = bound_engine(capabilities);
+    let mut win = host_fact("win-a", "native-1", 8);
+    win.sticky = Some(boot_sticky);
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![win],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    engine
+}
+
+/// Suspend and resume a `boot_sticky_window` engine, then present a
+/// proof whose window carries `proof_sticky` at its retained home.
+fn sticky_proof(
+    engine: &mut WorldEngine,
+    capabilities: &HostCapabilities,
+    proof_sticky: Option<bool>,
+) -> WorldReportV4 {
+    suspended_engine(engine);
+    let grant = resumed(engine, capabilities, 2);
+    let mut win = host_fact("win-a", "native-1", 8);
+    win.sticky = proof_sticky;
+    native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![win],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    )
+}
+
+/// Pinned `win-a` beside ordinary anchor `win-b` on `native-1`:
+/// the pinned fact's native spelling is the active workspace
+/// proxy, never home evidence, so the anchor carries `native-1`.
+fn boot_pinned_beside_anchor(capabilities: HostCapabilities) -> WorldEngine {
+    let mut engine = bound_engine(capabilities);
+    let mut pin = host_fact("win-a", "native-1", 8);
+    pin.sticky = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![pin, host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    engine
+}
+
+/// Proof for `boot_pinned_beside_anchor` after the active workspace
+/// moved to `native-2` across lock: the pinned proxy spelling
+/// changed with it, the anchor did not move.
+fn pinned_beside_anchor_proof(
+    engine: &mut WorldEngine,
+    capabilities: &HostCapabilities,
+) -> WorldReportV4 {
+    suspended_engine(engine);
+    let grant = resumed(engine, capabilities, 2);
+    let mut pin = host_fact("win-a", "native-2", 8);
+    pin.sticky = Some(true);
+    native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![pin, host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    )
+}
+
+#[test]
+fn retention_proof_unchanged_pinned_beside_anchor_accepted() {
+    let capabilities = caps(false);
+    let mut engine = boot_pinned_beside_anchor(capabilities.clone());
+    let proof = pinned_beside_anchor_proof(&mut engine, &capabilities);
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    // A raw pinned lifetime publishes beside its anchor without
+    // ever becoming an ordinary member.
+    assert!(
+        reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime == WindowId("win-a".to_owned()))
+    );
+}
+
+#[test]
+fn retention_proof_pin_only_protected_workspace_seals() {
+    // The pinned window is the only lifetime on the selected
+    // workspace: a pin proves identity/output/pin only and can
+    // never anchor a protected workspace.
+    let capabilities = caps(false);
+    let mut engine = boot_sticky_window(capabilities.clone(), true);
+    let proof = sticky_proof(&mut engine, &capabilities, Some(true));
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_proof_pinned_member_preserves_retained_home() {
+    // `win-a` is admitted as an ordinary member, then pinned
+    // before capture: its model home (`native-1`'s logical
+    // workspace) is retained truth and is never rewritten from
+    // the active-workspace proxy the pin reports after lock.
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-1", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let mut pin = host_fact("win-a", "native-1", 8);
+    pin.sticky = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![pin, host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert!(
+        engine
+            .logical_members_all()
+            .contains(&WindowId("win-a".to_owned())),
+        "pinned-after-admission member lost membership"
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    // Active workspace moved across lock: proxy now `native-2`,
+    // retained home still `native-1`, anchored by `win-b`.
+    let mut pin = host_fact("win-a", "native-2", 8);
+    pin.sticky = Some(true);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![pin, host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    // The retained model home survives the proxy change verbatim.
+    // (The published row follows ordinary pinned publication; the
+    // model home is the retained truth the proof preserved.)
+    let home = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()))
+        .expect("pinned member homed");
+    assert_eq!(
+        home.workspace.0, "ws-1",
+        "retained home rewritten from proxy"
+    );
+}
+
+#[test]
+fn retention_proof_pinned_roster_replacement_seals() {
+    // Same-count roster replacement: the pinned proxy sits on the
+    // replaced slot (active), but the granted roster no longer
+    // echoes, so the proof seals.
+    let capabilities = caps(false);
+    let mut engine = boot_pinned_beside_anchor(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut pin = host_fact("win-a", "native-9", 8);
+    pin.sticky = Some(true);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![pin, host_fact("win-b", "native-9", 60)],
+        &["native-9", "native-2"],
+        "native-9",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_proof_pinned_lock_time_changes_seal() {
+    let capabilities = caps(false);
+
+    // Unpinned during lock.
+    let mut unpinned = boot_pinned_beside_anchor(capabilities.clone());
+    suspended_engine(&mut unpinned);
+    let grant = resumed(&mut unpinned, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-2", 8),
+            host_fact("win-b", "native-1", 60),
+        ],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut unpinned, &proof),
+        "resume-proof-failed",
+        "unpinned during lock"
+    );
+
+    // Output change during lock.
+    let mut moved = boot_pinned_beside_anchor(capabilities.clone());
+    suspended_engine(&mut moved);
+    let grant = resumed(&mut moved, &capabilities, 2);
+    let mut pin = host_fact("win-a", "native-2", 8);
+    pin.output = Some(OutputId("out-b".to_owned()));
+    pin.sticky = Some(true);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![pin, host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut moved, &proof),
+        "resume-proof-failed",
+        "output change during lock"
+    );
+
+    // Native workspace unreadable at proof: the readable-token
+    // guard holds even though a pin's token is never home proof.
+    let mut unreadable = boot_pinned_beside_anchor(capabilities.clone());
+    suspended_engine(&mut unreadable);
+    let grant = resumed(&mut unreadable, &capabilities, 2);
+    let mut pin = host_fact("win-a", "native-2", 8);
+    pin.native_workspace = NativeWorkspaceFact::Null;
+    pin.sticky = Some(true);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![pin, host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut unreadable, &proof),
+        "resume-proof-failed",
+        "native unreadable at proof"
+    );
+
+    // Pinned birth during lock.
+    let mut born = boot_pinned_beside_anchor(capabilities.clone());
+    suspended_engine(&mut born);
+    let grant = resumed(&mut born, &capabilities, 2);
+    let mut pin = host_fact("win-a", "native-2", 8);
+    pin.sticky = Some(true);
+    let mut newborn = host_fact("win-new", "native-2", 120);
+    newborn.sticky = Some(true);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![pin, host_fact("win-b", "native-1", 60), newborn],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut born, &proof),
+        "resume-proof-failed",
+        "pinned birth during lock"
+    );
+
+    // Pinned lifetime missing from the proof (not closed).
+    let mut missing = boot_pinned_beside_anchor(capabilities.clone());
+    suspended_engine(&mut missing);
+    let grant = resumed(&mut missing, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-2",
+        "win-b",
+    );
+    assert_eq!(
+        report_rejected(&mut missing, &proof),
+        "resume-proof-failed",
+        "pinned lifetime missing at proof"
+    );
+}
+
+#[test]
+fn retention_proof_pin_change_during_lock_seals() {
+    let capabilities = caps(false);
+
+    // Pinned during lock: unpinned at capture, pinned at proof.
+    let mut pinned = boot_sticky_window(capabilities.clone(), false);
+    let proof = sticky_proof(&mut pinned, &capabilities, Some(true));
+    assert_eq!(report_rejected(&mut pinned, &proof), "resume-proof-failed");
+    assert_eq!(pinned.retention_phase(), RetentionPhase::ProofSealed);
+
+    // Unpinned during lock: pinned at capture, unpinned at proof.
+    let mut unpinned = boot_sticky_window(capabilities.clone(), true);
+    let proof = sticky_proof(&mut unpinned, &capabilities, Some(false));
+    assert_eq!(
+        report_rejected(&mut unpinned, &proof),
+        "resume-proof-failed"
+    );
+    assert_eq!(unpinned.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_proof_unreadable_sticky_seals_on_mutable_roster() {
+    let capabilities = caps(false);
+    for boot_sticky in [false, true] {
+        let mut engine = boot_sticky_window(capabilities.clone(), boot_sticky);
+        let proof = sticky_proof(&mut engine, &capabilities, None);
+        assert_eq!(
+            report_rejected(&mut engine, &proof),
+            "resume-proof-failed",
+            "boot_sticky={boot_sticky}"
+        );
+        assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    }
+}
+
+#[test]
+fn retention_proof_birth_and_disappearance_seal_on_mutable_roster() {
+    let capabilities = caps(false);
+
+    // Birth during suspension seals.
+    let mut born = boot_two_native(capabilities.clone());
+    suspended_engine(&mut born);
+    let grant = resumed(&mut born, &capabilities, 2);
+    let birth = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-new", "native-2", 60),
+        ],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut born, &birth), "resume-proof-failed");
+    assert_eq!(born.retention_phase(), RetentionPhase::ProofSealed);
+
+    // Disappearance without a close: a surviving member missing
+    // from the complete proof inventory seals.
+    let mut vanished = bound_engine(capabilities.clone());
+    accepted(
+        &mut vanished,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-2", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut vanished);
+    let grant = resumed(&mut vanished, &capabilities, 2);
+    let missing = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(
+        report_rejected(&mut vanished, &missing),
+        "resume-proof-failed"
+    );
+    assert_eq!(vanished.retention_phase(), RetentionPhase::ProofSealed);
+}
+
 fn primary_only_caps() -> HostCapabilities {
     HostCapabilities {
         native_selector_scope: NativeSelectorScope::PrimaryOnly,

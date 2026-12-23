@@ -43,14 +43,20 @@ interface Gn5SuspendedBoot {
     readonly scope: Record<string, unknown>;
 }
 
-async function gn5BootSuspended(): Promise<Gn5SuspendedBoot> {
+async function gn5BootSuspended(pinWinA = false): Promise<Gn5SuspendedBoot> {
     gjsFake.reset();
     __resetMain();
     layoutManager.monitors = [{}];
     gjsFake.settings = shortcutSettings();
     const manager = new FakeManager(2);
     const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
-    const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+    if (pinWinA) {
+        // Pinned beside an ordinary anchor on the same workspace:
+        // a pin proves id/output/pin only and never anchors, so
+        // winB shares winA's workspace to anchor it independently.
+        winA.onAllWorkspaces = true;
+    }
+    const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[pinWinA ? 0 : 1] as WorkspaceLike);
     const display = new FakeDisplay(manager, [winA, winB], winA);
     const scope = installFakeGlobal(display, manager);
     const ext = new OmnitilerExtension();
@@ -2087,6 +2093,39 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("GN5 pinned member reaches the retained proof unchanged", async () => {
+        // winA is pinned (always on all workspaces) before lock and
+        // stays pinned across it. The proof is core's to verify: the
+        // local admissibility check must not veto the resumed
+        // binding for the pin, so the proof capture rides with the
+        // readable sticky fact and native token core needs (the
+        // token is the active-workspace proxy, never home proof).
+        const boot = await gn5BootSuspended(true);
+        try {
+            const { segment, calls } = await gn5Reenable(boot);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            const proofCall = calls.find((call) => call.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "pinned member stopped the proof before submission");
+            const body: unknown = JSON.parse(proofCall.body);
+            assert.ok(body && typeof body === "object" && "report" in body);
+            const report = body.report;
+            assert.ok(report && typeof report === "object" && "windows" in report && Array.isArray(report.windows));
+            const windows = report.windows as Array<Record<string, unknown>>;
+            assert.deepEqual(windows.map((row) => row["win"]).sort(), ["211", "212"]);
+            const row = windows.find((window) => window["win"] === "211");
+            assert.ok(row !== undefined, "pinned row missing from the proof");
+            assert.equal(row["sticky"], true);
+            assert.equal(row["nativeWs"], "w0");
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false);
+            const resumed = lastCaptureReply(segment);
+            assert.equal(resumed["gen"], grant["gen"]);
+            assert.equal(resumed["ready"], true, JSON.stringify(resumed).slice(0, 600));
+        } finally {
+            await gn5Cleanup(boot);
+        }
+    });
+
     it("GN5 B1: DisplayConfig resolving after resume bind parks the wake wait on proof commit and publishes held settings without a native event", async () => {
         gjsFake.reset();
         __resetMain();
@@ -2902,34 +2941,40 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("GN5 armed evaluator: a sticky member refuses the proof locally without sending and handshakes fresh", async () => {
+    it("GN5 armed evaluator: a member pinned during lock seals the sent proof and handshakes fresh", async () => {
         const boot = await gn5BootSuspended();
         try {
-            // Sticky ambiguity causal case: winA becomes
-            // always-on-all-workspaces during the lock, which the
-            // Shell refuses locally before anything is sent (a
-            // sticky row cannot prove a retained home here).
+            // Pin gained during the lock: winA becomes
+            // always-on-all-workspaces while locked. No local veto
+            // stops the proof: it rides with the readable sticky
+            // fact and native home, core seals it (the pin changed
+            // under the retained home), and the extension rebinds
+            // by explicit fresh handshake.
             boot.winA.alwaysOnAll = true;
             const { segment, calls } = await gn5Reenable(boot);
             const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
             assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
             const handshakeIndex = gn5CallIndex(calls, "handshake");
-            assert.ok(handshakeIndex >= 0, "no explicit handshake after the local proof refusal");
-            assert.equal(
-                calls.slice(0, handshakeIndex).some((call) => call.method === "DescribeWorld"),
-                false,
-                "sticky proof was sent instead of refused locally",
-            );
+            assert.ok(handshakeIndex >= 0, "no explicit handshake after the sealed proof");
+            const proofIndex = calls.findIndex((call) => call.method === "DescribeWorld");
+            assert.ok(proofIndex >= 0 && proofIndex < handshakeIndex, "pinned proof was not sent before the handshake");
+            const proofBody = JSON.parse(calls[proofIndex]?.body ?? "") as Record<string, unknown>;
+            const report = proofBody["report"] as Record<string, unknown>;
+            const windows = report["windows"] as Array<Record<string, unknown>>;
+            const row = windows.find((window) => window["win"] === "211");
+            assert.ok(row !== undefined, "pinned row missing from the proof");
+            assert.equal(row["sticky"], true);
+            assert.equal(row["nativeWs"], "w0");
             assert.equal(
                 segment.some((record) => record.reply["kind"] === "resume-proof-failed"),
-                false,
-                "local refusal fabricated a core seal for a proof never sent",
+                true,
+                "core did not seal the pin gained during lock",
             );
             const handshakeReply = gn5HandshakeReply(segment);
             assert.notEqual(handshakeReply["gen"], grant["gen"]);
             const ready = lastCaptureReply(boot.replies);
             assert.equal(ready["gen"], handshakeReply["gen"]);
-            assert.equal(ready["ready"], true, `post-refusal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["ready"], true, `post-seal capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
         } finally {
             await gn5Cleanup(boot);
         }
