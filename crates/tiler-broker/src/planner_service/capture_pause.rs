@@ -637,6 +637,18 @@ impl CapturePause {
         connection.send(&message).await.is_ok()
     }
 
+    /// Test seam: wake expiry sleepers without touching state, so a
+    /// regression test can drive a watcher whose lease was expired
+    /// in place into its reap pass while the emission lock is held.
+    /// A sleeper must tolerate a wakeup at any time (condvar wakeups
+    /// can be spurious, and a watcher thread may only start running
+    /// after its deadline was moved); production expiry paths never
+    /// call this.
+    #[cfg(test)]
+    pub(super) fn wake_expiry_watchers_for_test(&self) {
+        self.expiry_changed.notify_all();
+    }
+
     /// Test seam: expire the bound lease in place (deadline in the
     /// past) without notifying its watcher, so a regression test can
     /// hold the emission lock and then drive `emit_current_locked`

@@ -1139,9 +1139,12 @@ fn capture_pause_expired_lease_reaps_before_bootstrap_and_rearm_resignals() {
 
     // Direct re-arm over an expired predecessor without a bootstrap:
     // expire in place again, then begin anew. Presence is not
-    // liveness, so the fresh arm still owes `true`; the expired
-    // predecessor's watcher goes silent on supersession (no
-    // release broadcast), so exactly one `true` follows.
+    // liveness, so the fresh arm still owes `true`. The expired
+    // predecessor's watcher either loses the emission lock to this
+    // re-arm and goes silent on supersession, or wins it and reaps
+    // first (one broadcast `false`): its thread may only read the
+    // lease after the in-place expiry, so silence is not guaranteed.
+    // Either way `true` is last; no stale `false` may follow it.
     assert!(capture_pause_end(&client_proxy, 72).is_ok());
     assert!(!watcher.next("end releases"));
     let (_position, destination, paused) = next_signal("end broadcast");
@@ -1160,16 +1163,95 @@ fn capture_pause_expired_lease_reaps_before_bootstrap_and_rearm_resignals() {
         capture_pause_begin(&client_proxy, pid, 74, 10_000).expect("re-arm over expired"),
         "direct"
     );
-    assert!(watcher.next("expired re-arm signals true"));
-    let (_position, destination, paused) = next_signal("expired re-arm broadcast");
-    assert_eq!(destination, None);
-    assert!(paused, "re-arm over expired predecessor re-signals true");
+    // Drain the watcher stream to the re-arm `true`, accepting at
+    // most one preceding reap `false`, then prove nothing trails it.
+    let mut watcher_reap = false;
+    loop {
+        if watcher.next("expired re-arm signals true") {
+            break;
+        }
+        assert!(
+            !watcher_reap,
+            "at most one reap false precedes the re-arm true"
+        );
+        watcher_reap = true;
+    }
+    watcher.assert_none("no stale false after the re-arm true");
+    // The joiner stream carries the same broadcast sequence; drain
+    // it to its `true` so the final end stays aligned on both.
+    let mut joiner_reap = false;
+    loop {
+        let (_position, destination, paused) = next_signal("expired re-arm broadcast");
+        assert_eq!(destination, None);
+        if paused {
+            break;
+        }
+        assert!(
+            !joiner_reap,
+            "at most one reap false precedes the re-arm true"
+        );
+        joiner_reap = true;
+    }
+    assert_eq!(
+        joiner_reap, watcher_reap,
+        "both listeners carry the same broadcast sequence"
+    );
+    assert!(capture.is_paused(), "re-arm over expired predecessor holds");
 
     assert!(capture_pause_end(&client_proxy, 74).is_ok());
     assert!(!watcher.next("final end releases"));
 
     watcher.close();
     drop(proxy);
+    drop(client_proxy);
+    drop(client);
+    server.close().expect("close serving connection");
+    observer.join().expect("serving drainer must exit cleanly");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// Deterministic reap-first ordering: expire the bound lease in
+// place, wake its watcher, and observe the reap `false` before
+// re-arming. Both watcher-thread starts reach the reap: one
+// already parked in the expiry wait wakes, recomputes a zero wait
+// from the moved deadline, and reaps; one that only starts running
+// after the expiry reads the past deadline on its first pass and
+// reaps the same way (the wake is lost, the first read is not).
+// This is the ordering the expired-rearm test must tolerate: the
+// reap `false` legitimately precedes the re-arm `true`, and no
+// `false` may ever follow that `true`.
+#[test]
+fn capture_pause_watcher_reap_before_rearm_signals_false_then_true() {
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, capture, root) = serve_gnome_capture_endpoint(&bus);
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+
+    let client = bus.session();
+    let client_proxy = intent_proxy(&client);
+    capture_pause_warm(&client_proxy);
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 81, 10_000).expect("begin"),
+        "direct"
+    );
+    assert!(watcher.next("begin pauses"));
+
+    capture.expire_lease_in_place();
+    capture.wake_expiry_watchers_for_test();
+    assert!(!watcher.next("watcher reap signals false"));
+
+    assert_eq!(
+        capture_pause_begin(&client_proxy, pid, 82, 10_000).expect("re-arm over expired"),
+        "direct"
+    );
+    assert!(watcher.next("re-arm signals true"));
+    watcher.assert_none("no stale false after the re-arm true");
+    assert!(capture.is_paused(), "re-arm holds the lease");
+
+    assert!(capture_pause_end(&client_proxy, 82).is_ok());
+    assert!(!watcher.next("end releases"));
+
+    watcher.close();
     drop(client_proxy);
     drop(client);
     server.close().expect("close serving connection");
