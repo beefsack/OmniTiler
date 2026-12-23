@@ -628,8 +628,11 @@ describe("extension enable/disable sequencing", () => {
             assert.deepEqual(pendingPlannerBody("DescribeWorld"), timedOut);
             assert.equal(__completeNextPlannerCall("not-a-reply", "DescribeWorld"), true);
             await flushMicrotasks();
-            display.fire("notify::focus-window");
-            await flushMicrotasks();
+            // Exhausted exact replay is ambiguous admission: the
+            // generation resets and rebinds, and the lost cut never
+            // executes under the new generation (L4).
+            pendingPlannerBody("DiscoverWorld");
+            await acceptPlannerBind();
             assert.equal(pendingPlannerBody("DescribeWorld").inlineCommands, undefined);
             await acceptCapture();
 
@@ -643,6 +646,169 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("stale implicit cut refuses as foreground-changed; independent select survives", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(961, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(962, "App", { x: 200, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            // Press on A, then an independent no-subject select, both
+            // queued before any capture runs. The user then focuses
+            // B (external transition) before the wake sends: the
+            // implicit A press must refuse on the host and never
+            // retarget B, while the select still rides.
+            assert.equal(__pressWmAction("focus-right"), true);
+            assert.equal(__pressWmAction("workspace-select-2"), true);
+            display.focus = winB;
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const inline = body.inlineCommands as Array<Record<string, unknown>> | undefined;
+            assert.deepEqual(
+                inline?.map((cmd) => cmd.op),
+                ["select-numbered"],
+                `stale focus press must refuse without dropping the select: ${JSON.stringify(inline)}`,
+            );
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("rapid same-focus presses share one CurrentFocus cut in one capture", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(963, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(__pressWmAction("focus-right"), true);
+            assert.equal(__pressWmAction("focus-right"), true);
+            assert.equal(__pressWmAction("move-left"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const inline = body.inlineCommands as Array<Record<string, unknown>>;
+            assert.deepEqual(inline.map((cmd) => cmd.op), ["focus-directional", "focus-directional", "move-directional"]);
+            for (const cmd of inline) {
+                assert.deepEqual(cmd.win, { currentFocus: true });
+            }
+            await acceptCapture({
+                inlineResults: [
+                    { outcome: "ready", result: null },
+                    { outcome: "ready", result: null },
+                    { outcome: "ready", result: null },
+                ],
+            });
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("focusless workspace select and directional focus ride their lanes unsentenced by a focus stamp", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(965, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], null);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(__pressWmAction("workspace-select-2"), true);
+            assert.equal(__pressWmAction("focus-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const inline = body.inlineCommands as Array<Record<string, unknown>>;
+            assert.deepEqual(inline.map((cmd) => cmd.op), ["select-numbered", "focus-directional"]);
+            assert.equal(inline[0]?.out, null);
+            assert.equal(inline[0]?.index, 2);
+            assert.deepEqual(inline[1]?.win, { currentFocus: true });
+            await acceptCapture({
+                inlineResults: [
+                    { outcome: "ready", result: null },
+                    { outcome: "ready", result: null },
+                ],
+            });
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("resize press index resets on a live focus change without enumerating windows", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(967, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(968, "App", { x: 200, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(__pressWmAction("resize-grow-right"), true);
+            assert.equal(__pressWmAction("resize-grow-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const first = pendingPlannerBody("DescribeWorld");
+            const firstInline = first.inlineCommands as Array<Record<string, unknown>>;
+            assert.deepEqual(firstInline.map((cmd) => cmd.press), [0, 1]);
+            await acceptCapture({
+                inlineResults: [
+                    { outcome: "ready", result: null },
+                    { outcome: "ready", result: null },
+                ],
+            });
+            // Bare live focus change: no signal, no capture, so the
+            // stale last observation still names A. The next press
+            // must read the live identity (and enumerate nothing).
+            const listedBefore = display.listAllWindowsCalls;
+            display.focus = winB;
+            assert.equal(__pressWmAction("resize-grow-right"), true);
+            assert.equal(display.listAllWindowsCalls, listedBefore, "resize press enumerated windows");
+            __flushGlue();
+            await flushMicrotasks();
+            const second = pendingPlannerBody("DescribeWorld");
+            const secondInline = second.inlineCommands as Array<Record<string, unknown>>;
+            assert.deepEqual(secondInline.map((cmd) => cmd.press), [0], "live focus change must reset the press index");
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
     it("adapter converts unreadable ungrab outcomes to binder-retained unknowns, never coercing them", async () => {
         gjsFake.reset();
         __resetMain();

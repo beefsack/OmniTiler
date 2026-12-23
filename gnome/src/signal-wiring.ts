@@ -24,7 +24,7 @@ import {
     type SignalTarget,
 } from "./capture-loop";
 import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
-import { EXTENSION_SETTINGS_KEYS, clearRetained, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
+import { EXTENSION_SETTINGS_KEYS, clearRetained, noteLiveFocusTransition, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 import { noteShowSettleActivated, noteShowSettleTransition } from "./show-settle";
@@ -71,7 +71,15 @@ export function wireSignals(state: RuntimeState): void {
     for (const signal of ["window-entered-monitor", "window-left-monitor"]) {
         connectSafe(display, signal, (_display, _monitorIndex, win): void => wireFromSignal(win, true), bag);
     }
-    connectSafe(display, "notify::focus-window", onStructural, bag);
+    connectSafe(display, "notify::focus-window", (): void => {
+        if (!state.disposed) {
+            // Break (or own-advance-note) the press-stamp epoch
+            // synchronously with the transition, before the
+            // structural capture it schedules can select a cut.
+            noteLiveFocusTransition(state);
+            onStructural();
+        }
+    }, bag);
     connectSafe(display, "workareas-changed", onStructural, bag);
     connectSafe(display, "restacked", (): void => {
         if (state.disposed) {

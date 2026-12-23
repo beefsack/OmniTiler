@@ -1145,6 +1145,236 @@ describe("thin client over fake gio", () => {
     });
 });
 
+describe("capture admission evidence", () => {
+    // Correlated bound rejection wire text for the capture in
+    // `payload`, with caller-chosen watermark/clock lanes.
+    function correlatedRejection(kind: string, payload: string, nativeInvalid: string, clock = "12"): string {
+        const body = JSON.parse(payload) as Record<string, unknown>;
+        return JSON.stringify({
+            v: 4,
+            outcome: "rejected",
+            kind,
+            message: kind,
+            gen: body["gen"],
+            source: body["source"],
+            nativeInvalid,
+            clock,
+            gestureAssoc: null,
+            gestureSettledAssoc: null,
+        });
+    }
+
+    interface BoundSetup {
+        readonly gio: FakeGio;
+        readonly connection: FakeConnection;
+        readonly client: GnomeWorldClient;
+    }
+
+    function boundClient(): BoundSetup {
+        const { gio, transport } = fakeBroker();
+        const client = new GnomeWorldClient({
+            transport,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+        });
+        return { gio, connection: FakeConnection.of(gio), client };
+    }
+
+    async function boundReady(setup: BoundSetup): Promise<void> {
+        assert.equal((await setup.client.handshake()).status, "ok");
+        assert.equal((await setup.client.settings([["gap", 8]])).status, "ok");
+    }
+
+    it("marks a fresh triple-correlated bound refusal not-admitted and advances broker position", async () => {
+        const setup = boundClient();
+        await boundReady(setup);
+        const original = setup.connection.handler;
+        assert.ok(original !== null);
+        setup.connection.handler = (method: string, payload: string): string => {
+            if (method === "DescribeWorld") {
+                return correlatedRejection("busy", payload, "5");
+            }
+            return original(method, payload);
+        };
+        const cap = await setup.client.capture(innerReport(), { nativeInvalid: "5" });
+        assert.equal(cap.status, "rejected", JSON.stringify(cap));
+        if (cap.status === "rejected") {
+            assert.equal(cap.kind, "busy");
+            assert.equal(cap.admission, "not-admitted");
+        }
+        assert.equal(setup.client.nativeInvalidFloor, "5");
+        assert.equal(setup.client.brokerClock, "12");
+        const resent = await setup.client.resendLastCapture();
+        assert.equal(resent.status, "transport", JSON.stringify(resent));
+        if (resent.status === "transport") {
+            assert.equal(resent.kind, "malformed", "correlated refusal clears the replay slot");
+            assert.equal(resent.admission, "ambiguous");
+        }
+        setup.client.dispose();
+    });
+
+    it("does not treat a fresh rejection with mismatched watermark as definitive", async () => {
+        const setup = boundClient();
+        await boundReady(setup);
+        const original = setup.connection.handler;
+        assert.ok(original !== null);
+        setup.connection.handler = (method: string, payload: string): string => {
+            if (method === "DescribeWorld") {
+                return correlatedRejection("busy", payload, "99");
+            }
+            return original(method, payload);
+        };
+        const cap = await setup.client.capture(innerReport());
+        assert.equal(cap.status, "rejected", JSON.stringify(cap));
+        if (cap.status === "rejected") {
+            assert.equal(cap.kind, "busy");
+            assert.equal(cap.admission, "ambiguous", "watermark mismatch proves nothing about this capture");
+        }
+        assert.equal(setup.client.nativeInvalidFloor, "0", "mismatched watermark advances no floor");
+        assert.equal(setup.client.brokerClock, null, "mismatched watermark advances no clock");
+        assert.equal(setup.client.bound, true);
+        setup.connection.handler = original;
+        const resent = await setup.client.resendLastCapture();
+        assert.equal(resent.status, "ok", JSON.stringify(resent));
+        setup.client.dispose();
+    });
+
+    it("does not treat a fresh correlated source-reused refusal as not-admitted", async () => {
+        const setup = boundClient();
+        await boundReady(setup);
+        const original = setup.connection.handler;
+        assert.ok(original !== null);
+        setup.connection.handler = (method: string, payload: string): string => {
+            if (method === "DescribeWorld") {
+                return correlatedRejection("source-reused", payload, "0");
+            }
+            return original(method, payload);
+        };
+        const cap = await setup.client.capture(innerReport());
+        assert.equal(cap.status, "rejected", JSON.stringify(cap));
+        if (cap.status === "rejected") {
+            assert.equal(cap.kind, "source-reused");
+            assert.equal(cap.admission, "ambiguous", "the colliding remembered capture may have executed");
+        }
+        assert.equal(setup.client.bound, true, "source-reused reset is the caller's decision, not the client's");
+        setup.client.dispose();
+    });
+
+    it("classifies fresh transport failures by known pre-evaluation evidence only", async () => {
+        const rows: Array<{
+            readonly failKind: "busy" | "not-ready" | "timeout" | "unavailable" | "oversized";
+            readonly kind: string;
+            readonly admission: string;
+        }> = [
+            { failKind: "busy", kind: "busy", admission: "not-admitted" },
+            { failKind: "not-ready", kind: "unavailable", admission: "not-admitted" },
+            { failKind: "timeout", kind: "timeout", admission: "ambiguous" },
+            { failKind: "unavailable", kind: "unavailable", admission: "ambiguous" },
+            { failKind: "oversized", kind: "oversized", admission: "ambiguous" },
+        ];
+        for (const row of rows) {
+            const stub = new StubTransport();
+            const client = new GnomeWorldClient({
+                transport: stub,
+                identity: IDENTITY,
+                capabilities: capabilities(),
+                adapterIdProvider: () => "gnome-test-adapter",
+            });
+            assert.equal((await client.handshake()).status, "ok");
+            assert.equal((await client.settings([["gap", 8]])).status, "ok");
+            const pending = client.capture(innerReport());
+            stub.failDescribe(0, new GnomeTransportError(row.failKind, "stub failure"));
+            const outcome = await pending;
+            assert.equal(outcome.status, "transport", JSON.stringify(outcome));
+            if (outcome.status === "transport") {
+                assert.equal(outcome.kind, row.kind, row.failKind);
+                assert.equal(outcome.admission, row.admission, row.failKind);
+            }
+            client.dispose();
+        }
+    });
+
+    it("marks a fresh pre-send refusal not-admitted without sending", async () => {
+        const setup = boundClient();
+        await boundReady(setup);
+        assert.equal(setup.client.noteNativeInvalid("5"), true);
+        const describesBefore = setup.gio.calls.filter((call) => call.method === "DescribeWorld").length;
+        const cap = await setup.client.capture(innerReport(), { nativeInvalid: "3" });
+        assert.equal(cap.status, "transport", JSON.stringify(cap));
+        if (cap.status === "transport") {
+            assert.equal(cap.kind, "malformed");
+            assert.equal(cap.admission, "not-admitted");
+        }
+        assert.equal(
+            setup.gio.calls.filter((call) => call.method === "DescribeWorld").length,
+            describesBefore,
+            "the refused capture was never sent",
+        );
+        setup.client.dispose();
+    });
+
+    it("never licenses fresh retry from a replay refusal, even when correlated", async () => {
+        for (const kind of ["busy", "stale-source"]) {
+            const setup = boundClient();
+            await boundReady(setup);
+            setup.connection.delayReply = true;
+            const pending = setup.client.capture(innerReport());
+            setup.connection.delayReply = false;
+            setup.connection.failPending("Gio.DBusError: timed out");
+            const timedOut = await pending;
+            assert.equal(timedOut.status, "transport", kind);
+            if (timedOut.status === "transport") {
+                assert.equal(timedOut.kind, "timeout", kind);
+                assert.equal(timedOut.admission, "ambiguous", kind);
+            }
+            const original = setup.connection.handler;
+            assert.ok(original !== null);
+            setup.connection.handler = (method: string, payload: string): string => {
+                if (method === "DescribeWorld") {
+                    const body = JSON.parse(payload) as Record<string, unknown>;
+                    return correlatedRejection(kind, payload, body["nativeInvalid"] as string);
+                }
+                return original(method, payload);
+            };
+            const resent = await setup.client.resendLastCapture();
+            assert.equal(resent.status, "rejected", JSON.stringify(resent));
+            if (resent.status === "rejected") {
+                assert.equal(resent.kind, kind);
+                assert.equal(resent.admission, "ambiguous", "a refusal on exact replay proves nothing about the original");
+            }
+            setup.client.dispose();
+        }
+    });
+
+    it("exact replay success sends byte-identical bytes and returns them unchanged", async () => {
+        const setup = boundClient();
+        await boundReady(setup);
+        setup.connection.delayReply = true;
+        const pending = setup.client.capture(innerReport());
+        const sent = setup.connection.pending?.body;
+        assert.ok(sent !== undefined && sent !== "", "the delayed capture carries the original bytes");
+        setup.connection.delayReply = false;
+        setup.connection.failPending("Gio.DBusError: timed out");
+        const timedOut = await pending;
+        assert.equal(timedOut.status, "transport", JSON.stringify(timedOut));
+        if (timedOut.status === "transport") {
+            assert.equal(timedOut.admission, "ambiguous");
+        }
+        const resent = await setup.client.resendLastCapture();
+        assert.equal(resent.status, "ok", JSON.stringify(resent));
+        if (resent.status === "ok") {
+            assert.equal(resent.value.exactBytes, sent, "exact replay returns the identical bytes");
+        }
+        assert.deepEqual(
+            setup.gio.calls.filter((call) => call.method === "DescribeWorld").map((call) => call.payload),
+            [sent],
+            "replay transmits the identical bytes",
+        );
+        setup.client.dispose();
+    });
+});
+
 describe("capture pause subscription and shortcut restore transport", () => {
     it("installs the exact-owner filter before appeared subscribers run", () => {
         const connection = new FakeConnection();
@@ -1607,6 +1837,7 @@ describe("gnome lifecycle client: resume, proof gate, hint", () => {
         if (cap.status === "rejected") {
             assert.equal(cap.kind, "resume-proof-failed");
             assert.equal(cap.gen, "w-resumed-1");
+            assert.equal(cap.admission, "not-admitted");
         }
         assert.equal(client.bound, false, "sealed proof retires the session locally");
         assert.equal(client.awaitingProof, false);
@@ -1634,6 +1865,7 @@ describe("gnome lifecycle client: resume, proof gate, hint", () => {
         assert.equal(cap.status, "rejected", JSON.stringify(cap));
         if (cap.status === "rejected") {
             assert.equal(cap.kind, "lifecycle-unavailable");
+            assert.equal(cap.admission, "not-admitted");
         }
         assert.equal(client.bound, true, "phase-blocked refusal consumes nothing");
         assert.equal(client.awaitingProof, true, "the proof slot stays open");
@@ -1686,6 +1918,11 @@ describe("gnome lifecycle client: resume, proof gate, hint", () => {
                 gestureAssoc: "bogus", gestureSettledAssoc: null,
             }),
             (gen, _source) => lifecycleBoundRejection("resume-proof-failed", gen, "src-other", "10"),
+            (gen, source) => JSON.stringify({
+                v: 4, outcome: "rejected", kind: "resume-proof-failed", message: "x",
+                gen, source, nativeInvalid: "10", clock: "10",
+                gestureAssoc: null, gestureSettledAssoc: null,
+            }),
         ];
         for (const variant of variants) {
             const { gio, client, lost } = lifecycleClient();
@@ -1704,6 +1941,7 @@ describe("gnome lifecycle client: resume, proof gate, hint", () => {
             assert.equal(cap.status, "transport", JSON.stringify(cap));
             if (cap.status === "transport") {
                 assert.equal(cap.kind, "malformed");
+                assert.equal(cap.admission, "ambiguous");
             }
             assert.equal(client.bound, true);
             assert.equal(client.awaitingProof, true, "unproven refusals never commit or seal");

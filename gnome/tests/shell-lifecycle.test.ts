@@ -451,6 +451,599 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("app-menu toggle rides while the capture lease pauses shortcuts", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(90, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            // Broker pause unbinds every shortcut, but the lease
+            // gates shortcut capture only: the app-menu toggle on
+            // the mounted panel surface must still ride.
+            __fireCapturePause(true);
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false);
+            type MenuItemLike = { label?: { text: string }; __fireActivate?: () => void };
+            const entry = panel.statusArea["omnitiler-pager"] as unknown as {
+                menu: { items: MenuItemLike[] };
+            } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            const item = entry.menu.items.find((candidate) => candidate.label?.text === "Tile current workspace");
+            assert.ok(item !== undefined, `current-workspace menu row missing: ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
+            item.__fireActivate?.();
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            const sent: Array<Record<string, unknown>> = [];
+            for (const call of gjsFake.plannerCalls) {
+                if (call.method !== "DescribeWorld" || !call.completed) continue;
+                const body = JSON.parse(call.body) as { inlineCommands?: Array<Record<string, unknown>> };
+                for (const cmd of body.inlineCommands ?? []) sent.push(cmd);
+            }
+            assert.ok(
+                sent.some((cmd) => cmd.op === "toggle-workspace-tiling"),
+                `menu toggle never reached the broker while paused: ${JSON.stringify(sent)}`,
+            );
+            const reply = lastCaptureReply(replies);
+            const inlineResults = reply["inlineResults"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(inlineResults?.[0]?.["outcome"], "ready", JSON.stringify(inlineResults));
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("rapid burst processes CurrentFocus across an own focus advance", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(91, "App", { x: 100, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(92, "Other", { x: 300, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        // Model Mutter landing the activation synchronously: the
+        // own focus write moves the foreground and delivers the
+        // transition inside the apply dispatch.
+        winB.activate = (): void => {
+            display.focus = winB;
+            display.fire("notify::focus-window");
+        };
+        winA.activate = (): void => {
+            display.focus = winA;
+            display.fire("notify::focus-window");
+        };
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(__pressWmAction("focus-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            // Second press lands while the first capture is in
+            // flight, still stamped on A. The first reply's own
+            // focus advance to B must not strand it: the continued
+            // cut reproves against the verified advance and rides
+            // execution-time CurrentFocus in the next capture,
+            // executing leftward from B back to A.
+            assert.equal(__pressWmAction("focus-left"), true);
+            await drainPlannerToBroker(transport, replies);
+            const batches: Array<Array<Record<string, unknown>>> = [];
+            for (const call of gjsFake.plannerCalls) {
+                if (call.method !== "DescribeWorld" || !call.completed) continue;
+                const body = JSON.parse(call.body) as { inlineCommands?: Array<Record<string, unknown>> };
+                if (body.inlineCommands !== undefined && body.inlineCommands.length > 0) {
+                    batches.push(body.inlineCommands);
+                }
+            }
+            assert.equal(batches.length, 2, `expected one cut per capture: ${JSON.stringify(batches)}`);
+            for (const batch of batches) {
+                assert.equal(batch.length, 1);
+                assert.equal(batch[0]?.op, "focus-directional");
+                assert.deepEqual(batch[0]?.win, { currentFocus: true });
+            }
+            assert.equal(batches[1]?.[0]?.["direction"], "left", `continued cut must execute from the advanced window: ${JSON.stringify(batches)}`);
+            for (const reply of replies) {
+                const results = reply.reply["inlineResults"] as Array<Record<string, unknown>> | undefined;
+                if (results !== undefined) {
+                    assert.equal(results[0]?.["outcome"], "ready", JSON.stringify(results));
+                }
+            }
+            assert.equal(display.focus, winA);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+    it("landed own notify without proved read-back licences no continuation", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(91, "App", { x: 100, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(92, "Other", { x: 300, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        // The activation really lands on B and delivers the
+        // transition synchronously, but the very next foreground
+        // read (the apply read-back) still sees A exactly once:
+        // feedback is unproved, so no advance may be licensed
+        // even though the notify landed on the armed expectation.
+        // Later reads see B again, so a wrongly licensed advance
+        // would let the A-stamped second press ride onto B.
+        winB.activate = (): void => {
+            display.focus = winB;
+            display.fire("notify::focus-window");
+            let staleReads = 1;
+            display.get_focus_window = (): FakeWindow => {
+                if (staleReads > 0) {
+                    staleReads -= 1;
+                    return winA;
+                }
+                return winB;
+            };
+        };
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(__pressWmAction("focus-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(__pressWmAction("focus-left"), true);
+            await drainPlannerToBroker(transport, replies);
+            const batches: Array<Array<Record<string, unknown>>> = [];
+            for (const call of gjsFake.plannerCalls) {
+                if (call.method !== "DescribeWorld" || !call.completed) continue;
+                const body = JSON.parse(call.body) as { inlineCommands?: Array<Record<string, unknown>> };
+                if (body.inlineCommands !== undefined && body.inlineCommands.length > 0) {
+                    batches.push(body.inlineCommands);
+                }
+            }
+            assert.equal(batches.length, 1, `unproved advance must not license the stamped press: ${JSON.stringify(batches)}`);
+            assert.equal(batches[0]?.[0]?.["direction"], "right");
+            for (const reply of replies) {
+                const results = reply.reply["inlineResults"] as Array<Record<string, unknown>> | undefined;
+                if (results !== undefined) {
+                    assert.equal(results[0]?.["outcome"], "ready", JSON.stringify(results));
+                }
+            }
+            assert.equal(display.focus, winB);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("automatic-admission focus licences no continuation for a queued press", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(91, "App", { x: 100, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(92, "Other", { x: 300, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const winC = new FakeWindow(93, "New", { x: 500, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        winC.activate = (): void => {
+            display.focus = winC;
+            display.fire("notify::focus-window");
+        };
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            // A newcomer is born while A holds focus: the covering
+            // capture carries an automatic-admission focus request
+            // to it, applied through the activate hook above.
+            display.windows.push(winC);
+            display.fire("window-created", display as never, winC as never);
+            await flushMicrotasks();
+            // Press lands during that flight, still stamped on A.
+            // The admission advance A->C is not our dispatched
+            // command's own move, so it must not licence this
+            // press: selection drops it as foreground-changed
+            // instead of executing it from C.
+            assert.equal(__pressWmAction("focus-left"), true);
+            await drainPlannerToBroker(transport, replies);
+            const admission = replies
+                .map((record) => record.reply["focusRequest"] as Record<string, unknown> | null | undefined)
+                .find((request) => request?.["cause"] === "automatic-admission");
+            assert.deepEqual(
+                { cause: admission?.["cause"], target: admission?.["target"] },
+                { cause: "automatic-admission", target: "93" },
+                "harness route never produced the admission focus request",
+            );
+            const batches: Array<Array<Record<string, unknown>>> = [];
+            for (const call of gjsFake.plannerCalls) {
+                if (call.method !== "DescribeWorld" || !call.completed) continue;
+                const body = JSON.parse(call.body) as { inlineCommands?: Array<Record<string, unknown>> };
+                if (body.inlineCommands !== undefined && body.inlineCommands.length > 0) {
+                    batches.push(body.inlineCommands);
+                }
+            }
+            assert.equal(batches.length, 0, `admission advance must not license the stamped press: ${JSON.stringify(batches)}`);
+            assert.equal(display.focus, winC);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("workspace select landing refuses an implicit move pressed mid-flight (characterization: current behaviour, shared with KDE)", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(91, "App", { x: 100, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(92, "Other", { x: 300, y: 100, width: 80, height: 60 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        // Model Mutter's own landing synchronously inside the
+        // apply dispatch (meta_workspace_activate_with_focus,
+        // 48.0/51.1): the active workspace flips and
+        // "active-workspace-changed" fires first (calc-showing
+        // queued behind it), then focus lands on the target
+        // workspace's window and "notify::focus-window" fires.
+        // Idempotent: the focus spend and the view dispatch
+        // model the one landing, never two transitions.
+        const landOnB = (): void => {
+            if (manager.activeIndex !== 1) {
+                manager.modelActivate(1);
+            }
+            if (display.focus !== winB) {
+                display.focus = winB;
+                display.fire("notify::focus-window");
+            }
+        };
+        (manager.workspaces[1] as FakeWorkspace).activate = landOnB;
+        winB.activate = landOnB;
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            const gen1 = lastCaptureReply(replies)["gen"] as string;
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+
+            type MenuItemLike = {
+                label?: { text: string };
+                params?: Record<string, unknown>;
+                __fireActivate?: () => void;
+            };
+            const entry = panel.statusArea["omnitiler-pager"] as unknown as {
+                menu: { items: MenuItemLike[] };
+            } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            const replyNow = lastCaptureReply(replies);
+            const presentation = replyNow["presentation"] as {
+                pager: Array<{ out: string; workspaces: Array<{ id: string; ordinal: number; label: string; current: boolean; trailing?: boolean }> }>;
+            };
+            const rowsNow = workspaceRows(replyNow);
+            let target: { out: string; id: string; label: string } | null = null;
+            for (const outRow of presentation.pager) {
+                for (const wsRow of outRow.workspaces) {
+                    if (!wsRow.current && rowsNow.some((row) => row.id === wsRow.id && row.bind !== "")) {
+                        target = {
+                            out: outRow.out,
+                            id: wsRow.id,
+                            label: wsRow.trailing === true ? `Workspace ${wsRow.ordinal} (spare)` : `Workspace ${wsRow.ordinal}`,
+                        };
+                    }
+                }
+            }
+            assert.ok(target !== null, `no bound non-current workspace row: ${JSON.stringify(replyNow["presentation"])}`);
+            const item = entry.menu.items.find((candidate) => candidate.label?.text === target.label);
+            assert.ok(item !== undefined, `pager row ${target.label} not mounted`);
+            assert.equal(item.params?.["reactive"], true);
+            const callsBeforeSelect = gjsFake.plannerCalls.length;
+            item.__fireActivate?.();
+            __flushGlue();
+            await flushMicrotasks();
+            const selectCall = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
+            assert.ok(selectCall !== undefined, "pager activation queued no capture");
+            const selectBody = JSON.parse(selectCall.body) as Record<string, unknown>;
+            const selectInline = selectBody["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(selectInline?.length, 1, JSON.stringify(selectInline));
+            assert.equal(selectInline?.[0]?.["op"], "select-workspace");
+            assert.equal(selectInline?.[0]?.["out"], target.out);
+            assert.equal(selectInline?.[0]?.["ws"], target.id);
+            // The implicit move presses while the select capture
+            // is in flight, still stamped on A before any landing.
+            assert.equal(__pressWmAction("move-right"), true);
+            await flushMicrotasks();
+            // Complete only the select flight to the real broker;
+            // its reply applies (and lands) inside this step.
+            const replyText = await transport.call(selectCall.method, selectCall.body);
+            const parsed = JSON.parse(replyText) as Record<string, unknown>;
+            replies.push({ method: selectCall.method, reply: parsed });
+            assert.equal(__completeNextPlannerCall(replyText, selectCall.method), true);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            const selectResults = parsed["inlineResults"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(selectResults?.[0]?.["outcome"], "ready", JSON.stringify(selectResults));
+            const selectOutputs = parsed["outputs"] as Array<{ out: string; view: string }>;
+            assert.equal(selectOutputs.find((row) => row.out === target.out)?.view, target.id, JSON.stringify(selectOutputs));
+            // The select reply carries both halves of the
+            // landing: a view transfer to the target and an
+            // explicit-command focus request (with its
+            // afterShown selection) for the target window.
+            const selectTransfers = parsed["transfers"] as Array<Record<string, unknown>>;
+            assert.equal(selectTransfers.length, 1, JSON.stringify(selectTransfers));
+            assert.equal(selectTransfers[0]?.["kind"], "view");
+            assert.equal(selectTransfers[0]?.["ws"], target.id);
+            const selectFocus = parsed["focusRequest"] as Record<string, unknown> | null;
+            assert.deepEqual(
+                { cause: selectFocus?.["cause"], target: selectFocus?.["target"] },
+                { cause: "explicit-command", target: "92" },
+                `select reply focus request: ${JSON.stringify(selectFocus)}`,
+            );
+            // Mutter's own landing happened inside the apply
+            // dispatch: the workspace flipped and focus moved
+            // to the target window synchronously.
+            assert.equal(manager.activeIndex, 1);
+            assert.equal(display.focus, winB);
+            // Deferred view: calc-showing is queued behind the
+            // activation signal, so no follow-up capture may
+            // observe (or send the queued move) until the
+            // modelled show pass releases the settle gate.
+            assert.equal(
+                gjsFake.plannerCalls.some((candidate) => !candidate.completed && candidate.method === "DescribeWorld"),
+                false,
+                "follow-up capture bypassed the deferred-show gate",
+            );
+            display.modelShowPass();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            // Characterization of current behaviour, not a
+            // desired-policy claim: the landing preserves the
+            // press epoch (the focus notify lands exactly on
+            // the armed explicit-command expectation for winB),
+            // but the focus spend deferred behind its
+            // afterShown selection, so no read-back-proved
+            // feedback pins an own advance A->B for this
+            // dispatch. The mid-flight move (stamped on A)
+            // therefore fails its fresh reprove on focus
+            // identity alone and is refused as
+            // foreground-changed, never sent. The select
+            // itself executed ready on the same generation.
+            const batches: Array<Array<Record<string, unknown>>> = [];
+            for (const call of gjsFake.plannerCalls.slice(callsBeforeSelect)) {
+                if (call.method !== "DescribeWorld" || !call.completed) continue;
+                const body = JSON.parse(call.body) as { inlineCommands?: Array<Record<string, unknown>> };
+                if (body.inlineCommands !== undefined && body.inlineCommands.length > 0) {
+                    batches.push(body.inlineCommands);
+                }
+            }
+            assert.equal(batches.length, 1, `mid-flight implicit move must never send: ${JSON.stringify(batches)}`);
+            assert.equal(batches[0]?.[0]?.["op"], "select-workspace");
+            const after = lastCaptureReply(replies);
+            assert.equal(after["gen"], gen1, "the refused press must not rebind the generation");
+            const outputs = after["outputs"] as Array<{ out: string; view: string }>;
+            assert.equal(outputs.find((row) => row.out === target.out)?.view, target.id, JSON.stringify(outputs));
+            assert.equal(manager.activeIndex, 1);
+            assert.equal(display.focus, winB);
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("implicit move queued before the select send rides the same cut and is refused by core (characterization)", async () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(91, "App", { x: 100, y: 100, width: 80, height: 60 }, manager.workspaces[0] as WorkspaceLike);
+        // Landing window B (93) tiles leftmost on the target
+        // workspace with C (92) as its right-hand neighbour, so a
+        // B-stamped move-right has a valid target in this same
+        // fixture (the post-settle control below proves it): the
+        // pre-queued refusal cannot be blamed on topology.
+        const winB = new FakeWindow(93, "Other", { x: 300, y: 100, width: 80, height: 60 }, manager.workspaces[1] as WorkspaceLike);
+        const winC = new FakeWindow(92, "Third", { x: 500, y: 100, width: 80, height: 60 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB, winC], winA);
+        // Same modelled Mutter landing as the mid-flight case
+        // above: flip plus active-workspace signal first, then
+        // focus lands on the target window with its notify.
+        const landOnB = (): void => {
+            if (manager.activeIndex !== 1) {
+                manager.modelActivate(1);
+            }
+            if (display.focus !== winB) {
+                display.focus = winB;
+                display.fire("notify::focus-window");
+            }
+        };
+        (manager.workspaces[1] as FakeWorkspace).activate = landOnB;
+        winB.activate = landOnB;
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true, `boot capture not ready: ${JSON.stringify(lastCaptureReply(replies)).slice(0, 400)}`);
+            const gen1 = lastCaptureReply(replies)["gen"] as string;
+            bindShortcutLane();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+
+            type MenuItemLike = {
+                label?: { text: string };
+                params?: Record<string, unknown>;
+                __fireActivate?: () => void;
+            };
+            const entry = panel.statusArea["omnitiler-pager"] as unknown as {
+                menu: { items: MenuItemLike[] };
+            } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            const replyNow = lastCaptureReply(replies);
+            const presentation = replyNow["presentation"] as {
+                pager: Array<{ out: string; workspaces: Array<{ id: string; ordinal: number; current: boolean; trailing?: boolean }> }>;
+            };
+            const rowsNow = workspaceRows(replyNow);
+            let target: { out: string; id: string; label: string } | null = null;
+            for (const outRow of presentation.pager) {
+                for (const wsRow of outRow.workspaces) {
+                    if (!wsRow.current && rowsNow.some((row) => row.id === wsRow.id && row.bind !== "")) {
+                        target = {
+                            out: outRow.out,
+                            id: wsRow.id,
+                            label: wsRow.trailing === true ? `Workspace ${wsRow.ordinal} (spare)` : `Workspace ${wsRow.ordinal}`,
+                        };
+                    }
+                }
+            }
+            assert.ok(target !== null, `no bound non-current workspace row: ${JSON.stringify(replyNow["presentation"])}`);
+            const item = entry.menu.items.find((candidate) => candidate.label?.text === target.label);
+            assert.ok(item !== undefined, `pager row ${target.label} not mounted`);
+            const rectA0 = { ...winA.rect };
+            const rectB0 = { ...winB.rect };
+            const rectC0 = { ...winC.rect };
+            // Queue the select, then press the implicit move
+            // BEFORE any glue flush: both entries sit in the FIFO
+            // (move stamped on A) when the capture round selects
+            // its cut, unlike the mid-flight case above.
+            item.__fireActivate?.();
+            assert.equal(__pressWmAction("move-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const call = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
+            assert.ok(call !== undefined, "queued select+move queued no capture");
+            const body = JSON.parse(call.body) as Record<string, unknown>;
+            const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+            assert.deepEqual(
+                inline?.map((cmd) => cmd["op"]),
+                ["select-workspace", "move-directional"],
+                `pre-queued cut must ride one batch: ${JSON.stringify(inline)}`,
+            );
+            assert.deepEqual(inline?.[1]?.["win"], { currentFocus: true });
+            const replyText = await transport.call(call.method, call.body);
+            const parsed = JSON.parse(replyText) as Record<string, unknown>;
+            replies.push({ method: call.method, reply: parsed });
+            assert.equal(__completeNextPlannerCall(replyText, call.method), true);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            // Core outcome (characterization of current
+            // behaviour): the select executes ready; the move
+            // is refused as operation-refused - admitted to
+            // the cut, not platform-refused, and not executed
+            // on either window. The post-settle control below
+            // (same action, same topology, B-stamped) succeeds
+            // and swaps B/C rects, so this refusal is the
+            // pre-select A subject/queue semantics, not a
+            // missing right-hand neighbour.
+            const results = parsed["inlineResults"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(results?.length, 2, JSON.stringify(results));
+            assert.equal(results?.[0]?.["outcome"], "ready", JSON.stringify(results));
+            assert.equal(results?.[1]?.["outcome"], "failed", JSON.stringify(results));
+            assert.equal(results?.[1]?.["kind"], "operation-refused", JSON.stringify(results));
+            const outputs = parsed["outputs"] as Array<{ out: string; view: string }>;
+            assert.equal(outputs.find((row) => row.out === target.out)?.view, target.id, JSON.stringify(outputs));
+            assert.equal(manager.activeIndex, 1);
+            assert.equal(display.focus, winB);
+            display.modelShowPass();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["gen"], gen1, "the pre-queued cut must not rebind the generation");
+            assert.deepEqual(winA.rect, rectA0, "refused move must not frame the departure window");
+            assert.deepEqual(winB.rect, rectB0, "refused move must not frame the arrival window");
+            assert.deepEqual(winC.rect, rectC0, "refused move must not frame the right-hand neighbour");
+            const settledB = { ...winB.rect };
+            const settledC = { ...winC.rect };
+            // Discriminating control: the same move-right action,
+            // B-stamped after settling on the target workspace,
+            // is admitted ready and swaps B with its right-hand
+            // neighbour C - proving the topology above can
+            // execute this exact action.
+            const repliesBeforeControl = replies.length;
+            assert.equal(__pressWmAction("move-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const controlCall = gjsFake.plannerCalls.find((candidate) => !candidate.completed && candidate.method === "DescribeWorld");
+            assert.ok(controlCall !== undefined, "control press queued no capture");
+            const controlBody = JSON.parse(controlCall.body) as Record<string, unknown>;
+            const controlInline = controlBody["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+            assert.deepEqual(controlInline?.map((cmd) => cmd["op"]), ["move-directional"], JSON.stringify(controlInline));
+            await drainPlannerToBroker(transport, replies);
+            const controlReply = replies.slice(repliesBeforeControl).find((record) =>
+                record.method === "DescribeWorld" && Array.isArray(record.reply["inlineResults"]));
+            assert.ok(controlReply !== undefined, "control move carried no inlineResults");
+            const controlResults = controlReply.reply["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(controlResults[0]?.["outcome"], "ready", `control move must execute: ${JSON.stringify(controlResults)}`);
+            assert.deepEqual(winB.rect, settledC, "control move-right must swap B into the right-hand slot");
+            assert.deepEqual(winC.rect, settledB, "control move-right must swap C into the left-hand slot");
+            assert.equal(display.focus, winB);
+            assert.equal(lastCaptureReply(replies)["gen"], gen1, "the control move must not rebind the generation");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
     it("pager row activation selects the exact logical workspace through the real broker", async () => {
         gjsFake.reset();
         __resetMain();
@@ -2722,6 +3315,98 @@ describe("extension enable/disable sequencing", () => {
             fireChanged("gaps-outer");
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.length, callsAfterDisable);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("mid-run settings generation-mismatch dispatches a fresh binder under the same owner", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        // Live boolean record: set_boolean fires changed::key
+        // synchronously into the real signal wiring, exactly like
+        // the live GSettings case above.
+        gjsFake.settings = shortcutSettings({}, { "workspace-default-tiled": true });
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(301, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        const settingsBodies = (): Array<Record<string, unknown>> => gjsFake.plannerCalls
+            .filter((call) => call.method === "DiscoverWorld")
+            .map((call) => JSON.parse(call.body) as Record<string, unknown>)
+            .filter((body) => body["type"] === "settings");
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `boot capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const gen1 = firstReply["gen"] as string;
+            const bootSettings = settingsBodies();
+            assert.equal(bootSettings.length, 1, JSON.stringify(bootSettings).slice(0, 400));
+            assert.equal((bootSettings[0]?.["values"] as Record<string, unknown>)["defaultTiled"], true);
+            const handshakesBefore = replies.filter((record) => record.reply["type"] === "handshake-reply").length;
+
+            // Mid-run edit: the changed signal dirties the ticket
+            // and the next capture reads fresh, sees the diverged
+            // snapshot, and publishes it on the same generation.
+            const settings = gjsFake.settings;
+            assert.ok(settings !== null && typeof settings.set_boolean === "function", "fake settings cannot fire changed::key");
+            settings.set_boolean("workspace-default-tiled", false);
+            await flushMicrotasks();
+            const pending = pendingPlannerBody("DiscoverWorld");
+            assert.equal(pending["type"], "settings", JSON.stringify(pending).slice(0, 400));
+            assert.equal(pending["gen"], gen1, "the mid-run publication must ride the bound generation");
+            assert.equal((pending["values"] as Record<string, unknown>)["defaultTiled"], false);
+            assert.equal(
+                Number(pending["rev"]),
+                Number(bootSettings[0]?.["rev"]) + 1,
+                "the mid-run publication continues the generation revision chain",
+            );
+            // The broker answers the settings flight with the
+            // verified bound-generation mismatch (strict five-key
+            // setup envelope): the client resets under the SAME
+            // local settings generation, so the publish lane
+            // reports the causal mismatch, not a generic loss.
+            assert.equal(__completeNextPlannerCall(JSON.stringify({
+                v: 4,
+                outcome: "rejected",
+                kind: "generation-mismatch",
+                message: "stale generation",
+                gen: gen1,
+            }), "DiscoverWorld"), true);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            // No native event, window change, or owner edge
+            // follows: the causal mismatch alone must dispatch
+            // the explicit fresh binder (a fresh handshake) -
+            // a generic "lost" outcome would stand down unbound
+            // until the next native event.
+            const hs = pendingPlannerBody("DiscoverWorld");
+            assert.equal(hs["type"], "handshake", `settings mismatch must dispatch a fresh handshake: ${JSON.stringify(hs).slice(0, 400)}`);
+            // The binder completes against the real broker with
+            // no further stimulus: fresh generation, the dirty
+            // value republished, and a ready capture.
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(
+                replies.filter((record) => record.reply["type"] === "handshake-reply").length,
+                handshakesBefore + 1,
+                "exactly one fresh handshake must follow the mismatch",
+            );
+            const reboundSettings = settingsBodies();
+            assert.equal(reboundSettings.length, bootSettings.length + 2, JSON.stringify(reboundSettings).slice(0, 600));
+            assert.equal((reboundSettings[reboundSettings.length - 1]?.["values"] as Record<string, unknown>)["defaultTiled"], false);
+            const afterReply = lastCaptureReply(replies);
+            assert.equal(afterReply["ready"], true, `rebound capture not ready: ${JSON.stringify(afterReply).slice(0, 400)}`);
+            assert.notEqual(afterReply["gen"], gen1, "the fresh binder must mint a new generation");
+            assert.equal(gjsFake.settings?.get_boolean("workspace-default-tiled"), false);
         } finally {
             ext.disable();
             cleanGlobal(scope);

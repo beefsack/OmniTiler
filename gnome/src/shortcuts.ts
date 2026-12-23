@@ -109,7 +109,17 @@ export interface ShortcutCommandContext {
     readonly nextResizePress: (direction: string, mode: string) => number;
 }
 
+// Raw foreground identity plus host break epoch, read at
+// callback entry before any other press-time seam. Null stamp
+// (or known=false) never merges into a cut and never reproves.
+export interface GnomePressStamp {
+    readonly focusId: string | null;
+    readonly known: boolean;
+    readonly epoch: number;
+}
+
 export interface GnomeShortcutCommandEnv {
+    readonly readPressStamp?: () => GnomePressStamp | null;
     readonly readSameAxisMove?: () => "group-with-neighbor" | "swap-with-neighbor";
     // Structural membership/focus signature for the resize key-repeat
     // counter (KWin parity): the entry supplies its fresh observation
@@ -625,7 +635,7 @@ export interface GnomeShortcutBinderOptions {
     readonly settings: GnomeShortcutSettingsLike;
     readonly display: GnomeDisplayProbeLike;
     readonly constants: GnomeShortcutConstants;
-    readonly submitCommand: (command: WorldCommand, token: string) => boolean;
+    readonly submitCommand: (command: WorldCommand, token: string, stamp: GnomePressStamp | null) => boolean;
     readonly onFailed?: (token: string) => void;
     readonly onRefused?: (status: GnomeShortcutActionStatus) => void;
     // Fires once after each completed bind pass (bindAll and
@@ -677,7 +687,7 @@ export class GnomeShortcutBinder {
     private readonly settings: GnomeShortcutSettingsLike;
     private readonly display: GnomeDisplayProbeLike;
     private readonly constants: GnomeShortcutConstants;
-    private readonly submitCommand: (command: WorldCommand, token: string) => boolean;
+    private readonly submitCommand: (command: WorldCommand, token: string, stamp: GnomePressStamp | null) => boolean;
     private readonly onFailed: ((token: string) => void) | undefined;
     private readonly onRefused: GnomeShortcutBinderOptions["onRefused"];
     private readonly onBindPassComplete: GnomeShortcutBinderOptions["onBindPassComplete"];
@@ -978,6 +988,16 @@ export class GnomeShortcutBinder {
         if (entry === undefined) {
             return;
         }
+        // Stamp first, at callback entry: every later read in
+        // this press (resize signature included) must not be
+        // able to move the identity this press claims.
+        let stamp: GnomePressStamp | null = null;
+        try {
+            stamp = this.env?.readPressStamp?.() ?? null;
+        } catch (error) {
+            void error;
+            stamp = null;
+        }
         let command: WorldCommand | null = null;
         try {
             command = entry.command(this.commandContext);
@@ -991,7 +1011,7 @@ export class GnomeShortcutBinder {
         }
         let ok = false;
         try {
-            ok = this.submitCommand(command, token) === true;
+            ok = this.submitCommand(command, token, stamp) === true;
         } catch (error) {
             void error;
             ok = false;

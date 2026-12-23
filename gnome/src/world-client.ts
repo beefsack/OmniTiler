@@ -104,6 +104,23 @@ export interface GnomeCaptureOutcome {
     readonly staleReply: boolean;
 }
 
+// Capture-lane admission evidence: `not-admitted` means the broker
+// provably never admitted this capture (a known pre-send refusal, a
+// pre-evaluation transport busy/not-ready, or a gen+source+
+// nativeInvalid triple-correlated bound refusal other than
+// `source-reused`); `ambiguous` means admission is unknown, so only
+// exact-byte replay (or a fail-closed drop) is safe, never a fresh
+// retry. Every non-ok outcome of `capture`/`resendLastCapture`
+// carries it; `resendLastCapture` outcomes are always `ambiguous`
+// because a refusal on the replay flight resolves nothing about
+// the original attempt.
+export type GnomeCaptureAdmission = "not-admitted" | "ambiguous";
+
+export type GnomeCaptureClientOutcome =
+    | { readonly status: "ok"; readonly value: GnomeCaptureOutcome }
+    | { readonly status: "rejected"; readonly kind: string; readonly message: string; readonly gen: string; readonly admission: GnomeCaptureAdmission }
+    | { readonly status: "transport"; readonly kind: GnomeClientTransportKind; readonly message: string; readonly admission: GnomeCaptureAdmission };
+
 export type GnomeSettingsValues = ReadonlyArray<readonly [string, unknown]>;
 
 export interface GnomeWorldClientOptions {
@@ -174,6 +191,39 @@ function rejectedOutcome(error: ConnectionError): GnomeClientOutcome<never> {
 
 function localTransport(kind: GnomeClientTransportKind, message: string): GnomeClientOutcome<never> {
     return { status: "transport", kind, message };
+}
+
+function captureTransport(
+    kind: GnomeClientTransportKind,
+    message: string,
+    admission: GnomeCaptureAdmission,
+): GnomeCaptureClientOutcome {
+    return { status: "transport", kind, message, admission };
+}
+
+function captureRejection(
+    kind: string,
+    message: string,
+    gen: string,
+    admission: GnomeCaptureAdmission,
+): GnomeCaptureClientOutcome {
+    return { status: "rejected", kind, message, gen, admission };
+}
+
+// Transport failure on a capture flight. Only busy (the broker's
+// single-flight guard refuses before evaluation) and the original
+// not-ready kind (never sent) are known pre-evaluation; generic
+// unavailable/disconnected/no-reply, timeout, oversized-reply and
+// every other post-send failure leave admission unknown. Replay
+// flights pass fresh=false and are always ambiguous.
+function captureTransportOutcome(error: unknown, fresh: boolean): GnomeCaptureClientOutcome {
+    if (error instanceof GnomeTransportError) {
+        const kind: GnomeClientTransportKind = error.kind === "not-ready" ? "unavailable" : error.kind;
+        const admission: GnomeCaptureAdmission =
+            fresh && (error.kind === "busy" || error.kind === "not-ready") ? "not-admitted" : "ambiguous";
+        return { status: "transport", kind, message: error.message, admission };
+    }
+    return { status: "transport", kind: "unavailable", message: "service unavailable", admission: "ambiguous" };
 }
 
 // The GNOME capability fence: ProcessId is unavailable on Wayland/
@@ -520,24 +570,27 @@ export class GnomeWorldClient {
         kind: string,
         gen: string,
         source: string,
-    ): GnomeClientOutcome<never> | null {
+        watermark: string,
+        exactReplay: boolean,
+    ): GnomeCaptureClientOutcome | null {
         if (kind !== "resume-proof-failed" && kind !== "lifecycle-unavailable") {
             return null;
         }
         const bound = parseLifecycleBoundError(text);
-        if (bound === null || bound.gen !== gen || bound.source !== source) {
-            return localTransport("malformed", "lifecycle bound refusal malformed");
+        if (bound === null || bound.gen !== gen || bound.source !== source || bound.nativeInvalid !== watermark) {
+            return captureTransport("malformed", "lifecycle bound refusal malformed", "ambiguous");
         }
+        const admission: GnomeCaptureAdmission = exactReplay ? "ambiguous" : "not-admitted";
         if (bound.kind === "resume-proof-failed") {
             this.reset("resume-proof-failed");
-            return { status: "rejected", kind: bound.kind, message: bound.message, gen: bound.gen };
+            return captureRejection(bound.kind, bound.message, bound.gen, admission);
         }
         this.clearCaptureReplay();
         if (compareU64(bound.nativeInvalid, this.floor) > 0) {
             this.floor = bound.nativeInvalid;
         }
         this.clock = bound.clock;
-        return { status: "rejected", kind: bound.kind, message: bound.message, gen: bound.gen };
+        return captureRejection(bound.kind, bound.message, bound.gen, admission);
     }
 
     private beginFlight(): object {
@@ -893,44 +946,47 @@ export class GnomeWorldClient {
     async capture(
         innerReportJson: string,
         opts?: { readonly inlineCommands?: readonly WorldInlineCommandEntry[]; readonly nativeInvalid?: string },
-    ): Promise<GnomeClientOutcome<GnomeCaptureOutcome>> {
+    ): Promise<GnomeCaptureClientOutcome> {
+        // Every refusal above the send below is a known pre-send
+        // failure: nothing was transmitted, so admission is
+        // definitively not-admitted.
         if (this.disposed) {
-            return localTransport("unavailable", "client disposed");
+            return captureTransport("unavailable", "client disposed", "not-admitted");
         }
         const gen = this.gen;
         if (gen === null) {
-            return localTransport("not-bound", "no bound generation");
+            return captureTransport("not-bound", "no bound generation", "not-admitted");
         }
         if (this.captureFlight) {
-            return localTransport("busy", "capture already in flight");
+            return captureTransport("busy", "capture already in flight", "not-admitted");
         }
         if (this.proofPending && opts?.inlineCommands !== undefined && opts.inlineCommands.length > 0) {
             // The proof capture is commandless by construction;
             // refuse locally so no source is consumed and the
             // slot stays open for the commandless capture.
-            return localTransport("malformed", "proof capture must be commandless");
+            return captureTransport("malformed", "proof capture must be commandless", "not-admitted");
         }
         const watermark = opts?.nativeInvalid ?? this.floor;
         if (!isCanonicalU64(watermark)) {
-            return localTransport("malformed", "nativeInvalid watermark malformed");
+            return captureTransport("malformed", "nativeInvalid watermark malformed", "not-admitted");
         }
         if (compareU64(watermark as string, this.floor) < 0) {
             // Send fence: never send a cut frozen below the latest
             // noted invalidation under a fresh source.
-            return localTransport("malformed", "capture watermark below latest invalidation");
+            return captureTransport("malformed", "capture watermark below latest invalidation", "not-admitted");
         }
         const owner = this.ownerAtSend();
         if (owner === null) {
-            return localTransport("superseded", "planner owner changed");
+            return captureTransport("superseded", "planner owner changed", "not-admitted");
         }
         const inline = this.inlineJson(opts?.inlineCommands);
         if (inline === null) {
-            return localTransport("malformed", "inline commands refused");
+            return captureTransport("malformed", "inline commands refused", "not-admitted");
         }
         const sentInlineCount = inline === undefined ? 0 : (opts?.inlineCommands?.length ?? 0);
         const seq = incrementU64(this.sourceSeq);
         if (seq === null) {
-            return localTransport("malformed", "capture sequence exhausted");
+            return captureTransport("malformed", "capture sequence exhausted", "not-admitted");
         }
         const source = this.nextRequestId("src");
         const envelope = buildCaptureEnvelope(
@@ -943,7 +999,7 @@ export class GnomeWorldClient {
             inline ?? undefined,
         );
         if (utf8ByteLength(envelope) > WORLD_MAX_REQUEST_BYTES) {
-            return localTransport("oversized", "request exceeds size bound");
+            return captureTransport("oversized", "request exceeds size bound", "not-admitted");
         }
         this.sourceSeq = seq;
         this.lastCaptureBytes = envelope;
@@ -958,35 +1014,37 @@ export class GnomeWorldClient {
         } catch (error) {
             this.releaseFlight(flightToken);
             if (this.disposed || epoch !== this.epoch) {
-                return localTransport("superseded", "session superseded");
+                return captureTransport("superseded", "session superseded", "ambiguous");
             }
-            return transportOutcome(error);
+            return captureTransportOutcome(error, true);
         }
         this.releaseFlight(flightToken);
         if (this.disposed || epoch !== this.epoch || this.gen !== gen) {
-            return localTransport("superseded", "session superseded");
+            return captureTransport("superseded", "session superseded", "ambiguous");
         }
         const ownerFailure = this.ownerFenceFailure(owner);
         if (ownerFailure !== null) {
-            return ownerFailure;
+            return captureTransport("superseded", "planner owner changed", "ambiguous");
         }
         const parsed = parseWorldReply(text);
         if (parsed === null) {
-            return localTransport("malformed", "capture reply malformed");
+            return captureTransport("malformed", "capture reply malformed", "ambiguous");
         }
         if (isWorldRejection(parsed)) {
-            const lifecycleOutcome = this.lifecycleBoundOutcome(text, parsed.kind, gen, source);
+            const lifecycleOutcome = this.lifecycleBoundOutcome(text, parsed.kind, gen, source, watermark as string, false);
             if (lifecycleOutcome !== null) {
                 return lifecycleOutcome;
             }
-            const outcome = rejectionOf(parsed);
+            const correlated =
+                parsed.gen === gen && parsed.source === source && parsed.nativeInvalid === watermark;
             if (parsed.kind === "generation-mismatch") {
                 this.reset("capture-generation-mismatch");
-            } else if (parsed.gen === gen && parsed.source === source) {
-                // Definite bound refusal for this source: the broker
-                // refused it, so exact replay is dead. Correlated
-                // refusals still prove the broker clock/floor
-                // position; advance both from broker truth.
+            } else if (correlated) {
+                // Triple-correlated bound refusal (gen + source +
+                // sent watermark): the broker refused this source,
+                // so exact replay is dead, and the refusal still
+                // proves the broker clock/floor position; advance
+                // both from broker truth.
                 this.clearCaptureReplay();
                 if (isCanonicalU64(parsed.nativeInvalid) && isCanonicalU64(parsed.clock)) {
                     if (compareU64(parsed.nativeInvalid, this.floor) > 0) {
@@ -995,7 +1053,12 @@ export class GnomeWorldClient {
                     this.clock = parsed.clock;
                 }
             }
-            return outcome;
+            return captureRejection(
+                parsed.kind,
+                parsed.message,
+                parsed.gen,
+                correlated && parsed.kind !== "source-reused" ? "not-admitted" : "ambiguous",
+            );
         }
         if (
             !isCoreWorldReply(parsed) ||
@@ -1004,17 +1067,17 @@ export class GnomeWorldClient {
             parsed.source !== source ||
             parsed.req !== source
         ) {
-            return localTransport("malformed", "capture reply correlation mismatch");
+            return captureTransport("malformed", "capture reply correlation mismatch", "ambiguous");
         }
         const reply: WorldReply = parsed;
         if (!isCanonicalU64(reply.nativeInvalid) || !isCanonicalU64(reply.clock)) {
-            return localTransport("malformed", "capture reply binding malformed");
+            return captureTransport("malformed", "capture reply binding malformed", "ambiguous");
         }
         if (reply.nativeInvalid !== (watermark as string)) {
-            return localTransport("malformed", "capture reply watermark mismatch");
+            return captureTransport("malformed", "capture reply watermark mismatch", "ambiguous");
         }
         if (this.inlineFenceFailure(sentInlineCount, reply)) {
-            return localTransport("malformed", "capture reply inline correlation mismatch");
+            return captureTransport("malformed", "capture reply inline correlation mismatch", "ambiguous");
         }
         const staleAtReceive = compareU64(this.floor, watermark as string) > 0;
         // Consume the broker position even for a stale reply: the
@@ -1042,11 +1105,14 @@ export class GnomeWorldClient {
      * Exact-byte replay of the last transport-lost capture. Legal only
      * while still bound to the same generation; the broker replays the
      * remembered reply before any drain, so a consumed source never
-     * re-executes. After any bound broker reply this refuses.
+     * re-executes. After any bound broker reply this refuses. Every
+     * non-ok outcome here is admission-ambiguous: a refusal on this
+     * flight resolves nothing about the original attempt, so it must
+     * never license a fresh retry.
      */
-    async resendLastCapture(): Promise<GnomeClientOutcome<GnomeCaptureOutcome>> {
+    async resendLastCapture(): Promise<GnomeCaptureClientOutcome> {
         if (this.disposed) {
-            return localTransport("unavailable", "client disposed");
+            return captureTransport("unavailable", "client disposed", "ambiguous");
         }
         const gen = this.gen;
         const bytes = this.lastCaptureBytes;
@@ -1054,17 +1120,17 @@ export class GnomeWorldClient {
         const watermark = this.lastCaptureWatermark;
         const sentInlineCount = this.lastCaptureInlineCount;
         if (gen === null) {
-            return localTransport("not-bound", "no bound generation");
+            return captureTransport("not-bound", "no bound generation", "ambiguous");
         }
         if (bytes === null || source === null || watermark === null || this.captureFlight) {
-            return localTransport("malformed", "no transport-lost capture to resend");
+            return captureTransport("malformed", "no transport-lost capture to resend", "ambiguous");
         }
         if (this.proofPending && sentInlineCount > 0) {
-            return localTransport("malformed", "proof capture must be commandless");
+            return captureTransport("malformed", "proof capture must be commandless", "ambiguous");
         }
         const owner = this.ownerAtSend();
         if (owner === null) {
-            return localTransport("superseded", "planner owner changed");
+            return captureTransport("superseded", "planner owner changed", "ambiguous");
         }
         const flightToken = this.beginFlight();
         const epoch = this.epoch;
@@ -1074,31 +1140,32 @@ export class GnomeWorldClient {
         } catch (error) {
             this.releaseFlight(flightToken);
             if (this.disposed || epoch !== this.epoch) {
-                return localTransport("superseded", "session superseded");
+                return captureTransport("superseded", "session superseded", "ambiguous");
             }
-            return transportOutcome(error);
+            return captureTransportOutcome(error, false);
         }
         this.releaseFlight(flightToken);
         if (this.disposed || epoch !== this.epoch || this.gen !== gen) {
-            return localTransport("superseded", "session superseded");
+            return captureTransport("superseded", "session superseded", "ambiguous");
         }
         const ownerFailure = this.ownerFenceFailure(owner);
         if (ownerFailure !== null) {
-            return ownerFailure;
+            return captureTransport("superseded", "planner owner changed", "ambiguous");
         }
         const parsed = parseWorldReply(text);
         if (parsed === null) {
-            return localTransport("malformed", "capture reply malformed");
+            return captureTransport("malformed", "capture reply malformed", "ambiguous");
         }
         if (isWorldRejection(parsed)) {
-            const lifecycleOutcome = this.lifecycleBoundOutcome(text, parsed.kind, gen, source);
+            const lifecycleOutcome = this.lifecycleBoundOutcome(text, parsed.kind, gen, source, watermark, true);
             if (lifecycleOutcome !== null) {
                 return lifecycleOutcome;
             }
             if (parsed.kind === "generation-mismatch") {
                 this.reset("capture-generation-mismatch");
-            } else if (parsed.gen === gen && parsed.source === source) {
-                // Definite bound refusal on replay: replay is dead.
+            } else if (parsed.gen === gen && parsed.source === source && parsed.nativeInvalid === watermark) {
+                // Triple-correlated bound refusal on replay: replay
+                // is dead, but the original admission stays unknown.
                 this.clearCaptureReplay();
                 if (isCanonicalU64(parsed.nativeInvalid) && isCanonicalU64(parsed.clock)) {
                     if (compareU64(parsed.nativeInvalid, this.floor) > 0) {
@@ -1107,7 +1174,7 @@ export class GnomeWorldClient {
                     this.clock = parsed.clock;
                 }
             }
-            return rejectionOf(parsed);
+            return captureRejection(parsed.kind, parsed.message, parsed.gen, "ambiguous");
         }
         if (
             !isCoreWorldReply(parsed) ||
@@ -1116,17 +1183,17 @@ export class GnomeWorldClient {
             parsed.source !== source ||
             parsed.req !== source
         ) {
-            return localTransport("malformed", "capture reply correlation mismatch");
+            return captureTransport("malformed", "capture reply correlation mismatch", "ambiguous");
         }
         const reply: WorldReply = parsed;
         if (!isCanonicalU64(reply.nativeInvalid) || !isCanonicalU64(reply.clock)) {
-            return localTransport("malformed", "capture reply binding malformed");
+            return captureTransport("malformed", "capture reply binding malformed", "ambiguous");
         }
         if (reply.nativeInvalid !== watermark) {
-            return localTransport("malformed", "capture reply watermark mismatch");
+            return captureTransport("malformed", "capture reply watermark mismatch", "ambiguous");
         }
         if (this.inlineFenceFailure(sentInlineCount, reply)) {
-            return localTransport("malformed", "capture reply inline correlation mismatch");
+            return captureTransport("malformed", "capture reply inline correlation mismatch", "ambiguous");
         }
         // Staleness is judged against the ORIGINAL sent watermark:
         // native input noted between the original timeout and this

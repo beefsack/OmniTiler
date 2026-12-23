@@ -9,7 +9,7 @@ import type { BackendLike, CursorTrackerLike, DisplayLike, WindowLike, Workspace
 import type { SettingsLike } from "gi://Gio";
 import type { StageLike } from "gi://Clutter";
 import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry } from "../../ts/world-client/src/index";
-import { WorkspaceLifetimeIds, type DisplayConfigState, type ObserveSnapshot, type OutputIdentityRow } from "./observe";
+import { WorkspaceLifetimeIds, stableSequenceId, windowLivenessOk, type DisplayConfigState, type ObserveSnapshot, type OutputIdentityRow } from "./observe";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { resolveGnomeAppearance, type GnomeAppearance } from "./appearance";
 import type { GnomeWorldClient } from "./world-client";
@@ -35,6 +35,7 @@ export const DISPLAY_CONFIG_INTERFACE = "org.gnome.Mutter.DisplayConfig";
 export const DISPLAY_CONFIG_PATH = "/org/gnome/Mutter/DisplayConfig";
 export const DISPLAY_CONFIG_TIMEOUT_MS = 2000; // Local compositor query; fall back to held identity rather than wait behind a stuck endpoint.
 export const MAX_BIND_ATTEMPTS = 3; // Bound startup/owner races without polling a missing planner.
+export const MAX_DEFINITIVE_RETRIES = 2; // Bound fresh-round retries of a never-admitted cut (KDE precedent).
 export const MAX_CAPTURE_ROUNDS = 32; // Bound nonconverging observe/apply feedback from a single event.
 export const MAX_RETAINED_PER_LANE = 1024; // Bound unacknowledged native feedback during transport failure.
 export const MUTTER_PREFS_IDLE_PRIORITY = 210; // G_PRIORITY_DEFAULT_IDLE (200) + 10: after Mutter's queued prefs reload.
@@ -78,6 +79,135 @@ export function gnomeCapabilities(
 
 export function gnomeIdentity(): ApplicationIdentity {
     return { appId: null, executable: null, processId: null };
+}
+
+// Raw foreground identity stamped at shortcut callback entry:
+// the focused window's stable sequence (null for a proved
+// no-focus foreground) under the current break epoch. Known
+// mirrors the observation read: a missing focus window proves
+// absence, an unreadable identity proves nothing.
+export interface LiveFocusStamp {
+    readonly focusId: string | null;
+    readonly known: boolean;
+    readonly epoch: number;
+}
+
+export interface QueuedInlineCommand {
+    readonly command: WorldInlineCommandEntry;
+    readonly stamp: LiveFocusStamp | null;
+    readonly implicit: boolean;
+    readonly token: string;
+}
+
+// The one attempted inline cut retained across capture rounds
+// after a definitive not-admitted refusal (command-lane.ts):
+// retries reselect exactly these entries under fresh facts, so
+// late arrivals never merge into the send. `advance` is the
+// verified own-focus continuation the first send spent, kept
+// only for this cut until it settles - later cuts never borrow
+// it, and a reprove against it still rechecks the live stamp
+// and epoch. `queueFull` is the one drain phase: `owed` awaits
+// the one commandless drain, `committed` marks that drain done
+// so the next send is the single post-drain attempt.
+export type QueueFullPhase = "none" | "owed" | "committed";
+
+export interface RetainedCommandCut {
+    readonly entries: readonly QueuedInlineCommand[];
+    attempts: number;
+    readonly advance: { readonly from: string | null; readonly to: string } | null;
+    queueFull: QueueFullPhase;
+}
+
+export function readLiveFocusStamp(state: RuntimeState): LiveFocusStamp {
+    let focusId: string | null = null;
+    let known = false;
+    try {
+        const win = global.display.get_focus_window();
+        if (win === null || win === undefined) {
+            known = true;
+        } else if (windowLivenessOk(win)) {
+            const id = stableSequenceId(win);
+            if (id !== null) {
+                focusId = id;
+                known = true;
+            }
+        }
+    } catch (error) {
+        void error;
+        focusId = null;
+        known = false;
+    }
+    return { focusId, known, epoch: state.focusBreakEpoch };
+}
+
+// Break every unproved press cut: later presses stamp the new
+// epoch, queued stamps can no longer reprove.
+export function advanceFocusBreak(state: RuntimeState): void {
+    state.focusBreakEpoch += 1;
+    state.ownFocusExpectation = null;
+    state.ownFocusAdvance = null;
+}
+
+// Synchronous focus-transition note (signal-wiring): landing on
+// the target the apply lane is actuating this dispatch merely
+// preserves the epoch - it never licenses a continuation by
+// itself. Any other transition breaks the epoch. A continuation
+// is licensed only later, in the same dispatch, by applyOutcome
+// pinning read-back-proved feedback for that very request; a
+// throw, an unproved read-back, or a deferred apply leaves no
+// advance behind (the epoch preservation alone cannot merge
+// anything: reprove still demands live==stamp or a pinned pair).
+export function noteLiveFocusTransition(state: RuntimeState): void {
+    const live = readLiveFocusStamp(state);
+    if (live.known && live.focusId !== null && live.focusId === state.ownFocusExpectation) {
+        return;
+    }
+    advanceFocusBreak(state);
+}
+
+// Structural signature for the resize key-repeat counter (I3):
+// the live focused window's identity plus its single-window
+// monitor/workspace reads. Never enumerates the roster and
+// never reads a stale capture snapshot, so a focus change the
+// last capture has not seen still resets the counter. Null
+// means unreadable identity (direction/mode-only counting);
+// the empty string is a proved no-focus foreground.
+export function readLiveResizeSignature(): string | null {
+    try {
+        const win = global.display.get_focus_window();
+        if (win === null || win === undefined) {
+            return "";
+        }
+        if (!windowLivenessOk(win)) {
+            return null;
+        }
+        const id = stableSequenceId(win);
+        if (id === null) {
+            return null;
+        }
+        let monitor = "-";
+        try {
+            const value = win.get_monitor();
+            if (Number.isSafeInteger(value) && value >= 0) {
+                monitor = String(value);
+            }
+        } catch (error) {
+            void error;
+        }
+        let workspace = "-";
+        try {
+            const index = win.get_workspace()?.index();
+            if (typeof index === "number" && Number.isSafeInteger(index) && index >= 0) {
+                workspace = String(index);
+            }
+        } catch (error) {
+            void error;
+        }
+        return `${id}|${monitor}|${workspace}`;
+    } catch (error) {
+        void error;
+        return null;
+    }
 }
 
 export interface RuntimeState {
@@ -149,7 +279,38 @@ export interface RuntimeState {
     // accepts never puts live chords on an unaccepted bind.
     brokerCapturePaused: boolean;
     unwatchCapturePause: (() => void) | null;
-    commandQueue: WorldInlineCommandEntry[];
+    // Callback-entry focus stamps ride beside each queued command
+    // (never on the wire): implicit-subject presses merge into a
+    // snapshot-only cut only on an identical stamp within one
+    // break epoch, and the cut head is reproved against the live
+    // stamp before send (capture-loop). Null stamp is unstamped
+    // (menu/pager lanes); known=false stamps never prove.
+    commandQueue: QueuedInlineCommand[];
+    // The exact attempted cut retained across rounds after a
+    // definitive not-admitted refusal, by object identity in
+    // queue order (see RetainedCommandCut). Cleared when the cut
+    // settles and on every generation loss (clearRetained).
+    commandCut: RetainedCommandCut | null;
+    // Host break epoch for press stamps: advances on external
+    // focus transitions, authority loss (clearRetained via
+    // fence/retire), and origin reset - never on a verified own
+    // focus advance, whose continuation the press queue spends.
+    focusBreakEpoch: number;
+    // Own focus target the apply lane is about to actuate this
+    // synchronous dispatch (set by capture-loop from the reply
+    // focus request; the transition note only preserves the
+    // epoch when the landing matches it, never seeds an advance).
+    ownFocusExpectation: string | null;
+    // Verified own focus advance, pinned only by applyOutcome
+    // from the called, read-back-proved feedback (pre->post) of
+    // the dispatched reply's explicit-command focus request: a
+    // queued cut stamped on the `from` window may continue onto
+    // the `to` window exactly once when the live foreground is
+    // `to`. Automatic-admission, focus-follows-cursor, and
+    // positive-close requests never licence a continuation
+    // (their feedback carries the same id shape, so the cause
+    // gate in applyOutcome is what excludes them).
+    ownFocusAdvance: { readonly from: string | null; readonly to: string } | null;
     // FFC cursor-tracker subscription: the tracker object the
     // `position-invalidated` handler is connected on (identity-
     // checked at disconnect, so a stale unsubscribe never drops
@@ -268,6 +429,13 @@ export interface RuntimeState {
     // (presentation.dispose calls strip.dispose again, a no-op).
     stripTeardown: (() => void) | null;
     waitEpoch: number;
+    // The single delayed rearm for a failed WaitWorldWake on the
+    // bound generation: GLib source id of the one pending timeout,
+    // or null while a wait is parked or no rearm is owed. Cancelled
+    // on disposal, sleep, and every generation fence (the capture
+    // wake cancel owns the removal; the callback re-checks the
+    // generation before it may park again).
+    waitRearmId: number | null;
     disposed: boolean;
     lastObserved: ObserveSnapshot | null;
     // Granted native roster tokens of the in-flight GN5 resume
@@ -325,6 +493,9 @@ export function createState(): RuntimeState {
         brokerCapturePaused: true,
         unwatchCapturePause: null,
         commandQueue: [],
+        focusBreakEpoch: 0,
+        ownFocusExpectation: null,
+        ownFocusAdvance: null,
         ffcCursorTracker: null,
         ffcCursorSignalId: null,
         captureWakeId: null,
@@ -361,6 +532,8 @@ export function createState(): RuntimeState {
         capturePending: false,
         captureInFlight: false,
         waitParked: false,
+        waitRearmId: null,
+        commandCut: null,
         bindInFlight: false,
         bindQueued: false,
         settingsGeneration: 0,
@@ -392,6 +565,13 @@ export function clearRetained(state: RuntimeState): void {
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];
+    // A retained command cut belongs to the dead generation too.
+    state.commandCut = null;
+    // Authority loss is an origin reset: presses stamped before
+    // it can never merge with (or reprove onto) later presses.
+    state.focusBreakEpoch += 1;
+    state.ownFocusExpectation = null;
+    state.ownFocusAdvance = null;
     // The gesture inbox belongs to the dead generation too:
     // unacknowledged rows (including a finished grab's terminal
     // drop intent) are discarded, never replayed into the next

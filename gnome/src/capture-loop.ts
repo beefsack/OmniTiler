@@ -4,9 +4,9 @@
 // accepted bindings, per-capture live-index and window wiring,
 // retained/creation lane bookkeeping, bindAndPump recovery, the
 // capture round itself, and the invalid/structural fences that
-// schedule it. Command resolution lives here (not in
-// workspace-bindings.ts) because both sinks enter the same bounded
-// inline FIFO this module owns.
+// schedule it. Cut selection/reproof and admission recovery
+// live in command-lane.ts; both sinks still enter the same
+// bounded inline FIFO this module owns.
 
 import GLib from "gi://GLib";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
@@ -25,6 +25,7 @@ import {
     MAX_CAPTURE_ROUNDS,
     MAX_RETAINED_PER_LANE,
     advanceCounter,
+    advanceFocusBreak,
     clearRetained,
     constNumber,
     gnomeCapabilities,
@@ -36,9 +37,19 @@ import {
     type GnomeSettingsSnapshot,
     type RuntimeState,
 } from "./runtime-state";
+import {
+    classifyCommandOutcome,
+    dropCommandCut,
+    isImplicitSubjectCommand,
+    markDrainCommitted,
+    markDrainOwed,
+    prepareCommandRound,
+    scheduleDefinitiveRetry,
+    settleCommandCut,
+} from "./command-lane";
 import { captureSettledObservation, holdCaptureForShowSettle, noteShowSettleTransition, pruneClosedShowSettleWindows, type ShowSettleRelease } from "./show-settle";
 import { beginRecoveryDisplayConfig } from "./display-config";
-import type { GnomeWorldClient } from "./world-client";
+import type { GnomeCaptureClientOutcome, GnomeWorldClient } from "./world-client";
 import type { PendingGestureIngress } from "./input";
 import type { PagerWorkspaceSelectionEntry } from "./pager";
 
@@ -79,14 +90,67 @@ export function scheduleCaptureWake(state: RuntimeState): void {
     void runCapture(state);
 }
 
-export function cancelCaptureWake(state: RuntimeState): void {
-    if (state.captureWakeId === null) {
+function removeGlueSource(id: number | null): void {
+    if (id === null) {
         return;
     }
-    const id = state.captureWakeId;
-    state.captureWakeId = null;
     try {
         GLib.source_remove(id);
+    } catch (error) {
+        void error;
+    }
+}
+
+export function cancelCaptureWake(state: RuntimeState): void {
+    const wakeId = state.captureWakeId;
+    state.captureWakeId = null;
+    removeGlueSource(wakeId);
+    // The delayed wait rearm rides the same cancellation: it is a
+    // same-generation chain only, so disposal, sleep, and every
+    // authority retirement (all of which cancel the capture wake)
+    // drop it before it can fire into a dead generation.
+    const rearmId = state.waitRearmId;
+    state.waitRearmId = null;
+    removeGlueSource(rearmId);
+}
+
+// One delayed rearm after a failed WaitWorldWake on the same bound
+// generation (KDE world-wait-wake host-deadline precedent): a
+// single GLib timeout, never desktop idle polling and never a hot
+// loop. The delay only has to outlive a transient transport hiccup
+// so a CLI wake still lands shortly on an otherwise idle shell;
+// the callback re-checks the bound generation before parking, and
+// successful lease/wake waits never arm it (they re-park
+// immediately on the normal wait path).
+const WAIT_REARM_DELAY_MS = 1000;
+
+function scheduleWaitRearm(state: RuntimeState): void {
+    if (state.waitRearmId !== null || state.waitParked || state.disposed || state.sleeping
+        || recoveryDisplayBlocked(state)) {
+        return;
+    }
+    const generation = state.settingsGeneration;
+    try {
+        const priority = constNumber(GLib.PRIORITY_DEFAULT, 0);
+        const id = GLib.timeout_add(priority, WAIT_REARM_DELAY_MS, (): boolean => {
+            if (state.waitRearmId !== null) {
+                state.waitRearmId = null;
+            }
+            if (state.disposed || state.sleeping || recoveryDisplayBlocked(state)
+                || generation !== state.settingsGeneration) {
+                return false;
+            }
+            const client = state.client;
+            if (client === null || !client.bound || client.awaitingProof
+                || state.settingsAcceptedGeneration !== state.settingsGeneration) {
+                return false;
+            }
+            void parkWaitWake(state);
+            return false;
+        });
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+            state.waitRearmId = id;
+        }
     } catch (error) {
         void error;
     }
@@ -95,8 +159,15 @@ export function cancelCaptureWake(state: RuntimeState): void {
 // Explicit shortcut submission: FIFO into the bounded inline
 // queue, woken onto the next capture in press order. Refusal
 // (disposed, queue at the shared inline cap) is reported to the
-// binder, which fails the press closed through onFailed.
-export function submitInlineCommand(state: RuntimeState, command: WorldInlineCommandEntry, token: string): boolean {
+// binder, which fails the press closed through onFailed. The
+// callback-entry stamp (binder presses only) rides beside the
+// command, never on the wire.
+export function submitInlineCommand(
+    state: RuntimeState,
+    command: WorldInlineCommandEntry,
+    token: string,
+    stamp?: { readonly focusId: string | null; readonly known: boolean; readonly epoch: number } | null,
+): boolean {
     // Unverified until the GN5 proof commits: a press landing
     // while awaiting proof fails closed here and never queues
     // into the proof (or a later) capture. Sleeping and
@@ -108,7 +179,7 @@ export function submitInlineCommand(state: RuntimeState, command: WorldInlineCom
         state.log.warn(`event=shortcut-submission-refused token=${token}`);
         return false;
     }
-    state.commandQueue.push(command);
+    state.commandQueue.push({ command, stamp: stamp ?? null, implicit: isImplicitSubjectCommand(command), token });
     scheduleCaptureWake(state);
     return true;
 }
@@ -170,6 +241,12 @@ export function recoveryDisplayBlocked(state: RuntimeState): boolean {
 export function fenceLocalAuthority(state: RuntimeState): void {
     state.waitEpoch += 1;
     state.waitParked = false;
+    // The delayed wait rearm belongs to the dead generation:
+    // remove it synchronously so no stale callback can fire into
+    // the replacement (the generation re-check is the second fence).
+    const rearmId = state.waitRearmId;
+    state.waitRearmId = null;
+    removeGlueSource(rearmId);
     // A lost bound owner invalidates the granted resume roster
     // with everything else lifetime-bound.
     state.resumeRoster = null;
@@ -206,6 +283,7 @@ export function retireAuthority(
 ): void {
     cancelCaptureWake(state);
     state.capturePending = false;
+    advanceFocusBreak(state);
     state.structuralCounter += 1;
     state.resumeRoster = null;
     state.freshHandshakeRequired = true;
@@ -273,17 +351,22 @@ export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerW
 // case). Both native reads are roster-proved by the apply host;
 // the returned scope is always the core logical id joined through
 // the accepted-reply binding snapshot, never a native id. Any
-// unproved fact - dead generation, unaccepted settings, paused
-// lane, unreadable focus, or an unbound native - fails closed.
+// unproved fact - dead generation, unaccepted settings,
+// unreadable focus, or an unbound native - fails closed. The
+// binder pause lane gates the shortcut caller only (its chords
+// are unbound while paused anyway); the app-menu caller passes
+// forMenu and rides on bound/accepted/bindings proof alone, so
+// a broker-only pause never deadens the mounted menu surface.
 export function resolveToggleWorkspaceTilingTarget(
     state: RuntimeState,
+    opts?: { readonly forMenu?: boolean },
 ): { readonly out: string; readonly scope: string } | null {
     try {
         if (state.disposed
             || state.workspaceBindingsGeneration !== state.settingsGeneration
             || state.settingsAcceptedGeneration !== state.settingsGeneration
             || state.client === null || !state.client.bound
-            || state.shortcutBinder?.isPaused === true) {
+            || (opts?.forMenu !== true && state.shortcutBinder?.isPaused === true)) {
             return null;
         }
         const logicalOf = (out: string, native: string): string | null => {
@@ -321,7 +404,7 @@ export function resolveToggleWorkspaceTilingTarget(
 // Like the shortcut, this uses the workspace proven current at press time.
 export function submitMenuToggleWorkspaceTiling(state: RuntimeState): boolean {
     try {
-        const target = resolveToggleWorkspaceTilingTarget(state);
+        const target = resolveToggleWorkspaceTilingTarget(state, { forMenu: true });
         if (target === null) {
             state.log.warn("event=app-menu-toggle-refused");
             return false;
@@ -392,7 +475,7 @@ export function readGnomeAppMenuState(state: RuntimeState): AppMenuHostState {
                 : APP_MENU_STATUS_RUNNING;
         let currentTiled: boolean | null = null;
         if (captureReady && state.workspaceBindingsGeneration === state.settingsGeneration) {
-            const target = resolveToggleWorkspaceTilingTarget(state);
+            const target = resolveToggleWorkspaceTilingTarget(state, { forMenu: true });
             if (target !== null) {
                 const mode = state.workspaceModes.get(workspaceBindingKey(target.out, target.scope));
                 currentTiled = mode === "tiled" ? true : mode === "floating" ? false : null;
@@ -728,16 +811,37 @@ async function parkWaitWake(state: RuntimeState): Promise<void> {
         || state.settingsAcceptedGeneration !== state.settingsGeneration) {
         return;
     }
+    // Parking supersedes any armed delayed rearm for this
+    // generation: at most one wait chain may own the lane.
+    const rearmId = state.waitRearmId;
+    state.waitRearmId = null;
+    removeGlueSource(rearmId);
     // Only the current wait task may clear or rearm the parked flag:
     // a superseded wait (newer epoch claimed, or disposed) stands down
     // without touching state a newer wait owns.
     const epoch = ++state.waitEpoch;
     const isCurrent = (): boolean => epoch === state.waitEpoch && !state.disposed;
+    const generation = state.settingsGeneration;
+    // A verified wait generation-mismatch resets the client, whose
+    // session-lost fence bumps waitEpoch once: tolerate exactly
+    // that fence bump (settings generation unchanged, client now
+    // unbound) so the explicit binder below can dispatch. Any
+    // other supersession still stands down here.
+    const isMismatchCurrent = (): boolean => (isCurrent() || epoch + 1 === state.waitEpoch)
+        && !state.disposed;
     state.waitParked = true;
     try {
         const outcome = await client.waitWake();
-        if (!isCurrent()) {
+        if (!isMismatchCurrent()) {
             return;
+        }
+        if (!isCurrent()) {
+            // Only the verified mismatch path may proceed past the
+            // fence bump its own reset caused.
+            if (!(outcome.status === "rejected" && outcome.kind === "generation-mismatch"
+                && generation === state.settingsGeneration && !client.bound)) {
+                return;
+            }
         }
         state.waitParked = false;
         if (outcome.status === "ok" && outcome.value.outcome === "wake") {
@@ -747,17 +851,37 @@ async function parkWaitWake(state: RuntimeState): Promise<void> {
             }
         } else if (outcome.status === "ok" && (outcome.value.outcome === "lease" || outcome.value.outcome === "superseded")) {
             void parkWaitWake(state);
+        } else if (outcome.status === "rejected" && outcome.kind === "generation-mismatch"
+            && generation === state.settingsGeneration && !client.bound) {
+            // NF4: the client already reset on the verified mismatch
+            // (failSessionLost -> fenceLocalAuthority only; no binder
+            // was dispatched and planner appearance is a separate
+            // owner event). Dispatch the explicit fresh binder here
+            // under the same owner, without weakening the wait
+            // epoch/authority fences above.
+            state.log.warn("event=wait-generation-mismatch-rebind");
+            requestBind(state);
+        } else {
+            // One delayed rearm on the same bound generation: a
+            // failed wait no longer strands an idle shell until the
+            // next native event, and never hot-loops. A wall of
+            // failures re-arms once per delay at most.
+            scheduleWaitRearm(state);
         }
-        // Failed waits stand down until a native event or planner appearance.
     } catch (error) {
         void error;
         if (isCurrent()) {
             state.waitParked = false;
+            scheduleWaitRearm(state);
         }
     }
 }
 
-type SettingsPublishOutcome = "accepted" | "refused" | "lost";
+// "mismatch" is the causal verified generation-mismatch loss (the
+// client already reset on it): only that outcome licenses the
+// explicit binder at capture sites. Every other "lost" cause
+// (disposal, generation replacement, supersession) stands down.
+type SettingsPublishOutcome = "accepted" | "refused" | "lost" | "mismatch";
 
 // The only two snapshot reads in the extension: a fresh full read
 // (bind/resume flights, and captures after a changed signal set
@@ -810,6 +934,14 @@ async function publishSettingsSnapshot(
 ): Promise<SettingsPublishOutcome> {
     const outcome = await client.settings(snapshot.values);
     if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
+        // The verified mismatch resets the client (bound=false)
+        // under the SAME settings generation: that causal loss is
+        // distinguishable from disposal/replacement/supersession,
+        // whose generation or disposed checks above already fired.
+        if (!state.disposed && generation === state.settingsGeneration
+            && outcome.status === "rejected" && outcome.kind === "generation-mismatch") {
+            return "mismatch";
+        }
         return "lost";
     }
     if (outcome.status !== "ok" || outcome.value.status !== "accepted") {
@@ -1273,6 +1405,15 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     && !(settingsAttemptedAtBind && snapshot.key === state.settingsSnapshotKey)) {
                     settingsAttemptedKey = snapshot.key;
                     const outcome = await publishSettingsSnapshot(state, client, generation, snapshot);
+                    if (outcome === "mismatch") {
+                        // Causal verified mismatch: the client reset
+                        // and no owner change will rebind us - the
+                        // existing binder only, never a generic
+                        // owner-loss handshake.
+                        state.log.warn("event=settings-generation-mismatch-rebind");
+                        requestBind(state);
+                        break;
+                    }
                     if (outcome === "lost" || state.disposed || generation !== state.settingsGeneration || !client.bound) {
                         // Never capture under a lost generation.
                         break;
@@ -1405,153 +1546,203 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 state.presentation?.invalidate();
                 break;
             }
-            // A pre-ready reply has not run the batch. A failed or
-            // unproved result cannot be retried under a fresh source.
-            const inlineBatch = proofCapture ? [] : state.commandQueue.slice(0, MAX_INLINE_COMMANDS);
+            // One job per round, keyed to its exact cut
+            // (command-lane.ts). Definitive refusals retry or
+            // drain only in later full rounds under fresh
+            // facts; each such round awaits its own planner
+            // flight and tries/rounds are bounded, so the pace
+            // needs no timer and never spins on stale facts.
+            const job = prepareCommandRound(state, proofCapture);
+            const sentWatermark = String(state.invalidCounter);
             let outcome = await client.capture(inner, {
-                nativeInvalid: String(state.invalidCounter),
-                ...(inlineBatch.length > 0 ? { inlineCommands: inlineBatch } : {}),
+                nativeInvalid: sentWatermark,
+                ...(job.send.length > 0 ? { inlineCommands: job.send.map((entry) => entry.command) } : {}),
             });
             if (state.disposed || generation !== state.settingsGeneration) {
                 break;
             }
-            if (outcome.status === "transport" && outcome.kind === "timeout") {
+            // One guarded exact-byte replay at most, then one
+            // final classification - no inner retry loop.
+            let action = classifyCommandOutcome(job, outcome, false);
+            if (action.kind === "replay") {
                 outcome = await client.resendLastCapture();
                 if (state.disposed || generation !== state.settingsGeneration) {
                     break;
                 }
+                action = classifyCommandOutcome(job, outcome, true);
             }
-            if (outcome.status !== "ok") {
-                // A SENT proof that returns any non-ok unusable
-                // outcome (bound seal or refusal, transport loss
-                // after the exact replay, malformed/uncorrelated
-                // reply, superseded session) must never remain
-                // awaiting proof: retire the resumed binding and
-                // bind again by explicit fresh handshake, once,
-                // under a bumped settings generation. This is
-                // distinct from the DisplayConfig-pending hold
-                // above, which never sent and stays event-driven.
-                if (proofCapture) {
-                    retireProofForFreshHandshake(
-                        state, client,
-                        outcome.status === "rejected" ? outcome.kind : outcome.kind,
-                    );
+            const dropJob = (reason: string): void => {
+                dropCommandCut(state, job.cut?.entries ?? job.send, reason);
+            };
+            let disposition: "commit" | "drainCommit" | "nextRound" | "break" = "break";
+            switch (action.kind) {
+                case "commit": disposition = "commit"; break;
+                case "commitDrain": markDrainCommitted(job); disposition = "drainCommit"; break;
+                case "retryFresh": scheduleDefinitiveRetry(job); disposition = "nextRound"; break;
+                case "drainOwed": markDrainOwed(job); disposition = "nextRound"; break;
+                case "dropNext":
+                    dropJob(action.reason);
+                    state.presentation?.invalidate();
+                    disposition = "nextRound";
                     break;
-                }
-                state.presentation?.invalidate();
-                if (inlineBatch.length > 0) {
-                    state.commandQueue.splice(0, inlineBatch.length);
-                    state.log.warn(`event=inline-batch-failed count=${inlineBatch.length} kind=${outcome.kind}`);
-                }
-                break;
-            }
-            if (!outcome.value.reply.ready) {
-                // A proof answered pre-ready proved nothing: retire
-                // it exactly like a non-ok sent proof instead of
-                // stranding the resumed generation half-open.
-                if (proofCapture) {
-                    retireProofForFreshHandshake(state, client, "proof-pre-ready");
-                    break;
-                }
-                state.presentation?.invalidate();
-                break;
-            }
-            const value = outcome.value;
-            const ingress = pendingGesture?.row;
-            if (state.debugLoggingEnabled && (ingress?.phase === "released" || ingress?.phase === "cancelled")) {
-                const settled = value.reply.gestureSettled;
-                const result = settled?.id !== ingress.id ? "none" : settled.committed ? "committed" : "refused";
-                const mover = value.reply.windows.find((row) => row.win === ingress.win);
-                state.log.debug(`event=gesture-terminal win=${ingress.win} phase=${ingress.phase} kind=${ingress.kind} settled=${result} stale=${value.staleReply} round=${round + 1} capturePending=${state.capturePending} row=${mover !== undefined} frame=${mover != null && mover.frame !== null} auth=${mover?.frame_auth ?? "none"} hold=${mover?.frame_hold || "none"}`);
-            }
-            if (proofCapture) {
-                // Proof committed on this correlated accepted
-                // capture: active authority (bindings, writes,
-                // shortcuts) opens from here, never before.
-                state.resumeRoster = null;
-                applyCapturePauseLane(state);
-                // A settings change that landed while the proof
-                // was held owes a fresh full publication now:
-                // queue the follow-up round instead of waiting
-                // for another native event to carry it.
-                if (state.settingsDirty) {
+                case "dropBreak":
+                    dropJob(action.reason);
+                    state.presentation?.invalidate();
                     state.capturePending = true;
+                    break;
+                case "break": state.presentation?.invalidate(); break;
+                case "retireProof": retireProofForFreshHandshake(state, client, action.reason); break;
+                case "rebindMismatch":
+                    if (generation === state.settingsGeneration) {
+                        dropJob("generation-mismatch");
+                        state.log.warn("event=capture-generation-mismatch-rebind");
+                        requestBind(state);
+                    }
+                    break;
+                case "resetAmbiguous":
+                    dropJob(action.reason);
+                    state.log.warn(`event=inline-batch-ambiguous reason=${action.reason} recovery=reset`);
+                    retireAuthority(state, "inline-admission-ambiguous");
+                    requestBind(state);
+                    break;
+                case "replay": break;
+            }
+            if (state.disposed || generation !== state.settingsGeneration) {
+                break;
+            }
+            // The one ready commit: bindings, apply, delivered
+            // retirement, and batch retire for an inline send.
+            const commitReadyReply = (readyOutcome: Extract<GnomeCaptureClientOutcome, { readonly status: "ok" }>): "continue" | "break" => {
+                const value = readyOutcome.value;
+                const ingress = pendingGesture?.row;
+                if (state.debugLoggingEnabled && (ingress?.phase === "released" || ingress?.phase === "cancelled")) {
+                    const settled = value.reply.gestureSettled;
+                    const result = settled?.id !== ingress.id ? "none" : settled.committed ? "committed" : "refused";
+                    const mover = value.reply.windows.find((row) => row.win === ingress.win);
+                    state.log.debug(`event=gesture-terminal win=${ingress.win} phase=${ingress.phase} kind=${ingress.kind} settled=${result} stale=${value.staleReply} round=${round + 1} capturePending=${state.capturePending} row=${mover !== undefined} frame=${mover != null && mover.frame !== null} auth=${mover?.frame_auth ?? "none"} hold=${mover?.frame_hold || "none"}`);
                 }
-                // Re-arm the wake wait the proof gate held off:
-                // parking only ever happened on the bind/native
-                // paths, so a proof committed by a capture those
-                // paths already passed would otherwise leave no
-                // waiter parked until the next native event.
-                void parkWaitWake(state);
-            }
-            retireDelivered(state, delivered);
-            acceptReport();
-            if (pendingGesture !== null) {
-                tracker?.acknowledgePending(pendingGesture);
-                // Acking the last queued row drains the overflow
-                // episode: the next saturation may log again.
-                if (tracker !== null && !tracker.pendingOverflow) {
-                    state.gestureOverflowLogged = false;
+                if (proofCapture) {
+                    // Proof committed on this correlated accepted
+                    // capture: active authority (bindings, writes,
+                    // shortcuts) opens from here, never before.
+                    state.resumeRoster = null;
+                    applyCapturePauseLane(state);
+                    // A settings change that landed while the proof
+                    // was held owes a fresh full publication now:
+                    // queue the follow-up round instead of waiting
+                    // for another native event to carry it.
+                    if (state.settingsDirty) {
+                        state.capturePending = true;
+                    }
+                    // Re-arm the wake wait the proof gate held off:
+                    // parking only ever happened on the bind/native
+                    // paths, so a proof committed by a capture those
+                    // paths already passed would otherwise leave no
+                    // waiter parked until the next native event.
+                    void parkWaitWake(state);
                 }
-            }
-            if (inlineBatch.length > 0) {
-                state.commandQueue.splice(0, inlineBatch.length);
-                logInlineCommandFailures(state.log, state.debugLoggingEnabled, inlineBatch.length, value.reply.inlineResults);
-            }
-            if (value.staleReply) {
-                state.log.debug("event=capture-stale");
-                // No stale replay: the already-painted preview
-                // stays until a fresh covering reply re-presents
-                // it; writes and fences stay exactly as they were.
-                // The witness is NOT consumed here: nothing was
-                // published, so its authority must survive for the
-                // fresh covering capture.
-                continue;
-            }
-            // Published below: consume the EXACT witness sampled
-            // for this capture; a newer witness or pending check
-            // landed meanwhile survives untouched.
-            if (!proofCapture) {
-                tracker?.consumeCursorWitness(cursorWitness);
-            }
-            // Accepted for bindings: ready, non-stale, and still in
-            // the captured generation (the loop guard above). This
-            // is the single publication point for logical ids; every
-            // failed, unready, stale, or superseded reply broke or
-            // continued before reaching it.
-            publishWorkspaceBindings(state, value.reply.workspaces, generation);
-            // Modes publish with the bindings at this same point
-            // so the app-menu current-tiling check can never read
-            // a mode from a different reply than its proof.
-            state.workspaceModes = new Map(
-                value.reply.workspaces.map((row) => [workspaceBindingKey(row.out, row.id), row.mode] as const),
-            );
-            const followup = applyOutcome(state, value.reply, snapshot);
-            state.presentation?.acceptReply(value.reply);
-            if (followup === "apply") {
-                continue;
-            }
-            if (followup === "member-only" && !memberFollowupSpent) {
-                // Deliver the no-call receipt once immediately; if the broker
-                // still holds the transfer, wait for a new event rather than spin.
-                memberFollowupSpent = true;
-                continue;
-            }
-            if (state.capturePending) {
-                // Spend the ticket on another round - except on
-                // the final round with a terminal at the tracker
-                // FIFO head, where continuing would exit the loop
-                // and strand that terminal: preserve the ticket
-                // and let finally replay it as a fresh run.
-                const headPhase = round >= MAX_CAPTURE_ROUNDS - 1
-                    ? tracker?.pendingIngress()?.row.phase
-                    : undefined;
-                if (headPhase !== "released" && headPhase !== "cancelled") {
-                    state.capturePending = false;
+                retireDelivered(state, delivered);
+                acceptReport();
+                if (pendingGesture !== null) {
+                    tracker?.acknowledgePending(pendingGesture);
+                    // Acking the last queued row drains the overflow
+                    // episode: the next saturation may log again.
+                    if (tracker !== null && !tracker.pendingOverflow) {
+                        state.gestureOverflowLogged = false;
+                    }
                 }
-                continue;
+                if (job.send.length > 0) {
+                    // Retire by identity; flight-time arrivals stay
+                    // queued behind this cut. Settling kills the
+                    // cut's pinned advance and counts with it.
+                    state.commandQueue = state.commandQueue.filter((entry) => !job.send.includes(entry));
+                    settleCommandCut(state, job.send);
+                    if (state.commandQueue.length > 0) {
+                        state.capturePending = true;
+                    }
+                    logInlineCommandFailures(state.log, state.debugLoggingEnabled, job.send.length, value.reply.inlineResults);
+                }
+                if (value.staleReply) {
+                    state.log.debug("event=capture-stale");
+                    // No stale replay: the already-painted preview
+                    // stays until a fresh covering reply re-presents
+                    // it; writes and fences stay exactly as they were.
+                    // The witness is NOT consumed here: nothing was
+                    // published, so its authority must survive for the
+                    // fresh covering capture.
+                    return "continue";
+                }
+                // Published below: consume the EXACT witness sampled
+                // for this capture; a newer witness or pending check
+                // landed meanwhile survives untouched.
+                if (!proofCapture) {
+                    tracker?.consumeCursorWitness(cursorWitness);
+                }
+                // Accepted for bindings: ready, non-stale, and still in
+                // the captured generation (the loop guard above). This
+                // is the single publication point for logical ids; every
+                // failed, unready, stale, or superseded reply broke or
+                // continued before reaching it.
+                publishWorkspaceBindings(state, value.reply.workspaces, generation);
+                // Modes publish with the bindings at this same point
+                // so the app-menu current-tiling check can never read
+                // a mode from a different reply than its proof.
+                state.workspaceModes = new Map(
+                    value.reply.workspaces.map((row) => [workspaceBindingKey(row.out, row.id), row.mode] as const),
+                );
+                const followup = applyOutcome(state, value.reply, snapshot);
+                state.presentation?.acceptReply(value.reply);
+                if (followup === "apply") {
+                    return "continue";
+                }
+                if (followup === "member-only" && !memberFollowupSpent) {
+                    // Deliver the no-call receipt once immediately; if the broker
+                    // still holds the transfer, wait for a new event rather than spin.
+                    memberFollowupSpent = true;
+                    return "continue";
+                }
+                if (state.capturePending) {
+                    // Spend the ticket on another round - except on
+                    // the final round with a terminal at the tracker
+                    // FIFO head, where continuing would exit the loop
+                    // and strand that terminal: preserve the ticket
+                    // and let finally replay it as a fresh run.
+                    const headPhase = round >= MAX_CAPTURE_ROUNDS - 1
+                        ? tracker?.pendingIngress()?.row.phase
+                        : undefined;
+                    if (headPhase !== "released" && headPhase !== "cancelled") {
+                        state.capturePending = false;
+                    }
+                    return "continue";
+                }
+                return "break";
+            };
+            if (disposition === "break") {
+                break;
             }
-            break;
+            if (disposition === "commit" || disposition === "drainCommit") {
+                if (outcome.status !== "ok") {
+                    break;
+                }
+                const committed = commitReadyReply(outcome);
+                if (disposition === "commit") {
+                    if (committed === "continue") {
+                        continue;
+                    }
+                    break;
+                }
+                // A drain commit falls through: its follow-up -
+                // apply, ticket, or break alike - is the next
+                // round, which reselects the exact cut.
+            }
+            // Fresh retry, owed drain, post-drain attempt: all
+            // belong to a later full round. On the final round,
+            // preserve the ticket for the finally lane instead.
+            if (round >= MAX_CAPTURE_ROUNDS - 1) {
+                state.capturePending = true;
+                break;
+            }
+            continue;
         }
     } catch (error) {
         void error;
@@ -1571,10 +1762,46 @@ export async function runCapture(state: RuntimeState): Promise<void> {
 function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): "apply" | "member-only" | null {
     try {
         const observedByWin = new Map(snapshot.windows.map((w) => [w.win, w] as const));
+        // Arm the own-advance note for exactly this synchronous
+        // dispatch, and only for a focus request our own
+        // dispatched command minted (explicit-command): a
+        // transition landing on that target is our own move.
+        // Automatic-admission, focus-follows-cursor, and
+        // positive-close requests arm nothing, so their
+        // landings break the epoch like external transitions.
+        state.ownFocusExpectation = reply.focusRequest?.cause === "explicit-command"
+            ? reply.focusRequest.target
+            : null;
         const outcome = applyWorldReply(applyHost(state), reply, observedByWin, state.scope.length > 0);
+        state.ownFocusExpectation = null;
         if (outcome.deferredOverview) {
+            // Nothing actuated: no continuation is licensed.
+            state.ownFocusAdvance = null;
             state.log.debug("event=apply-deferred-overview");
             return null;
+        }
+        // Only a post-write read-back proving the target
+        // foreground earns the continuation, pinned as the
+        // feedback's own pre->post pair, and only when the
+        // feedback is the called disposition of this reply's
+        // explicit-command focus request (the cause gate is
+        // load-bearing: selection-lane stamps every cause's
+        // feedback with the request id alike, so automatic
+        // admission, FFC, and positive-close feedback would
+        // match on id alone): anything else (no request,
+        // refused, not-called, called-but-unproved, same-post
+        // coincidence, or a notify that landed during dispatch
+        // without proved read-back) leaves no advance to
+        // spend, so pre-advance stamps break instead of riding
+        // a signal-seeded guess.
+        const feedback = outcome.focusFeedback;
+        const request = reply.focusRequest;
+        if (feedback !== null && request !== null && request !== undefined && feedback.id === request.id
+            && request.cause === "explicit-command" && feedback.disposition.kind === "called"
+            && feedback.foregroundProven === true && feedback.post !== null && feedback.post === feedback.target) {
+            state.ownFocusAdvance = { from: feedback.pre, to: feedback.post };
+        } else {
+            state.ownFocusAdvance = null;
         }
         mergeRetained(state, outcome);
         if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0 || outcome.focusFeedback !== null) {
@@ -1586,6 +1813,11 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         return outcome.members.length > 0 || outcome.creations.length > 0 ? "member-only" : null;
     } catch (error) {
         void error;
+        // A throw after a landed notify must not leave any
+        // continuation behind: without proved feedback there is
+        // no licence, however the transition was observed.
+        state.ownFocusExpectation = null;
+        state.ownFocusAdvance = null;
         state.log.warn("event=apply-failed");
         return null;
     }

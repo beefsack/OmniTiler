@@ -19,6 +19,7 @@ import {
     gnomeAcceleratorForCanonicalChord,
     gnomeShortcutKeyForToken,
     parseAllowlistedAccelerator,
+    type GnomePressStamp,
     type GnomeShortcutBinderOptions,
     type GnomeShortcutSettingsLike,
 } from "../src/shortcuts";
@@ -223,6 +224,8 @@ interface BinderFixture {
     runNativeIdle: () => void;
     binder: GnomeShortcutBinder;
     readonly submitted: Array<{ token: string; command: WorldCommand }>;
+    readonly submittedStamps: Array<GnomePressStamp | null>;
+    pressStamp: GnomePressStamp | null;
     readonly failed: string[];
     readonly ungrabFailed: Array<{ readonly actionId: number; readonly accelerator: string }>;
     submitOk: boolean;
@@ -263,6 +266,7 @@ function makeBinder(overrides?: {
         }
     };
     const submitted: BinderFixture["submitted"] = [];
+    const submittedStamps: BinderFixture["submittedStamps"] = [];
     const failed: string[] = [];
     const ungrabFailed: BinderFixture["ungrabFailed"] = [];
     const fixture: BinderFixture = {
@@ -273,6 +277,8 @@ function makeBinder(overrides?: {
         scheduler,
         runNativeIdle: () => undefined,
         submitted,
+        submittedStamps,
+        pressStamp: null,
         failed,
         ungrabFailed,
         submitOk: true,
@@ -291,7 +297,7 @@ function makeBinder(overrides?: {
         display,
         constants: CONSTANTS,
         scheduleAfterNativeUpdate: (callback) => scheduler.schedule(callback),
-        submitCommand: (command, token) => {
+        submitCommand: (command, token, stamp) => {
             if (fixture.submitThrows) {
                 throw new Error("inline capture refused");
             }
@@ -299,6 +305,7 @@ function makeBinder(overrides?: {
                 return false;
             }
             submitted.push({ token, command });
+            submittedStamps.push(stamp);
             return true;
         },
         onFailed: (token) => {
@@ -314,6 +321,7 @@ function makeBinder(overrides?: {
                 },
             }),
         env: {
+            readPressStamp: () => fixture.pressStamp,
             readResizeSignature: () => fixture.resizeSignature,
             toggleWorkspaceTilingTarget: () => fixture.tilingTarget,
         },
@@ -954,6 +962,23 @@ describe("probe release failure and duplicate recovery", () => {
 });
 
 describe("GnomeShortcutBinder execution", () => {
+    it("stamps each press with the callback-entry foreground identity", () => {
+        const fixture = makeBinder();
+        fixture.binder.bindAll();
+        fixture.pressStamp = { focusId: "42", known: true, epoch: 3 };
+        fixture.wm.press("focus-left");
+        fixture.pressStamp = { focusId: "43", known: true, epoch: 4 };
+        fixture.wm.press("focus-right");
+        fixture.pressStamp = null;
+        fixture.wm.press("focus-left");
+        assert.deepEqual(fixture.submittedStamps, [
+            { focusId: "42", known: true, epoch: 3 },
+            { focusId: "43", known: true, epoch: 4 },
+            null,
+        ]);
+        fixture.binder.dispose();
+    });
+
     it("submits the implicit current-focus conversion for directional actions", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();

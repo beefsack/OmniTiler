@@ -13,7 +13,7 @@ import type { StageLike } from "gi://Clutter";
 import type { WorldCommand } from "../../ts/world-client/src/index";
 import { GnomeShortcutBinder, type GnomeShortcutBinderOptions, type GnomeShortcutConstants } from "./shortcuts";
 import { resolveToggleWorkspaceTilingTarget, submitInlineCommand } from "./capture-loop";
-import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, type RuntimeState } from "./runtime-state";
+import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, readLiveFocusStamp, readLiveResizeSignature, type RuntimeState } from "./runtime-state";
 
 declare const global: {
     display: DisplayLike;
@@ -85,8 +85,8 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
             },
         },
         constants: shortcutConstants(),
-        submitCommand: (command: WorldCommand, token: string): boolean =>
-            submitInlineCommand(state, command, token),
+        submitCommand: (command: WorldCommand, token: string, stamp): boolean =>
+            submitInlineCommand(state, command, token, stamp),
         onFailed: (token: string): void => {
             state.log.warn(`event=shortcut-press-failed token=${token}`);
         },
@@ -107,17 +107,15 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
             state.log.warn(`event=shortcut-ungrab-failed idx=${actionId}`);
         },
         env: {
+            // Callback-entry stamp: raw live foreground identity
+            // plus the host break epoch, read before the binder
+            // builds or counters anything for this press.
+            readPressStamp: () => readLiveFocusStamp(state),
             toggleWorkspaceTilingTarget: () => resolveToggleWorkspaceTilingTarget(state),
-            readResizeSignature: (): string | null => {
-                const snapshot = state.lastObserved;
-                if (snapshot === null) {
-                    return null;
-                }
-                const rows = snapshot.windows
-                    .map((w) => `${w.win}@${w.out}/${w.nativeWs ?? "-"}`)
-                    .join(",");
-                return `${snapshot.focusedGlobal}|${rows}`;
-            },
+            // Live single-window identity only: no roster
+            // enumeration and no stale capture snapshot, so a
+            // focus change since the last capture still resets.
+            readResizeSignature: (): string | null => readLiveResizeSignature(),
         },
         scheduleAfterNativeUpdate: (callback: () => void): (() => void) => {
             let id: number | null = null;
