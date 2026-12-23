@@ -48,7 +48,13 @@ class FakeWindow implements WindowLike {
     get_stable_sequence(): number { return this.stableSequence; }
     get_frame_rect(): Rectangle { return { x: 0, y: 0, width: 800, height: 600 }; }
     move_resize_frame(_u: boolean, _x: number, _y: number, _w: number, _h: number): void { /* fake */ }
-    get_window_type(): WindowType { return this.windowType as WindowType; }
+    windowTypeThrows = false;
+    get_window_type(): WindowType {
+        if (this.windowTypeThrows) {
+            throw new Error("no window type read");
+        }
+        return this.windowType as WindowType;
+    }
     get_frame_type(): FrameType { return (this.frameType ?? 0) as FrameType; }
     is_hidden(): boolean {
         if (this.hiddenThrows) {
@@ -193,7 +199,14 @@ class FakeDisplay implements DisplayLike {
     get_focus_window(): WindowLike | null { return this.focus; }
     get_n_monitors(): number { return this.monitors; }
     get_monitor_geometry(m: number): Rectangle { return { x: m * 1920, y: 0, width: 1920, height: 1080 }; }
-    get_monitor_scale(_m: number): number { return 1; }
+    scaleByMonitor = new Map<number, number>();
+    scaleThrowsMonitors = new Set<number>();
+    get_monitor_scale(m: number): number {
+        if (this.scaleThrowsMonitors.has(m)) {
+            throw new Error("no monitor scale read");
+        }
+        return this.scaleByMonitor.get(m) ?? 1;
+    }
     get_primary_monitor(): number { return this.primaryMonitor; }
     get_current_monitor(): number { return 0; }
     get_current_time(): number { return 42; }
@@ -258,12 +271,12 @@ describe("producer parity: every MetaWindowType encodes", () => {
         const display = new FakeDisplay(manager, wins, 1, wins[0] ?? null);
         const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
         assert.ok(snap !== null);
-        // TOOLTIP/NOTIFICATION (111/112) hold via wantsInput null (no
-        // proven native focusability discriminator), as do
+        // TOOLTIP/NOTIFICATION (111/112) are readable non-candidates
+        // (no proven native focusability discriminator), as are
         // COMBO/DND/OVERRIDE_OTHER (113-115) and the unrecognized
-        // 99 (116); eleven encode.
+        // 99 (116): excluded before completeness, eleven encode.
         assert.equal(snap.windows.length, 11);
-        assert.equal(snap.complete, false);
+        assert.equal(snap.complete, true);
         const byWin = new Map(snap.windows.map((w) => [w.win, w]));
         assert.equal(byWin.get("103")?.modal, false);
         assert.equal(byWin.get("104")?.modal, true);
@@ -312,9 +325,10 @@ describe("producer parity: every MetaWindowType encodes", () => {
         const display = new FakeDisplay(manager, wins, 1, wins[0] ?? null);
         const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
         assert.ok(snap !== null);
-        // BORDER (205) holds via wantsInput null; the other six encode.
+        // BORDER (205) is a readable non-candidate frame value and is
+        // excluded without holding inventory; the other six encode.
         assert.equal(snap.windows.length, frameTypes.length - 1);
-        assert.equal(snap.complete, false);
+        assert.equal(snap.complete, true);
         const byWin = new Map(snap.windows.map((w) => [w.win, w]));
         assert.equal(byWin.get("202")?.modal, true);
         assert.equal(byWin.get("202")?.windowType, "dialog");
@@ -328,46 +342,46 @@ describe("producer parity: every MetaWindowType encodes", () => {
 
     it("agrees windowTypeFor with the GIR table directly", () => {
         const manager = new FakeManager();
-        const probe = (t: number): { type: string; wantsInput: boolean | null } => windowTypeFor(new FakeWindow(1, t, manager.workspace));
+        const probe = (t: number): unknown => windowTypeFor(new FakeWindow(1, t, manager.workspace));
         const WT = Meta.WindowType;
-        assert.deepEqual(probe(WT.NORMAL), { type: "normal", wantsInput: true, modal: false });
-        assert.deepEqual(probe(WT.DIALOG), { type: "dialog", wantsInput: true, modal: false });
-        assert.deepEqual(probe(WT.MODAL_DIALOG), { type: "dialog", wantsInput: true, modal: true });
-        assert.deepEqual(probe(WT.TOOLBAR), { type: "utility", wantsInput: true, modal: false });
-        assert.deepEqual(probe(WT.UTILITY), { type: "utility", wantsInput: true, modal: false });
-        assert.deepEqual(probe(WT.SPLASHSCREEN), { type: "splash", wantsInput: true, modal: false });
-        assert.deepEqual(probe(WT.DESKTOP), { type: "desktop", wantsInput: false, modal: false });
-        assert.deepEqual(probe(WT.DOCK), { type: "dock", wantsInput: false, modal: false });
-        assert.deepEqual(probe(WT.MENU), { type: "menu", wantsInput: false, modal: false });
-        assert.deepEqual(probe(WT.DROPDOWN_MENU), { type: "menu", wantsInput: false, modal: false });
-        assert.deepEqual(probe(WT.POPUP_MENU), { type: "menu", wantsInput: false, modal: false });
-        assert.deepEqual(probe(WT.TOOLTIP), { type: "tooltip", wantsInput: null, modal: false });
-        assert.deepEqual(probe(WT.NOTIFICATION), { type: "notification", wantsInput: null, modal: false });
-        assert.deepEqual(probe(WT.OVERRIDE_OTHER), { type: "other", wantsInput: null, modal: false });
-        assert.deepEqual(probe(99), { type: "other", wantsInput: null, modal: false });
+        assert.deepEqual(probe(WT.NORMAL), { type: "normal", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.DIALOG), { type: "dialog", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.MODAL_DIALOG), { type: "dialog", wantsInput: true, modal: true, candidate: true });
+        assert.deepEqual(probe(WT.TOOLBAR), { type: "utility", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.UTILITY), { type: "utility", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.SPLASHSCREEN), { type: "splash", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.DESKTOP), { type: "desktop", wantsInput: false, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.DOCK), { type: "dock", wantsInput: false, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.MENU), { type: "menu", wantsInput: false, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.DROPDOWN_MENU), { type: "menu", wantsInput: false, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.POPUP_MENU), { type: "menu", wantsInput: false, modal: false, candidate: true });
+        assert.deepEqual(probe(WT.TOOLTIP), { type: "tooltip", wantsInput: null, modal: false, candidate: false });
+        assert.deepEqual(probe(WT.NOTIFICATION), { type: "notification", wantsInput: null, modal: false, candidate: false });
+        assert.deepEqual(probe(WT.OVERRIDE_OTHER), { type: "other", wantsInput: null, modal: false, candidate: false });
+        assert.deepEqual(probe(99), { type: "other", wantsInput: null, modal: false, candidate: false });
         // Legacy branch: absent modern getter, frame type decides.
-        const legacy = (ft: number): { type: string; wantsInput: boolean | null } => {
+        const legacy = (ft: number): unknown => {
             const w = new LegacyFakeWindow(1, 0, manager.workspace);
             w.dropModernGetter();
             w.frameType = ft;
             return windowTypeFor(w);
         };
         const FT = Meta.FrameType;
-        assert.deepEqual(legacy(FT.NORMAL), { type: "normal", wantsInput: true, modal: false });
-        assert.deepEqual(legacy(FT.MODAL_DIALOG), { type: "dialog", wantsInput: true, modal: true });
-        assert.deepEqual(legacy(FT.UTILITY), { type: "utility", wantsInput: true, modal: false });
-        assert.deepEqual(legacy(FT.MENU), { type: "menu", wantsInput: false, modal: false });
-        assert.deepEqual(legacy(FT.ATTACHED), { type: "other", wantsInput: true, modal: false });
-        assert.deepEqual(legacy(FT.BORDER), { type: "other", wantsInput: null, modal: false });
+        assert.deepEqual(legacy(FT.NORMAL), { type: "normal", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(legacy(FT.MODAL_DIALOG), { type: "dialog", wantsInput: true, modal: true, candidate: true });
+        assert.deepEqual(legacy(FT.UTILITY), { type: "utility", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(legacy(FT.MENU), { type: "menu", wantsInput: false, modal: false, candidate: true });
+        assert.deepEqual(legacy(FT.ATTACHED), { type: "other", wantsInput: true, modal: false, candidate: true });
+        assert.deepEqual(legacy(FT.BORDER), { type: "other", wantsInput: null, modal: false, candidate: false });
         // A proved modern classification is never overridden by frame type.
         const modern = new FakeWindow(1, WT.NORMAL, manager.workspace);
         modern.frameType = FT.MODAL_DIALOG;
         assert.equal(windowTypeFor(modern).modal, false);
-        // Both getters absent holds via wantsInput null.
+        // Both getters absent is unreadable and holds (candidate null).
         const bare = new LegacyFakeWindow(1, 0, manager.workspace);
         bare.dropModernGetter();
         bare.dropFrameGetter();
-        assert.deepEqual(windowTypeFor(bare), { type: "other", wantsInput: null, modal: false });
+        assert.deepEqual(windowTypeFor(bare), { type: "other", wantsInput: null, modal: false, candidate: null });
     });
 });
 
@@ -987,6 +1001,240 @@ describe("off-workspace hidden normalisation (producer)", () => {
             const snap = captureHidden(win, manager);
             assert.equal(snap.windows.length, 0);
             assert.equal(snap.complete, false);
+        }
+    });
+});
+
+describe("producer parity: non-candidate window types (O3)", () => {
+    function parsedReport(json: string | null): Record<string, unknown> {
+        assert.notEqual(json, null, "producer must not refuse the whole report");
+        return JSON.parse(json as string) as Record<string, unknown>;
+    }
+
+    it("excludes TOOLTIP/NOTIFICATION and readable unknown types without poisoning completeness", () => {
+        const manager = new FakeManager();
+        const good = new FakeWindow(901, 0, manager.workspace);
+        // Non-candidates need not expose usable identity/geometry or a
+        // proved monitor (KWin candidate boundary): a tooltip with an
+        // unreadable sequence and a notification on an unproved monitor
+        // must not hold the ordinary candidate.
+        const tooltip = new FakeWindow(902, Meta.WindowType.TOOLTIP, manager.workspace);
+        tooltip.stableSequence = -1;
+        const notification = new FakeWindow(903, Meta.WindowType.NOTIFICATION, manager.workspace);
+        notification.monitor = -1;
+        const others = [
+            new FakeWindow(904, Meta.WindowType.COMBO, manager.workspace),
+            new FakeWindow(905, Meta.WindowType.DND, manager.workspace),
+            new FakeWindow(906, Meta.WindowType.OVERRIDE_OTHER, manager.workspace),
+            new FakeWindow(907, 99, manager.workspace),
+        ];
+        const wins = [good, tooltip, notification, ...others];
+        const display = new FakeDisplay(manager, wins, 1, good);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.complete, true);
+        assert.deepEqual(snap.windows.map((w) => w.win), ["901"]);
+        const parsed = parsedReport(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
+        assert.equal(parsed.complete, true);
+        assert.deepEqual((parsed.windows as Array<Record<string, unknown>>).map((w) => w.win), ["901"]);
+        // Classifier boundary: readable non-candidates are excluded,
+        // candidates ride, unreadable types hold.
+        assert.equal(windowTypeFor(tooltip).candidate, false);
+        assert.equal(windowTypeFor(notification).candidate, false);
+        assert.equal(windowTypeFor(others[3] as FakeWindow).candidate, false);
+        assert.equal(windowTypeFor(good).candidate, true);
+    });
+
+    it("retains the inventory hold for an unreadable window type", () => {
+        const manager = new FakeManager();
+        const good = new FakeWindow(911, 0, manager.workspace);
+        const throwing = new FakeWindow(912, 0, manager.workspace);
+        throwing.windowTypeThrows = true;
+        const bare = new LegacyFakeWindow(913, 0, manager.workspace);
+        bare.dropModernGetter();
+        bare.dropFrameGetter();
+        // Malformed (non-integer) getter returns are unreadable, never
+        // readable unknowns: only a proved integer enum value excludes.
+        const malformedModern = new FakeWindow(914, 0, manager.workspace);
+        Object.defineProperty(malformedModern, "get_window_type", { value: (): unknown => undefined, configurable: true });
+        const nanModern = new FakeWindow(915, 0, manager.workspace);
+        Object.defineProperty(nanModern, "get_window_type", { value: (): unknown => Number.NaN, configurable: true });
+        const malformedLegacy = new LegacyFakeWindow(916, 0, manager.workspace);
+        malformedLegacy.dropModernGetter();
+        Object.defineProperty(malformedLegacy, "get_frame_type", { value: (): unknown => 1.5, configurable: true });
+        const display = new FakeDisplay(manager, [good, throwing, bare, malformedModern, nanModern, malformedLegacy], 1, good);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.complete, false);
+        assert.deepEqual(snap.windows.map((w) => w.win), ["911"]);
+        assert.equal(windowTypeFor(throwing).candidate, null);
+        assert.equal(windowTypeFor(bare).candidate, null);
+        assert.equal(windowTypeFor(malformedModern).candidate, null);
+        assert.equal(windowTypeFor(nanModern).candidate, null);
+        assert.equal(windowTypeFor(malformedLegacy).candidate, null);
+        const parsed = parsedReport(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
+        assert.equal(parsed.complete, false);
+        assert.deepEqual((parsed.windows as Array<Record<string, unknown>>).map((w) => w.win), ["911"]);
+    });
+});
+
+describe("producer parity: null monitor scale hold (O4)", () => {
+    const RETAINED_OP = {
+        creations: [{
+            op: "op-1", ws: "w0", out: "o-DP-1", setter: "accepted" as const,
+            before: [], after: [], created: null, attemptMs: "1",
+        }],
+        frames: [], members: [], views: [], states: [], focus: [],
+    };
+
+    function parsedReport(json: string | null): Record<string, unknown> {
+        assert.notEqual(json, null, "producer must not refuse the whole report");
+        return JSON.parse(json as string) as Record<string, unknown>;
+    }
+
+    it("carries the bad-scale monitor as a held row beside healthy siblings and retains creation feedback", () => {
+        const manager = new FakeManager();
+        const good = new FakeWindow(921, 0, manager.workspace);
+        good.monitor = 0;
+        const bad = new FakeWindow(922, 0, manager.workspace);
+        bad.monitor = 1;
+        const display = new FakeDisplay(manager, [good, bad], 2, good);
+        display.scaleThrowsMonitors.add(1);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        // The identified bad row rides with its out/native/windows and
+        // a null scale (decoder-held narrowly in core); the window
+        // inventory itself is complete, so healthy scopes stay live.
+        assert.equal(snap.complete, true);
+        assert.deepEqual(snap.outputs.map((r) => r.out), ["o-DP-1", "o-HDMI-1"]);
+        assert.deepEqual(snap.windows.map((w) => w.win), ["921", "922"]);
+        const parsed = parsedReport(buildReport(snap, [], RETAINED_OP, 0));
+        assert.equal(parsed.complete, true);
+        const screens = parsed.screens as Array<Record<string, unknown>>;
+        assert.deepEqual(screens.map((s) => s.out), ["o-DP-1", "o-HDMI-1"]);
+        assert.equal(screens[0]?.scale, 1);
+        assert.equal(screens[1]?.scale, null);
+        assert.equal(screens[1]?.complete, false);
+        assert.deepEqual((parsed.windows as Array<Record<string, unknown>>).map((w) => w.win), ["921", "922"]);
+        assert.deepEqual((parsed.native as Array<Record<string, unknown>>).map((n) => n.out), ["o-DP-1", "o-HDMI-1"]);
+        const creations = parsed.creationAttempts as Array<Record<string, unknown>>;
+        assert.equal(creations.length, 1);
+        assert.equal(creations[0]?.op, "op-1");
+    });
+
+    it("carries a null-scale row already in the snapshot instead of refusing the whole report", () => {
+        const manager = new FakeManager();
+        const good = new FakeWindow(931, 0, manager.workspace);
+        good.monitor = 0;
+        const other = new FakeWindow(932, 0, manager.workspace);
+        other.monitor = 1;
+        const display = new FakeDisplay(manager, [good, other], 2, good);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.complete, true);
+        const badRow = snap.outputs[1];
+        assert.ok(badRow !== undefined);
+        Object.assign(badRow, { scale: null });
+        const parsed = parsedReport(buildReport(snap, [], RETAINED_OP, 0));
+        assert.equal(parsed.complete, true);
+        const screens = parsed.screens as Array<Record<string, unknown>>;
+        assert.deepEqual(screens.map((s) => s.out), ["o-DP-1", "o-HDMI-1"]);
+        assert.equal(screens[1]?.scale, null);
+        assert.deepEqual((parsed.windows as Array<Record<string, unknown>>).map((w) => w.win), ["931", "932"]);
+        assert.deepEqual((parsed.native as Array<Record<string, unknown>>).map((n) => n.out), ["o-DP-1", "o-HDMI-1"]);
+        const creations = parsed.creationAttempts as Array<Record<string, unknown>>;
+        assert.equal(creations.length, 1);
+        assert.equal(creations[0]?.op, "op-1");
+    });
+
+    it("submits a held-primary report under primary-only instead of promoting the lone secondary", () => {
+        const manager = new FakeManager();
+        const secondary = new FakeWindow(941, 0, manager.workspace);
+        secondary.monitor = 0;
+        const primary = new FakeWindow(942, 0, manager.workspace);
+        primary.monitor = 1;
+        const display = new FakeDisplay(manager, [secondary, primary], 2, primary);
+        display.primaryMonitor = 1;
+        display.scaleThrowsMonitors.add(1);
+        const snap = captureObservation(makeHost(display, true), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.complete, true);
+        const parsed = parsedReport(buildReport(snap, [], RETAINED_OP, 1));
+        assert.equal(parsed.complete, true);
+        // The held primary still designates: core authority resolves
+        // only designated valid screens and lone-valid fallback solely
+        // when no held row rides, so the secondary is never promoted.
+        assert.equal(parsed.primary, "o-HDMI-1");
+        const screens = parsed.screens as Array<Record<string, unknown>>;
+        assert.deepEqual(screens.map((s) => s.out), ["o-DP-1", "o-HDMI-1"]);
+        assert.equal(screens[1]?.scale, null);
+        assert.deepEqual((parsed.windows as Array<Record<string, unknown>>).map((w) => w.win), ["941", "942"]);
+    });
+
+    it("carries a lone held output and its facts, while empty outputs still refuse", () => {
+        const manager = new FakeManager();
+        const only = new FakeWindow(961, 0, manager.workspace);
+        only.monitor = 0;
+        const display = new FakeDisplay(manager, [only], 1, only);
+        display.scaleThrowsMonitors.add(0);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.complete, true);
+        assert.deepEqual(snap.outputs.map((r) => r.out), ["o-DP-1"]);
+        const parsed = parsedReport(buildReport(snap, [], RETAINED_OP, 0));
+        assert.equal(parsed.complete, true);
+        const screens = parsed.screens as Array<Record<string, unknown>>;
+        assert.equal(screens.length, 1);
+        assert.equal(screens[0]?.out, "o-DP-1");
+        assert.equal(screens[0]?.scale, null);
+        assert.equal(screens[0]?.complete, false);
+        assert.deepEqual((parsed.windows as Array<Record<string, unknown>>).map((w) => w.win), ["961"]);
+        assert.deepEqual((parsed.native as Array<Record<string, unknown>>).map((n) => n.out), ["o-DP-1"]);
+        const creations = parsed.creationAttempts as Array<Record<string, unknown>>;
+        assert.equal(creations.length, 1);
+        assert.equal(creations[0]?.op, "op-1");
+        // Held-only under primary-only with the held row designated
+        // primary also submits (no lone secondary exists to promote).
+        const primarySnap = captureObservation(makeHost(display, true), [], readyConfig(["DP-1"]));
+        assert.ok(primarySnap !== null);
+        const primaryParsed = parsedReport(buildReport(primarySnap, [], RETAINED_OP, 0));
+        assert.equal(primaryParsed.primary, "o-DP-1");
+        // Genuinely empty outputs still refuse in every mode.
+        const emptyDisplay = new FakeDisplay(manager, [], 0, null);
+        const emptySnap = captureObservation(makeHost(emptyDisplay), [], readyConfig([]));
+        assert.ok(emptySnap !== null);
+        assert.equal(emptySnap.outputs.length, 0);
+        assert.equal(buildReport(emptySnap, [], RETAINED_OP, 0), null);
+    });
+
+    it("normalizes a partial geometry pair and rejects non-null invalid scales", () => {
+        const manager = new FakeManager();
+        const good = new FakeWindow(951, 0, manager.workspace);
+        good.monitor = 0;
+        const other = new FakeWindow(952, 0, manager.workspace);
+        other.monitor = 1;
+        const display = new FakeDisplay(manager, [good, other], 2, good);
+        const partial = captureObservation(makeHost(display), [], readyConfig(["DP-1", "HDMI-1"]));
+        assert.ok(partial !== null);
+        const partialRow = partial.outputs[1];
+        assert.ok(partialRow !== undefined);
+        Object.assign(partialRow, { full: null });
+        const parsed = parsedReport(buildReport(partial, [], RETAINED_OP, 0));
+        const screens = parsed.screens as Array<Record<string, unknown>>;
+        // Partial pair normalizes to both-null (protocol topology gate)
+        // while the real scale rides and inventory stays complete.
+        assert.equal(screens[1]?.full, null);
+        assert.equal(screens[1]?.work, null);
+        assert.equal(screens[1]?.complete, false);
+        assert.equal(screens[1]?.scale, 1);
+        assert.equal(parsed.complete, true);
+        for (const badScale of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, undefined]) {
+            const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1", "HDMI-1"]));
+            assert.ok(snap !== null);
+            const row = snap.outputs[1];
+            assert.ok(row !== undefined);
+            Object.assign(row, { scale: badScale });
+            assert.equal(buildReport(snap, [], RETAINED_OP, 0), null, `scale ${String(badScale)} must refuse`);
         }
     });
 });

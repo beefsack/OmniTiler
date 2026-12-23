@@ -99,13 +99,18 @@ describe("extension enable/disable sequencing", () => {
         assert.notEqual(buildReport(snapshotWith(one, true), [], emptyRetained, 0), null);
     });
 
-    it("M2: two encodable screens are safe undesignated; zero screens refuse everywhere", () => {
+    it("M2: two encodable screens are safe undesignated; held-only submits, zero outputs refuse everywhere", () => {
         const two = [outputRow("o0", 0), outputRow("o1", 1)];
         assert.notEqual(buildReport(snapshotWith(two, true), [], emptyRetained, null), null);
-        const none = [outputRow("o0", 0, null)];
-        assert.equal(buildReport(snapshotWith(none, true), [], emptyRetained, 0), null);
-        assert.equal(buildReport(snapshotWith(none, false), [], emptyRetained, 0), null);
+        // A sole held (null-scale) row is identifiable and decoder-
+        // held narrowly in core, so its report submits in both modes
+        // (pending inline lanes reach core); only genuinely empty
+        // outputs refuse.
+        const heldOnly = [outputRow("o0", 0, null)];
+        assert.notEqual(buildReport(snapshotWith(heldOnly, true), [], emptyRetained, 0), null);
+        assert.notEqual(buildReport(snapshotWith(heldOnly, false), [], emptyRetained, 0), null);
         assert.equal(buildReport(snapshotWith([], false), [], emptyRetained, 0), null);
+        assert.equal(buildReport(snapshotWith([], true), [], emptyRetained, 0), null);
     });
 
     it("L2: creation lane eviction retires the spent-op fence", () => {
@@ -1169,9 +1174,8 @@ describe("extension enable/disable sequencing", () => {
             assert.ok(border !== undefined, "border widget created");
             assert.equal(border.visible, true);
 
-            // Throwing accessor: the M2 read stays fail-open (capture
-            // still mints a witness), but the M3 port must prove
-            // `visible === false` and therefore hide the border.
+            // Capture can still report facts, but presentation cannot
+            // prove `visible === false` and must hide the border.
             Object.defineProperty(overview, "visible", {
                 configurable: true,
                 enumerable: true,

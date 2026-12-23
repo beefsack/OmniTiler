@@ -131,7 +131,11 @@ export type DisplayConfigState =
 export interface ShellHost {
     readonly display: DisplayLike;
     readonly layoutMonitors: ReadonlyArray<unknown>;
-    readonly getOverviewVisible: () => boolean;
+    // Tri-state overview proof: true (visible), false (proved
+    // hidden), or null (unknown/unreadable/non-boolean). Only a
+    // proved false may license actuation; a boolean read that
+    // collapses a throw/unknown to false would fail open.
+    readonly getOverviewVisible: () => boolean | null;
     readonly monitorForConnector: (connector: string) => number;
     // Fresh roster enumeration: called before any workspace object
     // method is invoked, and membership in its result is the only
@@ -366,51 +370,64 @@ function normalizedHiddenOf(
 // desktop/dock/menu/tooltip/notification keep their own names so the
 // core classifier sees the real kind). wantsInput is false only for
 // the pre-existing nonfocus surfaces (desktop/dock/menu family).
-// Tooltip/notification carry no proven focusability evidence (no
-// native discriminator; Wayland includes XWayland clients), so they
-// ride their real kind with wantsInput null and the row holds
-// narrowly - wire eligibility never proves the fact. COMBO/DND/
-// OVERRIDE_OTHER and unknown values hold the same way.
-export function windowTypeFor(win: WindowLike): { readonly type: string; readonly wantsInput: boolean | null; readonly modal: boolean } {
+// `candidate` is the capture boundary (KWin parity): true rides as a
+// fact row, false is a readable non-candidate (tooltip/notification,
+// COMBO/DND/OVERRIDE_OTHER and any other integer enum value the
+// getter provedly returned) excluded before completeness, and null
+// is an unreadable type (getter threw, absent, or returned a
+// non-integer) that holds inventory. Tooltip/
+// notification carry no proven focusability evidence (no native
+// discriminator; Wayland includes XWayland clients), so they never
+// ride; wire eligibility never proves the fact.
+export function windowTypeFor(win: WindowLike): { readonly type: string; readonly wantsInput: boolean | null; readonly modal: boolean; readonly candidate: boolean | null } {
     try {
         if (typeof win.get_window_type === "function") {
-            switch (win.get_window_type()) {
-                case Meta.WindowType.NORMAL: return { type: "normal", wantsInput: true, modal: false };
-                case Meta.WindowType.DIALOG: return { type: "dialog", wantsInput: true, modal: false };
-                case Meta.WindowType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true };
+            const rawType: unknown = win.get_window_type();
+            if (typeof rawType !== "number" || !Number.isInteger(rawType)) {
+                return { type: "other", wantsInput: null, modal: false, candidate: null };
+            }
+            switch (rawType) {
+                case Meta.WindowType.NORMAL: return { type: "normal", wantsInput: true, modal: false, candidate: true };
+                case Meta.WindowType.DIALOG: return { type: "dialog", wantsInput: true, modal: false, candidate: true };
+                case Meta.WindowType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true, candidate: true };
                 case Meta.WindowType.TOOLBAR:
-                case Meta.WindowType.UTILITY: return { type: "utility", wantsInput: true, modal: false };
-                case Meta.WindowType.SPLASHSCREEN: return { type: "splash", wantsInput: true, modal: false };
-                case Meta.WindowType.DESKTOP: return { type: "desktop", wantsInput: false, modal: false };
-                case Meta.WindowType.DOCK: return { type: "dock", wantsInput: false, modal: false };
+                case Meta.WindowType.UTILITY: return { type: "utility", wantsInput: true, modal: false, candidate: true };
+                case Meta.WindowType.SPLASHSCREEN: return { type: "splash", wantsInput: true, modal: false, candidate: true };
+                case Meta.WindowType.DESKTOP: return { type: "desktop", wantsInput: false, modal: false, candidate: true };
+                case Meta.WindowType.DOCK: return { type: "dock", wantsInput: false, modal: false, candidate: true };
                 case Meta.WindowType.MENU:
                 case Meta.WindowType.DROPDOWN_MENU:
-                case Meta.WindowType.POPUP_MENU: return { type: "menu", wantsInput: false, modal: false };
-                case Meta.WindowType.TOOLTIP: return { type: "tooltip", wantsInput: null, modal: false };
-                case Meta.WindowType.NOTIFICATION: return { type: "notification", wantsInput: null, modal: false };
-                default: return { type: "other", wantsInput: null, modal: false };
+                case Meta.WindowType.POPUP_MENU: return { type: "menu", wantsInput: false, modal: false, candidate: true };
+                case Meta.WindowType.TOOLTIP: return { type: "tooltip", wantsInput: null, modal: false, candidate: false };
+                case Meta.WindowType.NOTIFICATION: return { type: "notification", wantsInput: null, modal: false, candidate: false };
+                default: return { type: "other", wantsInput: null, modal: false, candidate: false };
             }
         }
         // Legacy MetaFrameType, only where get_window_type is absent:
         // a proved modern classification is never overridden here.
         // ATTACHED dialogs take input (attachment rides transient/
-        // modal facts); BORDER has no honest input answer and holds.
+        // modal facts); BORDER and any other proved frame value is a
+        // readable non-candidate and is excluded, never held.
         if (typeof win.get_frame_type === "function") {
-            switch (win.get_frame_type()) {
-                case Meta.FrameType.NORMAL: return { type: "normal", wantsInput: true, modal: false };
-                case Meta.FrameType.DIALOG: return { type: "dialog", wantsInput: true, modal: false };
-                case Meta.FrameType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true };
-                case Meta.FrameType.UTILITY: return { type: "utility", wantsInput: true, modal: false };
-                case Meta.FrameType.MENU: return { type: "menu", wantsInput: false, modal: false };
-                case Meta.FrameType.ATTACHED: return { type: "other", wantsInput: true, modal: false };
-                default: return { type: "other", wantsInput: null, modal: false };
+            const rawFrameType: unknown = win.get_frame_type();
+            if (typeof rawFrameType !== "number" || !Number.isInteger(rawFrameType)) {
+                return { type: "other", wantsInput: null, modal: false, candidate: null };
+            }
+            switch (rawFrameType) {
+                case Meta.FrameType.NORMAL: return { type: "normal", wantsInput: true, modal: false, candidate: true };
+                case Meta.FrameType.DIALOG: return { type: "dialog", wantsInput: true, modal: false, candidate: true };
+                case Meta.FrameType.MODAL_DIALOG: return { type: "dialog", wantsInput: true, modal: true, candidate: true };
+                case Meta.FrameType.UTILITY: return { type: "utility", wantsInput: true, modal: false, candidate: true };
+                case Meta.FrameType.MENU: return { type: "menu", wantsInput: false, modal: false, candidate: true };
+                case Meta.FrameType.ATTACHED: return { type: "other", wantsInput: true, modal: false, candidate: true };
+                default: return { type: "other", wantsInput: null, modal: false, candidate: false };
             }
         }
     } catch (error) {
         void error;
-        return { type: "other", wantsInput: null, modal: false };
+        return { type: "other", wantsInput: null, modal: false, candidate: null };
     }
-    return { type: "other", wantsInput: null, modal: false };
+    return { type: "other", wantsInput: null, modal: false, candidate: null };
 }
 
 export function appIdFor(win: WindowLike): string | null {
@@ -496,9 +513,13 @@ export function buildOutputRows(
             void error;
             scale = null;
         }
-        if (full === null || work === null || scale === null) {
-            complete = false;
-        }
+        // Screen-fact readability (full/work/scale) never poisons
+        // inventory completeness: an unreadable geometry pair or a
+        // null scale rides on the identified row itself (per-screen
+        // complete=false, resp. decoder-held null scale) so core
+        // holds only that output while the window inventory stays
+        // complete. Identity ambiguity below (colliding tokens) and
+        // an unusable monitor count still fail completeness.
         const row: OutputIdentityRow = {
             out,
             connector: boundedIdentityText(connector),
@@ -540,7 +561,12 @@ export function buildOutputRows(
     return { rows, complete: false };
 }
 
-export function captureObservation(host: ShellHost, scope: readonly string[], displayConfig: DisplayConfigState): ObserveSnapshot | null {
+export function captureObservation(
+    host: ShellHost,
+    scope: readonly string[],
+    displayConfig: DisplayConfigState,
+    windowsForCapture?: readonly WindowLike[],
+): ObserveSnapshot | null {
     const display = host.display;
     const primaryOnly = host.workspacesOnlyOnPrimary === true;
     let primaryMonitorIndex = -1;
@@ -611,9 +637,9 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
         complete = false;
     }
 
-    let allWindows: WindowLike[] = [];
+    let allWindows: readonly WindowLike[];
     try {
-        allWindows = display.list_all_windows();
+        allWindows = windowsForCapture ?? display.list_all_windows();
     } catch (error) {
         void error;
         return null;
@@ -657,6 +683,18 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             continue;
         }
         if (scoped && !windowMatchesScope(win, scope)) {
+            continue;
+        }
+        // Candidate boundary before identity/geometry/monitor reads
+        // (KWin parity): readable non-candidates need not expose
+        // usable facts and must not hold ordinary candidates. An
+        // unreadable type cannot prove non-candidacy, so it holds.
+        const kind = windowTypeFor(win);
+        if (kind.candidate === false) {
+            continue;
+        }
+        if (kind.candidate === null) {
+            complete = false;
             continue;
         }
         const id = stableSequenceId(win);
@@ -764,7 +802,6 @@ export function captureObservation(host: ShellHost, scope: readonly string[], di
             void error;
             resizable = null;
         }
-        const kind = windowTypeFor(win);
         const maximized = readMaximized(win);
         let maximizeFlags = readMaximizedFlags(win);
         if (maximizeFlags === null && maximized === false) {

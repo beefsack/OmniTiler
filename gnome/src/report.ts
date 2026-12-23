@@ -88,40 +88,27 @@ export function buildReport(
     primaryIndex: unknown,
     extras?: BuildReportExtras,
 ): string | null {
-    // M2 primary-authority guard (M1 note 5, widened): under the
-    // primary-only selector, a report that cannot designate the
-    // host primary AND rides fewer than two encodable screens
-    // refuses, whatever the reason the index is unproved (held row,
-    // throwing/unknown get_primary_monitor): with exactly one valid
-    // screen core's lone-valid fallback would promote a secondary
-    // to primary authority while the adapter gates fail closed.
-    // Two valid screens are safe undesignated (authority resolves
-    // None, every output static). The guard scopes to primary-only
-    // reports: all-outputs authority does not hinge on designation.
-    // Zero encodable screens refuse in every mode: an empty report
-    // would only churn staged rings for no telemetry.
-    const encodableScreens = snapshot.outputs.filter((r) => r.scale !== null).length;
-    if (encodableScreens === 0) {
+    if (snapshot.outputs.length === 0) {
         return null;
     }
-    if (snapshot.primaryOnly
-        && primaryOutputId(snapshot.outputs, primaryIndex) === undefined
-        && encodableScreens < 2) {
+    const primary = primaryOutputId(snapshot.outputs, primaryIndex);
+    // Only a lone valid row could trigger core's undesignated primary
+    // fallback. Never let it promote an unproved secondary; a held row
+    // disables that fallback and can still carry commands.
+    if (snapshot.primaryOnly && primary === undefined
+        && snapshot.outputs.length === 1 && snapshot.outputs[0]?.scale !== null) {
         return null;
     }
-    // Screens ride the fresh snapshot rows only: geometry/scale are
-    // measured this capture, never carried over from an older config.
-    // A null scale fails closed (the screen fact requires a number).
+    // Keep identified held rows and their window/native facts. The
+    // wire requires paired rectangles even for an incomplete screen.
     const screens = [];
     for (const row of snapshot.outputs) {
-        if (row.scale === null) {
-            return null;
-        }
+        const bothRects = row.full !== null && row.work !== null;
         screens.push({
             out: row.out,
-            full: row.full,
-            work: row.work,
-            complete: row.full !== null && row.work !== null,
+            full: bothRects ? row.full : null,
+            work: bothRects ? row.work : null,
+            complete: bothRects && row.scale !== null,
             scale: row.scale,
             manufacturer: row.manufacturer,
             model: row.model,
@@ -131,7 +118,6 @@ export function buildReport(
     }
     const windows = snapshot.windows.map(windowFactOf);
     const focused = snapshot.focusedGlobal;
-    const primary = primaryOutputId(snapshot.outputs, primaryIndex);
     const input: WorldReportV4Input = {
         screens,
         windows,

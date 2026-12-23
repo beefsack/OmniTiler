@@ -499,19 +499,19 @@ export function readGnomeAppMenuState(state: RuntimeState): AppMenuHostState {
 // liveness, index by canonical id. Apply resolution is O(1) against
 // this snapshot -- no retained object is ever touched before this
 // proof, and no per-window roster rescans happen.
-export function buildLiveIndex(state: RuntimeState): boolean {
+export function buildLiveIndex(state: RuntimeState): readonly WindowLike[] | null {
     state.liveIndex = new Map<string, WindowLike>();
     state.liveSet = new Set<WindowLike>();
     state.liveRosterIds = new Set<string>();
-    let windows: WindowLike[] = [];
+    let windows: WindowLike[];
     try {
         windows = global.display.list_all_windows();
     } catch (error) {
         void error;
-        return false;
+        return null;
     }
     if (!Array.isArray(windows)) {
-        return false;
+        return null;
     }
     for (const win of windows) {
         const id = stableSequenceId(win);
@@ -529,7 +529,7 @@ export function buildLiveIndex(state: RuntimeState): boolean {
         state.liveSet.add(win);
         wireWindow(state, win);
     }
-    return true;
+    return windows;
 }
 
 export type SignalTarget = {
@@ -1439,12 +1439,13 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             }
             // An enumeration error fails closed: the emptied index
             // must never be read as a positive "all closed" claim.
-            if (!buildLiveIndex(state)) {
+            const windows = buildLiveIndex(state);
+            if (windows === null) {
                 state.log.debug("event=window-enumeration-unreadable-capture-held");
                 break;
             }
             const presentationFence = state.presentation?.beginFence() ?? null;
-            const snapshot = captureSettledObservation(state, releaseShowSettleCapture);
+            const snapshot = captureSettledObservation(state, releaseShowSettleCapture, windows);
             if (snapshot === null) {
                 break;
             }

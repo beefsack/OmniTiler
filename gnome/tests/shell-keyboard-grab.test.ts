@@ -303,6 +303,90 @@ async function driveStaleRounds(rig: Rig, count: number): Promise<PendingCall> {
     return call;
 }
 
+// Ordinary (never-grabbed) step whose capture is left in flight:
+// frame +10px wide, size-changed, warp to the new east edge, then
+// the coalesced wake idle starts the capture run. Mirror of
+// heldStepInFlight for the resize axis.
+async function resizeStepInFlight(rig: Rig): Promise<PendingCall> {
+    const before = cloneRect(rig.mover.rect);
+    rig.mover.rect = { ...before, width: before.width + 10 };
+    rig.mover.fire("size-changed", rig.mover as never);
+    rig.pointerState.value = eastCentreOf(rig.mover.rect);
+    await flushMicrotasks();
+    __flushGlue();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const call = pendingCaptureCall();
+    assert.ok(call, "resize step produced no in-flight capture");
+    return call;
+}
+
+// Ordinary-flight grab race: an ordinary tile capture is already
+// in flight (its broker reply will carry a controlled frame back
+// to the tile slot), then a grab begins on the mover and the
+// grab's first motion lands before that reply is delivered. The
+// first motion's production handler must synchronously advance
+// the native-invalidation floor so the old reply lands stale:
+// the mover takes no frame setter from it (ordinary equality no
+// longer masks this), its grabbed frame stays put, and the loop
+// covers the stale round with a fresh capture under the barrier.
+async function ordinaryFlightGrabRace(rig: Rig, kind: "move" | "resize"): Promise<void> {
+    const { mover, display } = rig;
+    const movesBefore = mover.moveCalls.length;
+    const call = kind === "move" ? await heldStepInFlight(rig, 10) : await resizeStepInFlight(rig);
+    const body = JSON.parse(call.body) as { report?: { gestureIngress?: Ingress; gesture?: boolean } };
+    assert.equal(bodyIngress(JSON.parse(call.body) as Record<string, unknown>), undefined,
+        `in-flight capture is ordinary (no gesture ingress): ${JSON.stringify(body.report)}`);
+    assert.notEqual(body.report?.gesture, true, "in-flight capture carries no gesture barrier");
+    const observedRect = cloneRect(mover.rect);
+
+    // Grab begins, then the first grab motion (Mutter order).
+    rig.pointerState.value = centreOf(mover.rect);
+    display.fire("grab-op-begin", display as never, mover as never, (kind === "move" ? 257 : 769) as never);
+    if (kind === "move") {
+        const before = cloneRect(mover.rect);
+        rig.pointerState.value = centreOf(before);
+        mover.rect = { ...before, x: before.x + 10 };
+        mover.fire("position-changed", mover as never);
+        rig.pointerState.value = centreOf(mover.rect);
+    } else {
+        const before = cloneRect(mover.rect);
+        mover.rect = { ...before, width: before.width + 10 };
+        mover.fire("size-changed", mover as never);
+        rig.pointerState.value = eastCentreOf(mover.rect);
+    }
+    await flushMicrotasks();
+    const grabbedRect = cloneRect(mover.rect);
+    assert.notDeepEqual(grabbedRect, observedRect, "first grab motion left the observed frame");
+
+    // Deliver the old ordinary reply: it names a controlled tile
+    // frame the grabbed window no longer sits at, so only the
+    // stale floor (not any equality fence) can stop its setter.
+    const reply = await forwardHeldCall(rig, call);
+    const rows = reply["windows"] as Array<{ win: string; frame: [number, number, number, number] | null; frame_auth: string; frame_op: string }>;
+    const row = rows.find((w) => w.win === String(mover.stableSequence));
+    assert.ok(row, "old reply carries the mover row");
+    assert.equal(row.frame_auth, "controlled", `old reply would write: ${JSON.stringify(row)}`);
+    assert.equal(row.frame_op, "");
+    assert.notDeepEqual(row.frame, [grabbedRect.x, grabbedRect.y, grabbedRect.width, grabbedRect.height],
+        "old reply target differs from the grabbed frame");
+    assert.equal(mover.moveCalls.length, movesBefore, "stale ordinary reply must not call move_resize_frame on the grabbed window");
+    assert.deepEqual(cloneRect(mover.rect), grabbedRect, "stale ordinary reply must not move the grabbed window");
+
+    // Covering capture: the stale round continues into a fresh
+    // round whose snapshot is taken under the grab barrier.
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const covering = pendingCaptureCall();
+    assert.ok(covering, "stale reply is covered by a fresh capture");
+    const coveringBody = JSON.parse(covering.body) as { report?: { gestureIngress?: Ingress; gesture?: boolean } };
+    assert.equal(coveringBody.report?.gesture === true || coveringBody.report?.gestureIngress !== undefined, true,
+        `covering capture rides the grab barrier: ${JSON.stringify(coveringBody.report)}`);
+    await forwardHeldCall(rig, covering);
+    assert.equal(mover.moveCalls.length, movesBefore, "covering barrier reply must not call move_resize_frame");
+    assert.deepEqual(cloneRect(mover.rect), grabbedRect, "covering barrier reply leaves the grabbed frame alone");
+}
+
 // The committed-terminal contract shared by the held-move legs:
 // owned released row at the pre-Return cursor, broker-committed,
 // terminal wire frames equal to the promptly actuated natives,
@@ -528,6 +612,34 @@ describe("keyboard grab regressions (real broker)", () => {
             const endDiag = JSON.stringify({ ingress: t.ingress, settled: t.settled, mover: mover.rect });
             assert.equal(t.ingress.phase, "cancelled", endDiag);
             assert.equal(t.settled.committed, false, endDiag);
+        } finally {
+            await teardownRig(rig);
+        }
+    });
+
+    it("grab move during an ordinary flight: old reply writes nothing, fresh capture covers", async () => {
+        const rig = await bootRig();
+        try {
+            await ordinaryFlightGrabRace(rig, "move");
+            endGrab(rig, 0xff1b, rig.startRect, "move");
+            const t = await drainToTerminal(rig);
+            assert.equal(t.ingress.phase, "cancelled");
+            assert.equal(t.ingress.esc, true);
+            assert.deepEqual(cloneRect(rig.mover.rect), rig.startRect);
+        } finally {
+            await teardownRig(rig);
+        }
+    });
+
+    it("grab resize during an ordinary flight: old reply writes nothing, fresh capture covers", async () => {
+        const rig = await bootRig();
+        try {
+            await ordinaryFlightGrabRace(rig, "resize");
+            endGrab(rig, 0xff1b, rig.startRect, "resize");
+            const t = await drainToTerminal(rig);
+            assert.equal(t.ingress.phase, "cancelled");
+            assert.equal(t.ingress.esc, true);
+            assert.deepEqual(cloneRect(rig.mover.rect), rig.startRect);
         } finally {
             await teardownRig(rig);
         }

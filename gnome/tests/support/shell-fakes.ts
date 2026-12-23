@@ -888,7 +888,7 @@ export function replyShell(windows: WorldReply["windows"], extra: Partial<WorldR
 export function applyHost(opts: {
     windows: Map<string, WindowLike>;
     focused: string | null;
-    overview?: boolean;
+    overview?: boolean | null;
     scope: readonly string[];
     workspaceIds?: WorkspaceLifetimeIds;
     workspaceObjects?: Record<string, WorkspaceLike>;
@@ -916,7 +916,7 @@ export function applyHost(opts: {
     return {
         displayLastUserTime: (): number => 42,
         isStillListed: (win: WindowLike): boolean => [...opts.windows.values()].includes(win),
-        overviewVisible: (): boolean => opts.overview === true,
+        overviewVisible: (): boolean | null => opts.overview === undefined ? false : opts.overview,
         readLiveFrame: (win: WindowLike) => readFrameRect(win),
         readLiveMembership: (win: WindowLike) => {
             if (opts.liveMembership) {

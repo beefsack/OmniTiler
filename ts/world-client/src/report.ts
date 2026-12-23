@@ -45,10 +45,9 @@ export interface WorldScreenFact {
     readonly full: { readonly x: number; readonly y: number; readonly w: number; readonly h: number } | null;
     readonly work: { readonly x: number; readonly y: number; readonly w: number; readonly h: number } | null;
     readonly complete: boolean;
-    // Explicit target output scale (adapter units per logical pixel,
-    // finite positive). Never guessed: the host assembly supplies its
-    // real measured/logical value or the report fails closed.
-    readonly scale: number;
+    // Adapter units per logical pixel. Null asks the decoder to hold
+    // this screen because its scale is unreadable.
+    readonly scale: number | null;
     readonly manufacturer: string | null;
     readonly model: string | null;
     readonly serial: string | null;
@@ -248,16 +247,17 @@ function encodeV4ScreenRow(s: WorldScreenFact): string | null {
     if (full === null || work === null) {
         return null;
     }
-    // Explicit real scale: finite positive, spelled as the shortest
-    // round-trip decimal with exponent expansion (the Rust canonical
-    // f64 writer spelling). Identity text fails closed on any
-    // malformed/overbound/empty value rather than emitting it; connector
-    // rides the host's explicit connection name or null, never a
-    // substituted output name or ordinal.
-    if (typeof s.scale !== "number" || !Number.isFinite(s.scale) || s.scale <= 0) {
+    // Match the Rust canonical scale spelling; only explicit null
+    // carries an unreadable scale.
+    let scale: string;
+    if (s.scale === null) {
+        scale = "null";
+    } else if (typeof s.scale !== "number" || !Number.isFinite(s.scale) || s.scale <= 0) {
         return null;
+    } else {
+        scale = encodeV4Scale(s.scale);
     }
-    const scale = encodeV4Scale(s.scale);
+    // Identity text fails closed on malformed, overbound or empty values.
     const identityText = (value: string | null): string | null => {
         if (value === null) {
             return "null";

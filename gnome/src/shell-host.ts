@@ -97,12 +97,13 @@ export function shellHost(state: RuntimeState): ShellHost {
     return {
         display: global.display,
         layoutMonitors: layoutMonitors(),
-        getOverviewVisible: (): boolean => {
+        getOverviewVisible: (): boolean | null => {
             try {
-                return Main.overview.visible === true;
+                const visible: unknown = Main.overview.visible;
+                return visible === true ? true : visible === false ? false : null;
             } catch (error) {
                 void error;
-                return false;
+                return null;
             }
         },
         monitorForConnector: (connector: string): number => monitorIndexForConnector(connector),
@@ -142,6 +143,23 @@ export function resolveWindowLive(state: RuntimeState, winId: string): WindowLik
 
 export function applyHost(state: RuntimeState): ApplyHost {
     const host = shellHost(state);
+    let membershipRoster: readonly WorkspaceLike[] | null = null;
+    let rosterEpoch = -1;
+    // A static roster can be reused in this synchronous apply pass:
+    // workspace signals advance the structural epoch, and our own
+    // append/remove calls drop the roster even if they emit no signal.
+    // Dynamic or unproved mode keeps a fresh read at each write boundary.
+    const workspacesForMembership = (): readonly WorkspaceLike[] | null => {
+        if (state.workspaceGates?.[1] !== false) {
+            return enumeratedWorkspaces();
+        }
+        const epoch = state.structuralCounter;
+        if (membershipRoster === null || rosterEpoch !== epoch) {
+            membershipRoster = enumeratedWorkspaces();
+            rosterEpoch = epoch;
+        }
+        return membershipRoster;
+    };
     return {
         displayLastUserTime: (): number => {
             try {
@@ -152,7 +170,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
             }
         },
         isStillListed: (win: WindowLike): boolean => state.liveSet.has(win),
-        overviewVisible: (): boolean => host.getOverviewVisible(),
+        overviewVisible: (): boolean | null => host.getOverviewVisible(),
         readLiveFrame: readFrameRect,
         readLiveMembership: (win: WindowLike): { out: string; ws: string } | null => {
             try {
@@ -160,7 +178,8 @@ export function applyHost(state: RuntimeState): ApplyHost {
                 if (ws === null || ws === undefined) {
                     return null;
                 }
-                if (!workspaceLivenessOk(ws, enumeratedWorkspaces() ?? [])) {
+                const roster = workspacesForMembership();
+                if (roster === null || !workspaceLivenessOk(ws, roster)) {
                     return null;
                 }
                 const monitor = win.get_monitor();
@@ -289,6 +308,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
             if (manager === null || manager === undefined) {
                 return null;
             }
+            membershipRoster = null;
             return compatAppendWorkspace(manager, displayTimeNow());
         },
         removeNativeWorkspace: (ws: WorkspaceLike): boolean => {
@@ -296,6 +316,7 @@ export function applyHost(state: RuntimeState): ApplyHost {
             if (manager === null || manager === undefined) {
                 return false;
             }
+            membershipRoster = null;
             return compatRemoveWorkspace(manager, ws, displayTimeNow());
         },
         workspaceWindowCount: (ws: WorkspaceLike): number | null => {
@@ -494,10 +515,9 @@ export function createPresentationPort(state: RuntimeState): PresentationAdapter
             return win === null ? null : applyHost(state).readLiveMembership(win);
         },
         outputs: (): readonly OutputIdentityRow[] => state.outputs,
-        // M3-only tri-state proof read, deliberately not the M2
-        // `shellHost` boolean (which collapses unknown/throwing
-        // reads to false): only `visible === false` proves the
-        // Overview hidden, and this direct read also keeps the
+        // M3 tri-state proof read, deliberately not routed through
+        // `shellHost`: only `visible === false` proves the
+        // Overview hidden, and this direct read keeps the
         // frame-callback paint gate off `shellHost` reconstruction
         // (and its layout-monitor read) on every frame.
         overviewVisible: (): boolean | null => {

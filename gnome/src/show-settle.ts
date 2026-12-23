@@ -212,9 +212,9 @@ export function holdCaptureForShowSettle(state: RuntimeState): boolean {
     return true;
 }
 
-export function captureSettledObservation(state: RuntimeState, release: ShowSettleRelease): ObserveSnapshot | null {
+export function captureSettledObservation(state: RuntimeState, release: ShowSettleRelease, windows: readonly WindowLike[]): ObserveSnapshot | null {
     state.showSettleFresh = false;
-    const snapshot = captureObservation(shellHost(state), state.scope, state.displayConfig);
+    const snapshot = captureObservation(shellHost(state), state.scope, state.displayConfig, windows);
     if (snapshot === null) {
         state.log.debug("event=observe-unreadable");
         return null;

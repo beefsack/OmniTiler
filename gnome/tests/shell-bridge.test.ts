@@ -20,7 +20,8 @@ import { createOmnitilerLogger } from "../src/log";
 import { captureObservation, normalizeScopeClassList, outputIdForConnector } from "../src/observe";
 import { primaryOutputId } from "../src/report";
 import { gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
-import { applyHost as realApplyHost } from "../src/shell-host";
+import { applyHost as realApplyHost, shellHost as realShellHost } from "../src/shell-host";
+import { overview as overviewFake } from "./gjs/main";
 import type { WorldAfterShown, WorldReply } from "../../ts/world-client/src/index";
 import { FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
 import { cleanGlobal, installFakeGlobal } from "./support/shell-harness";
@@ -217,6 +218,81 @@ describe("apply fences", () => {
         assert.equal(outcome.frames.length, 0);
     });
 
+    it("defers all writes when the overview read is unknown (null), not proved hidden", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(30, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["30", win]]);
+        const observed = new Map([["30", observedFact("30", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const reply = replyShell([{
+            win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        const outcome = applyWorldReply(applyHost({ windows, focused: null, overview: null, scope: [] }), reply, observed, false);
+        assert.equal(outcome.deferredOverview, true);
+        assert.equal(win.moveCalls.length, 0);
+        assert.equal(outcome.frames.length, 0);
+    });
+
+    it("defers all writes when the overview host read throws", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(30, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["30", win]]);
+        const observed = new Map([["30", observedFact("30", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const reply = replyShell([{
+            win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        const host: ApplyHost = {
+            ...applyHost({ windows, focused: null, scope: [] }),
+            overviewVisible: (): boolean | null => {
+                throw new Error("fake overview unreadable");
+            },
+        };
+        const outcome = applyWorldReply(host, reply, observed, false);
+        assert.equal(outcome.deferredOverview, true);
+        assert.equal(win.moveCalls.length, 0);
+        assert.equal(outcome.frames.length, 0);
+    });
+
+    it("reads shell overview visibility tri-state: only a proved false is hidden", () => {
+        const restoreOverview = (): void => {
+            Object.defineProperty(overviewFake, "visible", {
+                value: false, writable: true, configurable: true, enumerable: true,
+            });
+        };
+        try {
+            const state = createState();
+            const host = realShellHost(state);
+            const liveHost = realApplyHost(state);
+            overviewFake.visible = false;
+            assert.equal(host.getOverviewVisible(), false);
+            assert.equal(liveHost.overviewVisible(), false);
+            overviewFake.visible = true;
+            assert.equal(host.getOverviewVisible(), true);
+            assert.equal(liveHost.overviewVisible(), true);
+            Object.defineProperty(overviewFake, "visible", {
+                value: undefined, writable: true, configurable: true, enumerable: true,
+            });
+            assert.equal(host.getOverviewVisible(), null);
+            assert.equal(liveHost.overviewVisible(), null);
+            Object.defineProperty(overviewFake, "visible", {
+                configurable: true,
+                enumerable: true,
+                get(): boolean {
+                    throw new Error("fake overview unreadable");
+                },
+            });
+            assert.equal(host.getOverviewVisible(), null);
+            assert.equal(liveHost.overviewVisible(), null);
+        } finally {
+            restoreOverview();
+        }
+    });
+
     it("moves a controlled window once and records a frame attempt", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(31, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
@@ -242,7 +318,7 @@ describe("apply fences", () => {
         assert.deepEqual(outcome.frames[0]?.readback, [50, 50, 200, 200]);
     });
 
-    it("vetoes a frame write after live drift with no attempt row", () => {
+    it("writes an ordinary layout frame after live drift, recording the live preimage", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(32, "App", { x: 9, y: 9, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
         const windows = new Map<string, WindowLike>([["32", win]]);
@@ -258,6 +334,32 @@ describe("apply fences", () => {
             win: "32", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        }]);
+        const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
+        assert.equal(win.moveCalls.length, 1);
+        assert.equal(outcome.frames.length, 1);
+        assert.deepEqual(outcome.frames[0]?.target, [50, 50, 200, 200]);
+        assert.deepEqual(outcome.frames[0]?.purpose, { kind: "layout" });
+        assert.deepEqual(outcome.frames[0]?.readback, [50, 50, 200, 200]);
+    });
+
+    it("vetoes a float-placement frame after live drift (manual-change race holds)", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(32, "App", { x: 9, y: 9, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["32", win]]);
+        const observed = new Map([["32", {
+            win: "32", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
+            minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
+            alwaysOnAllWorkspaces: false, above: false, below: null,
+            modal: false, transient: false, transientFor: null, resizable: null,
+            hints: { minW: null, minH: null, maxW: null, maxH: null },
+            title: "t", appId: "App", windowType: "normal", wantsInput: true,
+        }]]);
+        const reply = replyShell([{
+            win: "32", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "op-drift", floating: true, float_origin: "", cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);

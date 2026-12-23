@@ -32,7 +32,7 @@ export interface PendingWaylandResize {
 export interface ApplyHost {
     readonly displayLastUserTime: () => number;
     readonly isStillListed: (win: WindowLike) => boolean;
-    readonly overviewVisible: () => boolean;
+    readonly overviewVisible: () => boolean | null;
     readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;
     readonly readLiveMembership: (win: WindowLike) => { out: string; ws: string } | null;
     readonly readLiveFullscreen: (win: WindowLike) => boolean | null;

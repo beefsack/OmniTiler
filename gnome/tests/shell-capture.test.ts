@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 
 import Meta from "gi://Meta";
 import type { WorkspaceLike } from "gi://Meta";
-import type { WorldDragPreview } from "../../ts/world-client/src/index";
+import type { WorldDragPreview, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
 import { gjsFake } from "./gjs/state";
@@ -679,6 +679,36 @@ describe("extension enable/disable sequencing", () => {
                 ["select-numbered"],
                 `stale focus press must refuse without dropping the select: ${JSON.stringify(inline)}`,
             );
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("sends a queued shortcut even when the only monitor scale is unreadable", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const display = new FakeDisplay(manager, [], null);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            display.get_monitor_scale = (): number => { throw new Error("unreadable monitor scale"); };
+            assert.equal(__pressWmAction("workspace-select-2"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const body = pendingPlannerBody("DescribeWorld");
+            const report = body.report as { screens: Array<{ scale: number | null }> };
+            const inline = body.inlineCommands as Array<{ op: string }>;
+            assert.deepEqual(report.screens.map((screen) => screen.scale), [null]);
+            assert.deepEqual(inline.map((cmd) => cmd.op), ["select-numbered"]);
             await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
         } finally {
             ext.disable();
@@ -2781,7 +2811,7 @@ describe("workspace activation show-settle gate", () => {
         }
     });
 
-    it("collects deferred-show candidates without extra roster enumerations", async () => {
+    it("uses one fresh window roster on each side of a deferred-show wait", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -2795,20 +2825,80 @@ describe("workspace activation show-settle gate", () => {
             winB.hidden = true;
             winB.fire("workspace-changed", winB as never);
             await flushMicrotasks();
-            assert.equal(display.listAllWindowsCalls, 2, "one live-index plus one observe enumeration; no candidate scan");
+            assert.equal(display.listAllWindowsCalls, 1, "the parked capture enumerates once");
             assert.equal(captureCount(), booted, "the post-observe gate parks before sending");
             assert.equal(display.laters.pendingCount(), 1);
+            const arrivedWhileParked = new FakeWindow(962, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+            display.windows = [...display.windows, arrivedWhileParked];
             display.modelShowPass();
             await flushMicrotasks();
-            assert.equal(display.listAllWindowsCalls, 4, "the released capture enumerates exactly twice more");
+            assert.equal(display.listAllWindowsCalls, 2, "the released capture enumerates once, afresh");
             assert.equal(captureCount(), booted + 1);
             assert.equal(reportRow("961").hostHidden, false);
+            assert.equal(reportRow("962").hostHidden, false);
             await acceptCapture();
         } finally {
             ext.disable();
             cleanGlobal(scope);
         }
     });
+
+    async function applyTwoFrames(roster: "static" | "removed" | "dynamic"): Promise<void> {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        gjsFake.mutterBooleans.set("dynamic-workspaces", roster === "dynamic");
+        const { ext, manager, display, scope, winA, winB } = bootTwoWorkspaces(false);
+        winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+        try {
+            await bootParked(ext);
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const out = reportRow("960").out as string;
+            let enumerations = 0;
+            const count = manager.get_n_workspaces.bind(manager);
+            manager.get_n_workspaces = (): number => {
+                enumerations += 1;
+                return count();
+            };
+            const firstWrite = winA.move_resize_frame.bind(winA);
+            winA.move_resize_frame = (...args): void => {
+                firstWrite(...args);
+                if (roster === "removed") {
+                    const removed = manager.workspaces.shift();
+                    manager.fire("workspace-removed", manager as never, removed as never);
+                }
+            };
+            let enumerationsAtSecondWrite: number | null = null;
+            const secondWrite = winB.move_resize_frame.bind(winB);
+            winB.move_resize_frame = (...args): void => {
+                enumerationsAtSecondWrite = enumerations;
+                secondWrite(...args);
+            };
+            const windows: WorldReply["windows"] = ["960", "961"].map((win) => ({
+                win, out, ws: "ws-a", alloc: null, frame: [25, 25, 250, 250],
+                frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            }));
+            await acceptCapture({ windows });
+            assert.deepEqual(winA.moveCalls, [[false, 25, 25, 250, 250]]);
+            if (roster === "removed") {
+                assert.deepEqual(winB.moveCalls, [], "a removed native workspace must not prove the next frame write");
+            } else {
+                assert.deepEqual(winB.moveCalls, [[false, 25, 25, 250, 250]]);
+                assert.equal(enumerationsAtSecondWrite, roster === "dynamic" ? 2 : 1);
+            }
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    }
+
+    it("enumerates a stable workspace roster once across two native frame writes", () => applyTwoFrames("static"));
+    it("does not reuse a workspace roster removed during an earlier frame write", () => applyTwoFrames("removed"));
+    it("enumerates the dynamic workspace roster before each native frame write", () => applyTwoFrames("dynamic"));
 
     it("arms synchronously with the structural fence and re-arms when a flip lands mid-pass", () => {
         gjsFake.reset();

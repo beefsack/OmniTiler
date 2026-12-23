@@ -96,9 +96,10 @@ export function applyWorldReply(
         }
     }
     try {
-        if (host.overviewVisible()) {
+        const overview = host.overviewVisible();
+        if (overview !== false) {
             out.deferredOverview = true;
-            log.debug("event=apply-deferred-overview-visible");
+            log.debug(`event=apply-deferred-overview reason=${overview === true ? "visible" : "unknown"}`);
             return out;
         }
     } catch (error) {
@@ -330,7 +331,9 @@ export function applyWorldReply(
                 if (liveMaximized !== false || observed.maximized !== false || observed.maximizeFlags !== 0) {
                     veto = true;
                 }
-                if (liveNow.x !== observed.rect.x || liveNow.y !== observed.rect.y || liveNow.w !== observed.rect.w || liveNow.h !== observed.rect.h) {
+                // Float placement keeps its one-shot manual-change veto.
+                // Ordinary layout converges after the capture freshness and gesture fences.
+                if (row.frame_op !== "" && (liveNow.x !== observed.rect.x || liveNow.y !== observed.rect.y || liveNow.w !== observed.rect.w || liveNow.h !== observed.rect.h)) {
                     veto = true;
                 }
                 // Off-workspace residents can report hidden=false

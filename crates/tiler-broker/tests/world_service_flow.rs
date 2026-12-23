@@ -5386,6 +5386,172 @@ fn typed_and_checked_broker_match_unreadable_output_hold_beside_healthy_neighbor
 }
 
 #[test]
+fn gnome_null_scale_screen_row_holds_narrowly_restores_and_never_promotes_held_primary() {
+    // Exact GNOME producer shape ("o-<connector>" outs, real scale on
+    // healthy rows, explicit "scale":null on the held row, complete
+    // window inventory throughout) through broker decoder + core.
+    let (service, generation) = discovered_service();
+    let make_report = |primary: &str,
+                       scale_a: &str,
+                       complete_a: bool,
+                       scale_b: &str,
+                       complete_b: bool|
+     -> String {
+        let native_a = format!(
+            "{{\"out\":\"o-DP-1\",\"order\":[\"{UUID_A}\"],\"current\":\"{UUID_A}\",\
+              \"occupancy\":[{{\"native\":\"{UUID_A}\",\"count\":1}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
+        );
+        let native_b = format!(
+            "{{\"out\":\"o-HDMI-1\",\"order\":[\"{UUID_B}\"],\"current\":\"{UUID_B}\",\
+              \"occupancy\":[{{\"native\":\"{UUID_B}\",\"count\":1}}],\"currentKnown\":true,\"detachedCurrent\":null}}"
+        );
+        format!(
+            "{{\"screens\":[\
+              {{\"out\":\"o-DP-1\",\"full\":[0,0,800,600],\"work\":[0,0,800,600],\"complete\":{complete_a},\"scale\":{scale_a},\
+                \"identity\":{{\"manufacturer\":null,\"model\":null,\"serial\":null,\"connector\":\"DP-1\"}}}},\
+              {{\"out\":\"o-HDMI-1\",\"full\":[800,0,800,600],\"work\":[800,0,800,600],\"complete\":{complete_b},\"scale\":{scale_b},\
+                \"identity\":{{\"manufacturer\":null,\"model\":null,\"serial\":null,\"connector\":\"HDMI-1\"}}}}],\
+              \"windows\":[{},{}],\"closed\":[],\"native\":[{native_a},{native_b}],\"focused\":\"win-a\",\"foregroundKnown\":true,\
+              \"complete\":true,\"gesture\":false,\"cursor\":[100,100],\"pointerActivity\":null,\"warpSpent\":null,\
+              \"actionForeground\":\"o-DP-1\",\"actionCached\":\"o-DP-1\",\"actionOutputs\":[\"o-DP-1\",\"o-HDMI-1\"],\
+              \"primary\":\"{primary}\",\"presentation\":{},\"intentRecords\":[],\"propertyAttempts\":[],\"focusFeedback\":[],\
+              \"focusChanges\":null,\"rendererInput\":null}}",
+            window_json("win-a", "[0,0,400,300]", Some(UUID_A))
+                .replace("\"out\":\"DP-1\"", "\"out\":\"o-DP-1\""),
+            window_json("win-b", "[800,0,400,300]", Some(UUID_B))
+                .replace("\"out\":\"DP-1\"", "\"out\":\"o-HDMI-1\""),
+            disabled_presentation()
+        )
+    };
+    let wrap_flat = |inner: &str, seq: u64| -> String {
+        inner.replacen(
+            "{",
+            &format!(
+                "{{\"v\":4,\"adapter\":\"{ADAPTER}\",\"gen\":\"gen-1\",\
+                  \"obs\":\"{seq}\",\"reqSeq\":\"{seq}\",\"req\":\"req-{seq}\",\
+                  \"cmdSeq\":null,\"command\":null,"
+            ),
+            1,
+        )
+    };
+    let scope_of = |reply: &serde_json::Value, out: &str| -> serde_json::Value {
+        reply["scopes"]
+            .as_array()
+            .expect("scopes")
+            .iter()
+            .find(|s| s["scope"]["kind"] == "output" && s["scope"]["out"] == out)
+            .unwrap_or_else(|| panic!("{out} scope in {reply}"))
+            .clone()
+    };
+    let window_of = |reply: &serde_json::Value, win: &str| -> serde_json::Value {
+        reply["windows"]
+            .as_array()
+            .expect("windows")
+            .iter()
+            .find(|w| w["win"] == win)
+            .unwrap_or_else(|| panic!("{win} window in {reply}"))
+            .clone()
+    };
+
+    // Seq 1: both healthy at their real scales; both controlled.
+    let ready = parse(
+        &service
+            .evaluate_capture(&capture(
+                ADAPTER,
+                &generation,
+                1,
+                1,
+                &make_report("o-DP-1", "1.25", true, "1", true),
+            ))
+            .expect("ready both-good"),
+    );
+    assert_eq!(ready["ready"], true, "ready reply: {ready}");
+    assert_eq!(window_of(&ready, "win-a")["frame_auth"], "controlled");
+    assert_eq!(window_of(&ready, "win-b")["frame_auth"], "controlled");
+
+    // Seq 2: o-HDMI-1 scale unreadable ("scale":null, as GNOME emits).
+    // Only that output holds; the healthy sibling still plans, win-b
+    // rides (no close, no rehoming), and inventory stays complete.
+    let bad_secondary = make_report("o-DP-1", "1.25", true, "null", false);
+    let decoded_bad =
+        tiler_protocol::world_protocol::decode_report_v4(&wrap_flat(&bad_secondary, 2))
+            .expect("decode null-scale report");
+    assert_eq!(decoded_bad.report.screens.len(), 1);
+    assert_eq!(decoded_bad.report.screens[0].output.0, "o-DP-1");
+    assert_eq!(decoded_bad.report.held_screens.len(), 1);
+    assert_eq!(decoded_bad.report.held_screens[0].output.0, "o-HDMI-1");
+    assert_eq!(decoded_bad.report.windows.len(), 2);
+    assert!(decoded_bad.report.inventory_complete);
+    let held_reply = parse(
+        &service
+            .evaluate_capture(&capture(ADAPTER, &generation, 2, 2, &bad_secondary))
+            .expect("held secondary beside healthy primary"),
+    );
+    assert_eq!(held_reply["ready"], true, "held reply: {held_reply}");
+    assert_eq!(scope_of(&held_reply, "o-DP-1")["auth"], "controlled");
+    let held_b_scope = scope_of(&held_reply, "o-HDMI-1");
+    assert_eq!(held_b_scope["auth"], "hold");
+    assert_eq!(held_b_scope["reason"], "unreadable");
+    assert_eq!(window_of(&held_reply, "win-a")["frame_auth"], "controlled");
+    assert!(window_of(&held_reply, "win-a")["frame"].is_array());
+    let held_win_b = window_of(&held_reply, "win-b");
+    assert_eq!(held_win_b["frame_auth"], "hold");
+    assert!(held_win_b["frame"].is_null());
+    assert!(held_win_b["alloc"].is_null());
+    let desired = held_reply["intentDesired"]
+        .as_array()
+        .expect("intentDesired");
+    assert!(!desired.iter().any(|d| d["win"] == "win-b"));
+
+    // Seq 3: scale proved again; win-b restores in place (same
+    // lifetime and output, no close/rehoming fired in between).
+    let restored = parse(
+        &service
+            .evaluate_capture(&capture(
+                ADAPTER,
+                &generation,
+                3,
+                3,
+                &make_report("o-DP-1", "1.25", true, "1", true),
+            ))
+            .expect("restored"),
+    );
+    assert_eq!(window_of(&restored, "win-b")["frame_auth"], "controlled");
+    assert!(window_of(&restored, "win-b")["frame"].is_array());
+
+    // Seq 4: held primary. The designated primary rides held; core
+    // authority must not promote the lone healthy secondary (it falls
+    // back only when no held row rides), while the report is still
+    // accepted beside the healthy sibling.
+    let held_primary = make_report("o-DP-1", "null", false, "1", true);
+    let held_primary_reply = parse(
+        &service
+            .evaluate_capture(&capture(ADAPTER, &generation, 4, 4, &held_primary))
+            .expect("held primary beside healthy secondary"),
+    );
+    assert_eq!(
+        held_primary_reply["ready"], true,
+        "held-primary reply: {held_primary_reply}"
+    );
+    let held_a_scope = scope_of(&held_primary_reply, "o-DP-1");
+    assert_eq!(held_a_scope["auth"], "hold");
+    assert_eq!(held_a_scope["reason"], "unreadable");
+    assert_eq!(
+        scope_of(&held_primary_reply, "o-HDMI-1")["auth"],
+        "controlled"
+    );
+    assert_eq!(
+        window_of(&held_primary_reply, "win-a")["frame_auth"],
+        "hold"
+    );
+    assert!(window_of(&held_primary_reply, "win-a")["frame"].is_null());
+    assert_eq!(
+        window_of(&held_primary_reply, "win-b")["frame_auth"],
+        "controlled"
+    );
+}
+
+#[test]
 fn projected_tiled_windows_order_matches_bytewise_lifetime_across_12_leaves_over_broker() {
     let (service, generation) = discovered_service();
     let native_1 = format!(
