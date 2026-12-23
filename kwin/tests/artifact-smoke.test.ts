@@ -103,24 +103,18 @@ describe("shipped artifact smoke execution", () => {
         assert.ok(!stub.diagnostics.some((entry) => entry.includes("legacy-engine-removed")));
         // Slice 1 inert observer is production-started: the empty-window stub
         // has no finished subscription, so the only permitted drag route-diag
-        // line is the single bounded no-windows entry rejection. Tray startup
-        // additionally emits exactly its two bounded records (lifecycle start
-        // plus fire-and-forget send initiation); nothing else may log. The
-        // bridge send line carries the production snapshot identity
-        // (generation token, revision 0, enabled true); the token is random
-        // per process, so it is matched by pattern, never by value.
+        // line is the single bounded no-windows entry rejection. The tray
+        // lifecycle started line stays visible with debug off (INFO); the
+        // routine send-initiated line is debug-gated and the stub readConfig
+        // never enables debugLogging, so it stays silent (covered in the
+        // tray suite).
         const routeDiag = stub.diagnostics.filter((entry) => entry.includes("omnitiler:route-diag"));
         const dragDiag = routeDiag.filter((entry) => !entry.includes("component=tray "));
         assert.ok(dragDiag.length <= 1);
         assert.ok(dragDiag.every((entry) => entry === "omnitiler:route-diag:drag-entry-no-windows"));
         const trayDiag = routeDiag.filter((entry) => entry.includes("component=tray "));
-        assert.equal(trayDiag.length, 2);
+        assert.equal(trayDiag.length, 1);
         assert.equal(trayDiag[0], "omnitiler:route-diag component=tray stage=tray event=started outcome=ok");
-        assert.ok(trayDiag[1] !== undefined);
-        assert.match(
-            trayDiag[1],
-            /^omnitiler:route-diag component=tray stage=bridge event=send-initiated outcome=ok generation=[a-z0-9-]{1,32} revision=0 enabled=true tiled=true defaultTiled=true$/,
-        );
         assert.ok(!stub.diagnostics.some((entry) => entry.includes("drag-attach")));
         assert.ok(!bundle.includes("TileController"));
         assert.ok(bundle.includes(PLAN_METHOD_TOKEN));

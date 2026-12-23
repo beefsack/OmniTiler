@@ -52,6 +52,10 @@ export interface WorldEffectFactsLaneDeps {
     readonly cancelScheduledDispatch: () => void;
     readonly sendSettings: (reason: string, force: boolean) => void;
     readonly hostDeadlineMs: number;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
 }
 
 export interface WorldEffectFactsLane {
@@ -69,8 +73,9 @@ export function createWorldEffectFactsLane(deps: WorldEffectFactsLaneDeps): Worl
     const {
         log, scheduleOnce, token, isStopped, isDiscoverOutstanding, getBoundGen, invalidate,
         getEffectCallDbus, notifyEffectUnknown, notifyEffectReset, scheduleDispatch,
-        cancelScheduledDispatch, sendSettings, hostDeadlineMs,
+        cancelScheduledDispatch, sendSettings, hostDeadlineMs, isDebugEnabled,
     } = deps;
+    const debugOn = (): boolean => isDebugEnabled?.() ?? true;
     let presentationDispatchReady = false;
     // Content-gated changed-line diagnostic (never timers): the facts
     // lane logs only regime transitions, so per-frame invalidation bumps
@@ -409,7 +414,9 @@ export function createWorldEffectFactsLane(deps: WorldEffectFactsLaneDeps): Worl
                 `${getBoundGen() ?? ""}\u0000${parsed.instance}\u0000${parsed.chord ? 1 : 0}\u0000${parsed.borderGap}\u0000${parsed.borderWidth}\u0000${parsed.underlayExtension}\u0000${parsed.borderRadius}\u0000${parsed.borderEnabled}\u0000${parsed.underlayEnabled}`;
             if (effectChangeKey !== lastEffectChangedLog) {
                 lastEffectChangedLog = effectChangeKey;
-                log(`omnitiler:world:effect-facts-changed instance=${token(parsed.instance)} rev=${token(parsed.rev)}`);
+                if (debugOn()) {
+                    log(`omnitiler:world:effect-facts-changed instance=${token(parsed.instance)} rev=${token(parsed.rev)}`);
+                }
             }
         }
         if (parsed.changed || samplePresentation) {

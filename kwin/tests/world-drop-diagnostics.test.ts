@@ -10,6 +10,11 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createContext, runInContext } from "node:vm";
 
 import { startWorldAdapterEntry } from "../src/world-entry";
 import { isCoreWorldReply, parseWorldReply } from "../../ts/world-client/src/index";
@@ -117,7 +122,26 @@ interface Harness {
     stop: () => void;
 }
 
-function setup(): Harness {
+// Non-trace bundle with every readConfig key at its fallback: the
+// debugLogging key therefore reads off, as shipped.
+function loadBundledEntryDebugOff(): typeof startWorldAdapterEntry {
+    const outDir = mkdtempSync(join(tmpdir(), "omnitiler-drop-off-"));
+    const outFile = join(outDir, "world-entry.js");
+    execFileSync("npx", [
+        "esbuild", "src/world-entry.ts", "--bundle", "--format=iife", "--target=es2017",
+        "--global-name=WorldEntry", `--define:__OMNITILER_TRACE__=${JSON.stringify("0")}`,
+        "--minify-syntax", `--outfile=${outFile}`,
+    ], { cwd: process.cwd(), stdio: "pipe" });
+    const context = createContext({
+        readConfig: (_key: string, fallback: unknown) => fallback,
+    }) as Record<string, unknown>;
+    runInContext(readFileSync(outFile, "utf8"), context, { filename: outFile });
+    const exported = (context as unknown as { WorldEntry?: { startWorldAdapterEntry: typeof startWorldAdapterEntry } }).WorldEntry;
+    assert.ok(exported !== undefined && typeof exported.startWorldAdapterEntry === "function", "bundled entry exposes startWorldAdapterEntry");
+    return exported.startWorldAdapterEntry;
+}
+
+function setup(entryFn: typeof startWorldAdapterEntry = startWorldAdapterEntry): Harness {
     const ws1 = { id: "ws1", name: "Workspace 1" };
     const out1 = { name: "out-1", geometry: { x: 0, y: 0, width: 1920, height: 1080 } };
     const winA = makeWin("win-a", { x: 11, y: 21, width: 300, height: 380 });
@@ -137,7 +161,7 @@ function setup(): Harness {
     let describeWindows: Array<Record<string, unknown>> = [
         windowRow({ alloc: [11, 21, 300, 380], frame: [11, 21, 300, 380] }),
     ];
-    const handle = startWorldAdapterEntry({
+    const handle = entryFn({
         options: { perOutputVirtualDesktops: true },
         workspace: {
             windowList: () => wins,
@@ -600,6 +624,56 @@ describe("terminal drop diagnostics", () => {
             assert.equal(dropSettled(h.logs).length, 0);
             assert.equal(dropObserved(h.logs).length, 0);
             assert.equal(h.gestureCalls.filter((c) => c.method === "AckGesture").length, 0);
+        } finally {
+            h.stop();
+        }
+    });
+
+    it("debugLogging off (non-trace bundle) keeps the drop flow silent while actuation lands", () => {
+        const h = setup(loadBundledEntryDebugOff());
+        try {
+            h.fireDelay(120);
+            h.answerDescribes(() => ({ settled: null }));
+            h.answerEffectFacts();
+            h.answerGesture(gestureBody({ revision: "2", phase: "updated", cursor: [40, 40] }));
+            h.acceptAppearanceSettings();
+            h.fireDelay(120);
+            h.answerDescribes(() => ({ settled: null }));
+            h.answerReads((req) => projection(req, {
+                rect: [10, 20, 300, 400], sourceOut: "out-1", sourceWs: "ws1", win: "win-b",
+                producerInstance: "gesture-1", producerSerial: "7",
+            }));
+            h.setWindows([windowRow()]);
+            h.answerGesture(gestureBody({ revision: "3", phase: "released", cursor: [30, 30] }));
+            h.fireDelay(120);
+            h.answerDescribes((report, assoc) => {
+                const raw = report["nativeGesture"] as Record<string, unknown> | null;
+                if (raw !== null && raw["phase"] === "released" && assoc !== null) {
+                    return { settled: { id: assoc.coreId, committed: true } };
+                }
+                return { settled: null };
+            });
+            h.answerAcks();
+            h.fireDelay(120);
+            h.answerDescribes(() => ({ settled: null }));
+            h.fireInvalidation();
+            h.fireDelay(120);
+            h.answerDescribes(() => ({ settled: null }));
+            // Actuation landed: the fake frame converged to the desired rect
+            // (JSON compare: the rect object was minted inside the vm realm).
+            assert.equal(
+                JSON.stringify(h.wins[0]?.frameGeometry),
+                JSON.stringify({ x: 10, y: 20, width: 300, height: 400 }),
+            );
+            assert.equal(dropSettled(h.logs).length, 0, h.logs.join("\n"));
+            assert.equal(dropObserved(h.logs).length, 0, h.logs.join("\n"));
+            assert.equal(dropAttempt(h.logs).length, 0, h.logs.join("\n"));
+            assert.equal(h.logs.filter((l) => l.indexOf("omnitiler:world:presentation-painted") === 0).length, 0);
+            assert.equal(h.logs.filter((l) => l.indexOf("omnitiler:world:gesture-facts-terminal") === 0).length, 0);
+            assert.equal(h.logs.filter((l) => l.indexOf("omnitiler:world:dispatch") === 0).length, 0, h.logs.join("\n"));
+            assert.equal(h.logs.filter((l) => l.indexOf("omnitiler:world:applied") === 0).length, 0, h.logs.join("\n"));
+            assert.ok(h.logs.some((l) => l.indexOf("omnitiler:world:ready") === 0), "ready stays visible");
+            assert.ok(h.logs.some((l) => l.indexOf("omnitiler:world:scope") === 0), "scope stays visible");
         } finally {
             h.stop();
         }

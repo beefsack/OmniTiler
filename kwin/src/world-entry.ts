@@ -414,6 +414,17 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             void error;
         }
     });
+    // Runtime debug-logging gate (R1): cached readConfig("debugLogging"),
+    // refreshed at startup (after settings resolves, below) and only on
+    // the options.configChanged edge. Trace builds count as debug on.
+    // Missing, throwing, or unrecognised values read as off; a failed
+    // re-read also reads as off. Routine steady-state success lines guard
+    // at their call sites on this predicate so debug-off builds do no
+    // formatting for them; lifecycle, refusal, failure, degradation, and
+    // recovery lines stay always-on.
+    const traceBuildDebug = typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1";
+    let debugLogging = traceBuildDebug;
+    const isDebugLoggingEnabled = (): boolean => debugLogging;
     const state = new WorldAdapterState(adapter, owner);
     let stopped = false;
     let debounceArmed = false;
@@ -748,6 +759,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             };
         },
     }, isolatedSettings);
+    const refreshDebugLogging = (): void => {
+        try {
+            debugLogging = traceBuildDebug || settings.readDebugLoggingLive();
+        } catch (error) {
+            void error;
+            debugLogging = traceBuildDebug;
+        }
+    };
+    refreshDebugLogging();
     const token = (value: unknown): string => {
         if (typeof value === "string" && value.length > 0 && value.length <= 64 && /^[a-z0-9-]+$/.test(value)) {
             return value;
@@ -1735,7 +1755,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 rect: (command as { rect?: unknown }).rect,
             });
         }
-        log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid}`);
+        if (debugLogging) log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid}`);
         // Settled-continuation commands preempt an armed native debounce:
         // the busy refusal above is unchanged, only the 120 ms wait is gone.
         cancelScheduledDispatch();
@@ -1874,7 +1894,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 rect: (converted as { rect?: unknown }).rect,
             });
         }
-        log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid} depth=${pendingInline.length}`);
+        if (debugLogging) log(`omnitiler:world:command op=${token((command as { op?: unknown }).op)} label=${token(label)} nwinv=${state.currentInvalid} depth=${pendingInline.length}`);
         if (registeredPress === null) {
             // Direct settled submission preempts the observation debounce;
             // registered presses dispatch once when the outermost press ends.
@@ -1968,6 +1988,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             },
             scheduleOnce,
             log,
+            isDebugEnabled: isDebugLoggingEnabled,
             isStopped: () => stopped,
             getGeneration: () => state.boundGen,
             // Single hydration kick: one redispatch, never a poll or retry.
@@ -2021,6 +2042,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 return scheduleOnce(delay, cb);
             },
             log,
+            isDebugEnabled: isDebugLoggingEnabled,
             isStopped: () => stopped,
             getGeneration: () => state.boundGen,
             // Single hydration kick: one redispatch, never a poll or retry.
@@ -2085,6 +2107,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             scheduleDispatch();
         },
         log,
+        isDebugEnabled: isDebugLoggingEnabled,
     });
     // Scoped native StateTarget hosts plus the production executor: the
     // roster joins the exact live UUID namespace and drops scope-foreign
@@ -2225,6 +2248,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         state,
         store: nativePreimageStore,
         host: scopedStateHost,
+        isDebugEnabled: isDebugLoggingEnabled,
         requestFollowup: () => {
             if (!stopped && state.dirty) {
                 scheduleDispatch();
@@ -2436,6 +2460,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         getGestureIdentity: () => rendererSealCurrent() ? gestureIdentityForPresentation() : null,
         isStopped: () => stopped,
         log,
+        isDebugEnabled: isDebugLoggingEnabled,
         token,
         scheduleOnce,
         renderer: {
@@ -2450,6 +2475,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     });
     effectFacts = createWorldEffectFactsLane({
         log,
+        isDebugEnabled: isDebugLoggingEnabled,
         scheduleOnce,
         token,
         isStopped: () => stopped,
@@ -2574,6 +2600,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // declaration-order rule and are initialized at scope entry.
     const waitLane = createWorldWaitLane({
         log,
+        isDebugEnabled: isDebugLoggingEnabled,
         token,
         scheduleOnce,
         isStopped: () => stopped,
@@ -3215,7 +3242,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // possible and no terminal is ever lost to a quiet flag. The
             // exact pending ack is never abandoned while core-settled: fast
             // retries yield to the host-deadline cadence instead.
-            log(`omnitiler:world:gesture-facts-terminal phase=${parsed.phase} serial=${parsed.serial} cursor=${parsed.cursor === null ? "-" : `${parsed.cursor[0]},${parsed.cursor[1]}`}`);
+            if (debugLogging) log(`omnitiler:world:gesture-facts-terminal phase=${parsed.phase} serial=${parsed.serial} cursor=${parsed.cursor === null ? "-" : `${parsed.cursor[0]},${parsed.cursor[1]}`}`);
             state.invalidate();
             scheduleDispatch();
             return;
@@ -3231,7 +3258,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 `${state.boundGen ?? ""}\u0000${parsed.instance}\u0000${parsed.serial}\u0000${parsed.phase}`;
             if (gestureChangeKey !== lastGestureChangedLog) {
                 lastGestureChangedLog = gestureChangeKey;
-                log(`omnitiler:world:gesture-facts-changed phase=${parsed.phase} serial=${parsed.serial}`);
+                if (debugLogging) log(`omnitiler:world:gesture-facts-changed phase=${parsed.phase} serial=${parsed.serial}`);
             }
             state.invalidate();
             scheduleDispatch();
@@ -3484,13 +3511,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         if (terminal) {
             gestureTerminalPending = { instance: parsed.instance, serial: parsed.serial, win: parsed.win };
-            log(`omnitiler:world:gesture-ack-terminal phase=${parsed.phase} serial=${parsed.serial}`);
+            if (debugLogging) log(`omnitiler:world:gesture-ack-terminal phase=${parsed.phase} serial=${parsed.serial}`);
             state.invalidate();
             scheduleDispatch();
             return;
         }
         armGestureWaiter();
-        log(`omnitiler:world:gesture-ack-next phase=${parsed.phase} serial=${parsed.serial}`);
+        if (debugLogging) log(`omnitiler:world:gesture-ack-next phase=${parsed.phase} serial=${parsed.serial}`);
         state.invalidate();
         scheduleDispatch();
     };
@@ -3613,7 +3640,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             worldTraceProbes.get(state)?.noteGestureAckArmed(gestureAckPending, parsed, matched);
         }
-        log(`omnitiler:world:gesture-ack id=${token(matched.coreId)} serial=${matched.serial}`);
+        if (debugLogging) log(`omnitiler:world:gesture-ack id=${token(matched.coreId)} serial=${matched.serial}`);
         sendGestureAck();
     };
 
@@ -3704,7 +3731,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // hold. Reported authority only, never a client-commit claim.
             const row = parsed.windows.find((r) => r.win === pending.win) ?? null;
             const transfer = parsed.transfers.find((t) => t.kind === "window" && t.win === pending.win) ?? null;
-            log(`omnitiler:world:drop-observed ${JSON.stringify({ serial: pending.serial, instance: pending.instance, win: pending.win, rev: parsed.rev, obs: parsed.obs, desired: row?.alloc ?? null, desiredFrame: row?.frame ?? null, frame_auth: row?.frame_auth ?? null, frame_hold: row?.frame_hold ?? null, member_auth: row?.member_auth ?? null, member_hold: row?.member_hold ?? null, transfer, frame: seen === null ? null : seen.rect, at: seen === null ? null : { out: seen.out, ws: seen.ws } })}`);
+            if (debugLogging) log(`omnitiler:world:drop-observed ${JSON.stringify({ serial: pending.serial, instance: pending.instance, win: pending.win, rev: parsed.rev, obs: parsed.obs, desired: row?.alloc ?? null, desiredFrame: row?.frame ?? null, frame_auth: row?.frame_auth ?? null, frame_hold: row?.frame_hold ?? null, member_auth: row?.member_auth ?? null, member_hold: row?.member_hold ?? null, transfer, frame: seen === null ? null : seen.rect, at: seen === null ? null : { out: seen.out, ws: seen.ws } })}`);
         }
         const matched = matchingPendingGestureTerminal(parsed, flight);
         if (matched === null || matched.win === "") {
@@ -3737,14 +3764,16 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 }
             }
         }
-        log(`omnitiler:world:drop-settled ${JSON.stringify({
-            rev: parsed.rev, serial: matched.serial, instance: matched.instance, win: matched.win,
-            settled: settled.id, committed: settled.committed,
-            dest, desired, desiredFrame,
-            observedPre: seen === null ? null : seen.rect,
-            observedAt: seen === null ? null : { out: seen.out, ws: seen.ws },
-            work,
-        })}`);
+        if (debugLogging) {
+            log(`omnitiler:world:drop-settled ${JSON.stringify({
+                rev: parsed.rev, serial: matched.serial, instance: matched.instance, win: matched.win,
+                settled: settled.id, committed: settled.committed,
+                dest, desired, desiredFrame,
+                observedPre: seen === null ? null : seen.rect,
+                observedAt: seen === null ? null : { out: seen.out, ws: seen.ws },
+                work,
+            })}`);
+        }
         dropFollowup = { serial: matched.serial, instance: matched.instance, win: matched.win, remaining: 2 };
     };
 
@@ -3956,7 +3985,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 continue;
             }
             seal.proofOwed = true;
-            log(`omnitiler:world:inline-drain-applied seal=${seal.foreground} proof=first-subject-unchanged`);
+            if (debugLogging) log(`omnitiler:world:inline-drain-applied seal=${seal.foreground} proof=first-subject-unchanged`);
         }
         if (drain.seal !== null) drain.seal.fullDrained = true;
         for (const intent of drain.intents) {
@@ -4613,7 +4642,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     // warp:false and never actuates the cursor. Never a
                     // write; one bounded truth line.
                     if (parsed.warpRequest !== null) {
-                        log(`omnitiler:world:warp-desired ignored x=${parsed.warpRequest.point[0]} y=${parsed.warpRequest.point[1]}`);
+                        if (debugLogging) log(`omnitiler:world:warp-desired ignored x=${parsed.warpRequest.point[0]} y=${parsed.warpRequest.point[1]}`);
                     }
                     // Core-published retained-operation settlement rides the
                     // reply for core-side consumers only: the adapter never
@@ -4682,6 +4711,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         dispatchWatermark: flight.watermark,
                         takeResult,
                         log,
+                        isDebugEnabled: isDebugLoggingEnabled,
                         ...applyHostBase,
                         ...(rosterRoute ? { runRoster: (focus, memberArrived, result) => {
                             if (plan === undefined) return;
@@ -4848,7 +4878,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             const frames = state.framesForReport().filter((a) => a.win === tracked.win);
                             const members = state.memberAttemptsForReport().filter((a) => a.win === tracked.win);
                             if (frames.length > 0 || members.length > 0) {
-                                log(`omnitiler:world:drop-attempt ${JSON.stringify({ rev: parsed.rev, serial: tracked.serial, instance: tracked.instance, win: tracked.win, evidence: "pending-report", frames, members })}`);
+                                if (debugLogging) log(`omnitiler:world:drop-attempt ${JSON.stringify({ rev: parsed.rev, serial: tracked.serial, instance: tracked.instance, win: tracked.win, evidence: "pending-report", frames, members })}`);
                             }
                         }
                     } catch (error) {
@@ -4865,7 +4895,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     }
                     // Retired automatic float stacking (option A removed):
                     // no local keepAbove classification writes.
-                    log(`omnitiler:world:applied rev=${token(parsed.rev)} geom=${applied.geometryWrites} member=${applied.membershipWrites} views=${applied.viewWrites} mk=${applied.creations} rm=${applied.removals} fx=${applied.effects} held=${applied.held}`);
+                    if (debugLogging) log(`omnitiler:world:applied rev=${token(parsed.rev)} geom=${applied.geometryWrites} member=${applied.membershipWrites} views=${applied.viewWrites} mk=${applied.creations} rm=${applied.removals} fx=${applied.effects} held=${applied.held}`);
                     if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                         worldTraceProbes.get(state)?.noteSettlementApplied(parsed);
                         worldTraceProbes.get(state)?.noteTraceApplied(flight, parsed, fresh, takePairs);
@@ -5779,7 +5809,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 wakeFollowup();
             }
         });
-        log(`omnitiler:world:dispatch src=${token(flight.source)} nwinv=${flight.watermark} cmd=${headOp === null ? "observe" : token(headOp)}`);
+        if (debugLogging) log(`omnitiler:world:dispatch src=${token(flight.source)} nwinv=${flight.watermark} cmd=${headOp === null ? "observe" : token(headOp)}`);
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             worldTraceProbes.get(state)?.noteSend(token(flight.source), observation);
             worldTraceProbes.get(state)?.noteFocusChangesSent(flight, replay);
@@ -6037,7 +6067,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             batch.drain.phase = "apply";
                         } else {
                             retireIntents(batch.intents);
-                            log(`omnitiler:world:inline-accepted count=${batch.intents.length}`);
+                            if (debugLogging) log(`omnitiler:world:inline-accepted count=${batch.intents.length}`);
                         }
                     }
                     if (flight.subjectGuard === null && state.currentInvalid === flight.watermark) rendererSealFence = null;
@@ -6341,7 +6371,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         dropInlineBatch(replayBatch, "replay-proof-unproven");
                         return;
                     }
-                    log(`omnitiler:world:inline-retry-proven seal=${replayBatch.seal.foreground}`);
+                    if (debugLogging) log(`omnitiler:world:inline-retry-proven seal=${replayBatch.seal.foreground}`);
                 }
                 const original = saved.flight;
                 const replay = state.beginReplayCapture(original.source, original.watermark, original.clientCmd,
@@ -6412,7 +6442,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     dropSealAlone(seal, "retry-proof-unproven");
                     return;
                 }
-                log(`omnitiler:world:inline-retry-proven seal=${seal.foreground}`);
+                if (debugLogging) log(`omnitiler:world:inline-retry-proven seal=${seal.foreground}`);
             }
             const batch: InlineIntent[] = [];
             for (const entry of pendingInline) {
@@ -6862,6 +6892,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // same-axis, refill, born-maximized, default-tiling) re-resolve
             // per dispatch independently.
             const onConfigChanged = (): void => {
+                refreshDebugLogging();
                 try {
                     overrides.onTraySnapshotResync?.();
                 } catch (error) {
@@ -6921,6 +6952,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     const native = createWorldNativeToggles({
         surface,
         log,
+        isDebugEnabled: isDebugLoggingEnabled,
         token,
         readProp,
         shortcutFailed,

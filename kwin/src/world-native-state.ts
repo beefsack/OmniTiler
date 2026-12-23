@@ -311,6 +311,10 @@ export interface NativeStateExecutorDeps {
     readonly state: WorldAdapterState;
     readonly store: NativePreimageStore;
     readonly host: NativeStateHost;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
     readonly getFences: () => NativeStateFences;
     readonly isStillAuthorized: (win: string, property: WorldStateProperty) => boolean;
     readonly requestFollowup?: () => void;
@@ -376,6 +380,7 @@ function slotsEqual(property: WorldStateProperty, live: SlotNative | null, want:
 
 export function createNativeStateExecutor(deps: NativeStateExecutorDeps): NativeStateExecutor {
     const { state, store, host } = deps;
+    const debugOn = (): boolean => deps.isDebugEnabled?.() ?? true;
     const latest = new Map<string, { target: boolean; cmdSeq: string | null }>();
     const ownedAbove = new Map<string, { above: boolean; below: boolean }>();
     const pending = new Map<string, PendingLane>();
@@ -778,9 +783,11 @@ export function createNativeStateExecutor(deps: NativeStateExecutorDeps): Native
                 boundGen === lane.gen &&
                 frozenReset === resetToken;
             if (!genOk) {
-                host.log(
-                    `omnitiler:world:native-state-${result.setter === "accepted" ? "pending" : "refused"} target=${lane.property} window=${token(lane.win)}`,
-                );
+                if (result.setter !== "accepted" || debugOn()) {
+                    host.log(
+                        `omnitiler:world:native-state-${result.setter === "accepted" ? "pending" : "refused"} target=${lane.property} window=${token(lane.win)}`,
+                    );
+                }
                 return result.setter;
             }
             try {
@@ -818,9 +825,11 @@ export function createNativeStateExecutor(deps: NativeStateExecutorDeps): Native
                     ownedAbove.delete(lane.win);
                 }
             }
-            host.log(
-                `omnitiler:world:native-state-${result.setter === "accepted" ? "pending" : "refused"} target=${lane.property} window=${token(lane.win)}`,
-            );
+            if (result.setter !== "accepted" || debugOn()) {
+                host.log(
+                    `omnitiler:world:native-state-${result.setter === "accepted" ? "pending" : "refused"} target=${lane.property} window=${token(lane.win)}`,
+                );
+            }
             return result.setter;
         } finally {
             inFlight.delete(lane);

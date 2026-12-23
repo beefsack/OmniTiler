@@ -27,6 +27,10 @@ import type { WorldRosterWitness } from "./world-roster";
 export interface WorldNativeEnv {
     surface: object;
     log: (message: string) => void;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    isDebugEnabled?: () => boolean;
     token: (value: unknown) => string;
     readProp: (value: object, property: string) => unknown;
     shortcutFailed: (action: string) => void;
@@ -194,6 +198,7 @@ export function windowAtIncludesLifetime(
 
 export function createWorldNativeToggles(env: WorldNativeEnv): WorldNativeToggles {
     const { surface, log, token, readProp } = env;
+    const debugOn = (): boolean => env.isDebugEnabled?.() ?? true;
 
     const isListed = (ref: object): boolean => {
         // Stable-id liveness: the scripting engine renews wrappers per
@@ -263,7 +268,9 @@ export function createWorldNativeToggles(env: WorldNativeEnv): WorldNativeToggle
         }
         const win = pending.win;
         dropPending();
-        log(`omnitiler:world:float-unfloat-maximize-clear window=${token(win)} outcome=${cause}`);
+        if (debugOn()) {
+            log(`omnitiler:world:float-unfloat-maximize-clear window=${token(win)} outcome=${cause}`);
+        }
     };
 
     // First-report settlement boundary (called once with the first
@@ -357,7 +364,9 @@ export function createWorldNativeToggles(env: WorldNativeEnv): WorldNativeToggle
             refuse("submit-refused");
             return;
         }
-        log(`omnitiler:world:float-unfloat-maximize-clear window=${token(win)} outcome=observed-cleared`);
+        if (debugOn()) {
+            log(`omnitiler:world:float-unfloat-maximize-clear window=${token(win)} outcome=observed-cleared`);
+        }
     };
 
     const cancelPendingUnfloat = (cause?: string): void => {
@@ -426,7 +435,9 @@ export function createWorldNativeToggles(env: WorldNativeEnv): WorldNativeToggle
             if (pendingUnfloat !== null) {
                 cancelPendingSilent("newer-input-superseded");
             }
-            log(`omnitiler:world:float-unfloat-maximize-clear window=${token(w)} outcome=issued`);
+            if (debugOn()) {
+                log(`omnitiler:world:float-unfloat-maximize-clear window=${token(w)} outcome=issued`);
+            }
             env.invalidate();
             let invoked = false;
             try {

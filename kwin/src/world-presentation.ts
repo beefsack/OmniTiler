@@ -115,6 +115,10 @@ export interface WorldPresentationSubscriberEnv {
     readonly getGestureIdentity?: () => { instance: string; serial: string; coreId: string } | null;
     readonly isStopped: () => boolean;
     readonly log: (message: string) => void;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
     readonly token?: (value: unknown) => string;
     readonly renderer: WorldPresentationRenderer;
     // Existing host-deadline timer machinery (no new timers invented):
@@ -273,6 +277,7 @@ export function formatPresentationPayload(
 }
 
 export function createWorldPresentationSubscriber(env: WorldPresentationSubscriberEnv): WorldPresentationSubscriber {
+    const debugOn = (): boolean => env.isDebugEnabled?.() ?? true;
     const token = env.token ?? ((value: unknown): string => {
         try {
             return String(value);
@@ -629,17 +634,19 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
             return;
         }
         painted = { rev: parsed.rev, obs: parsed.obs };
-        // Submitted (not proven-painted: the endpoint is fire-and-forget)
-        // preview bounds with producer proof for drop correlation.
-        let previewLog = "preview=null";
-        if (parsed.preview !== null && previewOk) {
-            const producerInstance = parsed.preview.producerInstance;
-            const producerSerial = parsed.preview.producerSerial;
-            if (producerInstance !== null && producerSerial !== null) {
-                previewLog = `preview=rect previewRect=${parsed.preview.rect[0]},${parsed.preview.rect[1]},${parsed.preview.rect[2]},${parsed.preview.rect[3]} producer=${token(producerInstance)}/${token(producerSerial)}`;
+        if (debugOn()) {
+            // Submitted (not proven-painted: the endpoint is fire-and-forget)
+            // preview bounds with producer proof for drop correlation.
+            let previewLog = "preview=null";
+            if (parsed.preview !== null && previewOk) {
+                const producerInstance = parsed.preview.producerInstance;
+                const producerSerial = parsed.preview.producerSerial;
+                if (producerInstance !== null && producerSerial !== null) {
+                    previewLog = `preview=rect previewRect=${parsed.preview.rect[0]},${parsed.preview.rect[1]},${parsed.preview.rect[2]},${parsed.preview.rect[3]} producer=${token(producerInstance)}/${token(producerSerial)}`;
+                }
             }
+            env.log(`omnitiler:world:presentation-painted rev=${token(parsed.rev)} obs=${token(parsed.obs)} ${previewLog}`);
         }
-        env.log(`omnitiler:world:presentation-painted rev=${token(parsed.rev)} obs=${token(parsed.obs)} ${previewLog}`);
         if (relaxed) {
             // Converge on the covering projection: the invalidation that
             // relaxed this flight means a newer capture may already be

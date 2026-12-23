@@ -177,7 +177,7 @@ interface Harness {
     obsRequests: () => number;
 }
 
-function setup(wins: FakeWin[], desks: FakeDesk[] = [{ id: "desk-1" }]): Harness {
+function setup(wins: FakeWin[], desks: FakeDesk[] = [{ id: "desk-1" }], debugOn: boolean = true): Harness {
     const gen: string | null = "gen-1";
     const bus = makeBus(() => gen);
     const store = createNativePreimageStore(bus.transport, true);
@@ -189,6 +189,7 @@ function setup(wins: FakeWin[], desks: FakeDesk[] = [{ id: "desk-1" }]): Harness
     const coord = createNativeRecoveryCoordinator({
         store,
         getFences: () => ({ ...fences }),
+        isDebugEnabled: () => debugOn,
         log: (m) => {
             logs.push(m);
         },
@@ -765,6 +766,40 @@ describe("world-native-recovery", () => {
         assert.equal(h.bus.writeCount(), 1);
         assert.equal(answerFlushes(h.bus, true), 1);
         assert.ok(h.logs.some((l) => l.includes("native-recovery-prune outcome=stored")));
+    });
+
+    it("debug off: prune failure stays visible, prune success stays silent", () => {
+        const failedWin = makeWin({ internalId: "win-a" });
+        const failed = setup([failedWin], [{ id: "desk-1" }], false);
+        seedReady(failed, [row("win-a", { fullscreen: true, maximize_mode: 2 })]);
+        failed.coord.restorePending(failed.host);
+        failed.coord.prune(new Set(["win-other"]));
+        assert.equal(answerFlushes(failed.bus, false), 1);
+        assert.ok(
+            failed.logs.some((l) => l.includes("native-recovery-prune outcome=failed")),
+            failed.logs.join("\n"),
+        );
+        const storedWin = makeWin({ internalId: "win-a" });
+        const stored = setup([storedWin], [{ id: "desk-1" }], false);
+        seedReady(stored, [row("win-a", { fullscreen: true, maximize_mode: 2 })]);
+        stored.coord.restorePending(stored.host);
+        stored.coord.prune(new Set(["win-other"]));
+        assert.equal(answerFlushes(stored.bus, true), 1);
+        assert.ok(
+            !stored.logs.some((l) => l.includes("native-recovery-prune")),
+            stored.logs.join("\n"),
+        );
+    });
+
+    it("debug off: restored stays visible for the accepted outcome", () => {
+        const a = makeWin({ internalId: "win-a" });
+        const h = setup([a], [{ id: "desk-1" }], false);
+        seedReady(h, [row("win-a", { fullscreen: true })]);
+        h.coord.restorePending(h.host);
+        assert.ok(
+            h.logs.some((l) => l.includes("native-recovery-restored") && l.includes("outcome=accepted")),
+            h.logs.join("\n"),
+        );
     });
 
     it("prune with nothing absent issues no flush", () => {

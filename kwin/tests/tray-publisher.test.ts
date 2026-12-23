@@ -741,3 +741,89 @@ test("menu changes publish once, revision-only advances stay silent, and the ret
     assert.equal(state.snapshots.length, 7);
     assert.deepEqual(JSON.parse(state.snapshots[6]?.menu ?? "null"), menuB);
 });
+
+test("debug gate off publishes without diagnostic formatting; send failures stay visible", () => {
+    let toStringCalls = 0;
+    class CountingGeneration extends String {
+        public override toString(): string {
+            toStringCalls += 1;
+            return super.toString();
+        }
+        public override valueOf(): string {
+            toStringCalls += 1;
+            return super.valueOf();
+        }
+    }
+    const generation = new CountingGeneration("counting-gen-1") as unknown as string;
+    let debugOn = false;
+    let failSends = false;
+    const logs: string[] = [];
+    const published: string[] = [];
+    const publisher = new TrayPublisher({
+        isEnabled: () => true,
+        publishSnapshot: (_schema, gen) => {
+            published.push(gen);
+            if (failSends) {
+                throw new Error("bridge-down");
+            }
+        },
+        createGeneration: () => generation,
+        log: (message) => {
+            logs.push(message);
+        },
+        isDebugEnabled: () => debugOn,
+    });
+    publisher.start();
+    assert.equal(published.length, 1, "startup snapshot still publishes with debug off");
+    assert.equal(toStringCalls, 0, "no diagnostic formatting coerced the generation");
+    // The lifecycle started line stays visible with debug off (INFO);
+    // it carries no generation, so nothing was coerced to build it.
+    assert.equal(logs.length, 1);
+    assert.ok(logs[0]?.includes("event=started"), logs.join("\n"));
+    debugOn = true;
+    publisher.notifyEnabledChanged(false);
+    assert.ok(toStringCalls > 0, "diagnostic formatting resumes when debug is on");
+    assert.ok(logs.some((l) => l.includes("event=enabled-changed")), logs.join("\n"));
+    assert.ok(logs.some((l) => l.includes("event=send-initiated")), logs.join("\n"));
+    // Failures stay visible with debug off.
+    debugOn = false;
+    logs.length = 0;
+    failSends = true;
+    publisher.notifyEnabledChanged(true);
+    assert.ok(logs.some((l) => l.includes("event=send-failed")), logs.join("\n"));
+    publisher.dispose();
+});
+
+test("debug off: tray send failure and its recovery stay visible, routine success silent", () => {
+    let failSends = false;
+    const logs: string[] = [];
+    const publisher = new TrayPublisher({
+        isEnabled: () => true,
+        publishSnapshot: () => {
+            if (failSends) {
+                throw new Error("bridge-down");
+            }
+        },
+        createGeneration: () => "recovery-gen-1",
+        log: (message) => {
+            logs.push(message);
+        },
+        isDebugEnabled: () => false,
+    });
+    publisher.start();
+    assert.equal(logs.length, 1, "only the always-visible started line logs with debug off");
+    assert.ok(logs[0]?.includes("event=started"), logs.join("\n"));
+    failSends = true;
+    publisher.notifyEnabledChanged(false);
+    assert.ok(logs.some((l) => l.includes("event=send-failed")), logs.join("\n"));
+    failSends = false;
+    logs.length = 0;
+    publisher.resync();
+    assert.ok(logs.some((l) => l.includes("event=send-initiated")), logs.join("\n"));
+    logs.length = 0;
+    publisher.notifyEnabledChanged(true);
+    assert.equal(logs.length, 0, "routine success after recovery silent again");
+    publisher.dispose();
+    assert.equal(logs.length, 1, "stopped stays visible with debug off (INFO)");
+    assert.ok(logs[0]?.includes("event=stopped"), logs.join("\n"));
+});

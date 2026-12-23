@@ -372,6 +372,34 @@ export function readFocusFollowsCursorValue(readFocusFollowsCursorFn?: () => unk
     }
 }
 
+// Runtime debug-logging gate (R1): the `debugLogging` script config key,
+// read at startup and re-read only on the configChanged edge by the entry.
+// Boolean true or the string "true" enables it; missing, unreadable, or
+// any other value reads as off. Never part of the connection snapshot:
+// toggling it needs no restart and sends nothing to the core.
+export const DEBUG_LOGGING_DEFAULT = false;
+
+export function normalizeDebugLogging(value: unknown): boolean {
+    return value === true || value === "true";
+}
+
+export function readDebugLoggingValue(readDebugLoggingFn?: () => unknown): boolean {
+    try {
+        if (readDebugLoggingFn !== undefined) {
+            try {
+                return normalizeDebugLogging(readDebugLoggingFn());
+            } catch (error) {
+                void error;
+                return DEBUG_LOGGING_DEFAULT;
+            }
+        }
+        return normalizeDebugLogging(readGlobalConfigValue("debugLogging", DEBUG_LOGGING_DEFAULT));
+    } catch (error) {
+        void error;
+        return DEBUG_LOGGING_DEFAULT;
+    }
+}
+
 export interface LiveAppearance {
     readonly borderEnabled: boolean;
     readonly underlayEnabled: boolean;
@@ -394,6 +422,7 @@ export interface WorldSettingsLiveOverrides {
     readonly readSwitchTargetFn?: () => unknown;
     readonly readFreshPlacementFn?: () => unknown;
     readonly readFocusFollowsCursorFn?: () => unknown;
+    readonly readDebugLoggingFn?: () => unknown;
     readonly readAppearanceFn?: () => LiveAppearance | null;
 }
 
@@ -420,6 +449,9 @@ export interface WorldSettingsLive {
     // the adapter never decides.
     readonly readBornMaximizedLive: () => BornMaximized;
     readonly readPredicateLive: () => FixedSizePredicate;
+    // Runtime debug-logging gate re-read (entry caches it and refreshes
+    // only on the configChanged edge; never a per-dispatch read).
+    readonly readDebugLoggingLive: () => boolean;
     // Drifted startup-consumed keys since activation, for the
     // restart-required log. Never adopted here.
     checkStartupDrift: () => string[];
@@ -487,6 +519,7 @@ export function createWorldSettingsLive(
             readRefillLive,
             readBornMaximizedLive,
             readPredicateLive,
+            readDebugLoggingLive: () => readDebugLoggingValue(overrides.readDebugLoggingFn),
             checkStartupDrift,
             snapshotConnectionValues,
         };
@@ -652,6 +685,14 @@ export function createWorldSettingsLive(
             return FOCUS_FOLLOWS_CURSOR_DEFAULT;
         }
     };
+    const readDebugLoggingLive = (): boolean => {
+        try {
+            return readDebugLoggingValue(overrides.readDebugLoggingFn);
+        } catch (error) {
+            void error;
+            return DEBUG_LOGGING_DEFAULT;
+        }
+    };
     const snapshotConnectionValues = (): Array<[string, unknown]> => {
         const values: Array<[string, unknown]> = [
             ["gap", readGapLive()],
@@ -697,6 +738,7 @@ export function createWorldSettingsLive(
         readRefillLive,
         readBornMaximizedLive,
         readPredicateLive,
+        readDebugLoggingLive,
         checkStartupDrift,
         snapshotConnectionValues,
     };

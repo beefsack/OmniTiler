@@ -44,6 +44,9 @@ function traceFocusEval(
     decision: "deferred" | "equality" | "no-call" | "called",
     reason: string,
 ): void {
+    if (env.isDebugEnabled !== undefined && !env.isDebugEnabled()) {
+        return;
+    }
     const record = env.state.focusCurrent;
     const cmdSeq = focusReq.cmdSeq ?? "-";
     const key = `${env.reply.gen}\u0000${focusReq.id}\u0000${focusReq.target}\u0000${focusReq.rev}\u0000${focusReq.cause}\u0000${cmdSeq}\u0000${decision}\u0000${reason}`;
@@ -103,6 +106,10 @@ export interface ApplyEnv {
     // the member set. Null when the snapshot alone is the outcome.
     takeResult: WorldReplyResult | null;
     log: (message: string) => void;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    isDebugEnabled?: () => boolean;
     // Native setters through public KWin state only.
     isStillListed: (ref: object) => boolean;
     // Production pass-local roster index brackets: applyWorldReply
@@ -608,9 +615,14 @@ function liveViewShowsLogical(env: ApplyEnv, reply: WorldReply, out: string, log
 
 // Log-only per-member migration trace: never throws, never actuates, never
 // changes core settlement. All fields are bounded tags or counts, no raw ids.
-function traceMigrate(env: ApplyEnv, message: string): void {
+// The message is a thunk so routine migration lines do no formatting work
+// while the runtime debug-logging gate is off.
+function traceMigrate(env: ApplyEnv, message: () => string): void {
+    if (env.isDebugEnabled !== undefined && !env.isDebugEnabled()) {
+        return;
+    }
     try {
-        env.log(message);
+        env.log(message());
     } catch (error) {
         void error;
     }
@@ -2130,18 +2142,18 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             const home = liveHomeOf(observed.ref);
             const pre = migrationHomeShape(home, observed, targetLogical);
             if (home === null) {
-                traceMigrate(env, `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=held-unreadable`);
+                traceMigrate(env, () => `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=held-unreadable`);
                 result.held += 1;
                 superseded = true;
                 break;
             }
             if (home.out === t.out && home.ws === targetNative) {
-                traceMigrate(env, `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=already-homed`);
+                traceMigrate(env, () => `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=already-homed`);
                 continue;
             }
             const memberControlled = memberRow.member_auth === "controlled" && memberRow.member_hold === "";
             if (!memberControlled) {
-                traceMigrate(env, `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=held-unauthorized`);
+                traceMigrate(env, () => `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=held-unauthorized`);
                 unauthorizedUnhomed = true;
                 break;
             }
@@ -2150,11 +2162,11 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
                 (home.out === t.out && home.ws === observed.ws) ||
                 (home.out === observed.out && home.ws === targetNative);
             if (!atSource && !partialProgress) {
-                traceMigrate(env, `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=superseded`);
+                traceMigrate(env, () => `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=superseded`);
                 superseded = true;
                 break;
             }
-            traceMigrate(env, `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=pending`);
+            traceMigrate(env, () => `omnitiler:world:migrate-prescan op=${t.op} idx=${scanIdx}/${members.length} pre=${pre} branch=pending`);
         }
         if (superseded || unauthorizedUnhomed) {
             result.held += 1;
@@ -2185,25 +2197,25 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             // exact live homing before any setter in this iteration.
             const memberPre = liveMemberRefOf(home);
             if (home === null) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=null tgtView=null echo=skipped set=skipped proof=unreadable branch=failed-home-unreadable`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=null tgtView=null echo=skipped set=skipped proof=unreadable branch=failed-home-unreadable`);
                 result.held += 1;
                 failed = true;
                 break;
             }
             if (home.out === t.out && home.ws === targetNative) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=target branch=already-homed`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=target branch=already-homed`);
                 state.noteAppliedWindowTarget(id, t.op, t.out, targetNative);
                 continue;
             }
             const memberControlled = memberRow.member_auth === "controlled" && memberRow.member_hold === "";
             if (!memberControlled) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=${pre} branch=held-unauthorized`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=${pre} branch=held-unauthorized`);
                 result.held += 1;
                 unproven = true;
                 continue;
             }
             if (!preSetterOk(env, reply, entryObs, observed, false)) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=${pre} branch=failed-preset`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=${pre} branch=failed-preset`);
                 result.stoppedMidApply = true;
                 break;
             }
@@ -2211,7 +2223,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             const outRef: object | null = needOutMove ? safeResolve(() => env.resolveOutput(t.out)) : null;
             const wsRef = safeResolve(() => env.desktopById(targetNative));
             if ((needOutMove && outRef === null) || wsRef === null) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=${pre} branch=failed-resolve`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=na tgtView=na echo=skipped set=skipped proof=${pre} branch=failed-resolve`);
                 result.held += 1;
                 failed = true;
                 break;
@@ -2249,7 +2261,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
                     threw = true;
                 }
                 if (!betweenStepsOk(env, reply, entryObs, observed)) {
-                    traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=skipped set=skipped proof=${pre} branch=failed-between`);
+                    traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=skipped set=skipped proof=${pre} branch=failed-between`);
                     state.recordMemberAttempt({
                         op: t.op, win: id, out: t.out, ws: t.ws,
                         disposition: { kind: "called", setter: threw ? "threw" : outOk ? "accepted" : "refused" },
@@ -2269,7 +2281,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
                 home = null;
             }
             if (home !== null && home.out === t.out && home.ws === targetNative) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=skipped set=skipped proof=target branch=homed-no-write`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=skipped set=skipped proof=target branch=homed-no-write`);
                 if (needOutMove && outRef !== null) {
                     result.membershipWrites += 1;
                     state.recordMemberAttempt({
@@ -2294,7 +2306,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             const midShape = migrationHomeShape(home, observed, targetLogical);
             if (home === null || (!echoOk && ((home.out !== observed.out && home.out !== t.out) ||
                 (home.ws !== observed.ws && home.ws !== targetNative)))) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=${echoGate} set=skipped proof=${midShape} branch=superseded`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=${echoGate} set=skipped proof=${midShape} branch=superseded`);
                 if (needOutMove && outRef !== null) {
                     state.recordMemberAttempt({
                         op: t.op, win: id, out: t.out, ws: t.ws,
@@ -2346,10 +2358,10 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             }
             const proofShape = migrationHomeShape(proof, observed, targetLogical);
             if (proof !== null && proof.out === t.out && proof.ws === targetNative) {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=${echoGate} set=${setTag} proof=${proofShape} branch=homed`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=${echoGate} set=${setTag} proof=${proofShape} branch=homed`);
                 state.noteAppliedWindowTarget(id, t.op, t.out, targetNative);
             } else {
-                traceMigrate(env, `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=${echoGate} set=${setTag} proof=${proofShape} branch=held-unproven`);
+                traceMigrate(env, () => `omnitiler:world:migrate-member op=${t.op} idx=${actIdx}/${members.length} pre=${pre} srcView=${echoSrcView === null ? "null" : "ok"} tgtView=${echoTgtView === null ? "null" : "ok"} echo=${echoGate} set=${setTag} proof=${proofShape} branch=held-unproven`);
                 result.held += 1;
                 unproven = true;
             }
@@ -3028,8 +3040,12 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
                 // from the setter disposition; unknown post never proves.
                 const post = readFgNow();
                 const proven = fgProvenFor(post, focusTarget);
-                env.log(`omnitiler:world:focus-request-attempt req=${reply.req} rev=${reply.rev} target=${focusReq.target} reason=${focusReq.cause}`);
-                env.log(`omnitiler:world:focus-request-result req=${reply.req} rev=${reply.rev} target=${focusReq.target} reason=${focusReq.cause} outcome=${threw ? "threw" : ok ? "setter-accepted" : "setter-refused"} proven=${proven ? "true" : "false"}`);
+                if (env.isDebugEnabled === undefined || env.isDebugEnabled()) {
+                    env.log(`omnitiler:world:focus-request-attempt req=${reply.req} rev=${reply.rev} target=${focusReq.target} reason=${focusReq.cause}`);
+                }
+                if (threw || !ok || !proven || env.isDebugEnabled === undefined || env.isDebugEnabled()) {
+                    env.log(`omnitiler:world:focus-request-result req=${reply.req} rev=${reply.rev} target=${focusReq.target} reason=${focusReq.cause} outcome=${threw ? "threw" : ok ? "setter-accepted" : "setter-refused"} proven=${proven ? "true" : "false"}`);
+                }
                 if (!threw && ok && proven) {
                     recordFocusCalled("accepted", "", pre, post, true, arrival);
                     result.effects += 1;

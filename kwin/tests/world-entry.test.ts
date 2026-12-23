@@ -14,6 +14,7 @@ import { createContext, runInContext } from "node:vm";
 import { startWorldAdapterEntry, mintAdapterIncarnation } from "../src/world-entry";
 import { TrayPublisher } from "../src/tray-publisher";
 import { captureWorldObservation } from "../src/world-observe";
+import { normalizeDebugLogging, readDebugLoggingValue } from "../src/world-settings-live";
 import { isSeparateWorkspaceMode } from "../src/workspace-native";
 import { createMiniBroker, DISABLED_PRESENTATION, parseRawEvalWithSettlements, type MiniBroker } from "./world-wire-harness";
 import { isOpaqueId } from "../../ts/world-client/src/index";
@@ -4610,7 +4611,7 @@ describe("world entry trace probe", () => {
     // direct import is the trace-enabled producer; trace0 must match it on
     // every production effect with no probe lines or frame listener, and
     // trace1 must match it on production effects plus the ordered probe.
-    function loadBundledEntry(trace: boolean): typeof startWorldAdapterEntry {
+    function loadBundledEntry(trace: boolean, extraGlobals: Record<string, unknown> = {}): typeof startWorldAdapterEntry {
         const outDir = mkdtempSync(join(tmpdir(), "omnitiler-world-entry-"));
         const outFile = join(outDir, "world-entry.js");
         const args = [
@@ -4627,7 +4628,14 @@ describe("world entry trace probe", () => {
             args.push("--minify-syntax");
         }
         execFileSync("npx", args, { cwd: process.cwd(), stdio: "pipe" });
-        const context = createContext({}) as Record<string, unknown>;
+        // Non-trace bundles ship debug-off (no debugLogging key); the
+        // default stub keeps legacy log equivalence for existing bundle
+        // tests. Off-path tests override readConfig explicitly (pass
+        // { readConfig: undefined } for the absent-global case).
+        const defaultGlobals: Record<string, unknown> = trace
+            ? {}
+            : { readConfig: (key: string, fallback: unknown) => (key === "debugLogging" ? true : fallback) };
+        const context = createContext({ ...defaultGlobals, ...extraGlobals }) as Record<string, unknown>;
         runInContext(readFileSync(outFile, "utf8"), context, { filename: outFile });
         const exported = (context as unknown as { WorldEntry?: { startWorldAdapterEntry: typeof startWorldAdapterEntry } }).WorldEntry;
         assert.ok(exported !== undefined && typeof exported.startWorldAdapterEntry === "function", "bundled entry exposes startWorldAdapterEntry");
@@ -4815,6 +4823,154 @@ describe("world entry trace probe", () => {
         assert.equal(added.frameChanged.handlers.length, 1, "one-shot detaches on the synchronous fire, persistent production listener remains");
         fireFrameChanged(added);
         assert.equal(traceLines(h, "win-c").filter((l) => l.includes("ev=observed")).length, 1);
+        h.handle?.stop();
+    });
+
+    // Runtime debugLogging gate (R1): readConfig("debugLogging") cached at
+    // startup, re-read only on the options.configChanged edge; missing,
+    // throwing, or unrecognised values read as off. Exercised in non-trace
+    // bundles, where the off path is the shipped default.
+    function debugGateAdmission(
+        entryFn: typeof startWorldAdapterEntry,
+        configChanged?: FakeSignal,
+    ): { h: Harness; added: TracedWindow } {
+        const optionsValue = configChanged !== undefined ? { configChanged: configChanged.signal } : undefined;
+        const h = makeHarness("per-output-local", false, true, undefined, optionsValue, true, entryFn);
+        discover(h);
+        const ws = h.world.desktops[0] as FakeDesktop;
+        const added = addTracedWindow(h, "win-c");
+        fireWindowAdded(h, added.ref);
+        replyWithFrame(h, "1", "win-c", ws.id, [10, 10, 300, 300]);
+        fireFrameChanged(added);
+        flushQuietCycle(h, "2");
+        return { h, added };
+    }
+
+    // One frame poke plus a fully settled capture cycle: answering the
+    // head flight can stale-reject and arm a catchup follow-up, so flush
+    // timers and answer once more (a settled re-answer is ignored).
+    function pokeFrame(h: Harness, added: TracedWindow, rev: string, followRev: string): void {
+        fireFrameChanged(added);
+        flushQuietCycle(h, rev);
+        h.runTimers();
+        flushQuietCycle(h, followRev);
+    }
+
+    const routineLogCount = (h: Harness): number =>
+        h.logs.filter((l) =>
+            l.includes("omnitiler:world:dispatch") ||
+            l.includes("omnitiler:world:applied") ||
+            l.includes("omnitiler:world:command op=")
+        ).length;
+
+    it("debugLogging gate normalizes only true and \"true\"", () => {
+        assert.equal(normalizeDebugLogging(true), true);
+        assert.equal(normalizeDebugLogging("true"), true);
+        for (const value of [false, "false", 1, "1", 0, "", undefined, null, {}, [], "yes"]) {
+            assert.equal(normalizeDebugLogging(value), false, String(value));
+        }
+        assert.equal(readDebugLoggingValue(() => "true"), true);
+        assert.equal(readDebugLoggingValue(() => true), true);
+        assert.equal(readDebugLoggingValue(() => { throw new Error("kwinrc-unreadable"); }), false);
+        assert.equal(readDebugLoggingValue(() => 1), false);
+        assert.equal(readDebugLoggingValue(), false, "absent readConfig global reads off");
+    });
+
+    it("non-trace bundle with debugLogging off stays silent on capture/apply yet keeps lifecycle lines", () => {
+        const off = loadBundledEntry(false, { readConfig: undefined });
+        const { h } = debugGateAdmission(off);
+        assert.deepEqual(
+            h.world.geometryWrites.filter((w) => w.startsWith("win-c@")),
+            ["win-c@10,10,300,300"],
+            "production actuation ran with debug off",
+        );
+        assert.equal(routineLogCount(h), 0, h.logs.join("\n"));
+        assert.ok(h.logs.some((l) => l.includes("omnitiler:world:scope")), "scope stays visible");
+        assert.ok(h.logs.some((l) => l.includes("omnitiler:world:ready")), "ready stays visible");
+        assert.ok(h.logs.some((l) => l.includes("omnitiler:world:discovered")), "discovered stays visible");
+        h.handle?.stop();
+    });
+
+    it("non-trace bundle with debugLogging on emits routine lines", () => {
+        const on = loadBundledEntry(false, {
+            readConfig: (key: string, fallback: unknown) => (key === "debugLogging" ? true : fallback),
+        });
+        const { h } = debugGateAdmission(on);
+        assert.ok(h.logs.some((l) => l.includes("omnitiler:world:dispatch")), h.logs.join("\n"));
+        assert.ok(h.logs.some((l) => l.includes("omnitiler:world:applied")), h.logs.join("\n"));
+        h.handle?.stop();
+    });
+
+    it("throwing debugLogging read at startup reads as off", () => {
+        const throwing = loadBundledEntry(false, {
+            readConfig: (key: string, fallback: unknown) => {
+                if (key === "debugLogging") {
+                    throw new Error("kwinrc-unreadable");
+                }
+                return fallback;
+            },
+        });
+        const { h } = debugGateAdmission(throwing);
+        assert.equal(routineLogCount(h), 0, h.logs.join("\n"));
+        assert.ok(h.logs.some((l) => l.includes("omnitiler:world:ready")));
+        h.handle?.stop();
+    });
+
+    it("a refusal stays visible when debugLogging is off", () => {
+        const off = loadBundledEntry(false, { readConfig: undefined });
+        const { h } = debugGateAdmission(off);
+        assert.equal(routineLogCount(h), 0, h.logs.join("\n"));
+        h.handle?.stop();
+        h.handle?.requestFocus("right");
+        assert.ok(h.logs.some((l) => l.includes("shortcut-failed")), h.logs.join("\n"));
+    });
+
+    it("debugLogging toggles live both ways on the configChanged edge only", () => {
+        let flag: unknown = false;
+        let throwing = false;
+        const entryFn = loadBundledEntry(false, {
+            readConfig: (key: string, fallback: unknown) => {
+                if (key === "debugLogging") {
+                    if (throwing) {
+                        throw new Error("kwinrc-unreadable");
+                    }
+                    return flag;
+                }
+                return fallback;
+            },
+        });
+        const configChanged = fakeSignal();
+        const { h, added } = debugGateAdmission(entryFn, configChanged);
+        assert.equal(routineLogCount(h), 0, "starts off");
+        const fireConfigChanged = (): void => {
+            for (const handler of [...configChanged.handlers]) {
+                handler();
+            }
+            h.runTimers();
+        };
+        // Off -> on: the deliberate edge re-reads the key.
+        flag = true;
+        fireConfigChanged();
+        let baseline = routineLogCount(h);
+        pokeFrame(h, added, "3", "4");
+        assert.ok(routineLogCount(h) > baseline, "routine lines flow after enabling");
+        // On -> off.
+        flag = "false";
+        fireConfigChanged();
+        baseline = routineLogCount(h);
+        pokeFrame(h, added, "5", "6");
+        assert.equal(routineLogCount(h), baseline, "routine lines stop after disabling");
+        // Off -> on again, then a failed re-read turns the gate off.
+        flag = true;
+        fireConfigChanged();
+        baseline = routineLogCount(h);
+        pokeFrame(h, added, "7", "8");
+        assert.ok(routineLogCount(h) > baseline, "routine lines flow after re-enabling");
+        throwing = true;
+        fireConfigChanged();
+        baseline = routineLogCount(h);
+        pokeFrame(h, added, "9", "10");
+        assert.equal(routineLogCount(h), baseline, "failed re-read turns debug off");
         h.handle?.stop();
     });
 });

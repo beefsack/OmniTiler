@@ -60,6 +60,10 @@ export interface WorldIntentStoreTransport {
     // Single kick when a seed round settles (imported or degraded): the entry
     // redispatches once, never a poll or a retry.
     readonly onHydrated: () => void;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
 }
 
 export interface WorldIntentRecord {
@@ -144,6 +148,7 @@ function isRecordRow(value: unknown): value is { win: string; data: string } {
 }
 
 export function createWorldIntentStore(transport: WorldIntentStoreTransport, enabled: boolean): WorldIntentStore {
+    const debugOn = (): boolean => transport.isDebugEnabled?.() ?? true;
     // Verified durable storage: the last seeded or successfully stored
     // snapshot. Desired target: the latest accepted core projection.
     const durable = new Map<string, string>();
@@ -174,16 +179,18 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
         seedTimerCancel = null;
     };
 
-    const finishSeed = (nonce: number, settledGen: string | null, outcome: string, extra: string): void => {
+    const finishSeed = (nonce: number, settledGen: string | null, outcome: string, extra: string | (() => string)): void => {
         if (seedOutstanding !== nonce) {
             return;
         }
         seedOutstanding = null;
         cancelSeedTimer();
         hydratedGen = settledGen;
-        transport.log(
-            `omnitiler:world:intent-seed outcome=${outcome} correlation=${sanitizeCorrelation(seedCorrelation)}${extra}`,
-        );
+        if (outcome !== "ok" || debugOn()) {
+            transport.log(
+                `omnitiler:world:intent-seed outcome=${outcome} correlation=${sanitizeCorrelation(seedCorrelation)}${typeof extra === "string" ? extra : extra()}`,
+            );
+        }
         try {
             transport.onHydrated();
         } catch (error) {
@@ -309,7 +316,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                         for (const [win, data] of next) {
                             durable.set(win, data);
                         }
-                        finishSeed(nonce, gen, "ok", ` stored=${next.size} returned=${next.size}`);
+                        finishSeed(nonce, gen, "ok", () => ` stored=${next.size} returned=${next.size}`);
                         return;
                     }
                     if (outcome === "degraded") {
@@ -506,7 +513,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
             }
             const flight: WriteFlight = { done, cancelTimer: () => undefined, settled: false };
             pendingWrites.set(nonce, flight);
-            const settle = (ok: boolean, line: string): void => {
+            const settle = (ok: boolean, line: string | (() => string)): void => {
                 if (flight.settled) {
                     return;
                 }
@@ -523,7 +530,11 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                         durable.set(win, data);
                     }
                 }
-                transport.log(line);
+                // Routine success lines stay silent with debug off and
+                // their caller-built strings are never formatted (thunk).
+                if (!ok || debugOn()) {
+                    transport.log(typeof line === "string" ? line : line());
+                }
                 try {
                     done(ok);
                 } catch (error) {
@@ -597,7 +608,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                                 settle(false, `omnitiler:world:intent-write outcome=degraded reason=stored-mismatch correlation=${sanitizeCorrelation(correlation)} stored=-`);
                                 return;
                             }
-                            settle(true, `omnitiler:world:intent-write outcome=stored correlation=${sanitizeCorrelation(correlation)} stored=${rows.length}`);
+                            settle(true, () => `omnitiler:world:intent-write outcome=stored correlation=${sanitizeCorrelation(correlation)} stored=${rows.length}`);
                             return;
                         }
                         if (outcome === "rejected" || outcome === "unavailable") {

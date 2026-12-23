@@ -86,6 +86,10 @@ export interface NativeRecoveryDeps {
     readonly store: NativePreimageStore;
     readonly getFences: () => NativeRecoveryFences;
     readonly log: (message: string) => void;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
     // Request one fresh observation after a restore run attempted >=1
     // native call. Invoked at most once per such run, never reentrantly
     // during a setter, fenced by generation/reset/stop. The entry answers
@@ -207,6 +211,7 @@ function fencesEqual(a: NativeRecoveryFences, b: NativeRecoveryFences): boolean 
 
 export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): NativeRecoveryCoordinator {
     const { store, log } = deps;
+    const debugOn = (): boolean => deps.isDebugEnabled?.() ?? true;
     const slots = new Map<string, RecoveryEntry>();
     let seedGen: string | null | undefined;
     let initGen: string | null | undefined;
@@ -282,7 +287,9 @@ export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): Nativ
             }
         }
         initGen = seedGen;
-        log(`omnitiler:world:native-recovery-seed outcome=ready pending=${slots.size}`);
+        if (debugOn()) {
+            log(`omnitiler:world:native-recovery-seed outcome=ready pending=${slots.size}`);
+        }
         return true;
     };
 
@@ -595,7 +602,9 @@ export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): Nativ
             return;
         }
         entry.cleared = true;
-        log(`omnitiler:world:native-recovery-cleared slot=${slot} outcome=cleared`);
+        if (debugOn()) {
+            log(`omnitiler:world:native-recovery-cleared slot=${slot} outcome=cleared`);
+        }
         const frozenGen = seedGen;
         const frozenSettings = live.settingsRev;
         const clearWm = fences.watermark;
@@ -636,7 +645,9 @@ export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): Nativ
                     return;
                 }
                 slots.delete(key);
-                log(`omnitiler:world:native-recovery-complete slot=${slot} outcome=stored`);
+                if (debugOn()) {
+                    log(`omnitiler:world:native-recovery-complete slot=${slot} outcome=stored`);
+                }
                 // Durable clear unblocks the executor lane: schedule one
                 // fresh observation so the waiting Controlled target runs
                 // without new external input (fenced by the checks above).
@@ -704,7 +715,9 @@ export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): Nativ
             if (cleared > 0) {
                 try {
                     store.flush([], (ok) => {
-                        log(`omnitiler:world:native-recovery-prune outcome=${ok ? "stored" : "failed"} cleared=${cleared}`);
+                        if (!ok || debugOn()) {
+                            log(`omnitiler:world:native-recovery-prune outcome=${ok ? "stored" : "failed"} cleared=${cleared}`);
+                        }
                     });
                 } catch (error) {
                     void error;

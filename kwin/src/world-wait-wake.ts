@@ -48,6 +48,10 @@ export interface WorldWaitLaneDeps {
     readonly dispatch: (isCatchup: boolean) => void;
     readonly isGenerationMismatch: (reply: string) => boolean;
     readonly hostDeadlineMs: number;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
 }
 
 export interface WorldWaitLane {
@@ -67,8 +71,9 @@ export function createWorldWaitLane(deps: WorldWaitLaneDeps): WorldWaitLane {
         log, token, scheduleOnce, isStopped, isDiscoverOutstanding, getBoundGen,
         getCurrentInvalid, adapter, callDbus, dbusService, dbusObject, dbusInterface,
         rediscover, dropDeadGenerationIntents, killPending, dispatch,
-        isGenerationMismatch, hostDeadlineMs,
+        isGenerationMismatch, hostDeadlineMs, isDebugEnabled,
     } = deps;
+    const debugOn = (): boolean => isDebugEnabled?.() ?? true;
     // External-command wait lifecycle (B1): one outstanding long-held
     // WaitWorldWake per generation. waitCursor is the last delivered wake
     // cursor ("0" before the first wake): it advances only on a delivered
@@ -358,7 +363,9 @@ export function createWorldWaitLane(deps: WorldWaitLaneDeps): WorldWaitLane {
             log("omnitiler:world:wait-host-timeout recovery=rearm");
             armWait();
         });
-        log(`omnitiler:world:wait nonce=${token(nonce)} nwinv=${getCurrentInvalid()} cursor=${token(waitCursor)}`);
+        if (debugOn()) {
+            log(`omnitiler:world:wait nonce=${token(nonce)} nwinv=${getCurrentInvalid()} cursor=${token(waitCursor)}`);
+        }
         try {
             callDbus(
                 dbusService, dbusObject, dbusInterface,

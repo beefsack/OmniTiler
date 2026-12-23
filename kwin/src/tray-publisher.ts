@@ -211,6 +211,13 @@ export interface TrayPublisherEnvironment {
     readonly getDefaultTiled?: () => boolean;
     readonly getMenuSnapshot?: () => TrayMenuSnapshot | null;
     readonly log?: (message: string) => void;
+    // Runtime debug-logging gate: routine ok diagnostics (change,
+    // send-initiated) stay silent with debug off and build no diagnostic
+    // strings; lifecycle started/stopped, send failures, and recovery
+    // after a recorded failure always emit. Absent reads as enabled
+    // (offline unit doubles keep their full line set); the entry always
+    // passes its cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
 }
 
 export function processGeneration(): string {
@@ -324,7 +331,9 @@ export class TrayPublisher {
         }
         this.enabled = enabled;
         this.advanceRevision();
-        this.diag("tray", "enabled-changed", "ok");
+        if (this.debugOn()) {
+            this.diag("tray", "enabled-changed", "ok");
+        }
         this.publish(true);
     }
 
@@ -343,7 +352,9 @@ export class TrayPublisher {
             return;
         }
         this.advanceRevision();
-        this.diag("tray", "workspace-changed", "ok");
+        if (this.debugOn()) {
+            this.diag("tray", "workspace-changed", "ok");
+        }
         this.publish(true);
     }
 
@@ -363,7 +374,9 @@ export class TrayPublisher {
         const menuChanged = this.refreshMenu();
         if (workspaceChanged || menuChanged) {
             this.advanceRevision();
-            this.diag("tray", "workspace-changed", "ok");
+            if (this.debugOn()) {
+                this.diag("tray", "workspace-changed", "ok");
+            }
             this.publish(true);
             return;
         }
@@ -428,15 +441,21 @@ export class TrayPublisher {
 
     // Bounded best-effort publication diagnostics. Fixed vocabulary only:
     // component=tray, stage=tray|bridge, lifecycle/change/send events,
-    // ok/failed outcomes. Only lifecycle transitions, state-change sends, the
-    // first resync failure per snapshot, and resync recovery emit;
-    // steady-state identical resync sends stay silent. Snapshot transport errors are
+    // ok/failed outcomes. Only lifecycle transitions (started/stopped,
+    // always visible), state-change sends, the first resync failure per
+    // snapshot, and resync recovery emit; the change/send-initiated ok
+    // lines are debug-gated, failures and recovery are not.
+    // Steady-state identical resync sends stay silent. Snapshot transport errors are
     // never logged. Bridge send lines carry the existing-protocol snapshot
     // identity (validated generation token, revision, enabled, tiled,
     // default) so one publication can be joined with the endpoint record;
     // the workspace scope id is never logged. This never implies endpoint
     // acceptance and never claims correlation or request ancestry. Logging
     // never changes behavior: sink failures are swallowed.
+    private debugOn(): boolean {
+        return this.environment.isDebugEnabled?.() ?? true;
+    }
+
     private diag(comp: "tray" | "bridge", event: string, result: string, detail = ""): void {
         try {
             this.environment.log?.(
@@ -468,8 +487,9 @@ export class TrayPublisher {
         if (this.generation === undefined) {
             return;
         }
-        const key = this.failureKey();
-        const detail = this.snapshotDetail();
+        // Failure key and diagnostic detail build lazily on the paths
+        // that emit: with debug off, a successful routine send formats
+        // no diagnostic strings at all.
         try {
             this.environment.publishSnapshot(
                 TRAY_SCHEMA,
@@ -489,28 +509,36 @@ export class TrayPublisher {
             // endpoint acceptance.
             if (announce) {
                 this.lastBridgeFailure = undefined;
-                this.diag("bridge", "send-initiated", "ok", detail);
+                if (this.debugOn()) {
+                    this.diag("bridge", "send-initiated", "ok", this.snapshotDetail());
+                }
             } else if (this.lastBridgeFailure !== undefined) {
+                // Recovery from a recorded (visible) send failure stays
+                // visible with debug off: every visible failure pairs
+                // with a visible recovery.
                 this.lastBridgeFailure = undefined;
-                this.diag("bridge", "send-initiated", "ok", detail);
+                this.diag("bridge", "send-initiated", "ok", this.snapshotDetail());
             }
         } catch (error) {
             void error;
             if (announce) {
-                this.lastBridgeFailure = key;
+                this.lastBridgeFailure = this.failureKey();
                 try {
-                    this.diag("bridge", "send-failed", "failed", detail);
+                    this.diag("bridge", "send-failed", "failed", this.snapshotDetail());
                 } catch (ignored) {
                     void ignored;
                 }
-            } else if (key !== this.lastBridgeFailure) {
-                // First resync failure for this snapshot is visible;
-                // identical repeats stay silent.
-                this.lastBridgeFailure = key;
-                try {
-                    this.diag("bridge", "send-failed", "failed", detail);
-                } catch (ignored) {
-                    void ignored;
+            } else {
+                const key = this.failureKey();
+                if (key !== this.lastBridgeFailure) {
+                    // First resync failure for this snapshot is visible;
+                    // identical repeats stay silent.
+                    this.lastBridgeFailure = key;
+                    try {
+                        this.diag("bridge", "send-failed", "failed", this.snapshotDetail());
+                    } catch (ignored) {
+                        void ignored;
+                    }
                 }
             }
         }

@@ -1,5 +1,7 @@
 import { startWorldAdapterEntry, mintAdapterIncarnation } from "./world-entry";
 import { readBakedScopeClass } from "./scope-class";
+import { readDebugLoggingValue } from "./world-settings-live";
+import { KWIN_TRACE_ENABLED } from "./trace";
 import { TrayPublisher } from "./tray-publisher";
 
 // Production entry: the single world-state adapter owns all KWin observation
@@ -18,6 +20,20 @@ import { TrayPublisher } from "./tray-publisher";
 // the live scope from the latest accepted Planner mapping. The tray invokes
 // the toggle over KGlobalAccel; the menu waits for the next published state.
 const trayHolder: { current: TrayPublisher | null } = { current: null };
+// Runtime debug-logging gate for tray diagnostics: same R1 route as the
+// world entry (readConfig("debugLogging"), startup cache, re-read only on
+// the configChanged edge that already drives tray resync). Trace builds
+// count as debug on; a failed re-read reads as off.
+const traceBuildEnabled = KWIN_TRACE_ENABLED;
+let trayDebugLogging = traceBuildEnabled || readDebugLoggingValue();
+const refreshTrayDebugLogging = (): void => {
+    try {
+        trayDebugLogging = traceBuildEnabled || readDebugLoggingValue();
+    } catch (error) {
+        void error;
+        trayDebugLogging = traceBuildEnabled;
+    }
+};
 // Baked dev/test scope (`OMNITILER_SCOPE_CLASS` at build time): absent in
 // manual builds without the esbuild define, when the entry falls back to
 // the `scopeClass` script config, else whole world.
@@ -69,6 +85,7 @@ const planHandle = startWorldAdapterEntry({
     // startup reconfigure) and changed planner generations. Never wired to
     // ordinary applied replies.
     onTraySnapshotResync: () => {
+        refreshTrayDebugLogging();
         try {
             trayHolder.current?.resync();
         } catch (error) {
@@ -80,6 +97,7 @@ const planHandle = startWorldAdapterEntry({
 const trayPublisher = new TrayPublisher({
     isEnabled: () => true,
     log: (message) => console.log(message),
+    isDebugEnabled: () => trayDebugLogging,
     getScope: () => planHandle?.getWorkspaceTilingSnapshot().scope ?? "",
     isTiled: () => planHandle?.getWorkspaceTilingSnapshot().tiled ?? true,
     getDefaultTiled: () => planHandle?.getWorkspaceTilingSnapshot().defaultTiled ?? true,

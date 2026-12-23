@@ -62,6 +62,10 @@ export interface NativePreimageTransport {
     // Single kick when a seed round settles (imported or degraded): the entry
     // redispatches once, never a poll or a retry.
     readonly onHydrated: () => void;
+    // Runtime debug-logging gate: absent reads as enabled (offline unit
+    // doubles keep their full line set); the entry always passes its
+    // cached debugLogging predicate.
+    readonly isDebugEnabled?: () => boolean;
 }
 
 export interface NativePreimageStacking {
@@ -369,6 +373,7 @@ function encodeRow(win: string, r: RetainedSlots): string {
 export function createNativePreimageStore(
     transport: NativePreimageTransport, enabled: boolean,
 ): NativePreimageStore {
+    const debugOn = (): boolean => transport.isDebugEnabled?.() ?? true;
     const retained = new Map<string, RetainedSlots>();
     const disabled = new Set<string>();
     // Last generation whose seed round settled (imported or degraded);
@@ -418,16 +423,18 @@ export function createNativePreimageStore(
         seedTimerCancel = null;
     };
 
-    const finishSeed = (nonce: number, settledGen: string | null, outcome: string, extra: string): void => {
+    const finishSeed = (nonce: number, settledGen: string | null, outcome: string, extra: string | (() => string)): void => {
         if (seedOutstanding !== nonce) {
             return;
         }
         seedOutstanding = null;
         cancelSeedTimer();
         hydratedGen = settledGen;
-        transport.log(
-            `omnitiler:world:preimage-seed outcome=${outcome} correlation=${sanitizeCorrelation(seedCorrelation)}${extra}`,
-        );
+        if (outcome !== "ok" || debugOn()) {
+            transport.log(
+                `omnitiler:world:preimage-seed outcome=${outcome} correlation=${sanitizeCorrelation(seedCorrelation)}${typeof extra === "string" ? extra : extra()}`,
+            );
+        }
         try {
             transport.onHydrated();
         } catch (error) {
@@ -551,7 +558,7 @@ export function createNativePreimageStore(
                             retained.set(row.win, row.slots);
                         }
                         seedUsable = true;
-                        finishSeed(nonce, gen, "ok", ` stored=${rows.length} returned=${rows.length}`);
+                        finishSeed(nonce, gen, "ok", () => ` stored=${rows.length} returned=${rows.length}`);
                         return;
                     }
                     if (outcome === "degraded") {
@@ -626,7 +633,7 @@ export function createNativePreimageStore(
     };
 
     // Settles one entry exactly once without pumping; callers pump after.
-    const settleEntry = (entry: WriteEntry, ok: boolean, line: string, disableOnFail: boolean): void => {
+    const settleEntry = (entry: WriteEntry, ok: boolean, line: string | (() => string), disableOnFail: boolean): void => {
         if (entry.settled) {
             return;
         }
@@ -642,7 +649,11 @@ export function createNativePreimageStore(
         if (!ok && disableOnFail) {
             disableLanes(entry.lanes);
         }
-        transport.log(line);
+        // Routine success lines stay silent with debug off and their
+        // caller-built strings are never formatted (thunk).
+        if (!ok || debugOn()) {
+            transport.log(typeof line === "string" ? line : line());
+        }
         try {
             entry.done(ok);
         } catch (error) {
@@ -792,7 +803,7 @@ export function createNativePreimageStore(
                             pumpWrites();
                             return;
                         }
-                        settleEntry(entry, true, `omnitiler:world:preimage-write outcome=stored correlation=${sanitizeCorrelation(entry.correlation)} stored=${entry.sentRows}`, false);
+                        settleEntry(entry, true, () => `omnitiler:world:preimage-write outcome=stored correlation=${sanitizeCorrelation(entry.correlation)} stored=${entry.sentRows}`, false);
                         pumpWrites();
                         return;
                     }
