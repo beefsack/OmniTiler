@@ -18,6 +18,7 @@ import { __fireSessionUpdated, __installShellPanelSessionHandler, __resetMain, _
 import { __fireTrackedWindowsChanged, __resetShellTracker, __setWindowApp } from "./gjs/Shell";
 import { pagerStripHost } from "../src/shell-host";
 import { Bin, DrawingArea, Icon, Widget, type CairoContext } from "./gjs/St";
+import ClutterFake from "./gjs/Clutter";
 import type { ShellAppLike } from "gi://Shell";
 import type { RuntimeState } from "../src/runtime-state";
 
@@ -2387,6 +2388,278 @@ describe("gnome pager strip", () => {
         areaOf(rig.strip).emitStyleChanged();
         assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
         void area;
+        rig.strip.dispose();
+    });
+
+    // Count `safeSyncBins` invocations on one strip. The public
+    // surface often cannot distinguish a skipped sync from a
+    // ran-but-suppressed one: `syncSlot` suppresses identical
+    // set_style/position/icon calls and `miniaturePalette`
+    // returns the cached palette without theme reads, so when
+    // those lanes below assert a spy count, the count IS the
+    // observable for the skip decision in `process`.
+    function spySafeSyncBins(strip: GnomePagerStrip): { calls: number } {
+        const counter = { calls: 0 };
+        const priv = strip as unknown as { safeSyncBins: (layout: unknown, scaleFactor: number) => void };
+        const original = priv.safeSyncBins.bind(strip);
+        priv.safeSyncBins = (layout: unknown, scaleFactor: number): void => {
+            counter.calls += 1;
+            original(layout, scaleFactor);
+        };
+        return counter;
+    }
+
+    it("failed bin sync clears the last-successful record so the same layout retries on the next equal update", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        const syncSpy = spySafeSyncBins(rig.strip);
+        // The accent moves and the style-changed lane restyles
+        // the bins under the SAME layout; make that restyle fail
+        // in the bin write. A failed sync must clear the
+        // last-successful record: retaining the pre-failure
+        // record would let the next equal update skip against a
+        // layout whose bins were never restyled.
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        const originalSetStyle = Widget.prototype.set_style;
+        Widget.prototype.set_style = function (): never {
+            throw new Error("bin style failed");
+        };
+        try {
+            areaOf(rig.strip).emitStyleChanged();
+        } finally {
+            Widget.prototype.set_style = originalSetStyle;
+        }
+        assert.ok((bin.style ?? "").includes("box-shadow"), "failed restyle left the old style");
+        assert.ok(rig.warns.includes("event=pager-strip-icon-sync-failed"));
+        syncSpy.calls = 0;
+        // Same layout again: the cleared record defeats the
+        // skip, the retry syncs, and the new palette lands.
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.equal(syncSpy.calls, 1, "equal update after a failed sync retries the sync");
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        rig.strip.dispose();
+    });
+
+    it("app icon replaced under unchanged geometry refreshes (new actor shown and placed, not just swapped in)", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const firstIcon = bin.children[0] as Icon;
+        assert.equal(firstIcon.visible, true);
+        assert.deepEqual([firstIcon.positionX, firstIcon.positionY], [15, 5]);
+        const syncSpy = spySafeSyncBins(rig.strip);
+        // The tracker lands a different app for the same window
+        // with byte-identical rows/geometry. Re-resolution swaps
+        // the icon actor, but only the defeated skip lets
+        // `syncSlot` show and place that new actor: asserting
+        // the gicon alone would pass even if the sync were
+        // skipped, because the swap happens during membership
+        // resolution, before the skip decision.
+        rig.apps.set("win-1", new FakeApp("icon-b"));
+        assert.ok(rig.trackedHandler !== null);
+        (rig.trackedHandler as () => void)();
+        assert.equal(syncSpy.calls, 1, "membership change defeats the skip");
+        assert.equal(rig.calls.icon, 2, "replaced app re-resolved");
+        assert.equal(firstIcon.destroyed, true);
+        const newIcon = bin.children[0] as Icon;
+        assert.equal(newIcon.gicon, "icon-b");
+        assert.equal(newIcon.visible, true, "replacement icon shown by the sync");
+        assert.deepEqual([newIcon.positionX, newIcon.positionY], [15, 5], "replacement icon placed by the sync");
+        assert.deepEqual([newIcon.scaleX, newIcon.scaleY], [1, 1]);
+        assert.equal(binsOf(rig.strip)[0], bin);
+        rig.strip.dispose();
+    });
+
+    it("palette dropped by a same-scale theme-context change restyles on the next equal update", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const live = installThemeContext(1);
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        const syncSpy = spySafeSyncBins(rig.strip);
+        // A theme-context change at the SAME scale (font, icon
+        // theme or resolution spelling) drops the cached
+        // palette and returns without syncing. The next equal
+        // process can only restyle if the null palette defeats
+        // the skip (no style-changed lane fires in this test).
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        live.fireChanged();
+        assert.equal(syncSpy.calls, 0, "same-scale theme change syncs nothing itself");
+        assert.ok((bin.style ?? "").includes("box-shadow"), "palette dropped, bins not yet restyled");
+        syncSpy.calls = 0;
+        const themeQueries = area.themeColorQueries.length;
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.equal(syncSpy.calls, 1, "null palette defeats the skip on the equal update");
+        assert.ok(area.themeColorQueries.length > themeQueries, "palette re-read from the theme node");
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
+        rig.strip.dispose();
+    });
+
+    it("scale-factor change re-lays and restyles the bins", () => {
+        resetStrip();
+        const live = installThemeContext(1);
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.deepEqual([bin.widthValue, bin.heightValue], [46, 26]);
+        assert.ok((bin.style ?? "").includes("border: 1px solid"), "actor-unit border at factor 1");
+        const syncSpy = spySafeSyncBins(rig.strip);
+        // The theme-context lane reprocesses the retained
+        // projection at the new factor. (The rebuilt layout's
+        // height is 28 x factor, so layout equality alone also
+        // defeats the skip here; this asserts the refresh, the
+        // scaleFactor conjunct is backed by that equality.)
+        live.scale_factor = 2;
+        live.fireChanged();
+        assert.equal(syncSpy.calls, 1, "scale change syncs the re-laid bins");
+        assert.equal(area.widthValue, PAGER_CELL_WIDTH * 2);
+        assert.equal(area.heightValue, PAGER_HEIGHT * 2);
+        assert.ok(bin.widthValue > 46 && bin.heightValue > 26, "miniature re-laid at factor 2");
+        assert.ok((bin.style ?? "").includes("border: 0.5px solid"), "CSS border re-expressed at factor 2");
+        assert.equal(rig.calls.icon, 1, "scale change re-resolves no icons");
+        rig.strip.dispose();
+    });
+
+    it("clipped membership change defeats the skip even though emitted pixels are unchanged", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        rig.apps.set("win-2", new FakeApp("icon-b"));
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "101"));
+        assert.equal(rig.calls.icon, 1);
+        const syncSpy = spySafeSyncBins(rig.strip);
+        const requests = area.repaintRequests;
+        // win-2 sits wholly outside the 1280-wide monitor: the
+        // emitted layout is unchanged, but membership grew and
+        // its slot/icon resolve now. Resolution creating the
+        // clipped slot happens before the skip decision, and a
+        // sync of the emitted win-1 writes nothing (identical
+        // rect/style suppressed) while the clipped slot has no
+        // bin writes at all, so the spy count is the observable
+        // that the skip was defeated.
+        rig.strip.updatePresentation(presentation(iconRows([
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", [2000, 0, 640, 360]],
+        ]), "102"));
+        assert.equal(syncSpy.calls, 1, "membership growth defeats the skip");
+        assert.equal(rig.calls.icon, 2, "clipped arrival resolves its app");
+        assert.equal(Icon.instances.length, 2, "clipped slot pre-creates its icon actor");
+        assert.equal(binsOf(rig.strip).length, 1, "clipped window still emits no miniature");
+        assert.equal(area.repaintRequests, requests, "clipped-only change queues no repaint");
+        // Departure is a membership change too: the clipped
+        // slot is destroyed and the sync runs again.
+        syncSpy.calls = 0;
+        const clippedIcon = Icon.instances[1] as Icon;
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "103"));
+        assert.equal(syncSpy.calls, 1, "membership departure defeats the skip");
+        assert.equal(clippedIcon.destroyed, true, "departed clipped slot is destroyed");
+        assert.equal(area.repaintRequests, requests);
+        rig.strip.dispose();
+    });
+
+    it("unchanged layout really skips the bin sync (spy observable: suppressed writes cannot show it)", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        const area = attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]], "win-1");
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-1"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        const binStyle = bin.style;
+        const syncSpy = spySafeSyncBins(rig.strip);
+        const positions = bin.setPositionCalls.length;
+        const themeQueries = area.themeColorQueries.length;
+        const requests = area.repaintRequests;
+        const geometries = rig.calls.geometries;
+        // Equal pixels under a fresh revision: `process` runs
+        // (geometry supplier read, membership re-walked) but
+        // the sync is skipped. No bin-write observable can
+        // prove the skip - a ran sync would suppress every
+        // identical set_position/set_style/icon call and read
+        // no theme colours (cached palette) - so the
+        // safeSyncBins spy is the direct observable, here and
+        // in the sibling guard tests above.
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-1"));
+        assert.equal(syncSpy.calls, 0, "unchanged layout skips safeSyncBins");
+        assert.equal(rig.calls.geometries, geometries + 1, "process still built the layout");
+        assert.equal(rig.calls.icon, 1, "equal inputs re-resolve no icons");
+        assert.equal(bin.style, binStyle);
+        assert.equal(bin.setPositionCalls.length, positions, "no bin position writes");
+        assert.equal(area.themeColorQueries.length, themeQueries, "no theme colour reads");
+        assert.equal(area.repaintRequests, requests, "no repaint queued");
+        rig.strip.dispose();
+    });
+
+    it("slot whose creation failed is retried by the sync on the next equal update", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        attachMapped(rig);
+        const rows = (): WorldPresentationPagerOutput[] =>
+            iconRows([["win-1", [0, 0, 1280, 720]]]);
+        // Slot widgets are FixedLayout Widgets: make that
+        // construction fail for the first process only
+        // (transient actor allocation failure; the viewport
+        // already exists). Creation fails in membership
+        // resolution and again in the sync, which records a
+        // successful sync of an empty layout, yet the missing
+        // slot must defeat the skip on the next equal update -
+        // resolution will not recreate it (cached), so only the
+        // slot-presence guard retries it.
+        const originalFixedLayout = ClutterFake["FixedLayout"];
+        ClutterFake["FixedLayout"] = class {
+            constructor() {
+                throw new Error("slot allocation failed");
+            }
+        };
+        try {
+            rig.strip.updatePresentation(presentation(rows(), "101"));
+        } finally {
+            ClutterFake["FixedLayout"] = originalFixedLayout;
+        }
+        assert.deepEqual(binsOf(rig.strip), [], "failed slot creation placed no bin");
+        assert.equal(rig.calls.icon, 1, "resolution attempted and cached");
+        const syncSpy = spySafeSyncBins(rig.strip);
+        rig.strip.updatePresentation(presentation(rows(), "102"));
+        assert.equal(syncSpy.calls, 1, "missing slot defeats the skip");
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 46, 26]);
+        assert.equal((bin.children[0] as Icon).gicon, "icon-a");
+        assert.equal((bin.children[0] as Icon).visible, true);
         rig.strip.dispose();
     });
 });

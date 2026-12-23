@@ -1007,6 +1007,163 @@ fn retention_proof_unreadable_sticky_seals_on_mutable_roster() {
     }
 }
 
+/// Boot `win-a` homed on `native-1`, then present one last
+/// pre-lock report in which the member is held (unreadable):
+/// it rides `held_windows`, is absent from the staged facts,
+/// and a partial inventory never recaptures, so the
+/// suspend-time rebind keeps the home but records no `sticky`
+/// entry for the lifetime (`snapshot_sticky` only maps staged
+/// facts).
+fn boot_held_before_lock(capabilities: HostCapabilities) -> WorldEngine {
+    let mut engine = boot_two_native(capabilities);
+    let mut held = native_report(
+        2,
+        "adapter-1",
+        "gen-1",
+        vec![],
+        &["native-1", "native-2"],
+        "native-1",
+        "",
+    );
+    held.inventory_complete = false;
+    held.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-a".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: true,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    accepted(&mut engine, &held);
+    engine
+}
+
+/// Suspend and resume a `boot_held_before_lock` engine, then
+/// present a proof carrying the single given window fact.
+fn held_member_proof(
+    engine: &mut WorldEngine,
+    capabilities: &HostCapabilities,
+    window: WindowFact,
+) -> WorldReportV4 {
+    suspended_engine(engine);
+    let grant = resumed(engine, capabilities, 2);
+    native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![window],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    )
+}
+
+#[test]
+fn retention_proof_held_before_lock_unpinned_resumes() {
+    // No recorded `sticky` entry (held at the last report before
+    // lock) plus a readable unpinned proof fact at the retained
+    // home: the absence proves nothing either way, so the proof
+    // resumes through the ordinary ordinal check and the layout
+    // is kept.
+    let capabilities = caps(false);
+    let mut engine = boot_held_before_lock(capabilities.clone());
+    let proof = held_member_proof(
+        &mut engine,
+        &capabilities,
+        host_fact("win-a", "native-1", 8),
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert!(
+        reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime == WindowId("win-a".to_owned())),
+        "resumed layout lost the held member"
+    );
+    let home = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()))
+        .expect("held member homed after resume");
+    assert_eq!(home.workspace.0, engine.logical_ring("out-a")[0]);
+}
+
+#[test]
+fn retention_proof_held_before_lock_pinned_seals() {
+    // No recorded entry, but the member returns pinned: a pin
+    // gained during suspension is contradictory evidence.
+    let capabilities = caps(false);
+    let mut engine = boot_held_before_lock(capabilities.clone());
+    let mut pin = host_fact("win-a", "native-1", 8);
+    pin.sticky = Some(true);
+    let proof = held_member_proof(&mut engine, &capabilities, pin);
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+
+    // No recorded entry and still unreadable at proof refuses too.
+    let mut engine = boot_held_before_lock(capabilities.clone());
+    let mut unreadable = host_fact("win-a", "native-1", 8);
+    unreadable.sticky = None;
+    let proof = held_member_proof(&mut engine, &capabilities, unreadable);
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_proof_held_before_lock_wrong_ordinal_seals() {
+    // No recorded entry and readable unpinned, but on the wrong
+    // native workspace: the fall-through ordinal check refuses.
+    let capabilities = caps(false);
+    let mut engine = boot_held_before_lock(capabilities.clone());
+    let proof = held_member_proof(
+        &mut engine,
+        &capabilities,
+        host_fact("win-a", "native-2", 8),
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_proof_recorded_unreadable_sticky_seals() {
+    // Recorded `sticky: null` at capture (the member staged but
+    // its pin unreadable) still refuses on a mutable roster,
+    // even when the proof fact is readable and unpinned. The
+    // existing unreadable-sticky test covers the converse
+    // direction (recorded readable, proof `null`), not this one.
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+    let mut unreadable = host_fact("win-a", "native-1", 8);
+    unreadable.sticky = None;
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![unreadable],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
 #[test]
 fn retention_proof_birth_and_disappearance_seal_on_mutable_roster() {
     let capabilities = caps(false);

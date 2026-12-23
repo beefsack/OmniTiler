@@ -229,6 +229,50 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("rowless grab-op-begin (unresolvable window) still sends exactly one covering capture, via the floor wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const captureCount = (): number =>
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
+            const before = captureCount();
+            // A window outside the live roster never resolves a
+            // token, so grabBegin tracks the grab but offers no
+            // started row and no row wake arms. The covering
+            // capture can then only come from raiseInvalidFloor's
+            // own scheduleCaptureWake: deleting that call leaves
+            // this test with no capture at all.
+            const foreign = new FakeWindow(72, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            display.fire("grab-op-begin", display as never, foreign as never, 1 as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), before, "the floor-only fence itself sends no capture");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 1, "the floor wake sends exactly one covering capture");
+            const bodyReport = pendingPlannerBody("DescribeWorld").report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(bodyReport.gestureIngress, undefined, "rowless begin: no started row rides the capture");
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 1, "no duplicate capture follows the rowless grab-begin");
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld" && !call.completed).length,
+                0,
+            );
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     it("managed title-only change does not capture; unrelated event refreshes native title", async () => {
         gjsFake.reset();
         __resetMain();

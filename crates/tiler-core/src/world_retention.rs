@@ -167,10 +167,15 @@ pub(crate) struct RetainedSnapshot {
     /// which names the active workspace, not a home.
     pub(crate) homes: BTreeMap<WindowId, DomainKey>,
     /// Observed `sticky` fact per retained member in `homes`, from
-    /// the snapshot's staged observation. A lifetime absent here was
-    /// not staged at capture. On a mutable roster the proof requires
-    /// the same readable value back: `None` (unreadable) or a flipped
-    /// pin during suspension is contradictory evidence. The static
+    /// the snapshot's staged observation. A lifetime absent here has
+    /// no recorded entry: it was held (unreadable, so absent from
+    /// the staged facts) at the suspend-time rebind or capture, and
+    /// the absence alone proves nothing about its pin. On a mutable
+    /// roster a recorded entry requires the same readable value
+    /// back: a recorded `None` (unreadable) or a flipped pin during
+    /// suspension is contradictory evidence, while no entry passes
+    /// only on a fresh readable `Some(false)`, which then continues
+    /// through the ordinary native ordinal check. The static
     /// secondary path keeps its own rule (`null` admissible, `true`
     /// only with retained semantic sticky intent).
     pub(crate) sticky: BTreeMap<WindowId, Option<bool>>,
@@ -1094,7 +1099,13 @@ impl WorldEngine {
     /// mutable roster the observed `sticky` fact must also return
     /// readable and equal to the snapshot's: a pin gained or lost
     /// during suspension, or an unreadable pin, is contradictory
-    /// evidence. A lifetime pinned at capture instead proves by
+    /// evidence. The one exception is a lifetime with no recorded
+    /// `sticky` entry at all (held, hence unstaged, at the last
+    /// report before lock): no entry passes only when the fresh
+    /// fact is readable and unpinned, and then continues through
+    /// the ordinary native ordinal check; a fresh pinned or
+    /// unreadable fact still refuses. A lifetime pinned at capture
+    /// instead proves by
     /// exact stable id, exact output and still-pinned: its native
     /// spelling names the active workspace for on-all windows, so
     /// it is readable-token-required but never home, ordinal or
@@ -1311,25 +1322,39 @@ impl WorldEngine {
             // workspace (or back to one), so the retained home can no
             // longer be proved from this capture; an unreadable pin
             // proves nothing either. Hosts without native sticky
-            // support carry no pin fact to compare.
+            // support carry no pin fact to compare. The exception is
+            // a lifetime with no recorded entry (held, hence
+            // unstaged, at the last report before lock): absence
+            // proves nothing about the pin, so only a fresh readable
+            // unpinned fact passes, and then through the ordinary
+            // ordinal check below; pinned or unreadable refuses.
             if caps.native_sticky {
-                let expected_sticky = snapshot.sticky.get(window).copied().ok_or(())?.ok_or(())?;
-                if fact.sticky != Some(expected_sticky) {
-                    return Err(());
-                }
-                if expected_sticky {
-                    // Pinned at capture and still pinned: the model
-                    // home above is preserved as-is, but the fact's
-                    // native spelling is the active-workspace proxy,
-                    // never home evidence, so it is not compared or
-                    // ordinally rechecked here. It must still be
-                    // readable (unreadable native evidence fails
-                    // closed), and a pin never anchors its home
-                    // workspace: only an ordinary member can.
-                    if fact.native_workspace.as_deref().is_none() {
-                        return Err(());
+                match snapshot.sticky.get(window) {
+                    Some(&Some(expected_sticky)) => {
+                        if fact.sticky != Some(expected_sticky) {
+                            return Err(());
+                        }
+                        if expected_sticky {
+                            // Pinned at capture and still pinned: the model
+                            // home above is preserved as-is, but the fact's
+                            // native spelling is the active-workspace proxy,
+                            // never home evidence, so it is not compared or
+                            // ordinally rechecked here. It must still be
+                            // readable (unreadable native evidence fails
+                            // closed), and a pin never anchors its home
+                            // workspace: only an ordinary member can.
+                            if fact.native_workspace.as_deref().is_none() {
+                                return Err(());
+                            }
+                            continue;
+                        }
                     }
-                    continue;
+                    Some(None) => return Err(()),
+                    None => {
+                        if fact.sticky != Some(false) {
+                            return Err(());
+                        }
+                    }
                 }
             }
             let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
