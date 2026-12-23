@@ -450,6 +450,32 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     const GESTURE_MOTION_FLOOR_MS = 16;
     let lastTransmittedGesture: NativeGestureSnapshot | null = null;
     let gestureMotionCooldownCancel: (() => void) | null = null;
+    // Gesture-wake retry owner: when a gesture-carrying capture fails
+    // without a live owner (bound busy refusal after the motion
+    // cooldown expired, or a failed freeze/send at a dispatch site),
+    // this one timer re-drives the owed wake on one constant delay
+    // ladder: 16, 16, 120, 250, 500, 1000 ms, then the host-deadline
+    // cadence, until it transmits, a newer snapshot supersedes it, or
+    // it is legitimately cancelled (stop, generation rotation, or the
+    // finite ladder running out under live fullscreen). The first
+    // two steps ride the 16 ms motion floor when it is armed.
+    // Attempts are counted per snapshot identity, so a successful
+    // local send does not reset the pace of a repeatedly refused wake.
+    let gestureWakeRetryCancel: (() => void) | null = null;
+    let gestureWakeRetryAttempts = 0;
+    let gestureWakeRetrySnapshot: NativeGestureSnapshot | null = null;
+    // Source of the last transmitted flight that froze the then-current
+    // gesture snapshot (see settleGestureWakeOnSend): a bound busy
+    // refusal naming this source proves the broker never ran the
+    // gesture-carrying envelope, so the wake is re-owed for a fresh
+    // capture.
+    let gestureWakeFlightSource: string | null = null;
+    const GESTURE_WAKE_RETRY_LADDER_MS: readonly number[] =
+        [GESTURE_MOTION_FLOOR_MS, GESTURE_MOTION_FLOOR_MS, 120, 250, 500, 1_000];
+    const gestureWakeRetryDelayMs = (attempts: number): number =>
+        attempts <= GESTURE_WAKE_RETRY_LADDER_MS.length
+            ? GESTURE_WAKE_RETRY_LADDER_MS[attempts - 1] as number
+            : WAIT_HOST_DEADLINE_MS;
     // Whether the armed dispatch timer is already expedited (0 ms), so
     // a gesture wake never re-arms an expedited timer behind itself.
     let dispatchTimerExpedited = false;
@@ -1244,6 +1270,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         gestureMotionCooldownCancel = scheduleOnce(GESTURE_MOTION_FLOOR_MS, () => {
             gestureMotionCooldownCancel = null;
             if (!stopped && gestureWakeOwed) {
+                if (gestureWakeRetryCancel !== null && gestureWakeRetrySnapshot === gestureSnapshot) {
+                    // The retry timer owns this same snapshot's wake at
+                    // its ladder step: expiry must
+                    // not preempt it with a floor-pace capture. A newer
+                    // snapshot (identity differs) still dispatches here.
+                    return;
+                }
                 scheduleGestureDispatch();
             }
         });
@@ -1400,6 +1433,121 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     const drainAfterFailure = (consumed: boolean): void => {
         if (consumed && pendingInline.length > 0) {
             scheduleDrain();
+        }
+    };
+
+    const cancelGestureWakeRetry = (): void => {
+        const cancel = gestureWakeRetryCancel;
+        gestureWakeRetryCancel = null;
+        try {
+            cancel?.();
+        } catch (error) {
+            void error;
+        }
+    };
+
+    const clearGestureWakeRetry = (): void => {
+        cancelGestureWakeRetry();
+        gestureWakeRetryAttempts = 0;
+        gestureWakeRetrySnapshot = null;
+        gestureWakeFlightSource = null;
+    };
+
+    // Fire one gesture-wake retry: re-drive a fresh capture freezing
+    // the latest snapshot (never a frozen envelope, so a superseding
+    // snapshot or ack can never transmit stale gesture state), or
+    // unblock and re-drain a held queue-full segment whose encode
+    // failure parked it behind the current watermark. A busy wire
+    // re-arms the same cadence without counting a new attempt.
+    const fireGestureWakeRetry = (cadenceMs: number): void => {
+        gestureWakeRetryCancel = null;
+        if (stopped || !gestureWakeOwed) {
+            return;
+        }
+        if (anyFullscreenLive() && gestureWakeRetryAttempts > GESTURE_WAKE_RETRY_LADDER_MS.length) {
+            // No 25 s retry loop while a window is fullscreen and
+            // idle: once the finite ladder is spent the owed wake is
+            // legitimately cancelled here and a later gesture
+            // snapshot re-owes it. Mirrors the fence retry.
+            gestureWakeOwed = false;
+            gestureWakeRetryAttempts = 0;
+            gestureWakeRetrySnapshot = null;
+            return;
+        }
+        if (state.inFlight !== null || captureReplay !== null || sealResetRequired || discoverOutstanding) {
+            gestureWakeRetryCancel = scheduleOnce(cadenceMs, () => {
+                fireGestureWakeRetry(cadenceMs);
+            });
+            return;
+        }
+        const drain = queueFullDrain;
+        if (drain !== null && drain.phase === "owed") {
+            drain.blockedAt = null;
+            scheduleDrain();
+            return;
+        }
+        scheduleGestureDispatch();
+    };
+
+    // Arm the retry owner for the currently owed wake after a failure.
+    // Pure motion on the ladder's first two steps rides the armed
+    // motion cooldown instead (its expiry is the paced owner); later
+    // steps arm the retry timer alongside the cooldown (the floor is
+    // never cancelled: expiry defers to the armed retry for the same
+    // snapshot and still dispatches newer motion). Bound: retries at
+    // 16, 16, 120, 250, 500, 1000 ms, then at most one retry per
+    // WAIT_HOST_DEADLINE_MS, per snapshot identity. Under live
+    // fullscreen the finite ladder still runs; the wake drops when
+    // the next step would be the host-deadline step. A new snapshot
+    // identity reprograms any armed timer at the ladder restart.
+    const armGestureWakeRetry = (): void => {
+        if (stopped || !gestureWakeOwed) {
+            return;
+        }
+        const identityChanged = gestureWakeRetrySnapshot !== gestureSnapshot;
+        if (identityChanged) {
+            gestureWakeRetrySnapshot = gestureSnapshot;
+            gestureWakeRetryAttempts = 0;
+        }
+        gestureWakeRetryAttempts += 1;
+        if (anyFullscreenLive() && gestureWakeRetryAttempts > GESTURE_WAKE_RETRY_LADDER_MS.length) {
+            gestureWakeOwed = false;
+            gestureWakeRetryAttempts = 0;
+            gestureWakeRetrySnapshot = null;
+            return;
+        }
+        if (identityChanged) {
+            cancelGestureWakeRetry();
+        }
+        if (isPureGestureMotion(gestureSnapshot) && gestureMotionCooldownCancel !== null &&
+            gestureWakeRetryAttempts <= 2) {
+            return;
+        }
+        if (gestureWakeRetryCancel !== null) {
+            return;
+        }
+        const cadenceMs = gestureWakeRetryDelayMs(gestureWakeRetryAttempts);
+        gestureWakeRetryCancel = scheduleOnce(cadenceMs, () => {
+            fireGestureWakeRetry(cadenceMs);
+        });
+    };
+
+    // Dispatch-site settle for the owed gesture wake: spend it only
+    // when the freeze actually transmits (recording that flight's
+    // source for a later bound busy refusal, and retiring any retry
+    // owner the fresh dispatch superseded); a failed send keeps the
+    // wake owed and arms its paced retry owner.
+    const settleGestureWakeOnSend = (snapshotBefore: typeof gestureSnapshot, sent: boolean): void => {
+        spendGestureWakeOnSend(snapshotBefore, sent);
+        if (sent) {
+            if (snapshotBefore !== null && gestureSnapshot === snapshotBefore) {
+                gestureWakeFlightSource = state.inFlight?.source ?? gestureWakeFlightSource;
+            }
+            cancelGestureWakeRetry();
+            return;
+        }
+        if (gestureWakeOwed) {
+            armGestureWakeRetry();
         }
     };
     const onNativeInvalidation = (): void => {
@@ -2807,6 +2955,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const dropped = pendingInline.length;
         pendingInline.length = 0;
         queueFullDrain = null;
+        cancelGestureWakeRetry();
         cancelScheduledDrain();
         flightBatches.clear();
         captureReplay = null;
@@ -3087,6 +3236,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         gestureWakeOwed = false;
                         lastTransmittedGesture = null;
                         cancelGestureMotionCooldown();
+                        clearGestureWakeRetry();
                         clearGestureAck();
                         clearTerminalCaptureRetry();
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
@@ -4049,6 +4199,21 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         // to settle (bounded by the lane's own retries and drops).
         if (gestureWakeOwed && !waitOwed && !crossingReady &&
             (pendingInline.length > 0 || captureReplay !== null || queueFullDrain !== null)) {
+            return;
+        }
+        if (gestureWakeRetryCancel !== null && gestureWakeRetrySnapshot !== gestureSnapshot) {
+            // A newer snapshot superseded the retry owner: its own
+            // arrival lane (dispatch timer, cooldown or this follow-up)
+            // owns the wake now, never the stale retry timer.
+            cancelGestureWakeRetry();
+        }
+        if (gestureWakeOwed && gestureWakeRetryCancel !== null && !waitOwed && !crossingReady &&
+            gestureSnapshot?.phase !== "released" && gestureSnapshot?.phase !== "cancelled") {
+            // The paced retry timer owns this wake: dispatching here
+            // would spin a fresh capture per refusal under a persistently
+            // busy broker or failing send. A terminal snapshot is
+            // exempt: its flight-end dispatch stays at 0 ms and its
+            // own same-envelope lane bounds any refusal.
             return;
         }
         if (gestureWakeOwed && isPureGestureMotion(gestureSnapshot) && gestureMotionCooldownCancel !== null) {
@@ -5871,6 +6036,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 batch.definitiveAttempts += 1;
                 flightBatches.delete(flight.source);
                 flightBatches.set(source, batch);
+                if (flight.source === gestureWakeFlightSource) {
+                    gestureWakeFlightSource = source;
+                }
                 if (batch.drain !== null) batch.drain.flightSource = source;
                 log(`omnitiler:world:inline-definitive-retry attempt=${batch.definitiveAttempts} src=${token(source)}`);
                 captureReplay = {
@@ -5885,6 +6053,19 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         flightBatches.delete(flight.source);
         state.releaseFlight(flight.source);
         captureReplay = null;
+        if (flight.source === gestureWakeFlightSource) {
+            // The batch policy is unchanged (the dropped commands are
+            // never re-sent below), but the gesture wake first spent by
+            // this flight's send re-owes a paced commandless redrive.
+            // Terminal-carrying batch flights are included: the
+            // same-envelope terminal lane skips clientCmd batch flights
+            // and this busy path never consults it, so the ladder is
+            // the terminal's only owner. Definitive busy proved the
+            // frozen terminal never ran, so the redrive is its first
+            // delivery, never a second application.
+            gestureWakeOwed = true;
+            armGestureWakeRetry();
+        }
         dropInlineBatch(batch, "definitive-retry-exhausted");
         return true;
     };
@@ -5976,6 +6157,19 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // arming the retry.
             if (flight.gesture !== null && isTerminalCaptureOwed(flight)) {
                 lastResolvedCaptureSource = null;
+            }
+            // A bound busy/unavailable refusal of the flight that froze
+            // the current gesture snapshot proves the broker never ran
+            // it: re-owe the wake and arm its paced retry owner (the
+            // motion cooldown owns pure motion on the ladder's first
+            // steps, wakeFollowup below defers to an armed retry timer), so
+            // the final preview position never waits for the next
+            // native event when the pointer has stopped. Terminal
+            // flights keep the same-envelope retry above instead.
+            if ((rejection.kind === "busy" || rejection.kind === "unavailable") &&
+                flight.gesture === null && flight.source === gestureWakeFlightSource) {
+                gestureWakeOwed = true;
+                armGestureWakeRetry();
             }
             maybeRetryTerminalCapture(envelope, flight);
             if (pendingInline.length > 0) scheduleDrain();
@@ -6696,9 +6890,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 const drainObservation = captureForDispatch();
                 if (drainObservation === null) {
                     log("omnitiler:world:observe-invalid recovery=on-next-event");
+                    if (gestureWakeOwed) {
+                        armGestureWakeRetry();
+                    }
                     return;
                 }
-                spendGestureWakeOnSend(snapshotBeforeDrain,
+                settleGestureWakeOnSend(snapshotBeforeDrain,
                     sendCapture(drainObservation, state.focusChanges.freeze(drainObservation, focusStart),
                         null, [], null, crossing, drain));
                 return;
@@ -6722,9 +6919,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             const catchupObservation = captureForDispatch();
             if (catchupObservation === null) {
                 log("omnitiler:world:observe-invalid recovery=on-next-event");
+                if (gestureWakeOwed) {
+                    armGestureWakeRetry();
+                }
                 return;
             }
-            spendGestureWakeOnSend(snapshotBeforeCatchup,
+            settleGestureWakeOnSend(snapshotBeforeCatchup,
                 sendCapture(catchupObservation, state.focusChanges.freeze(catchupObservation, focusStart), null, [], null, crossing));
             return;
         }
@@ -6767,6 +6967,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const observation = captureForDispatch();
         if (observation === null) {
             log("omnitiler:world:observe-invalid recovery=on-next-event");
+            if (gestureWakeOwed) {
+                armGestureWakeRetry();
+            }
             return;
         }
         // Only an exactly contiguous unsent unsealed head rides this fresh
@@ -6781,7 +6984,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (batch.length >= MAX_INLINE_COMMANDS) break;
         }
         const focusCut = state.focusChanges.freeze(observation, focusStart);
-        spendGestureWakeOnSend(snapshotBeforeFresh,
+        settleGestureWakeOnSend(snapshotBeforeFresh,
             sendCapture(observation, focusCut, batch[0]?.command.op ?? null, batch, null, crossing));
         } finally {
             dispatchActive = false;
@@ -7450,6 +7653,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // outstanding slot so late callbacks no-op on the fence.
             waitLane.clearWaitOnStop();
             cancelGestureMotionCooldown();
+            clearGestureWakeRetry();
             // Settings teardown: drop the outstanding send and its timer so
             // late callbacks and timeouts no-op on the fence; nothing after
             // stop may settle, dirty, or redispatch settings.

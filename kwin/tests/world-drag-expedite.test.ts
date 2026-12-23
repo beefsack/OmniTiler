@@ -16,7 +16,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { WORLD_DEBOUNCE_MS, WORLD_TIMEOUT_MS } from "../src/world-entry";
+import { WAIT_HOST_DEADLINE_MS, WORLD_DEBOUNCE_MS, WORLD_TIMEOUT_MS } from "../src/world-entry";
 import {
     describeCount, discover, inlineCommandsAt, makeHarness, winById,
     type Harness, type Timer,
@@ -115,6 +115,74 @@ function pendingDelays(h: Harness): number[] {
     return h.timers.filter((t) => !t.cancelled && !t.fired).map((t) => t.delayMs);
 }
 
+// Fires the most recently armed host-deadline timer (the gesture-wake
+// retry's persisted cadence; older host timers sit earlier in the
+// list) and pumps any 0 ms dispatch it arms.
+function fireHostRetryTimer(h: Harness): void {
+    let at = -1;
+    for (let i = h.timers.length - 1; i >= 0; i -= 1) {
+        const timer = h.timers[i] as Timer;
+        if (!timer.cancelled && !timer.fired && timer.delayMs === WAIT_HOST_DEADLINE_MS) {
+            at = i;
+            break;
+        }
+    }
+    assert.ok(at >= 0, "expected an armed host-deadline retry timer");
+    h.fireNextTimer(WAIT_HOST_DEADLINE_MS, at);
+    h.runTimers(0);
+}
+
+// Fires one gesture-wake ladder step. When the previous successful
+// send left the 16 ms motion cooldown armed, the step's wake rides
+// it (pure motion floor), so the cooldown expiry is fired next to
+// complete the step's dispatch.
+function fireRetryStep(h: Harness, delayMs: number): void {
+    if (delayMs === WAIT_HOST_DEADLINE_MS) {
+        fireHostRetryTimer(h);
+    } else {
+        // Fire the exact step timer most recently armed: the harness
+        // otherwise picks the smallest due delay (a pending 16 ms
+        // cooldown would win over a 120+ ms step).
+        let at = -1;
+        for (let i = h.timers.length - 1; i >= 0; i -= 1) {
+            const timer = h.timers[i] as Timer;
+            if (!timer.cancelled && !timer.fired && timer.delayMs === delayMs) {
+                at = i;
+                break;
+            }
+        }
+        assert.ok(at >= 0, `expected an armed ${delayMs} ms retry timer`);
+        h.fireNextTimer(delayMs, at);
+        h.runTimers(0);
+    }
+    if (pendingDelays(h).includes(16)) {
+        h.fireNextTimer(16, 0);
+        h.runTimers(0);
+    }
+}
+
+// Adds individually-valid windows whose long text fields (caption,
+// windowRole, resourceClass, desktopFileName - each under the 4096
+// byte observe bound) push the frozen envelope past the request cap,
+// so sendCapture itself refuses oversize after a successful capture.
+// Returns a restore function removing them.
+function addOversizeWindows(h: Harness): () => void {
+    const template = winById(h, "win-a");
+    const longText = "x".repeat(4000);
+    const originalLength = h.wins.length;
+    h.wins.push(...Array.from({ length: 300 }, (_, i) => ({
+        ...template,
+        internalId: `win-oversize-${i}`,
+        caption: longText,
+        windowRole: longText,
+        resourceClass: longText,
+        desktopFileName: longText,
+    })));
+    return (): void => {
+        h.wins.length = originalLength;
+    };
+}
+
 // Answers one captured DescribeWorld with a bound busy rejection naming
 // the flight's own source/watermark/gen, exactly as the broker refuses
 // a capture while it cannot admit work.
@@ -126,6 +194,22 @@ function answerBusyBound(h: Harness, index: number): void {
     h.answered.add(index);
     call.callback(JSON.stringify({
         v: 4, outcome: "rejected", kind: "busy", message: "busy",
+        gen: body["gen"], source: body["source"], nativeInvalid: body["nativeInvalid"],
+        clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
+    }));
+}
+
+// Answers one captured DescribeWorld with a bound queue-full rejection
+// naming the flight's own bindings, exactly as the broker refuses a
+// capture admitted past its queue bound.
+function answerQueueFullBound(h: Harness, index: number): void {
+    const call = h.calls[index];
+    assert.ok(call !== undefined && call.method === "DescribeWorld" && !h.answered.has(index),
+        `queue-full answer needs a held DescribeWorld at ${index}`);
+    const body = JSON.parse(call.payload) as Record<string, unknown>;
+    h.answered.add(index);
+    call.callback(JSON.stringify({
+        v: 4, outcome: "rejected", kind: "queue-full", message: "queue-full",
         gen: body["gen"], source: body["source"], nativeInvalid: body["nativeInvalid"],
         clock: "0", gestureAssoc: null, gestureSettledAssoc: null,
     }));
@@ -1115,6 +1199,978 @@ describe("kwin drag dispatch expedite review regressions", () => {
             }
             assert.ok(describeCount(h) >= base + 2, "pre-rotation captures dispatched as expected");
         } finally {
+            await h.stop();
+        }
+    });
+});
+
+// Wake-gap regressions: an owed gesture wake must keep a live owner
+// after a busy refusal, a local send failure just past the motion
+// cooldown, and a queue-full drain whose own encode fails. In each
+// leg the pointer then stops, so no later native event re-drives the
+// wake; only the retry owner may dispatch the owed capture.
+describe("kwin drag dispatch wake-gap regressions", () => {
+    it("W1: busy-refused motion capture re-drives the final position after the cooldown, with no new native event", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            const flightIndex = lastDescribeIndex(h);
+            assert.equal(describeCount(h), base + 2, "motion capture dispatched");
+
+            // The busy reply lands after the 16 ms motion cooldown has
+            // already expired (reply latency past the floor), and the
+            // pointer then stops: no newer snapshot re-owes the wake.
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, flightIndex);
+
+            // The owed wake must not expedite an ordinary native event.
+            h.fire("windowActivated");
+            const delays = pendingDelays(h);
+            assert.ok(delays.includes(WORLD_DEBOUNCE_MS) && !delays.includes(0),
+                "ordinary event after the busy refusal stays on the 120 ms debounce");
+
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3,
+                "busy-refused final motion re-drives without any new native gesture event");
+            const gesture = gestureAt(h, lastDescribeIndex(h));
+            assert.equal(gesture["phase"], "updated");
+            assert.deepEqual(gesture["cursor"], [60, 60], "final position carried by the re-drive");
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("W2: send failure just after the motion cooldown re-drives the coalesced motion, with no new native event", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(16), "cooldown armed after the motion send");
+
+            // Final motion coalesces inside the cooldown; at expiry its
+            // dispatch timer fires and the local send fails oversize.
+            driver.deliver({ phase: "updated", cursor: [80, 80] });
+            const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+            const screen = screens[0] as Record<string, unknown>;
+            const originalName = screen["name"];
+            screen["name"] = "x".repeat(5_000_000);
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2, "oversize send fails without dispatching a capture");
+            screen["name"] = originalName;
+
+            // The pointer has stopped. Only a retry owner may dispatch.
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3,
+                "failed motion send re-drives without any new native gesture event");
+            const gesture = gestureAt(h, lastDescribeIndex(h));
+            assert.equal(gesture["phase"], "updated");
+            assert.deepEqual(gesture["cursor"], [80, 80], "coalesced final position carried by the re-drive");
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("W3: queue-full drain that fails to encode re-drives the release, with no new native event", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            fileFocusRight(h);
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            const commandIndex = lastDescribeIndex(h);
+            assert.equal(describeCount(h), base + 1, "command flight dispatched");
+            assert.ok(inlineCommandsAt(h, commandIndex).length > 0, "command flight carries the inline batch");
+
+            // The whole drag lands while the command flight owns the wire.
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+
+            // Bound queue-full refusal owes an inline-free drain, whose
+            // own send then fails oversize (encode failure).
+            answerQueueFullBound(h, commandIndex);
+            assert.ok(pendingDelays(h).includes(0), "queue-full drain timer armed");
+            const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+            const screen = screens[0] as Record<string, unknown>;
+            const originalName = screen["name"];
+            screen["name"] = "x".repeat(5_000_000);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 1, "drain encode failure dispatches no capture");
+            screen["name"] = originalName;
+
+            // No later native change: only a retry owner may dispatch.
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2,
+                "encode-failed drain re-drives the release without any new native change");
+            const gesture = gestureAt(h, lastDescribeIndex(h));
+            assert.equal(gesture["phase"], "released");
+            assert.deepEqual(gesture["cursor"], [150, 150]);
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks after the re-driven drain capture");
+            await h.settle();
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Persistent busy broker: the motion retry ladder is 16, 16, 120,
+    // 250, 500, 1000 ms, then 1 retry per host deadline (25 s) until
+    // transmitted. Over the simulated 77,030 ms below that is exactly
+    // 1 initial + 9 ladder retries = 10 motion captures.
+    it("W1 persistent: permanently busy broker stays within the ladder retry bound", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2, "initial motion capture dispatched");
+            let virtualMs = 0;
+            // Reply lands past the cooldown: ladder retry 1 arms at 16 ms.
+            h.fireNextTimer(16, 0);
+            virtualMs += 16;
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            virtualMs += 16;
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3, "ladder retry 1 dispatched at 16 ms");
+            // Busy again inside the fresh cooldown: ladder retry 2 rides it.
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            virtualMs += 16;
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "ladder retry 2 dispatched at the floor pace");
+            // Busy again: ladder step 3 arms at 120 ms alongside the
+            // floor cooldown (never cancelled); its expiry defers to
+            // the armed retry for this same snapshot.
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed");
+            assert.ok(pendingDelays(h).includes(16), "the 16 ms floor is never cancelled along the ladder");
+            h.fireNextTimer(16, 0);
+            virtualMs += 16;
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "cooldown expiry does not preempt the armed ladder retry");
+
+            h.fireNextTimer(120, 0);
+            virtualMs += 120;
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5, "ladder retry 3 dispatched at 120 ms");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 250);
+            virtualMs += 250 + 16;
+            assert.equal(describeCount(h), base + 6, "ladder retry 4 dispatched at 250 ms");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 500);
+            virtualMs += 500 + 16;
+            assert.equal(describeCount(h), base + 7, "ladder retry 5 dispatched at 500 ms");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 1_000);
+            virtualMs += 1_000 + 16;
+            assert.equal(describeCount(h), base + 8, "ladder retry 6 dispatched at 1,000 ms");
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(WAIT_HOST_DEADLINE_MS), "host-deadline step armed past the ladder");
+            fireRetryStep(h, WAIT_HOST_DEADLINE_MS);
+            virtualMs += WAIT_HOST_DEADLINE_MS + 16;
+            assert.equal(describeCount(h), base + 9, "host retry 1 dispatched after one host deadline");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, WAIT_HOST_DEADLINE_MS);
+            virtualMs += WAIT_HOST_DEADLINE_MS + 16;
+            assert.equal(describeCount(h), base + 10, "host retry 2 dispatched after the second host deadline");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, WAIT_HOST_DEADLINE_MS);
+            virtualMs += WAIT_HOST_DEADLINE_MS + 16;
+            assert.equal(describeCount(h), base + 11, "host retry 3 dispatched after the third host deadline");
+
+            // 77,030 ms simulated: exactly 1 initial + 9 retries.
+            assert.ok(virtualMs >= 60_000, `virtual elapsed ${virtualMs} ms simulated`);
+            assert.equal(describeCount(h) - base, 11,
+                "motion attempts exactly 1 initial + 6 ladder + 3 host retries over 77,030 ms");
+
+            // The owner persists: once the broker accepts, the final
+            // position still lands with no new native event.
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [60, 60]);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Persistent encode failure on the fresh lane: same bound counted
+    // in failed dispatch attempts (observe-invalid logs), with zero
+    // captures reaching the broker while the failure persists.
+    it("W2 persistent: permanently failing send stays within the ladder retry bound", async () => {
+        const h = await makeGestureHarness();
+        const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+        const screen = screens[0] as Record<string, unknown>;
+        const originalName = screen["name"];
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            driver.deliver({ phase: "updated", cursor: [80, 80] });
+            const failures = (): number =>
+                h.logs.filter((line) => line.includes("observe-invalid")).length;
+            const logBase = failures();
+            screen["name"] = "x".repeat(5_000_000);
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(failures() - logBase, 1, "initial failed send");
+            // Ladder retries 1-9 at 16, 16, 120, 250, 500, 1000 ms,
+            // then host-deadline steps: exactly one failed attempt per
+            // step over 76,902 ms simulated.
+            const ladder: readonly number[] = [16, 16, 120, 250, 500, 1_000,
+                WAIT_HOST_DEADLINE_MS, WAIT_HOST_DEADLINE_MS, WAIT_HOST_DEADLINE_MS];
+            let virtualMs = 16;
+            ladder.forEach((delayMs, index) => {
+                if (delayMs === WAIT_HOST_DEADLINE_MS) {
+                    fireHostRetryTimer(h);
+                } else {
+                    h.fireNextTimer(delayMs, 0);
+                    h.runTimers(0);
+                }
+                virtualMs += delayMs;
+                assert.equal(failures() - logBase, index + 2, `ladder retry ${index + 1} fired at ${delayMs} ms`);
+            });
+            assert.ok(virtualMs >= 60_000, `virtual elapsed ${virtualMs} ms simulated`);
+            assert.equal(failures() - logBase, 10,
+                "1 initial + 9 ladder/host attempts over 76,902 ms simulated");
+            assert.equal(describeCount(h), base + 2, "no capture reaches the broker while the send keeps failing");
+
+            // The owner persists at the host cadence once the failure clears.
+            screen["name"] = originalName;
+            fireHostRetryTimer(h);
+            assert.equal(describeCount(h), base + 3, "host retry dispatches once the send works again");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [80, 80]);
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            screen["name"] = originalName;
+            await h.stop();
+        }
+    });
+
+    // Persistent encode failure on the queue-full drain lane: same
+    // bound, counted in failed drain attempts, and the held release
+    // still lands when the failure clears.
+    it("W3 persistent: permanently failing drain encode stays within the ladder retry bound", async () => {
+        const h = await makeGestureHarness();
+        const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+        const screen = screens[0] as Record<string, unknown>;
+        const originalName = screen["name"];
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            fileFocusRight(h);
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            const commandIndex = lastDescribeIndex(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+            const failures = (): number =>
+                h.logs.filter((line) => line.includes("observe-invalid")).length;
+            const logBase = failures();
+            answerQueueFullBound(h, commandIndex);
+            screen["name"] = "x".repeat(5_000_000);
+            h.runTimers(0);
+            assert.equal(failures() - logBase, 1, "initial drain encode failure");
+            const ladder: readonly number[] = [16, 16, 120, 250, 500, 1_000,
+                WAIT_HOST_DEADLINE_MS, WAIT_HOST_DEADLINE_MS, WAIT_HOST_DEADLINE_MS];
+            let virtualMs = 0;
+            ladder.forEach((delayMs, index) => {
+                if (delayMs === WAIT_HOST_DEADLINE_MS) {
+                    fireHostRetryTimer(h);
+                } else {
+                    h.fireNextTimer(delayMs, 0);
+                    h.runTimers(0);
+                }
+                virtualMs += delayMs;
+                assert.equal(failures() - logBase, index + 2, `ladder retry ${index + 1} fired at ${delayMs} ms`);
+            });
+            assert.ok(virtualMs >= 60_000, `virtual elapsed ${virtualMs} ms simulated`);
+            assert.equal(failures() - logBase, 10,
+                "1 initial + 9 ladder/host attempts over 76,902 ms simulated");
+            assert.equal(describeCount(h), base + 1, "no drain capture reaches the broker while the encode keeps failing");
+
+            screen["name"] = originalName;
+            fireHostRetryTimer(h);
+            assert.equal(describeCount(h), base + 2, "host retry dispatches the held release once the encode works again");
+            assert.equal(gestureAt(h, lastDescribeIndex(h))["phase"], "released");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [150, 150]);
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks after the recovered drain capture");
+            await h.settle();
+        } finally {
+            screen["name"] = originalName;
+            await h.stop();
+        }
+    });
+
+    it("stop clears an armed gesture-wake retry timer", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(16), "retry timer armed after the busy refusal");
+
+            h.handle.stop();
+            assert.ok(!pendingDelays(h).includes(16), "stop retires the retry timer");
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2, "no retry capture after stop");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("generation rotation clears the retry and never transmits the stale motion", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3, "retry capture dispatched");
+            const flightIndex = lastDescribeIndex(h);
+
+            // The retry flight is answered with a bound generation
+            // mismatch: rediscovery under a fresh generation must
+            // retire the retry lane with the dead generation.
+            const flightBody = JSON.parse(h.calls[flightIndex]?.payload as string) as Record<string, unknown>;
+            h.answered.add(flightIndex);
+            h.calls[flightIndex]?.callback(JSON.stringify({
+                v: 4, outcome: "rejected", kind: "generation-mismatch", message: "stale",
+                gen: flightBody["gen"], source: flightBody["source"],
+                nativeInvalid: flightBody["nativeInvalid"], clock: "0",
+                gestureAssoc: null, gestureSettledAssoc: null,
+            }));
+            await h.settle();
+            assert.ok(!pendingDelays(h).includes(16), "rotation retires the retry timer");
+            const settled = describeCount(h);
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), settled, "no stale retry capture after rotation");
+            for (let at = flightIndex + 1; at < h.calls.length; at += 1) {
+                if (h.calls[at]?.method !== "DescribeWorld") {
+                    continue;
+                }
+                const gesture = reportAt(h, at)["nativeGesture"] as Record<string, unknown> | null;
+                if (gesture !== null && gesture["phase"] === "updated") {
+                    assert.notDeepEqual(gesture["cursor"], [60, 60],
+                        "stale refused motion never crosses the rotation");
+                }
+            }
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("release supersedes an armed motion retry: no stale motion capture follows", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(16), "motion retry armed");
+
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+            assert.ok(pendingDelays(h).includes(0), "release preempts at 0 ms");
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3, "release capture dispatched, not the stale motion retry");
+            assert.equal(gestureAt(h, lastDescribeIndex(h))["phase"], "released");
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks exactly once");
+            await h.settle();
+            const settled = describeCount(h);
+            h.runTimers(16);
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            assert.equal(describeCount(h), settled, "retired motion retry never fires a stale capture");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Fullscreen no longer drops the owed wake at once: the finite
+    // ladder (16, 16, 120, 250, 500, 1000 ms) still runs, then the
+    // wake drops with no 25 s step and never resurrects.
+    it("live fullscreen runs the finite ladder then drops the owed wake and stays silent", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(16), "retry timer armed");
+
+            winById(h, "win-b").fullScreen = true;
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3, "ladder retry 1 dispatched while fullscreen");
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "ladder retry 2 dispatched while fullscreen");
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed while fullscreen");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "cooldown expiry defers to the armed ladder retry");
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5, "ladder retry 3 dispatched at 120 ms while fullscreen");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 250);
+            assert.equal(describeCount(h), base + 6, "ladder retry 4 dispatched at 250 ms while fullscreen");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 500);
+            assert.equal(describeCount(h), base + 7, "ladder retry 5 dispatched at 500 ms while fullscreen");
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 1_000);
+            assert.equal(describeCount(h), base + 8, "ladder retry 6 dispatched at 1,000 ms while fullscreen");
+            answerBusyBound(h, lastDescribeIndex(h));
+            for (const delayMs of [120, 250, 500, 1_000] as const) {
+                assert.ok(!pendingDelays(h).includes(delayMs), `no ${delayMs} ms retry owner remains after the ladder ends`);
+            }
+
+            h.runTimers(1_000);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 8, "no 25 s step fires while fullscreen: the lane stays silent");
+            winById(h, "win-b").fullScreen = false;
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 8, "dropped retry does not resurrect when fullscreen clears");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Review PB: a new snapshot identity must reprogram an armed
+    // retry cadence. A release whose first dispatch fails locally
+    // after motion retries already escalated along the ladder must
+    // re-drive at the ladder's first 16 ms step, not inherit the
+    // armed 120 ms timer.
+    it("PB: release re-drive restarts the ladder inherited from motion retries", async () => {
+        const h = await makeGestureHarness();
+        const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+        const screen = screens[0] as Record<string, unknown>;
+        const originalName = screen["name"];
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(120),
+                "motion retries escalated to the 120 ms ladder step");
+
+            // The release's own 0 ms dispatch fails locally once
+            // (transient unreadable inventory), then the fault clears.
+            screen["name"] = "x".repeat(5_000_000);
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "failed release dispatch reaches no capture");
+            screen["name"] = originalName;
+
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5,
+                "release re-drives at the ladder restart under its own identity, not the inherited 120 ms timer");
+            assert.equal(gestureAt(h, lastDescribeIndex(h))["phase"], "released");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [150, 150]);
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks after the reprogrammed re-drive");
+        } finally {
+            screen["name"] = originalName;
+            await h.stop();
+        }
+    });
+
+    // Review PA: along and past the ladder the motion cooldown must
+    // keep flooring pure motion. A newer updated snapshot arriving
+    // after ladder exhaustion (host step armed) dispatches at
+    // cooldown expiry, never at 0 ms.
+    it("PA: newer pure motion still respects the 16 ms floor after ladder exhaustion", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "cooldown expiry defers to the armed 120 ms ladder step");
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 250);
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 500);
+            answerBusyBound(h, lastDescribeIndex(h));
+            fireRetryStep(h, 1_000);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(WAIT_HOST_DEADLINE_MS),
+                "motion retries escalated past the ladder to the host step");
+
+            driver.deliver({ phase: "updated", cursor: [70, 70] });
+            assert.ok(!pendingDelays(h).includes(0),
+                "newer pure motion does not dispatch at 0 ms under the floor");
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 8, "no capture before the floor expires");
+
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 9, "newer motion dispatches at cooldown expiry");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [70, 70]);
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Review PD: motion frozen into a capture carrying an inline
+    // batch is spent at send. When bound busy definitive retries
+    // exhaust and drop the batch (commands never re-sent), the owed
+    // gesture wake re-owes with a paced owner so the final preview
+    // still re-drives commandless with the pointer stopped.
+    it("PD: batch-carried motion re-drives commandless after definitive busy retries exhaust", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            // Filing dispatches synchronously, so deliver the motion
+            // first: the batch capture freezes [60, 60]. requestFocus
+            // files the unsealed lane (a sealed press never spends the
+            // wake at send and would mask the strand).
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.handle.requestFocus("right");
+            h.runTimers(0);
+            const firstIndex = lastDescribeIndex(h);
+            assert.equal(describeCount(h), base + 2, "batch motion capture dispatched");
+            assert.ok(inlineCommandsAt(h, firstIndex).length > 0, "capture carries the inline batch");
+            assert.deepEqual(gestureAt(h, firstIndex)["cursor"], [60, 60], "capture froze the motion");
+
+            answerBusyBound(h, firstIndex);
+            h.runTimers(0);
+            const secondIndex = lastDescribeIndex(h);
+            assert.ok(secondIndex > firstIndex, "first definitive retry re-sends the batch");
+            answerBusyBound(h, secondIndex);
+            h.runTimers(0);
+            const thirdIndex = lastDescribeIndex(h);
+            assert.ok(thirdIndex > secondIndex, "second definitive retry re-sends the batch");
+            answerBusyBound(h, thirdIndex);
+
+            // Batch dropped; pointer stopped. Only the re-owed wake's
+            // paced owner may dispatch the final preview.
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5,
+                "exhausted batch motion re-drives without any new native event");
+            const gesture = gestureAt(h, lastDescribeIndex(h));
+            assert.equal(gesture["phase"], "updated");
+            assert.deepEqual(gesture["cursor"], [60, 60]);
+            assert.equal(inlineCommandsAt(h, lastDescribeIndex(h)).length, 0,
+                "dropped commands are never re-sent by the re-drive");
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("PD persistent: busy after batch exhaustion stays within the ladder bound and never re-sends the dropped batch", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.handle.requestFocus("right");
+            h.runTimers(0);
+            const firstIndex = lastDescribeIndex(h);
+            assert.ok(inlineCommandsAt(h, firstIndex).length > 0, "capture carries the inline batch");
+            answerBusyBound(h, firstIndex);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.equal(describeCount(h), base + 4, "1 started + 3 definitive batch attempts, batch dropped");
+
+            // Post-drop commandless re-drives under persistent busy:
+            // fast retry 1 rides the still-armed first cooldown.
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5, "first post-drop re-drive dispatched");
+            assert.equal(inlineCommandsAt(h, lastDescribeIndex(h)).length, 0, "dropped batch not re-sent");
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 6, "fast retry 2 dispatched at the floor pace");
+            assert.equal(inlineCommandsAt(h, lastDescribeIndex(h)).length, 0, "dropped batch not re-sent");
+            // Busy again: the 120 ms ladder step arms while the floor
+            // cooldown stays; its expiry defers to the armed step.
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 6,
+                "cooldown expiry defers to the armed ladder retry for the same snapshot");
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 7,
+                "1 started + 3 batch attempts + 3 post-drop attempts (2 floor-paced + 1 at 120 ms) over 168 ms simulated");
+            assert.equal(inlineCommandsAt(h, lastDescribeIndex(h)).length, 0, "dropped batch not re-sent");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [60, 60]);
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Item 2: a terminal frozen into a command-batch capture is
+    // spent at send with flight.gesture non-null, so the gesture
+    // re-owe (gesture-only condition) and the terminal same-envelope
+    // lane (clientCmd batch flights skip it) both miss it when
+    // definitive busy retries exhaust. The ladder redrive must still
+    // deliver the terminal exactly once, commandless.
+    it("PD-terminal: batch-carried release re-drives commandless after definitive busy retries exhaust", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+            h.handle.requestFocus("right");
+            h.runTimers(0);
+            const firstIndex = lastDescribeIndex(h);
+            assert.equal(describeCount(h), base + 2, "batch terminal capture dispatched");
+            assert.ok(inlineCommandsAt(h, firstIndex).length > 0, "capture carries the inline batch");
+            assert.equal(gestureAt(h, firstIndex)["phase"], "released", "capture froze the release");
+
+            answerBusyBound(h, firstIndex);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.equal(describeCount(h), base + 4, "1 started + 3 definitive batch attempts, batch dropped");
+
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5,
+                "exhausted batch release re-drives without any new native event");
+            const gesture = gestureAt(h, lastDescribeIndex(h));
+            assert.equal(gesture["phase"], "released");
+            assert.deepEqual(gesture["cursor"], [150, 150]);
+            assert.equal(inlineCommandsAt(h, lastDescribeIndex(h)).length, 0,
+                "dropped commands are never re-sent by the re-drive");
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks exactly once after the re-drive");
+            await h.settle();
+            const settled = describeCount(h);
+            h.runTimers(1000);
+            h.runTimers(0);
+            assert.equal(describeCount(h), settled, "release is never applied twice");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("PD-terminal: batch-carried cancel re-drives commandless after definitive busy retries exhaust", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            driver.deliver({ phase: "cancelled", cursor: [150, 150] });
+            h.handle.requestFocus("right");
+            h.runTimers(0);
+            const firstIndex = lastDescribeIndex(h);
+            assert.equal(describeCount(h), base + 2, "batch terminal capture dispatched");
+            assert.ok(inlineCommandsAt(h, firstIndex).length > 0, "capture carries the inline batch");
+            assert.equal(gestureAt(h, firstIndex)["phase"], "cancelled", "capture froze the cancel");
+
+            answerBusyBound(h, firstIndex);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.equal(describeCount(h), base + 4, "1 started + 3 definitive batch attempts, batch dropped");
+
+            h.runTimers(16);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5,
+                "exhausted batch cancel re-drives without any new native event");
+            const gesture = gestureAt(h, lastDescribeIndex(h));
+            assert.equal(gesture["phase"], "cancelled");
+            assert.deepEqual(gesture["cursor"], [150, 150]);
+            assert.equal(inlineCommandsAt(h, lastDescribeIndex(h)).length, 0,
+                "dropped commands are never re-sent by the re-drive");
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks exactly once after the re-drive");
+            await h.settle();
+            const settled = describeCount(h);
+            h.runTimers(1000);
+            h.runTimers(0);
+            assert.equal(describeCount(h), settled, "cancel is never applied twice");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Real sendCapture-false on the fresh lane: the capture freezes
+    // validly but the envelope exceeds the request cap, so the send
+    // itself refuses. The settle retry bound is the delay ladder
+    // (16, 16, 120, 250, ...), counted in oversize refusals.
+    it("W2 real send: oversize fresh envelope re-drives the coalesced motion within the retry bound", async () => {
+        const h = await makeGestureHarness();
+        let restoreWindows: (() => void) | null = null;
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            driver.deliver({ phase: "updated", cursor: [80, 80] });
+            const oversizeAttempts = (): number =>
+                h.logs.filter((line) => line.includes("request-oversize")).length;
+            const logBase = oversizeAttempts();
+            restoreWindows = addOversizeWindows(h);
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2, "oversize send refuses without dispatching a capture");
+            assert.equal(oversizeAttempts() - logBase, 1, "initial sendCapture oversize refusal");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(oversizeAttempts() - logBase, 2, "ladder retry 1 at the floor pace");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(oversizeAttempts() - logBase, 3, "ladder retry 2 at the floor pace");
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed");
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            assert.equal(oversizeAttempts() - logBase, 4,
+                "1 initial + ladder retries at 16, 16, 120 ms over 152 ms simulated");
+            assert.equal(describeCount(h), base + 2, "no capture reaches the broker while the envelope stays oversize");
+
+            restoreWindows();
+            restoreWindows = null;
+            h.fireNextTimer(250, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 3, "250 ms ladder retry dispatches once the envelope fits again");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [80, 80]);
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            restoreWindows?.();
+            await h.stop();
+        }
+    });
+
+    // Real sendCapture-false on the drain lane: the queue-full drain
+    // capture freezes validly but refuses oversize, parking the drain
+    // behind its watermark. The retry must unblock and re-drain, under
+    // the same attempt bound, never stranding the held release.
+    it("W3 real send: oversize drain envelope unblocks and re-drives the release within the retry bound", async () => {
+        const h = await makeGestureHarness();
+        let restoreWindows: (() => void) | null = null;
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            fileFocusRight(h);
+            h.runTimers(WORLD_DEBOUNCE_MS);
+            const commandIndex = lastDescribeIndex(h);
+            assert.equal(describeCount(h), base + 1, "command flight dispatched");
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+            const oversizeAttempts = (): number =>
+                h.logs.filter((line) => line.includes("request-oversize")).length;
+            const logBase = oversizeAttempts();
+            answerQueueFullBound(h, commandIndex);
+            restoreWindows = addOversizeWindows(h);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 1, "oversize drain send refuses without dispatching a capture");
+            assert.equal(oversizeAttempts() - logBase, 1, "initial drain sendCapture oversize refusal");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(oversizeAttempts() - logBase, 2, "ladder retry 1 unblocks and re-drains at the floor pace");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(oversizeAttempts() - logBase, 3, "ladder retry 2 unblocks and re-drains at the floor pace");
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed");
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            assert.equal(oversizeAttempts() - logBase, 4,
+                "1 initial + ladder retries at 16, 16, 120 ms over 152 ms simulated");
+            assert.equal(describeCount(h), base + 1, "no drain capture reaches the broker while the envelope stays oversize");
+
+            restoreWindows();
+            restoreWindows = null;
+            h.fireNextTimer(250, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2, "250 ms ladder retry dispatches the held release once the envelope fits again");
+            assert.equal(gestureAt(h, lastDescribeIndex(h))["phase"], "released");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [150, 150]);
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks after the recovered drain capture");
+            await h.settle();
+        } finally {
+            restoreWindows?.();
+            await h.stop();
+        }
+    });
+
+    // Broker clearing after ~100 ms: the ladder's 120 ms step (152 ms
+    // cumulative) delivers the final motion position and a release
+    // promptly, long before any host-deadline step.
+    it("ladder: broker clearing after ~100 ms delivers the final motion position promptly", async () => {
+        const h = await makeGestureHarness();
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+            driver.deliver({ phase: "updated", cursor: [60, 60] });
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            answerBusyBound(h, lastDescribeIndex(h));
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 4, "cooldown expiry defers to the 120 ms step");
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 5,
+                "120 ms step dispatches the final position once the broker accepts");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [60, 60]);
+            await answerCapture(h, lastDescribeIndex(h));
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("ladder: broker clearing after ~100 ms delivers the release promptly", async () => {
+        const h = await makeGestureHarness();
+        const screens = h.workspace["screens"] as Array<Record<string, unknown>>;
+        const screen = screens[0] as Record<string, unknown>;
+        const originalName = screen["name"];
+        try {
+            const driver = makeGestureDriver(h);
+            const base = describeCount(h);
+            driver.deliver({ phase: "started", cursor: [30, 30] });
+            h.runTimers(0);
+            await answerCapture(h, lastDescribeIndex(h));
+
+            screen["name"] = "x".repeat(5_000_000);
+            driver.deliver({ phase: "released", cursor: [150, 150] });
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 1, "failed release dispatch reaches no capture");
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            h.fireNextTimer(16, 0);
+            h.runTimers(0);
+            assert.ok(pendingDelays(h).includes(120), "120 ms ladder step armed");
+            screen["name"] = originalName;
+            h.fireNextTimer(120, 0);
+            h.runTimers(0);
+            assert.equal(describeCount(h), base + 2,
+                "120 ms step dispatches the release once the broker accepts");
+            assert.equal(gestureAt(h, lastDescribeIndex(h))["phase"], "released");
+            assert.deepEqual(gestureAt(h, lastDescribeIndex(h))["cursor"], [150, 150]);
+            await answerCapture(h, lastDescribeIndex(h));
+            assert.equal(driver.answerAckIdle(), true, "terminal acks after the prompt ladder delivery");
+        } finally {
+            screen["name"] = originalName;
             await h.stop();
         }
     });
