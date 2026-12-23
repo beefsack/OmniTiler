@@ -329,6 +329,8 @@ export class GnomeOverlayRenderer {
     // stored colours to the actors that are already shown; it
     // never re-evaluates joins/geometry/stacking, never pins,
     // proves or shows, and cannot make a hidden surface visible.
+    // A hidden actor keeps its old style: re-show and fast paths must
+    // re-apply the current style and fail closed before painting.
     // The one structural act is preview retirement: with the
     // preview switch off, the retained preview input drops and
     // only the preview hides (border/underlay paint untouched),

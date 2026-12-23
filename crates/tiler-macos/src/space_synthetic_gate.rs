@@ -266,7 +266,8 @@ fn require_synthetic_target(
 /// Live fence for a Mission Control fallback selection (opening MC and
 /// pressing a Space): the fresh native topology must be nonempty and EVERY
 /// display's current Space must read a positive user type. Applied before
-/// Mission Control opens, never only before the press.
+/// Mission Control opens, never only before the press. A fallback route
+/// keeps every gate and cancellation check of the primary route it replaces.
 #[cfg(target_os = "macos")]
 pub(crate) fn require_mc_fallback() -> Result<(), String> {
     let rows =

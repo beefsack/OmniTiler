@@ -116,6 +116,8 @@ export function createWorldWaitLane(deps: WorldWaitLaneDeps): WorldWaitLane {
         cancelWaitWatchdog();
         cancelWaitRecovery();
     };
+    // Opening the discovery hold clears it here; the discover path must
+    // re-arm the waiter (armWait) after this or the lane stays down.
     const noteBoundGeneration = (changed: boolean): void => {
         waitHoldForDiscovery = false;
         if (changed) {

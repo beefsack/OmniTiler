@@ -165,6 +165,8 @@ pub(crate) struct SelectionViewTarget {
     /// and mutable-output obligations never carry this stamp.
     pub static_follow: bool,
     /// The physical view a mutable-output follow is waiting to replace.
+    /// Idle adoption stays suppressed while this obligation is pending,
+    /// so every non-arrival drop of the flight must retire it too.
     pub follow_departing_view: Option<ViewRef>,
 }
 

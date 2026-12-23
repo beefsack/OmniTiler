@@ -514,6 +514,8 @@ pub(super) fn run_active_tick(
     if state.trace && !(woke || monitor_check) {
         owner_work.finish_turn(false);
     }
+    // Every wake producer above promotes `woke` before this gate: with
+    // no periodic timer left, one that did not would strand its consumer.
     if !(woke || monitor_check) {
         return Ok(TickFlow::Idle);
     }

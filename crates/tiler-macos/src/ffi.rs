@@ -2027,6 +2027,9 @@ mod macos {
     }
 
     // -- Raw foreign-pointer aliases (shared by the dynamic tables below) --
+    //
+    // Every dlsym'd signature below must match the host SDK widths exactly
+    // (unsigned long/size_t/UniCharCount are 64-bit here, never u32).
 
     type RawRef = *mut std::ffi::c_void;
     type RawConstRef = *const std::ffi::c_void;

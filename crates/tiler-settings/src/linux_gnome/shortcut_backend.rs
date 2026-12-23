@@ -30,7 +30,8 @@
 //!   blocker telling the user to run Restore first, then Apply again
 //!   (the explicit release path; overloads neither
 //!   `RelocateForeign` nor the trait). External drift on an owned
-//!   holder is likewise a Restore-first blocker.
+//!   holder is likewise a Restore-first blocker. Every such blocker must
+//!   clear via Plan Restore then Restore, never wedge unrelated Apply.
 //! * **Persisted intent.** `load_current` returns the authored intent
 //!   persisted in the own-schema `shortcut-backend-state` key (a
 //!   private versioned JSON document): profile, conflict mode,

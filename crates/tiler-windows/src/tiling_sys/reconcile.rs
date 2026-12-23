@@ -342,6 +342,8 @@ pub(super) fn sample_marked_hidden_claims_with<O, R>(
             }
         }
     });
+    // Retirement here runs after enumeration stamped this tick's tokens:
+    // reissue and patch both slices or a recycled handle inherits the identity.
     // Retired bound keys (unmarked candidates and marked `Retired`
     // alike) close and drop here, before the admission preamble below
     // can overwrite the key or re-admit a recycled generation as the
