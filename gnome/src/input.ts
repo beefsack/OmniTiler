@@ -479,15 +479,18 @@ export class GnomeInputTracker {
     // window. Latest-wins into the active grab's pending slot; an
     // unacknowledged started/update is replaced (the replacement
     // carries the immutable start snapshot core binds from).
-    noteWindowMoved(nativeWindow: unknown): void {
+    // True exactly when the row lane took the evidence (a row is
+    // queued and the capture wake armed); false leaves the caller
+    // on the ordinary invalidation lane.
+    noteWindowMoved(nativeWindow: unknown): boolean {
         const active = this.activeGrab;
         if (this.disposedFlag || active === null || active.stale || active.token === null || active.start === null) {
-            return;
+            return false;
         }
         if (!this.isActiveWindow(nativeWindow, active)) {
-            return;
+            return false;
         }
-        this.offerRow(this.makeRow(active, active.start, "updated", this.samplePointer(), false), false);
+        return this.offerRow(this.makeRow(active, active.start, "updated", this.samplePointer(), false), false) !== null;
     }
 
     // Meta.Display::grab-op-end. `currentEvent` is the native

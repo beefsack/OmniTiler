@@ -39,6 +39,7 @@ describe("extension enable/disable sequencing", () => {
             await bootParked(ext);
             display.fire("grab-op-begin", display as never, win as never, 1 as never);
             win.fire("position-changed", win as never);
+            __flushGlue();
             await flushMicrotasks();
             const startedBody = pendingPlannerBody("DescribeWorld");
             const startedReport = startedBody.report as { gestureIngress?: Record<string, unknown>; gesture?: boolean };
@@ -66,6 +67,7 @@ describe("extension enable/disable sequencing", () => {
             // Escape path: KEY_PRESS Escape at grab end cancels.
             display.fire("grab-op-begin", display as never, win as never, 1 as never);
             win.fire("position-changed", win as never);
+            __flushGlue();
             await flushMicrotasks();
             pendingPlannerBody("DescribeWorld");
             await acceptCapture();
@@ -185,6 +187,87 @@ describe("extension enable/disable sequencing", () => {
                 })
                 .filter((id) => id !== undefined && id === startedId);
             assert.equal(startedSends.length, 1, "started row is carried exactly once");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("grabbed-window motion ticks during a flight coalesce into the tracker row instead of staling the covering reply", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        let pointer: [number, number] = [5, 5];
+        scope.get_pointer = (): [number, number] => pointer;
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            const state = (ext as unknown as { _state: { log: { debug(message: string): void } } })._state;
+            let staleCount = 0;
+            const realDebug = state.log.debug.bind(state.log);
+            state.log.debug = (message: string): void => {
+                if (message.includes("event=capture-stale")) {
+                    staleCount += 1;
+                }
+                realDebug(message);
+            };
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            pointer = [9, 5];
+            win.fire("position-changed", win as never);
+            __flushGlue();
+            await flushMicrotasks();
+            const first = pendingPlannerBody("DescribeWorld");
+            const firstReport = first.report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(firstReport.gestureIngress?.phase, "updated");
+            assert.deepEqual(firstReport.gestureIngress?.cursor, [9, 5]);
+            // A user command pressed mid-drag queues behind the
+            // in-flight covering capture, in order.
+            assert.equal(__pressWmAction("workspace-select-2"), true);
+            // Motion ticks landing during the flight coalesce into
+            // the tracker row: they must not advance the floor and
+            // stale the reply the first tick already paid for.
+            pointer = [30, 5];
+            win.fire("position-changed", win as never);
+            pointer = [40, 5];
+            win.fire("position-changed", win as never);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld" && !call.completed).length,
+                1,
+                "ticks during the flight start no second flight",
+            );
+            await acceptCapture();
+            assert.equal(staleCount, 0, "the covering reply commits instead of landing stale");
+            // The queued command rides the next capture in order,
+            // carrying the latest coalesced row, never the stale one.
+            const second = pendingPlannerBody("DescribeWorld");
+            const secondReport = second.report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(secondReport.gestureIngress?.phase, "updated");
+            assert.deepEqual(secondReport.gestureIngress?.cursor, [40, 5], "latest tick wins the row slot");
+            const secondInline = second.inlineCommands as Array<{ op: string }> | undefined;
+            assert.deepEqual(secondInline?.map((cmd) => cmd.op), ["select-numbered"]);
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+            // The terminal still rides its own capture after the end.
+            gjsFake.currentEvent = grabEvent(7, 1, 0);
+            display.fire("grab-op-end", display as never, win as never, 1 as never);
+            gjsFake.currentEvent = null;
+            __flushGlue();
+            await flushMicrotasks();
+            const terminal = pendingPlannerBody("DescribeWorld");
+            const terminalReport = terminal.report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(terminalReport.gestureIngress?.phase, "released");
+            assert.equal(terminalReport.gestureIngress?.win, "71");
+            await acceptCapture();
+            assert.equal(staleCount, 0);
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -1701,6 +1784,7 @@ describe("extension enable/disable sequencing", () => {
                 : [x + Math.floor(width / 2), y + (mover.rect.y < y ? height - 10 : 10)];
             mover.rect = { ...mover.rect, x: pointer[0] - offset[0], y: pointer[1] - offset[1] };
             mover.fire("position-changed", mover as never);
+            __flushGlue();
             await drainPlannerToBroker(transport, replies);
 
             const reply = lastCaptureReply(replies);
@@ -2063,6 +2147,7 @@ describe("extension enable/disable sequencing", () => {
             mover.rect = { x: 220, y: 390, width: 200, height: 150 };
             pointer = [310, 400];
             mover.fire("position-changed", mover as never);
+            __flushGlue();
             await flushMicrotasks();
             const started = pendingPlannerBody("DescribeWorld");
             const sReport = started.report as {
@@ -2115,6 +2200,7 @@ describe("extension enable/disable sequencing", () => {
             mover.rect = { x: 225, y: 390, width: 200, height: 150 };
             pointer = [315, 400];
             mover.fire("position-changed", mover as never);
+            __flushGlue();
             await flushMicrotasks();
             const pending = pendingPlannerBody("DescribeWorld").report as typeof sReport;
             assert.equal(pending.gestureIngress?.phase, "updated");

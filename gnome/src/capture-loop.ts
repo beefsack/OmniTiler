@@ -842,8 +842,13 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
             }
             if (signal === "position-changed" || signal === "size-changed") {
                 // Grab evidence only: the tracker itself fences to
-                // the grabbed window and coalesces the row.
-                state.inputTracker?.noteWindowMoved(win);
+                // the grabbed window and coalesces the row. When
+                // the row lane took it, its own wake carries the
+                // capture; advancing the floor here too would stale
+                // every covering flight a motion tick lands in.
+                if (state.inputTracker?.noteWindowMoved(win) === true) {
+                    return;
+                }
             }
             if (signal === "workspace-changed" || signal === "notify::minimized") {
                 noteShowSettleTransition(state, win);

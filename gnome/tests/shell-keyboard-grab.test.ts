@@ -182,6 +182,7 @@ async function heldMoveStep(rig: Rig): Promise<void> {
     rig.mover.rect = { ...before, x: before.x + 10 };
     rig.mover.fire("position-changed", rig.mover as never);
     rig.pointerState.value = centreOf(rig.mover.rect);
+    __flushGlue();
     await flushMicrotasks();
     await park(rig);
 }
@@ -219,10 +220,9 @@ async function forwardHeldCall(rig: Rig, call: PendingCall): Promise<Record<stri
 // centre sample, frame +dx, position-changed, warp to the new
 // centre, then the coalesced wake idle (which starts the capture
 // run, or parks `capturePending` behind the in-flight one). A
-// second step while a capture is in flight also bumps the native
-// invalidation watermark through the ordinary signal handler, so
-// the in-flight reply lands stale - no synthetic cursor, no
-// pre-cooked reply.
+// second step's own tick only coalesces the row; callers land a
+// separate ordinary invalidation (restacked) when the held reply
+// must land stale - no synthetic cursor, no pre-cooked reply.
 async function heldStepInFlight(rig: Rig, dx = 10): Promise<PendingCall> {
     const before = cloneRect(rig.mover.rect);
     rig.pointerState.value = centreOf(before);
@@ -266,6 +266,7 @@ async function grabAndWalkToPreview(rig: Rig): Promise<Ingress | undefined> {
         mover.rect = { ...before, x: before.x + 10, y: before.y + dy };
         mover.fire("position-changed", mover as never);
         rig.pointerState.value = centreOf(mover.rect);
+        __flushGlue();
         await flushMicrotasks();
         await park(rig);
         const reply = lastCaptureReply(rig.replies);
@@ -280,8 +281,11 @@ async function grabAndWalkToPreview(rig: Rig): Promise<Ingress | undefined> {
 // Drive `count` stale rounds inside one capture run: the first
 // step starts the run in flight; each bump while a reply is held
 // makes it land stale (barrier continue spends the round) and
-// the loop immediately offers the next round's body. Returns
-// the next round's in-flight call. No glue flush during bumps.
+// the loop immediately offers the next round's body. The mover's
+// own tick only coalesces its row; a restack landing during the
+// flight is the ordinary invalidation that bumps the watermark.
+// Returns the next round's in-flight call. No glue flush during
+// bumps.
 async function driveStaleRounds(rig: Rig, count: number): Promise<PendingCall> {
     const mover = rig.mover;
     let call = await heldStepInFlight(rig, 10);
@@ -291,6 +295,7 @@ async function driveStaleRounds(rig: Rig, count: number): Promise<PendingCall> {
         mover.rect = { ...before, x: before.x + 10 };
         mover.fire("position-changed", mover as never);
         rig.pointerState.value = centreOf(mover.rect);
+        rig.display.fire("restacked");
         await flushMicrotasks();
         const staleReply = await forwardHeldCall(rig, call);
         assert.equal(staleReply["gestureSettled"], null, `stale round settles nothing (round ${i + 1}): ${JSON.stringify({ i, staleReply })}`);
@@ -325,11 +330,13 @@ async function resizeStepInFlight(rig: Rig): Promise<PendingCall> {
 // in flight (its broker reply will carry a controlled frame back
 // to the tile slot), then a grab begins on the mover and the
 // grab's first motion lands before that reply is delivered. The
-// first motion's production handler must synchronously advance
-// the native-invalidation floor so the old reply lands stale:
-// the mover takes no frame setter from it (ordinary equality no
-// longer masks this), its grabbed frame stays put, and the loop
-// covers the stale round with a fresh capture under the barrier.
+// grab-op-begin handler synchronously raises the native-
+// invalidation floor (raiseInvalidFloor), so the old reply lands
+// stale: the mover takes no frame setter from it (ordinary
+// equality no longer masks this), its grabbed frame stays put,
+// and the loop covers the stale round with a fresh capture under
+// the barrier. The first motion itself only coalesces its
+// tracker row; it does not bump the floor.
 async function ordinaryFlightGrabRace(rig: Rig, kind: "move" | "resize"): Promise<void> {
     const { mover, display } = rig;
     const movesBefore = mover.moveCalls.length;
@@ -517,10 +524,12 @@ describe("keyboard grab regressions (real broker)", () => {
             const grabIngress = await grabAndWalkToPreview(rig);
 
             // Last updated capture in flight: one discrete step
-            // starts a capture; a second step (real
-            // position-changed through the production handlers)
-            // bumps the native invalidation watermark, so the
-            // in-flight updated reply lands stale.
+            // starts a capture; a second step parks behind it,
+            // and a restack landing during the flight bumps the
+            // native invalidation watermark through the ordinary
+            // signal handler, so the in-flight updated reply
+            // lands stale (the mover's own tick alone no longer
+            // bumps it).
             const inflight = await heldStepInFlight(rig, 10);
             // The in-flight capture must carry the held `updated`
             // row (before Return replaced it), and a visible
@@ -531,6 +540,7 @@ describe("keyboard grab regressions (real broker)", () => {
             assert.equal(inflightIngress?.id, grabIngress?.id);
             const staleStep = await heldStepInFlight(rig, 10);
             assert.equal(staleStep, inflight, "second step parks behind the in-flight capture");
+            rig.display.fire("restacked");
             const moverBeforeReturn = cloneRect(mover.rect);
             const pointerBeforeReturn = [...rig.pointerState.value] as [number, number];
 

@@ -1262,6 +1262,7 @@ describe("extension enable/disable sequencing", () => {
             display.fire("grab-op-end", display as never, win as never, 1 as never);
             gjsFake.currentEvent = null;
             assert.equal(preview.visible, false);
+            __flushGlue();
             await m3WakeAndCapture(ext);
             await acceptCapture();
             await flushMicrotasks();

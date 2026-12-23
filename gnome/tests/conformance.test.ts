@@ -664,6 +664,58 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
         }
     });
 
+    it("captures a just-spawned window whose frame is not yet carried-valid", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const input = reportInput();
+            const win = input.windows[0]!;
+            const zeroRect = { x: 0, y: 0, w: 0, h: 0 };
+            const zeroInput: WorldReportV4Input = {
+                ...input,
+                windows: [{ ...win, rectV4: zeroRect }],
+                presentation: {
+                    ...input.presentation,
+                    pagerFrames: [{ win: "win-a", live: zeroRect }],
+                },
+                witness: { win: "win-a", obs: "1", frame: [40000, 0, 10, 10], foreground: "win-a" },
+            };
+            const inner = buildWorldReportV4InnerJson(zeroInput);
+            assert.ok(inner !== null, "zero-frame input still encodes (fact row holds, presentation nulls)");
+            assert.ok(inner.includes('"frame":null'), `foreground frame nulls: ${inner.slice(0, 400)}`);
+            assert.ok(inner.includes('"live":null'), "pager live nulls for an uncarried frame");
+            assert.ok(inner.includes('"witness":null'), "out-of-bounds witness suppressed, not emitted");
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+            if (cap.status === "ok") {
+                assert.equal(cap.value.reply.ready, true);
+            }
+            // Non-integer components keep failing closed (whole report
+            // refused), never spelling null: only integer-but-uncarried
+            // rects take the null lanes above.
+            const nonIntLive: WorldReportV4Input = {
+                ...input,
+                presentation: {
+                    ...input.presentation,
+                    pagerFrames: [{ win: "win-a", live: { x: 0, y: 0, w: -1.5, h: 600 } }],
+                },
+            };
+            assert.equal(buildWorldReportV4InnerJson(nonIntLive), null, "non-integer out-of-bounds pager live fails closed");
+            const nanWitness: WorldReportV4Input = {
+                ...input,
+                witness: { win: "win-a", obs: "1", frame: [10, 40, Number.NaN, 600], foreground: "win-a" },
+            };
+            assert.equal(buildWorldReportV4InnerJson(nanWitness), null, "NaN witness frame fails closed");
+            const nanForeground: WorldReportV4Input = {
+                ...input,
+                windows: [{ ...win, rectV4: { x: 0, y: 0, w: 800, h: Number.NaN } }],
+            };
+            assert.equal(buildWorldReportV4InnerJson(nanForeground), null, "NaN foreground rect fails closed");
+        } finally {
+            await transport.close();
+        }
+    });
+
     it("writes the retained sticky float placement on the fresh post-stick reply", async () => {
         const transport = BrokerEvalTransport.start("gnome");
         try {

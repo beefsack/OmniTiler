@@ -323,6 +323,15 @@ function encodeV4Presentation(
     witness: WorldFrameWitnessFact | null,
 ): string | null {
     const esc = encodeV4String;
+    // Integer rects outside carried bounds spell null in the nullable
+    // presentation lanes (foreground frame, pager live, witness): the
+    // fact row holds narrowly over the same rect, so the presentation
+    // must not refuse the whole capture for it. Non-integer components
+    // keep failing closed through the tuple writers below, as before.
+    const uncarriedIntRect = (x: unknown, y: unknown, w: unknown, h: unknown): boolean =>
+        Number.isSafeInteger(x) && Number.isSafeInteger(y)
+        && Number.isSafeInteger(w) && Number.isSafeInteger(h)
+        && !isCarriedRect(x as number, y as number, w as number, h as number);
     const foreground = encodeV4EmptyOrId(presentation.foreground);
     const moveWindow = encodeV4EmptyOrId(presentation.moveWindow);
     if (foreground === null || moveWindow === null) {
@@ -339,6 +348,7 @@ function encodeV4Presentation(
         ? "null"
         : encodeV4Bool(presentation.hiddenWorkspace);
     const frame = foregroundRow === null || foregroundRow.minimized
+        || uncarriedIntRect(foregroundRow.rectV4.x, foregroundRow.rectV4.y, foregroundRow.rectV4.w, foregroundRow.rectV4.h)
         ? "null"
         : encodeV4Rect(foregroundRow.rectV4);
     if (frame === null) {
@@ -356,7 +366,10 @@ function encodeV4Presentation(
         if (!isOpaqueId(f.win)) {
             return null;
         }
-        const live = encodeV4Rect(f.live);
+        const live = f.live === null
+            || uncarriedIntRect(f.live.x, f.live.y, f.live.w, f.live.h)
+            ? "null"
+            : encodeV4Rect(f.live);
         if (live === null) {
             return null;
         }
@@ -366,8 +379,10 @@ function encodeV4Presentation(
     // foreground} join, or null when unproven. Unknown/mismatch suppresses
     // only witness/paint; tiling/report stay alive. Core eligibility owns
     // every hide verdict; this never adds one. A malformed witness (non-opaque
-    // ids, non-canonical obs, or a frame the tuple writer refuses) fails
+    // ids, non-canonical obs, or non-integer frame components) fails
     // closed like every other field here: the whole presentation refuses.
+    // An integer frame outside carried bounds suppresses only the
+    // witness (same uncarried-rect rule as the foreground/pager lanes).
     let witnessJson = "null";
     if (witness !== null) {
         if (
@@ -378,12 +393,14 @@ function encodeV4Presentation(
         ) {
             return null;
         }
-        const witnessFrame = encodeV4RectTuple(witness.frame);
-        if (witnessFrame === null) {
-            return null;
+        if (!uncarriedIntRect(witness.frame[0], witness.frame[1], witness.frame[2], witness.frame[3])) {
+            const witnessFrame = encodeV4RectTuple(witness.frame);
+            if (witnessFrame === null) {
+                return null;
+            }
+            witnessJson = `{"win":${esc(witness.win)},"obs":${esc(witness.obs)},` +
+                `"frame":${witnessFrame},"foreground":${esc(witness.foreground)}}`;
         }
-        witnessJson = `{"win":${esc(witness.win)},"obs":${esc(witness.obs)},` +
-            `"frame":${witnessFrame},"foreground":${esc(witness.foreground)}}`;
     }
     const foregroundOut = foregroundRow === null
         ? "null"

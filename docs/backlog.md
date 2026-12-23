@@ -145,7 +145,7 @@ lock/unlock, and direct-scanout checks ([GNOME decisions](decisions/gnome.md),
   - `[host: gnome]` During live lock/unlock, confirm the unchanged governed inventory resumes and measure how often ambiguous membership takes the fresh-handshake path, including the user-sticky and primary-only secondary cases in the [M4 live leg](live-gnome-testing.md#real-session-m4-acceptance).
   - `[host: gnome]` During live lock/unlock, verify retained `intent.pending_intent` is not used without fresh facts on resume; `settlement.last_views` is cleared on suspend ([retention inventory](porting/lock-retention.md)).
   - `[host: gnome]` Close an owned fixture while locked and verify that the stateless re-enable cannot prove the missing lifetime closed and takes the explicit fresh-handshake path without resuming the retained world.
-  - `[host: gnome]` Investigate `capture-stale` bursts: about 250 in the 3 s after first enable, and hundreds per second during drags. Tiling and previews stayed correct in the [live drag legs](live-gnome-testing.md#2026-12-22-two-output-real-session-drag-focus-and-appearance), so the open question is wasted work.
+  - `[host: gnome]` Confirm the `capture-stale` drag fix in a real session (no bursts while dragging; preview and drop unchanged), and that spawning windows logs no `unknown-value` capture rejections. Then recount the 3 s after first enable (previously about 250): each is a full capture superseded by a newer native event, and reducing them means changing when captures start.
 
 <a id="pending-live-checks"></a>
 <a id="multi-output-setup"></a>
