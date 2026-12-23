@@ -89,7 +89,7 @@
 
 ### KDE tray workspace list
 - Decision: The KDE tray menu lists workspaces under the [shared app menu](#shared-app-menu)'s grouping and labels. The KWin script sends the list with its existing tray snapshot, and only when something in the menu changes: no polling, and no extra request when the menu opens. The new snapshot format replaces the old one, with no compatibility path.
-- Selection: A click sends the exact display and workspace shown through the existing command route, never one worked out from the cursor, active display or row position. An outdated menu row, or a workspace that has gone or moved to another display, is refused. If a listed workspace loses its KDE desktop before the click, core recreates it. A spare with no desktop yet is shown disabled. The checkmark moves once the switch is accepted, not when the click is queued.
+- Selection: A click sends the exact display and workspace shown through the existing command route, never one worked out from the cursor, active display or row position. An outdated menu row, or a workspace that has gone or moved to another display, is refused. A workspace whose KDE desktop was deleted before the click counts as gone, so the click is refused and the row disappears at the next refresh. A spare with no desktop yet is shown disabled. The checkmark moves once the switch is accepted, not when the click is queued.
 - Fullscreen: Follows the [shared app menu](#shared-app-menu) rule: every display stays listed and selectable.
 - Why: The tray becomes another view of the same workspaces, with no recurring work while gaming.
 - Status: active, User 2026-12-23
