@@ -429,6 +429,30 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     let stopped = false;
     let debounceArmed = false;
     let dispatchTimerCancel: (() => void) | null = null;
+    // Gesture-expedited wake owed: a native gesture snapshot changed
+    // after the last capture froze gesture state (see
+    // scheduleGestureDispatch). Only gesture-lane arms spend it at
+    // 0 ms (scheduleDispatch's gestureWake parameter); an owed wake
+    // never expedites an ordinary native-event dispatch. Cleared when
+    // the freeze that carried the snapshot actually transmits
+    // (spendGestureWakeOnSend), on generation rotation, and on stop.
+    let gestureWakeOwed = false;
+    // Motion floor: successive pure-motion captures start at least
+    // GESTURE_MOTION_FLOOR_MS apart. Pure motion is an updated snapshot
+    // with the same instance, serial and phase as the snapshot last
+    // carried by a transmitted capture; every other gesture wake
+    // (start, phase change, terminal, unavailable, ack lane) preempts
+    // at 0 ms. The floor is one one-shot cooldown timer armed at a
+    // motion capture's send: pure-motion wakes arriving while it runs
+    // coalesce into gestureWakeOwed, and its expiry dispatches the
+    // latest cursor, so the final position of a drag that stops moving
+    // is never dropped. No wall clock is read.
+    const GESTURE_MOTION_FLOOR_MS = 16;
+    let lastTransmittedGesture: NativeGestureSnapshot | null = null;
+    let gestureMotionCooldownCancel: (() => void) | null = null;
+    // Whether the armed dispatch timer is already expedited (0 ms), so
+    // a gesture wake never re-arms an expedited timer behind itself.
+    let dispatchTimerExpedited = false;
     // Native-debounce identity: preempting a command cancels the armed 120
     // ms timer, and the epoch below retires its callback (cancel is
     // best-effort) so the stale fire never dispatches a trailing capture.
@@ -1073,6 +1097,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (arrival.readyRef !== null) crossingArrivals.delete(win);
         }
         const observation = capture();
+        // A freeze alone does not spend the owed gesture wake: the
+        // caller clears it only when this observation's send actually
+        // transmits (spendGestureWakeOnSend), so a failed send keeps
+        // the wake owed. A null observation spends nothing.
         if (observation !== null && crossingArrivals.size > 0) {
             for (const domain of observation.domains) {
                 for (const win of domain.windows) {
@@ -1086,15 +1114,77 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         return observation;
     };
 
-    // Proven scoped arrivals and presentation refreshes can preempt the
-    // ordinary native-event debounce, but never the existing capture flight.
-    const scheduleDispatch = (arrivalCatchupReady?: () => boolean): void => {
-        if (stopped || debounceArmed) {
+    const isPureGestureMotion = (snapshot: NativeGestureSnapshot | null): boolean =>
+        snapshot !== null && lastTransmittedGesture !== null &&
+        snapshot.phase === "updated" &&
+        snapshot.instance === lastTransmittedGesture.instance &&
+        snapshot.serial === lastTransmittedGesture.serial &&
+        snapshot.phase === lastTransmittedGesture.phase;
+
+    const cancelGestureMotionCooldown = (): void => {
+        const cancel = gestureMotionCooldownCancel;
+        gestureMotionCooldownCancel = null;
+        try {
+            cancel?.();
+        } catch (error) {
+            void error;
+        }
+    };
+
+
+    // A filed command or proven scoped refresh can preempt the native
+    // debounce. Epoch-retire the timer even if cancellation fails.
+    // Declared before scheduleDispatch: the minified bundle must not
+    // reference it before this declaration (QV4 lexical order).
+    const cancelScheduledDispatch = (): void => {
+        if (!debounceArmed) {
             return;
         }
-        const expedited = arrivalCatchupReady !== undefined || effectFacts.isPresentationDispatchReady() || readyCrossing() !== undefined;
+        if (!dispatchTimerExpedited && typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
+            // Retiring a counted debounce still pairs its start: the
+            // expedited replacement owns the next dispatch, and the
+            // trace start/fire counts stay balanced under preemption.
+            worldTraceProbes.get(state)?.noteDebounceFire();
+        }
+        debounceArmed = false;
+        dispatchTimerExpedited = false;
+        debounceEpoch += 1;
+        const cancel = dispatchTimerCancel;
+        dispatchTimerCancel = null;
+        try {
+            cancel?.();
+        } catch (error) {
+            void error;
+        }
+    };
+
+    // Proven scoped arrivals, presentation refreshes, and native
+    // gesture updates can preempt the ordinary native-event debounce,
+    // but never the existing capture flight: an expedited wake during
+    // a flight is owed (gesture lane) or re-driven by wakeFollowup
+    // (crossing/presentation lanes), never dispatched in parallel.
+    const scheduleDispatch = (arrivalCatchupReady?: () => boolean, gestureWake = false): void => {
+        if (stopped) {
+            return;
+        }
+        // The gesture lane expedites only its own arms: gestureWakeOwed
+        // alone never expedites an ordinary native-event dispatch
+        // (scheduleGestureDispatch/wakeFollowup pass gestureWake), so an
+        // unspent wake cannot leak 0 ms pacing into ordinary events.
+        const expedited = arrivalCatchupReady !== undefined || effectFacts.isPresentationDispatchReady() || readyCrossing() !== undefined || gestureWake;
+        if (debounceArmed) {
+            // A gesture wake preempts an armed ordinary debounce: retire
+            // that timer and arm at 0 ms below. During a flight the owed
+            // flag alone carries the wake (wakeFollowup spends it at
+            // flight end), so the armed timer is left alone here.
+            if (!(gestureWake && !dispatchTimerExpedited && state.inFlight === null)) {
+                return;
+            }
+            cancelScheduledDispatch();
+        }
         if (expedited && state.inFlight !== null) return;
         debounceArmed = true;
+        dispatchTimerExpedited = expedited;
         const epoch = (debounceEpoch += 1);
         if (!expedited && typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             worldTraceProbes.get(state)?.noteDebounceStart();
@@ -1104,17 +1194,75 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 return;
             }
             debounceArmed = false;
+            dispatchTimerExpedited = false;
             dispatchTimerCancel = null;
             const crossing = expedited && arrivalCatchupReady === undefined ? readyCrossing() : undefined;
             if (expedited && !effectFacts.isPresentationDispatchReady() && crossing === undefined && !arrivalCatchupReady?.()) {
-                scheduleDispatch();
-                return;
+                // Every expedited reason lapsed while armed. A still-owed
+                // gesture wake keeps the tick (its freeze is owed); a
+                // gesture tick whose wake a merged freeze or rotation
+                // already spent retires silently; any other lane re-arms
+                // on the ordinary debounce.
+                if (!gestureWakeOwed) {
+                    if (gestureWake) {
+                        return;
+                    }
+                    scheduleDispatch();
+                    return;
+                }
             }
             if (!expedited && typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
                 worldTraceProbes.get(state)?.noteDebounceFire();
             }
             void dispatch(false, crossing);
         });
+    };
+
+    // Gesture-lane wake (native drag start/motion, release/cancel, and
+    // the ack lane's next snapshot): the latest snapshot must reach a
+    // capture at 0 ms, coalesced to the newest pointer state. Sets the
+    // owed flag first so a flight in progress spends it through
+    // wakeFollowup instead of dropping it; dispatch spends the flag
+    // only when that freeze actually transmits.
+    const scheduleGestureDispatch = (): void => {
+        if (stopped) {
+            return;
+        }
+        gestureWakeOwed = true;
+        if (isPureGestureMotion(gestureSnapshot) && gestureMotionCooldownCancel !== null) {
+            // Motion floor: the armed cooldown timer spends this wake
+            // at expiry carrying the latest cursor. Non-motion wakes
+            // preempt the cooldown below at 0 ms.
+            return;
+        }
+        cancelGestureMotionCooldown();
+        scheduleDispatch(undefined, true);
+    };
+
+    const armGestureMotionCooldown = (): void => {
+        cancelGestureMotionCooldown();
+        gestureMotionCooldownCancel = scheduleOnce(GESTURE_MOTION_FLOOR_MS, () => {
+            gestureMotionCooldownCancel = null;
+            if (!stopped && gestureWakeOwed) {
+                scheduleGestureDispatch();
+            }
+        });
+    };
+
+    // The owed gesture wake is spent only when the capture that froze
+    // its snapshot actually transmits, and no newer snapshot landed
+    // during the freeze (a reentrant facts reply re-arms the wake for
+    // the next dispatch). A failed send keeps the wake owed. A
+    // transmitted motion snapshot becomes the floor identity and arms
+    // the cooldown the next pure-motion wake respects.
+    const spendGestureWakeOnSend = (snapshotBefore: typeof gestureSnapshot, sent: boolean): void => {
+        if (sent && gestureSnapshot === snapshotBefore) {
+            gestureWakeOwed = false;
+            lastTransmittedGesture = snapshotBefore;
+            if (snapshotBefore?.phase === "updated") {
+                armGestureMotionCooldown();
+            }
+        }
     };
 
     // One-shot retry wake for fenced deferred commits: armed after an
@@ -1212,23 +1360,6 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             fenceWakeOwed = true;
             scheduleDispatch();
         });
-    };
-
-    // A filed command or proven scoped refresh can preempt the native
-    // debounce. Epoch-retire the timer even if cancellation fails.
-    const cancelScheduledDispatch = (): void => {
-        if (!debounceArmed) {
-            return;
-        }
-        debounceArmed = false;
-        debounceEpoch += 1;
-        const cancel = dispatchTimerCancel;
-        dispatchTimerCancel = null;
-        try {
-            cancel?.();
-        } catch (error) {
-            void error;
-        }
     };
 
     // Zero-delay queue drain, armed after an accepted reply with queued
@@ -2953,6 +3084,9 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         gestureTerminalPending = null;
                         gestureBoundAssoc = null;
                         dropFollowup = null;
+                        gestureWakeOwed = false;
+                        lastTransmittedGesture = null;
+                        cancelGestureMotionCooldown();
                         clearGestureAck();
                         clearTerminalCaptureRetry();
                         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
@@ -3305,7 +3439,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gestureSnapshot = null;
             if (hadGestureFacts) {
                 state.invalidate();
-                scheduleDispatch();
+                scheduleGestureDispatch();
             }
             scheduleGestureRecovery();
             return;
@@ -3320,7 +3454,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (hadGestureFacts) {
                 log("omnitiler:world:gesture-facts-unavailable recovery=host-deadline-unknown");
                 state.invalidate();
-                scheduleDispatch();
+                scheduleGestureDispatch();
             }
             scheduleGestureRecovery();
             return;
@@ -3347,7 +3481,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // retries yield to the host-deadline cadence instead.
             if (debugLogging) log(`omnitiler:world:gesture-facts-terminal phase=${parsed.phase} serial=${parsed.serial} cursor=${parsed.cursor === null ? "-" : `${parsed.cursor[0]},${parsed.cursor[1]}`}`);
             state.invalidate();
-            scheduleDispatch();
+            scheduleGestureDispatch();
             return;
         }
         gestureTerminalPending = null;
@@ -3364,7 +3498,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (debugLogging) log(`omnitiler:world:gesture-facts-changed phase=${parsed.phase} serial=${parsed.serial}`);
             }
             state.invalidate();
-            scheduleDispatch();
+            scheduleGestureDispatch();
         }
     };
 
@@ -3413,7 +3547,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gestureSnapshot = null;
             if (hadGestureFacts) {
                 state.invalidate();
-                scheduleDispatch();
+                scheduleGestureDispatch();
             }
             armGestureWaiter();
         });
@@ -3454,7 +3588,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (gestureSnapshot !== null) {
                 gestureSnapshot = null;
                 state.invalidate();
-                scheduleDispatch();
+                scheduleGestureDispatch();
             }
             log("omnitiler:world:gesture-facts-transport recovery=host-deadline-unknown");
             scheduleGestureRecovery();
@@ -3560,7 +3694,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gestureSnapshot = null;
             gestureTerminalPending = null;
             state.invalidate();
-            scheduleDispatch();
+            scheduleGestureDispatch();
             scheduleGestureRecovery();
             return;
         }
@@ -3572,7 +3706,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gestureSnapshot = null;
             gestureTerminalPending = null;
             state.invalidate();
-            scheduleDispatch();
+            scheduleGestureDispatch();
             scheduleGestureRecovery();
             return;
         }
@@ -3616,13 +3750,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gestureTerminalPending = { instance: parsed.instance, serial: parsed.serial, win: parsed.win };
             if (debugLogging) log(`omnitiler:world:gesture-ack-terminal phase=${parsed.phase} serial=${parsed.serial}`);
             state.invalidate();
-            scheduleDispatch();
+            scheduleGestureDispatch();
             return;
         }
         armGestureWaiter();
         if (debugLogging) log(`omnitiler:world:gesture-ack-next phase=${parsed.phase} serial=${parsed.serial}`);
         state.invalidate();
-        scheduleDispatch();
+        scheduleGestureDispatch();
     };
 
     // Exact pending ack plumbing: one outstanding ack, generation- plus
@@ -3892,12 +4026,46 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // Obsolete and old-generation replies grant nothing.
     let intentWriteBusy = false;
     // A wake owed a capture drains at flight end: every sendCapture tail
-    // calls this after its existing recovery. It fires only when no
-    // flight owns the wire anymore; sendCapture consumes the flag on start
-    // (exactly one follow-up capture per owed wake, never a retry storm).
+    // calls this after its existing recovery, as do the batch-drop
+    // funnels and the apply/persist tails that end a flight's work. It
+    // fires only when no flight owns the wire anymore, and an owed
+    // gesture wake spends through the gesture lane (0 ms) here, never
+    // through an ordinary dispatch. Exactly one follow-up capture per
+    // owed wake, never a retry storm.
     const wakeFollowup = (): void => {
-        if (!stopped && state.inFlight === null && (waitLane.isWakePendingCapture() || readyCrossing() !== undefined)) {
-            waitLane.clearWakePendingCapture();
+        if (stopped || state.inFlight !== null || sealResetRequired || discoverOutstanding) {
+            return;
+        }
+        const waitOwed = waitLane.isWakePendingCapture();
+        const crossingReady = readyCrossing() !== undefined;
+        if (!waitOwed && !crossingReady && !gestureWakeOwed) {
+            return;
+        }
+        // An imminent freeze lane owns the next capture: queued inline
+        // work drains fresh, a replay re-sends its frozen envelope and
+        // its own flight-end tail wakes again, and a queue-full drain
+        // freezes fresh. Arming a parallel gesture tick would only
+        // duplicate that capture, so the owed wake waits for the lane
+        // to settle (bounded by the lane's own retries and drops).
+        if (gestureWakeOwed && !waitOwed && !crossingReady &&
+            (pendingInline.length > 0 || captureReplay !== null || queueFullDrain !== null)) {
+            return;
+        }
+        if (gestureWakeOwed && isPureGestureMotion(gestureSnapshot) && gestureMotionCooldownCancel !== null) {
+            // Motion floor owns this wake until the cooldown expires;
+            // its timer then dispatches one capture at the latest
+            // cursor serving every owed lane. Nothing is spent here.
+            return;
+        }
+        waitLane.clearWakePendingCapture();
+        // An owed gesture wake expedites the shared follow-up capture
+        // at 0 ms even when a WaitWorldWake or crossing wake is owed
+        // too: the one fresh capture serves every owed lane (its send
+        // consumes the wait wake above), so no second capture is armed
+        // for the ordinary lane and nothing spins.
+        if (gestureWakeOwed) {
+            scheduleGestureDispatch();
+        } else {
             scheduleDispatch();
         }
     };
@@ -4042,6 +4210,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         dropSealIntents(seal, reason);
         oweHeldSealProofs();
         if (pendingInline.length > 0) scheduleDrain();
+        wakeFollowup();
     };
     const resolveDrainUnapplied = (drain: DrainState, reason: string): void => {
         if (queueFullDrain !== drain) return;
@@ -4062,6 +4231,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         log(`omnitiler:world:inline-drain-unapplied reason=${reason} recovery=fresh-capture intents=${drain.intents.length}`);
         state.dirty = true;
         if (pendingInline.length > 0) scheduleDrain();
+        wakeFollowup();
     };
     const resolveDrainApplied = (drain: DrainState): void => {
         if (queueFullDrain !== drain) return;
@@ -4150,6 +4320,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 }
                 log("omnitiler:world:intent-write-failed recovery=on-next-accept");
                 holdIntentApply(null);
+                wakeFollowup();
                 return;
             }
             if (intentStore.needsWrite()) {
@@ -4286,6 +4457,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     const runApply = (): void => {
                     if (stopped || state.boundGen !== parsed.gen) {
                         if (drain !== null) resolveDrainUnapplied(drain, "runapply-generation");
+                        wakeFollowup();
                         return;
                     }
                     const nativePerOutput = boundNativePerOutput;
@@ -4293,6 +4465,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         state.dirty = true;
                         if (drain !== null) resolveDrainUnapplied(drain, "runapply-seal-moved");
                         if (pendingInline.length > 0) scheduleDrain(); else scheduleDispatch();
+                        wakeFollowup();
                         return;
                     }
                     // Startup native recovery: restore durable originals once
@@ -4489,6 +4662,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     if (fresh === null) {
                         log("omnitiler:world:observe-invalid recovery=on-next-event");
                         if (drain !== null) resolveDrainUnapplied(drain, "apply-fresh-invalid");
+                        wakeFollowup();
                         return;
                     }
                     // Retain this apply's topology origins for tray menu
@@ -4508,6 +4682,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         state.dirty = true;
                         if (drain !== null) resolveDrainUnapplied(drain, "apply-superseded");
                         if (pendingInline.length > 0) scheduleDrain(); else scheduleDispatch();
+                        wakeFollowup();
                         return;
                     }
                     // Fresh readback for startup recovery: actual later
@@ -5641,6 +5816,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         // retire only this batch and leave later intents to their own proof.
         dropIntents(batch.intents, reason);
         if (pendingInline.length > 0) scheduleDrain();
+        wakeFollowup();
     };
 
     const failAmbiguousInlineBatch = (batch: FlightBatch, reason: string): void => {
@@ -5789,6 +5965,19 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             state.noteRejectedOrTransportError();
             killPending(rejection.kind === "busy" || rejection.kind === "unavailable" ? "busy" : "rejected");
             drainAfterFailure(flight.clientCmd !== null);
+            // A bound refusal of a commandless terminal capture (any
+            // rejection kind) redelivers its identical envelope on the
+            // bounded terminal-retry cadence (2 s fast attempts, then
+            // the 25 s host deadline), exactly like the
+            // timeout/transport tails: the release is never left
+            // waiting for an unrelated event. The bound branch already
+            // marked this source resolved above; a refusal settles
+            // nothing, so unmark it for a still-owed terminal before
+            // arming the retry.
+            if (flight.gesture !== null && isTerminalCaptureOwed(flight)) {
+                lastResolvedCaptureSource = null;
+            }
+            maybeRetryTerminalCapture(envelope, flight);
             if (pendingInline.length > 0) scheduleDrain();
             wakeFollowup();
             return true;
@@ -5986,6 +6175,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     // and binding-mismatch replies below resolve nothing.
                     if (isWorldRejection(parsed)) {
                         handleRejection(parsed, flight, envelope, headOp);
+                        wakeFollowup();
                         return;
                     }
                     if (!isCoreWorldReply(parsed)) {
@@ -6502,13 +6692,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 if (drain.blockedAt === state.currentInvalid) return;
                 const focusStart = state.focusChanges.mark();
                 effectFacts.clearPresentationDispatchReady();
+                const snapshotBeforeDrain = gestureSnapshot;
                 const drainObservation = captureForDispatch();
                 if (drainObservation === null) {
                     log("omnitiler:world:observe-invalid recovery=on-next-event");
                     return;
                 }
-                sendCapture(drainObservation, state.focusChanges.freeze(drainObservation, focusStart),
-                    null, [], null, crossing, drain);
+                spendGestureWakeOnSend(snapshotBeforeDrain,
+                    sendCapture(drainObservation, state.focusChanges.freeze(drainObservation, focusStart),
+                        null, [], null, crossing, drain));
                 return;
             }
             if (drain.phase === "sending" && state.inFlight === null) {
@@ -6526,12 +6718,14 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // a commandless capture would be malformed.
             const focusStart = state.focusChanges.mark();
             effectFacts.clearPresentationDispatchReady();
+            const snapshotBeforeCatchup = gestureSnapshot;
             const catchupObservation = captureForDispatch();
             if (catchupObservation === null) {
                 log("omnitiler:world:observe-invalid recovery=on-next-event");
                 return;
             }
-            sendCapture(catchupObservation, state.focusChanges.freeze(catchupObservation, focusStart), null, [], null, crossing);
+            spendGestureWakeOnSend(snapshotBeforeCatchup,
+                sendCapture(catchupObservation, state.focusChanges.freeze(catchupObservation, focusStart), null, [], null, crossing));
             return;
         }
         const head = pendingInline[0];
@@ -6569,6 +6763,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         const focusStart = state.focusChanges.mark();
         effectFacts.clearPresentationDispatchReady();
+        const snapshotBeforeFresh = gestureSnapshot;
         const observation = captureForDispatch();
         if (observation === null) {
             log("omnitiler:world:observe-invalid recovery=on-next-event");
@@ -6586,7 +6781,8 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (batch.length >= MAX_INLINE_COMMANDS) break;
         }
         const focusCut = state.focusChanges.freeze(observation, focusStart);
-        sendCapture(observation, focusCut, batch[0]?.command.op ?? null, batch, null, crossing);
+        spendGestureWakeOnSend(snapshotBeforeFresh,
+            sendCapture(observation, focusCut, batch[0]?.command.op ?? null, batch, null, crossing));
         } finally {
             dispatchActive = false;
         }
@@ -7253,6 +7449,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             // host-deadline retry, drop the owed wake, and release the
             // outstanding slot so late callbacks no-op on the fence.
             waitLane.clearWaitOnStop();
+            cancelGestureMotionCooldown();
             // Settings teardown: drop the outstanding send and its timer so
             // late callbacks and timeouts no-op on the fence; nothing after
             // stop may settle, dirty, or redispatch settings.
@@ -7290,6 +7487,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             gestureSnapshot = null;
             gestureBoundAssoc = null;
             dropFollowup = null;
+            gestureWakeOwed = false;
             clearGestureAck();
             clearTerminalCaptureRetry();
             lastResolvedCaptureSource = null;
@@ -7338,6 +7536,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 }
                 dispatchTimerCancel = null;
             }
+            dispatchTimerExpedited = false;
             fenceRetryEpoch += 1;
             fenceWakeOwed = false;
             if (fenceRetryCancel !== null) {

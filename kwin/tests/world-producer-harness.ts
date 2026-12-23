@@ -212,6 +212,10 @@ export interface Harness {
     readonly readReplies: string[];
     readonly renders: Array<{ method: string; payload: string }>;
     readonly effectCalls: CapturedCall[];
+    // Native gesture-effect lane calls (WaitGesture/AckGesture), recorded
+    // only under the opt-in `withGesture` harness shape; tests deliver
+    // snapshot replies through the recorded callbacks like the host effect.
+    readonly gestureCalls: CapturedCall[];
     readonly timers: Timer[];
     readonly logs: string[];
     readonly geometryWrites: string[];
@@ -389,7 +393,7 @@ export function inlineCommandTotal(h: InlineWire): number {
     return inlineCommandRecords(h).length;
 }
 
-export async function makeHarness(focusId: string, ids: string[], opts?: { withEffectFacts?: boolean; withNativePreimage?: boolean; withIntentStore?: boolean; withNativeCreation?: boolean; withWait?: boolean; desktops?: string[]; fractionalScale?: number; outputs?: FakeOutputSpec[]; homes?: Record<string, string>; currents?: Record<string, string>; scopeClass?: string; devSettingsJson?: string; options?: unknown; sharedNativeRoster?: false }): Promise<Harness> {
+export async function makeHarness(focusId: string, ids: string[], opts?: { withGesture?: boolean; withEffectFacts?: boolean; withNativePreimage?: boolean; withIntentStore?: boolean; withNativeCreation?: boolean; withWait?: boolean; desktops?: string[]; fractionalScale?: number; outputs?: FakeOutputSpec[]; homes?: Record<string, string>; currents?: Record<string, string>; scopeClass?: string; devSettingsJson?: string; options?: unknown; sharedNativeRoster?: false }): Promise<Harness> {
     // Multi-desktop selection support (tier 2A): the default stays exactly
     // one native desktop (`ws1`, the pre-existing shape); passing
     // `desktops` seeds that many natives in order, all but the first empty.
@@ -542,6 +546,7 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
         readReplies: [],
         renders: [],
         effectCalls: [],
+        gestureCalls: [],
         timers: [],
         logs: [],
         geometryWrites,
@@ -1076,7 +1081,11 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withE
         log: (message: string): void => {
             harness.logs.push(message);
         },
-        gestureActive: () => false,
+        ...(opts?.withGesture === true ? {
+            gestureCallDbus: (_service: string, _path: string, _iface: string, method: string, payload: string, callback: (reply: unknown) => void): void => {
+                harness.gestureCalls.push({ method, payload, callback });
+            },
+        } : { gestureActive: () => false }),
         registerShortcutFn: (_id, _description, key, callback) => {
             harness.shortcuts.set(key, callback);
             return true;

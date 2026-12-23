@@ -368,7 +368,8 @@ describe("native gesture broker cutover", () => {
             answerDescribePayload(held.payload, held.callback);
         };
         const globalCalls: Array<{ method: string; payload: string }> = [];
-        const timers: Array<{ delay: number; cb: () => void }> = [];
+        interface CutoverTimer { delay: number; cb: () => void; cancelled: boolean }
+        const timers: CutoverTimer[] = [];
         let describeRev = 0;
         let scriptStartHandler: (() => void) | null = null;
         // Harness broker identity map: first-seen native identities
@@ -443,18 +444,26 @@ describe("native gesture broker cutover", () => {
                 },
             }),
             scheduleOnce: (delay, cb) => {
-                timers.push({ delay, cb });
-                return () => undefined;
+                const timer: CutoverTimer = { delay, cb, cancelled: false };
+                timers.push(timer);
+                return () => {
+                    timer.cancelled = true;
+                };
             },
             log: (line) => {
                 logs.push(line);
             },
         });
         assert.ok(handle !== null);
+        // Single backwards pass over the timers armed before the call:
+        // exact-delay timers fire, and 0 ms timers always fire (they
+        // are due immediately: expedited gesture dispatches and zero
+        // drains). Timers armed by a callback wait for the next call,
+        // preserving each leg's cadence isolation.
         const fireDelay = (delay: number): void => {
             for (let i = timers.length - 1; i >= 0; i -= 1) {
-                const t = timers[i] as { delay: number; cb: () => void };
-                if (t.delay === delay) {
+                const t = timers[i] as CutoverTimer;
+                if (!t.cancelled && (t.delay === delay || t.delay === 0)) {
                     timers.splice(i, 1);
                     t.cb();
                 }

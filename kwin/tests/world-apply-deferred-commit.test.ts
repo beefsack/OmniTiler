@@ -214,6 +214,8 @@ interface Harness {
     readonly geometryWrites: string[];
     readonly pending: Map<string, RectLike>;
     readonly handle: NonNullable<ReturnType<typeof startWorldAdapterEntry>>;
+    readonly gestureCalls: CapturedCall[];
+    readonly usedGestureCallbacks: Set<(reply: unknown) => void>;
     readonly signals: Record<string, FakeSignal>;
     fire: (name: string, payload?: unknown) => void;
     runTimers: (maxDelay?: number) => void;
@@ -373,6 +375,8 @@ async function makeHarness(): Promise<Harness> {
         logs: [],
         geometryWrites,
         pending,
+        gestureCalls: [],
+        usedGestureCallbacks: new Set(),
         handle: null as unknown as NonNullable<ReturnType<typeof startWorldAdapterEntry>>,
         signals,
         fire: (name: string, payload?: unknown): void => {
@@ -504,7 +508,9 @@ async function makeHarness(): Promise<Harness> {
         log: (message: string): void => {
             harness.logs.push(message);
         },
-        gestureActive: () => false,
+        gestureCallDbus: (_service: string, _path: string, _iface: string, method: string, payload: string, callback: (reply: unknown) => void): void => {
+            harness.gestureCalls.push({ method, payload, callback });
+        },
         registerShortcutFn: () => true,
         readWorkspaceModeFn: () => "per-output-local",
         readDefaultTiledFn: () => true,
@@ -848,6 +854,82 @@ describe("deferred Wayland commit after the follow-up capture (real Engine)", ()
             h.winById("master").fullScreen = false;
             await round(h);
             await assertLearnedByTicks(h);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    // Deliver one native gesture snapshot through the held waiter, as
+    // the effect would on the named phase change.
+    function deliverGesture(h: Harness, over: Record<string, unknown>): void {
+        const call = [...h.gestureCalls].reverse()
+            .find((c) => c.method === "WaitGesture" && !h.usedGestureCallbacks.has(c.callback));
+        assert.ok(call !== undefined, "expected a pending WaitGesture");
+        h.usedGestureCallbacks.add(call.callback);
+        call.callback(JSON.stringify({
+            v: 1, instance: "gesture-1", serial: "1", revision: "1",
+            phase: "released", win: "victim", kind: "move",
+            startRect: [800, 0, 800, 600], startCursor: [810, 10], cursor: [1400, 300],
+            modalMove: 1, changed: 1, superseded: 0, available: 1, ...over,
+        }));
+    }
+
+    it("expedited drop capture learns no false minimum and cannot loop with the fence wake", { timeout: 180000 }, async () => {
+        const h = await makeHarness();
+        try {
+            await discover(h);
+            await settleBaseline(h);
+            h.addWindow("late", { x: 10, y: 10, width: 100, height: 100 });
+            await round(h);
+            h.runTimers();
+            await h.flushAll();
+            assert.ok(writesOf(h, "victim") >= 1, "adapter wrote the shrunk victim tile");
+            h.commitWindow("master");
+            h.commitWindow("late");
+            assert.equal(h.liveFrame("victim").width, 788, "victim shrink still pre-commit");
+            // The drop release lands while the shrink is uncommitted.
+            // Its capture must dispatch at 0 ms (not on the 620 ms
+            // fence wake), and that immediate capture still sits
+            // inside the 500 ms grace, so its attempt readback stays
+            // withheld and no false minimum is learned.
+            deliverGesture(h, { phase: "released", cursor: [1400, 300] });
+            const expedited = h.timers.filter((t) => t.delayMs === 0 && !t.cancelled && !t.fired);
+            assert.equal(expedited.length, 1, "release arms a 0 ms expedited dispatch");
+            assert.ok(
+                h.timers.some((t) => t.delayMs === 620 && !t.cancelled && !t.fired),
+                "fence wake remains armed independently of the expedited dispatch",
+            );
+            h.runTimers(0);
+            await h.flushAll();
+            assert.ok(
+                rowWidth(h, "victim") < 600,
+                `expedited drop capture must not learn the pre-commit size as a minimum: ${JSON.stringify(rowOf(h, "victim"))}`,
+            );
+            // The client commits late; the layout converges shrunk.
+            h.commitAllPending();
+            for (let i = 0; i < 4; i += 1) {
+                await round(h);
+                h.commitAllPending();
+            }
+            assert.ok(h.liveFrame("victim").width < 600, `victim committed at the shrunk tile: ${JSON.stringify(h.liveFrame("victim"))}`);
+            assert.ok(rowWidth(h, "victim") < 600, `victim stays at the shrunk tile: ${JSON.stringify(rowOf(h, "victim"))}`);
+            // Loop bound: timer-only ticks (the fence wake included)
+            // converge to a stable capture count with no new native
+            // events; the expedited wake cannot re-arm the fence wake.
+            const captures = (): number => h.calls.filter((c) => c.method === "DescribeWorld").length;
+            let lastCount = captures();
+            let stable = 0;
+            for (let i = 0; i < 12 && stable < 3; i += 1) {
+                await tick(h);
+                const count = captures();
+                if (count === lastCount) {
+                    stable += 1;
+                } else {
+                    stable = 0;
+                    lastCount = count;
+                }
+            }
+            assert.equal(stable, 3, "expedited dispatch and fence wake converge with no capture loop");
         } finally {
             await h.stop();
         }

@@ -228,10 +228,13 @@ function setup(entryFn: typeof startWorldAdapterEntry = startWorldAdapterEntry):
     h.gestureCalls = gestureCalls;
     h.effectCalls = effectCalls;
     h.wins = wins;
+    // Exact-delay timers fire, and 0 ms timers always fire (expedited
+    // gesture dispatches are due immediately). Timers armed by a
+    // callback wait for the next call.
     h.fireDelay = (delay: number): void => {
         for (let i = timers.length - 1; i >= 0; i -= 1) {
             const t = timers[i] as Timer;
-            if (t.delay === delay) {
+            if (t.delay === delay || t.delay === 0) {
                 timers.splice(i, 1);
                 t.cb();
             }
