@@ -13,7 +13,8 @@ import Gio from "gi://Gio";
 import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
-import { nextEmittedTracking } from "../src/capture-loop";
+import { nextEmittedTracking, pagerClickScopeForReply, submitInlineCommand, submitPagerWorkspaceSelection } from "../src/capture-loop";
+import { publishWorkspaceBindings } from "../src/workspace-bindings";
 import { compatUnmaximize, listWorkspaces, readMaximized, readMaximizedFlags } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
 import { createOmnitilerLogger } from "../src/log";
@@ -22,7 +23,7 @@ import { primaryOutputId } from "../src/report";
 import { gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
 import { applyHost as realApplyHost, shellHost as realShellHost } from "../src/shell-host";
 import { overview as overviewFake } from "./gjs/main";
-import type { WorldAfterShown, WorldReply } from "../../ts/world-client/src/index";
+import type { WorldAfterShown, WorldInlineResult, WorldReply } from "../../ts/world-client/src/index";
 import { FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
 import { cleanGlobal, installFakeGlobal } from "./support/shell-harness";
 import { gjsFake } from "./gjs/state";
@@ -210,7 +211,7 @@ describe("apply fences", () => {
             win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, overview: true, scope: [] }), reply, observed, false);
         assert.equal(outcome.deferredOverview, true);
@@ -227,7 +228,7 @@ describe("apply fences", () => {
             win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, overview: null, scope: [] }), reply, observed, false);
         assert.equal(outcome.deferredOverview, true);
@@ -244,7 +245,7 @@ describe("apply fences", () => {
             win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const host: ApplyHost = {
             ...applyHost({ windows, focused: null, scope: [] }),
@@ -309,7 +310,7 @@ describe("apply fences", () => {
             win: "31", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
         assert.equal(win.moveCalls.length, 1);
@@ -334,7 +335,7 @@ describe("apply fences", () => {
             win: "32", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
         assert.equal(win.moveCalls.length, 1);
@@ -360,7 +361,7 @@ describe("apply fences", () => {
             win: "32", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "op-drift", floating: true, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
         assert.equal(win.moveCalls.length, 0);
@@ -383,7 +384,7 @@ describe("apply fences", () => {
             win: "2", out: "o0", ws: "ws-a", alloc: [tile.x, tile.y, tile.w, tile.h], frame: [tile.x, tile.y, tile.w, tile.h],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state,
         });
         const host = applyHost({ windows, focused: null, scope: [] });
         // Maximize on: state setter spends, frame lane voids this reply.
@@ -441,7 +442,7 @@ describe("apply fences", () => {
                 win: String(seq), out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
                 frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
                 frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-                visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+                visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
             }]);
             const outcome = applyWorldReply(
                 applyHost({ windows, focused: null, scope: [] }),
@@ -469,7 +470,7 @@ describe("apply fences", () => {
             win: "93", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(
             applyHost({ windows, focused: null, scope: [] }),
@@ -496,7 +497,7 @@ describe("apply fences", () => {
             win: "33", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { id: "fx-1", target: "33", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1", afterShown: null },
         });
@@ -551,9 +552,12 @@ describe("apply fences", () => {
             liveView: { out: "o0", ws: "w0" },
         });
         const pending = applyWorldReply(hostPending, reply, observed, false);
-        // Deferred unspent (no verdict row, no activation), while the
-        // matching View in the same reply still actuates and arrives.
-        assert.equal(target.activated, false);
+        // Deferred unspent (no verdict row): the spend still waits
+        // for arrival proof, but the dispatched View names the
+        // target in activate_with_focus, so the switch itself lands
+        // focus on it instead of Mutter's default pick.
+        assert.equal(target.activated, true);
+        assert.equal(ws1.withFocusWin, target);
         assert.equal(pending.focusFeedback, null);
         assert.equal(pending.views.length, 1);
         assert.equal(pending.views[0]?.op, "op-11");
@@ -578,6 +582,442 @@ describe("apply fences", () => {
         assert.equal(target.activated, true);
         assert.equal(arrived.focusFeedback?.id, "focus-3");
         assert.equal(arrived.focusFeedback?.disposition.kind, "called");
+    });
+
+    it("switch to a populated workspace focuses its last-used window, never the sticky window on another output", () => {
+        // Live regression shape: primary ws1=kitty, ws2=Firefox,
+        // sticky kitty homed on the other display's workspace and
+        // focused. Selecting ws2 shows Firefox; plain activate lets
+        // Mutter's MRU pick land on the sticky window, so the
+        // selection-bound focus must ride activate_with_focus.
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const survivor = new FakeWindow(61, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const target = new FakeWindow(62, "App", { x: 100, y: 0, width: 100, height: 100 }, ws1);
+        const sticky = new FakeWindow(63, "App", { x: 200, y: 0, width: 100, height: 100 }, ws0);
+        sticky.alwaysOnAll = true;
+        const windows = new Map<string, WindowLike>([["61", survivor], ["62", target], ["63", sticky]]);
+        // Mutter's plain activate default: focus its MRU pick, here
+        // the sticky window (last focused while ws1 was active).
+        ws1.activate = (): void => { sticky.activated = true; };
+        const row = (win: string, ws: string) => ({
+            win, out: "o0", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("61", "ws-a"), row("62", "ws-b"), row("63", "ws-a")], {
+            rev: "3",
+            focusRequest: { id: "focus-3", target: "62", rev: "3", cause: "explicit-command", out: "o0", ws: "ws-b", cmdSeq: "12", afterShown: null },
+            transfers: [{ op: "op-11", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: "11", parent: null }],
+        });
+        const observed = new Map([
+            ["61", observedFact("61", { x: 0, y: 0, w: 100, h: 100 })],
+            ["62", { ...observedFact("62", { x: 100, y: 0, w: 100, h: 100 }), nativeWs: "w1" }],
+            ["63", observedFact("63", { x: 200, y: 0, w: 100, h: 100 })],
+        ]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        let unsetCalls = 0;
+        const host = {
+            ...applyHost({
+                windows, focused: "63", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        const pending = applyWorldReply(host, reply, observed, false);
+        assert.equal(pending.views.length, 1);
+        assert.equal(ws1.withFocusWin, target, "activation named the target window");
+        assert.equal(target.activated, true);
+        assert.equal(sticky.activated, false, "Mutter default pick never ran");
+        assert.equal(unsetCalls, 0, "a named focus request spares the unset fence");
+    });
+
+    it("switch to an empty workspace leaves nothing focused; focus inside the target is spared", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const sticky = new FakeWindow(71, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        sticky.alwaysOnAll = true;
+        const windows = new Map<string, WindowLike>([["71", sticky]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o0", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        const reply = replyShell([row("71", "ws-a")], {
+            rev: "3",
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            transfers: [{ op: "op-11", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: "11", parent: null }],
+        });
+        const observed = new Map([["71", observedFact("71", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        let unsetCalls = 0;
+        const hostAway = {
+            ...applyHost({
+                windows, focused: "71", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        const applied = applyWorldReply(hostAway, reply, observed, false);
+        assert.equal(applied.views.length, 1);
+        assert.equal(unsetCalls, 1, "empty arrival clears the default pick");
+        // Focus already inside the activated scope is spared.
+        const inside = new FakeWindow(72, "App", { x: 100, y: 0, width: 100, height: 100 }, ws1);
+        const windows2 = new Map<string, WindowLike>([["71", sticky], ["72", inside]]);
+        const hostInside = {
+            ...applyHost({
+                windows: windows2, focused: "72", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        applyWorldReply(hostInside, reply, observed, false);
+        assert.equal(unsetCalls, 1, "focus inside the target scope is spared");
+    });
+
+    it("a focusless static-secondary click (no view write) still clears focus outside the clicked scope", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const sticky = new FakeWindow(81, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        sticky.alwaysOnAll = true;
+        const windows = new Map<string, WindowLike>([["81", sticky]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o0", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        // Core reply to a static-secondary click: no transfers, no
+        // focus request; the host-local pending click scope is the
+        // only record that a switch just happened.
+        const reply = replyShell([row("81", "ws-a")], {
+            rev: "3",
+            workspaces: [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+        });
+        const observed = new Map([["81", observedFact("81", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        let unsetCalls = 0;
+        let pending: { out: string; ws: string } | null = { out: "o0", ws: "ws-b" };
+        const host = {
+            ...applyHost({
+                windows, focused: "81", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+            takePendingPagerClickScope: (): { out: string; ws: string } | null => {
+                const scope = pending;
+                pending = null;
+                return scope;
+            },
+        };
+        applyWorldReply(host, reply, observed, false);
+        assert.equal(unsetCalls, 1, "static click clears focus outside the clicked scope");
+        assert.equal(pending, null, "pending click scope consumed once");
+    });
+
+    it("a focusless follow-send dispatch never clears focus outside its scope", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const mover = new FakeWindow(71, "App", { x: 0, y: 0, width: 100, height: 100 }, ws1);
+        const sticky = new FakeWindow(72, "App", { x: 100, y: 0, width: 100, height: 100 }, ws0);
+        sticky.alwaysOnAll = true;
+        const windows = new Map<string, WindowLike>([["71", mover], ["72", sticky]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o0", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        // Focusless follow reply: the moved window is homed at the
+        // target and its view switches under the window operation,
+        // but no user selection switch carried out, so the sticky
+        // default pick outside the scope must survive untouched.
+        const reply = replyShell([row("71", "ws-b"), row("72", "ws-a")], {
+            rev: "3",
+            outputs: [{ out: "o0", view: "ws-b", mode: "tiled", hold: "" }],
+            transfers: [{ op: "op-20", kind: "window", win: "71", out: "o0", ws: "ws-b", follow: true, held: false, cmdSeq: "20", parent: null }],
+        });
+        const observed = new Map([
+            ["71", observedFact("71", { x: 0, y: 0, w: 100, h: 100 })],
+            ["72", observedFact("72", { x: 100, y: 0, w: 100, h: 100 })],
+        ]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        let unsetCalls = 0;
+        const host = {
+            ...applyHost({
+                windows, focused: "72", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+        };
+        const applied = applyWorldReply(host, reply, observed, false);
+        assert.equal(applied.views.length, 1, "follow view dispatched");
+        assert.equal(unsetCalls, 0, "follow dispatch never defocuses");
+    });
+
+    it("focusless policy and refill view applies never clear focus", () => {
+        // The standalone lane also carries core-internal views: a
+        // policy view (no command correlation) and a migration
+        // refill view (parented). Neither is a user selection
+        // switch, so neither may defocus on a focusless reply.
+        for (const transfer of [
+            { op: "op-dpv-1-0", cmdSeq: null as string | null, parent: null as string | null },
+            { op: "op-20-refill", cmdSeq: "20" as string | null, parent: "op-20" as string | null },
+        ]) {
+            const manager = new FakeManager(2);
+            const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+            const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+            const sticky = new FakeWindow(71, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+            sticky.alwaysOnAll = true;
+            const windows = new Map<string, WindowLike>([["71", sticky]]);
+            const row = (win: string, ws: string) => ({
+                win, out: "o0", ws, alloc: null, frame: null,
+                frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+                frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+                visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+            });
+            const reply = replyShell([row("71", "ws-a")], {
+                rev: "3",
+                transfers: [{ op: transfer.op, kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: transfer.cmdSeq, parent: transfer.parent }],
+            });
+            const observed = new Map([["71", observedFact("71", { x: 0, y: 0, w: 100, h: 100 })]]);
+            const workspaceIds = new WorkspaceLifetimeIds();
+            workspaceIds.seed(ws0, "w0");
+            workspaceIds.seed(ws1, "w1");
+            let unsetCalls = 0;
+            const host = {
+                ...applyHost({
+                    windows, focused: "71", scope: [],
+                    workspaceIds,
+                    workspaceObjects: { w1: ws1 },
+                    liveView: { out: "o0", ws: "w0" },
+                }),
+                unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+            };
+            const applied = applyWorldReply(host, reply, observed, false);
+            assert.equal(applied.views.length, 1, `${transfer.op} view dispatched`);
+            assert.equal(unsetCalls, 0, `${transfer.op} apply never defocuses`);
+        }
+    });
+
+    it("a pager click whose view arrives held is dropped, never defocusing", () => {
+        const manager = new FakeManager(2);
+        const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+        const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+        const sticky = new FakeWindow(81, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        sticky.alwaysOnAll = true;
+        const windows = new Map<string, WindowLike>([["81", sticky]]);
+        const row = (win: string, ws: string) => ({
+            win, out: "o0", ws, alloc: null, frame: null,
+            frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        });
+        // The click's own reply arrives with its view held: the
+        // switch was not carried out, so the armed click scope is
+        // dropped instead of clearing the outside focus.
+        const reply = replyShell([row("81", "ws-a")], {
+            rev: "3",
+            transfers: [{ op: "op-11", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: true, cmdSeq: "11", parent: null }],
+        });
+        const observed = new Map([["81", observedFact("81", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const workspaceIds = new WorkspaceLifetimeIds();
+        workspaceIds.seed(ws0, "w0");
+        workspaceIds.seed(ws1, "w1");
+        let unsetCalls = 0;
+        let pending: { out: string; ws: string } | null = { out: "o0", ws: "ws-b" };
+        const host = {
+            ...applyHost({
+                windows, focused: "81", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+            }),
+            unsetInputFocus: (): boolean => { unsetCalls += 1; return true; },
+            takePendingPagerClickScope: (): { out: string; ws: string } | null => {
+                const scope = pending;
+                pending = null;
+                return scope;
+            },
+        };
+        const applied = applyWorldReply(host, reply, observed, false);
+        assert.equal(applied.views.length, 0, "held view never dispatches");
+        assert.equal(unsetCalls, 0, "held click never defocuses");
+        assert.equal(pending, null, "held click scope still consumed once");
+    });
+
+    it("selection-switch focus ride obeys the shared spend vetoes", () => {
+        // The first-turn activate_with_focus ride must not focus a
+        // window the deferred spend would refuse: minimized,
+        // unknown-fullscreen (every cause), or observed-fullscreen
+        // for a non-explicit cause. A known fullscreen target on
+        // an explicit command still rides.
+        const variants = [
+            { name: "minimized", cause: "explicit-command" as const, ride: false },
+            { name: "unknown-fullscreen", cause: "explicit-command" as const, ride: false },
+            { name: "observed-fullscreen automatic", cause: "automatic-admission" as const, ride: false },
+            { name: "known-fullscreen explicit", cause: "explicit-command" as const, ride: true },
+        ];
+        for (const variant of variants) {
+            const manager = new FakeManager(2);
+            const ws0 = manager.workspaces[0] as unknown as FakeWorkspace;
+            const ws1 = manager.workspaces[1] as unknown as FakeWorkspace;
+            const survivor = new FakeWindow(51, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+            const target = new FakeWindow(52, "App", { x: 100, y: 0, width: 100, height: 100 }, ws1);
+            if (variant.name === "minimized") {
+                target.minimized = true;
+            }
+            if (variant.name === "known-fullscreen explicit") {
+                target.fullscreen = true;
+            }
+            const windows = new Map<string, WindowLike>([["51", survivor], ["52", target]]);
+            const row = (win: string, ws: string) => ({
+                win, out: "o0", ws, alloc: null, frame: null,
+                frame_auth: "untouched" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+                frame_op: "" as const, floating: false, float_origin: "" as const, cmdSeq: null,
+                visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+            });
+            const reply = replyShell([row("51", "ws-a"), row("52", "ws-b")], {
+                rev: "3",
+                focusRequest: {
+                    id: "focus-3", target: "52", rev: "3", cause: variant.cause, out: "o0", ws: "ws-b",
+                    cmdSeq: variant.cause === "explicit-command" ? "12" : null, afterShown: null,
+                },
+                transfers: [{ op: "op-11", kind: "view", win: "", out: "o0", ws: "ws-b", follow: false, held: false, cmdSeq: "11", parent: null }],
+            });
+            const observedFs = variant.name === "observed-fullscreen automatic";
+            const observed = new Map([
+                ["51", observedFact("51", { x: 0, y: 0, w: 100, h: 100 })],
+                ["52", { ...observedFact("52", { x: 100, y: 0, w: 100, h: 100 }, observedFs), nativeWs: "w1" }],
+            ]);
+            const workspaceIds = new WorkspaceLifetimeIds();
+            workspaceIds.seed(ws0, "w0");
+            workspaceIds.seed(ws1, "w1");
+            const host = applyHost({
+                windows, focused: "51", scope: [],
+                workspaceIds,
+                workspaceObjects: { w1: ws1 },
+                liveView: { out: "o0", ws: "w0" },
+                ...(variant.name === "unknown-fullscreen" ? { liveFullscreen: (): boolean | null => null } : {}),
+            });
+            const applied = applyWorldReply(host, reply, observed, false);
+            assert.equal(applied.views.length, 1, `${variant.name}: view dispatched`);
+            assert.equal(applied.focusFeedback, null, `${variant.name}: spend still deferred unspent`);
+            if (variant.ride) {
+                assert.equal(ws1.withFocusWin, target, `${variant.name}: explicit known-fullscreen rides`);
+                assert.equal(target.activated, true);
+            } else {
+                assert.equal(ws1.withFocusWin, null, `${variant.name}: vetoed target never rides`);
+                assert.equal(target.activated, false, `${variant.name}: vetoed target never activated`);
+            }
+        }
+    });
+
+    it("pager click scope is spendable only on its own ready reply, and drops on supersession or failure", () => {
+        const clickState = () => {
+            const state = createState();
+            state.client = { bound: true, awaitingProof: false } as unknown as typeof state.client;
+            state.settingsGeneration = 0;
+            state.settingsAcceptedGeneration = 0;
+            // Keep the capture wake parked: this test drives
+            // submission and reply judgement, not the wake lane.
+            state.captureWakeId = 999;
+            publishWorkspaceBindings(state, [
+                { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                { id: "ws-b", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+            ], 0);
+            const click = (ws: string) => submitPagerWorkspaceSelection(state, {
+                op: "select-workspace", out: "o0", ws,
+                rendererInput: { rev: "3", target: { kind: "workspace", out: "o0", ws } },
+            });
+            return { state, click };
+        };
+        const readyReply = (results: WorldInlineResult[]) => replyShell([], { inlineResults: results });
+
+        {   // Its own ready reply spends the scope.
+            const { state, click } = clickState();
+            assert.equal(click("ws-b"), true);
+            assert.deepEqual(
+                pagerClickScopeForReply(state.commandQueue, readyReply([{ outcome: "ready", result: null }])),
+                { out: "o0", ws: "ws-b" },
+            );
+        }
+        {   // Failed, not-run, rejected, and result-less replies never spend it.
+            const failureCases: WorldInlineResult[][] = [
+                [{ outcome: "failed", kind: "view-target-unknown", message: "x" }],
+                [{ outcome: "not-run" }],
+                [{ outcome: "ready", result: { op: "rejected", kind: "view-target-unknown" } }],
+            ];
+            for (const results of failureCases) {
+                const { state, click } = clickState();
+                assert.equal(click("ws-b"), true);
+                assert.equal(pagerClickScopeForReply(state.commandQueue, readyReply(results)), null);
+            }
+            const { state, click } = clickState();
+            assert.equal(click("ws-b"), true);
+            assert.equal(pagerClickScopeForReply(state.commandQueue, replyShell([])), null, "no positional results, no licence");
+        }
+        {   // A keyboard selection switch queued behind the click supersedes it.
+            const { state, click } = clickState();
+            assert.equal(click("ws-b"), true);
+            assert.equal(submitInlineCommand(state, { op: "select-numbered", out: null, index: 1 }, "shortcut"), true);
+            assert.equal(
+                pagerClickScopeForReply(state.commandQueue, readyReply([
+                    { outcome: "ready", result: null },
+                    { outcome: "ready", result: null },
+                ])),
+                null,
+                "keyboard switch drops the click scope",
+            );
+        }
+        {   // A newer click supersedes the older one; only the newest spends.
+            const { state, click } = clickState();
+            assert.equal(click("ws-a"), true);
+            assert.equal(click("ws-b"), true);
+            assert.deepEqual(
+                pagerClickScopeForReply(state.commandQueue, readyReply([
+                    { outcome: "ready", result: null },
+                    { outcome: "ready", result: null },
+                ])),
+                { out: "o0", ws: "ws-b" },
+            );
+        }
+        {   // A refused submission queues nothing and grants nothing.
+            const { state, click } = clickState();
+            assert.equal(click("ws-z"), false);
+            assert.equal(state.commandQueue.length, 0);
+            assert.equal(pagerClickScopeForReply(state.commandQueue, readyReply([])), null);
+        }
     });
 
     it("W11: a direct focus on another output sharing the pending View's native bind defers until the shared view arrives", () => {
@@ -669,7 +1109,7 @@ describe("apply fences", () => {
             win: "37", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { id: "fx-hover", target: "37", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
         });
@@ -695,7 +1135,7 @@ describe("apply fences", () => {
             win: "38", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { id: "fx-proved", target: "38", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
         });
@@ -712,7 +1152,7 @@ describe("apply fences", () => {
             win: "39", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { id: "fx-throw", target: "39", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
         });
@@ -734,7 +1174,7 @@ describe("apply fences", () => {
             win: "40", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { id: "fx-explicit", target: "40", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "7", afterShown: null },
         });
@@ -904,7 +1344,7 @@ describe("apply fences", () => {
             win: "41", out: "o0", ws: "ws-a", alloc: null, frame: [10, 10, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({
             windows, focused: null, scope: [], liveFullscreen: () => null,
@@ -922,7 +1362,7 @@ describe("apply fences", () => {
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]), false);
@@ -938,7 +1378,7 @@ describe("apply fences", () => {
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 }, true)]]), false);
@@ -955,7 +1395,7 @@ describe("apply fences", () => {
                 win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
                 frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
                 frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-                visibility: null, visibility_auth: "untouched", visibility_hold: "",
+                visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
                 state: [{ property: "sticky", value, auth: "controlled", reason: "", cmdSeq: null }],
             }]);
             // Observed sticky is known (false); the fresh read now
@@ -978,7 +1418,7 @@ describe("apply fences", () => {
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "fullscreen", value: false, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 }, true)]]), false);
@@ -995,7 +1435,7 @@ describe("apply fences", () => {
             win: "43", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const observed = new Map([["43", observedFact("43", { x: 0, y: 0, w: 100, h: 100 }, true)]]);
         const auto = replyShell([row], {
@@ -1020,7 +1460,7 @@ describe("apply fences", () => {
             win: "43", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const observed = new Map([["43", observedFact("43", { x: 0, y: 0, w: 100, h: 100 })]]);
         for (const cause of ["automatic-admission", "explicit-command"] as const) {
@@ -1268,7 +1708,7 @@ describe("apply fences", () => {
             win, out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         });
         const reply = replyShell([frameRow("41"), frameRow("42")]);
         const observed = new Map([
@@ -1320,7 +1760,7 @@ describe("apply fences", () => {
             win: "37", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["37", observedFact("37", { x: 50, y: 50, w: 200, h: 200 })]]), false);
         assert.equal(win.moveCalls.length, 0);
@@ -1334,7 +1774,7 @@ describe("apply fences", () => {
             win: "65", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: ["App"] }), reply, new Map([["65", observedFact("65", { x: 50, y: 50, w: 200, h: 200 })]]), false);
         assert.equal(win.moveCalls.length, 0);
@@ -1351,7 +1791,7 @@ describe("apply fences", () => {
             win: "38", out: "o0", ws: "ws-a", alloc: null, frame: [9, 9, 300, 300],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "maximized", value: false, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["38", observedFact("38", { x: 0, y: 0, w: 100, h: 100 })]]), false);
@@ -1369,7 +1809,7 @@ describe("apply fences", () => {
             win: "39", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: {
                 id: "fx-2", target: "39", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
@@ -2000,6 +2440,16 @@ describe("follow send view actuation", () => {
             wsA2.activatedAt = time;
             state.view = { out: "o-A", ws: "wa2" };
         };
+        wsA2.activate_with_focus = (focusWin: WindowLike, time: number): void => {
+            state.activateCalls += 1;
+            if (opts.activateThrows === true) {
+                throw new Error("activate refused");
+            }
+            wsA2.withFocusWin = focusWin;
+            wsA2.activatedAt = time;
+            state.view = { out: "o-A", ws: "wa2" };
+            focusWin.activate(time);
+        };
         manager.get_active_workspace = (): WorkspaceLike | null =>
             (state.view?.ws === "wa2" ? (wsA2 as WorkspaceLike) : (wsA1 as WorkspaceLike));
         const observed = new Map([["50", { ...observedFact("50", { x: 10, y: 39, w: 753, h: 975 }), nativeWs: "wa2" }]]);
@@ -2010,7 +2460,7 @@ describe("follow send view actuation", () => {
             win: "50", out: "o-A", ws: "ws-a2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([moverRow], {
             workspaces: [
@@ -2086,7 +2536,12 @@ describe("follow send view actuation", () => {
         const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(first.views.length, 1);
         assert.equal(first.focusFeedback, null);
+        // Follow sends keep the previous behaviour: plain view
+        // activation on this turn (no first-turn focus ride), and
+        // the spend (and its verdict) waits for the second turn's
+        // arrival brackets.
         assert.equal(rig.win.activated, false);
+        assert.equal(rig.wsA2.withFocusWin, null);
         const second = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(rig.state.activateCalls, 1);
         assert.equal(second.views.length, 0);
@@ -2471,7 +2926,7 @@ describe("follow send view actuation", () => {
             win: "50", out: "o-B", ws: "ws-b1", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([row], {
             obs: "1762",
@@ -2520,7 +2975,7 @@ describe("follow send view actuation", () => {
             win: "50", out: "o-B", ws: "ws-b1", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const replyFor = (bind: string) => replyShell([row], {
             obs: "1762",
@@ -2584,7 +3039,7 @@ describe("follow send view actuation", () => {
             win: "50", out: "o-B", ws: "ws-b2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([row], {
             obs: "1762",
@@ -2657,7 +3112,7 @@ describe("follow send view actuation", () => {
             win: "50", out: "o-B", ws: "ws-b2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([row], {
             obs: "1762",
@@ -2829,7 +3284,7 @@ describe("deferred-commit Wayland layout readback", () => {
             win: id, out: "o0", ws: "ws-a", alloc: frame, frame,
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: frameOp, floating: frameOp !== "", float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         return { win, clock, host, observed, id, shrinkReply, rect };
     }
@@ -2899,7 +3354,7 @@ describe("deferred-commit Wayland layout readback", () => {
             win: "903", out: "o0", ws: "ws-a", alloc: frame, frame,
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const observed = new Map([["903", observedFact("903", { x: 0, y: 0, w: 956, h: 1000 })]]);
         assert.equal(applyWorldReply(host, row([0, 0, 634, 1000]), observed, false).frames[0]?.readback, null);
@@ -3001,7 +3456,7 @@ describe("deferred-commit Wayland layout readback", () => {
             win: f.id, out: "o0", ws: "ws-a", alloc: [0, 0, 500, 1000], frame: [0, 0, 500, 1000],
             frame_auth: "hold", frame_hold: "constraint-clamp", member_auth: "hold", member_hold: "",
             frame_op: "", floating: false, float_origin: "", cmdSeq: null,
-            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const heldOut = applyWorldReply(f.host, heldB, f.observed, false);
         assert.equal(heldOut.frames.length, 0, "held row actuates no write");

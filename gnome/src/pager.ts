@@ -45,7 +45,7 @@ import {
 } from "../../ts/world-client/src/index";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { appMenuRows, type AppMenuHostState, type AppMenuInput } from "./app-menu";
-import { isStaticSecondaryWorkspace, type PagerOutputGeometry } from "./pager-layout";
+import { type PagerOutputGeometry } from "./pager-layout";
 
 const PANEL_ROLE = "omnitiler-pager";
 
@@ -117,13 +117,6 @@ export interface GnomeTopBarPagerOptions {
     // same join the strip reads). Absent or unusable, no group
     // claims primary.
     readonly primaryOutput?: () => string | undefined;
-    // Proved PrimaryOnly scope (the same enable-time gates reader
-    // the strip host shares). When it proves true, a static
-    // secondary's single workspace stays listed but inert, under
-    // the one shared verdict in pager-layout.ts. Absent or
-    // unusable, no workspace is static on this ground alone -
-    // the same default the strip applies without its reader.
-    readonly primaryOnly?: () => boolean;
     // Bundled symbolic icon file (extension dir/icons). When the
     // host supplies it, the panel button paints it via a file icon;
     // absent or unusable, the themed symbolic fallback paints.
@@ -151,7 +144,6 @@ export class GnomeTopBarPager {
     private readonly generation: GnomeTopBarPagerOptions["generation"];
     private readonly outputGeometries: GnomeTopBarPagerOptions["outputGeometries"];
     private readonly primaryOutput: GnomeTopBarPagerOptions["primaryOutput"];
-    private readonly primaryOnly: GnomeTopBarPagerOptions["primaryOnly"];
     private readonly iconPath: string | undefined;
     private readonly menuState: GnomeTopBarPagerOptions["menuState"];
     private readonly onToggleCurrentWorkspace: GnomeTopBarPagerOptions["onToggleCurrentWorkspace"];
@@ -185,7 +177,6 @@ export class GnomeTopBarPager {
         this.generation = options.generation;
         this.outputGeometries = options.outputGeometries;
         this.primaryOutput = options.primaryOutput;
-        this.primaryOnly = options.primaryOnly;
         this.iconPath = options.iconPath;
         this.menuState = options.menuState;
         this.onToggleCurrentWorkspace = options.onToggleCurrentWorkspace;
@@ -313,7 +304,6 @@ export class GnomeTopBarPager {
         const hostState = this.readMenuState();
         const geometries = this.readGeometries();
         const primary = this.readPrimary();
-        const primaryOnly = this.readPrimaryOnly();
         const outputsInput: AppMenuInput["outputs"][number][] = [];
         for (const output of rows) {
             const workspacesInput: Array<AppMenuInput["outputs"][number]["workspaces"][number]> = [];
@@ -323,9 +313,9 @@ export class GnomeTopBarPager {
                     && (this.generation === undefined || renderGeneration >= 0)
                     && isOpaqueId(output.out)
                     && isOpaqueId(ws.id)
-                    // Static secondary under PrimaryOnly scope:
-                    // listed, but never actionable (shared verdict).
-                    && !isStaticSecondaryWorkspace(primaryOnly, primary, output.out, output.workspaces.length)
+                    // A static secondary's single row stays
+                    // actionable: clicking it makes that display
+                    // active in core, with no view write.
                     && this.workspaceIsBound(output.out, ws.id);
                 // The wire carries occupied as a known boolean (no
                 // unknown state at this source), so occupancy is
@@ -544,17 +534,6 @@ export class GnomeTopBarPager {
         }
     }
 
-    private readPrimaryOnly(): boolean {
-        if (this.primaryOnly === undefined) {
-            return false;
-        }
-        try {
-            return this.primaryOnly() === true;
-        } catch (error) {
-            void error;
-            return false;
-        }
-    }
 
     private readPrimary(): string | undefined {
         if (this.primaryOutput === undefined) {

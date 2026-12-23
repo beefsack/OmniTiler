@@ -30,6 +30,29 @@ export function isImplicitSubjectCommand(command: WorldInlineCommandEntry): bool
     return typeof win === "object" && win !== null && "currentFocus" in win && win.currentFocus === true;
 }
 
+// A command that itself switches the shown workspace: every
+// select-* intent, plus a follow send (its view rides the moved
+// window). Such a command supersedes an earlier pager click in
+// the same FIFO or cut: the click's scope is no longer the
+// switch this reply carries out.
+export function isSelectionSwitchCommand(command: WorldInlineCommandEntry): boolean {
+    switch (command.op) {
+        case "select-workspace":
+        case "select-numbered":
+        case "select-relative":
+        case "select-previous":
+        case "select-trailing":
+            return true;
+        case "send":
+        case "send-relative":
+        case "send-numbered":
+        case "send-directional":
+            return command.follow === true;
+        default:
+            return false;
+    }
+}
+
 function stampKeyOf(entry: QueuedInlineCommand): string {
     const stamp = entry.stamp;
     if (stamp === null || !stamp.known) {

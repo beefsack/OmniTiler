@@ -141,6 +141,9 @@ impl WorldTransaction<'_> {
     /// never overwrites pre-admission context. Call before membership
     /// converges so the latch reflects strictly prior retention.
     pub(crate) fn note_focused_output(&mut self) {
+        if self.scratch.click_output_latched {
+            return;
+        }
         let focused = self.world.staged.observation.focused_global.clone();
         if focused.is_empty() {
             return;

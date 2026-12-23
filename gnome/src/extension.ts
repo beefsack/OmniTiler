@@ -200,10 +200,6 @@ export default class OmnitilerExtension extends Extension {
             generation: pagerGeneration,
             outputGeometries: stripHost.outputGeometries,
             primaryOutput: stripHost.primaryOutput,
-            // The strip host's proved PrimaryOnly reader, shared
-            // so the menu applies the same static-secondary
-            // verdict as the strip (one predicate, both surfaces).
-            primaryOnly: stripHost.primaryOnly,
             // Shared app-menu host facts and presses: status,
             // conflict, current and default tiling read live at
             // every render; the toggle press re-enters the
@@ -240,7 +236,6 @@ export default class OmnitilerExtension extends Extension {
             generation: pagerGeneration,
             outputGeometries: stripHost.outputGeometries,
             primaryOutput: stripHost.primaryOutput,
-            primaryOnly: stripHost.primaryOnly,
             iconAppForWindow: stripHost.iconAppForWindow,
             onTrackedWindowsChanged: stripHost.onTrackedWindowsChanged,
         });

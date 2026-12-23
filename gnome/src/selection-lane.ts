@@ -10,13 +10,14 @@ import type {
     FocusCalledReason,
     FocusNoCallReason,
     FrameSetter,
+    WorldFocusCause,
     WorldAfterShown,
     WorldArrivalBracket,
     WorldReply,
     WorldVisibilitySample,
 } from "../../ts/world-client/src/index";
 import { compareU64, isCanonicalU64 } from "../../ts/world-client/src/index";
-import { compatActivateWorkspace, readRawHidden } from "./compat";
+import { compatActivateWorkspace, compatActivateWorkspaceWithFocus, readRawHidden } from "./compat";
 import { stableSequenceId, type ObservedWindowFact } from "./observe";
 import type { ApplyHost, ApplyOutcome } from "./apply-lane-types";
 
@@ -171,6 +172,37 @@ function liveScopeShows(host: ApplyHost, out: string, native: string | null): bo
         return view.ws === native;
     }
     return view.out === out && view.ws === native;
+}
+
+// The one focus-admission veto, shared by the deferred spend
+// (spendFocusRequest) and the first-turn activate_with_focus ride
+// (dispatchView below) so neither path can focus a window the
+// other would refuse: automatic focus never targets a live or
+// previously observed fullscreen window, nor an unknown
+// fullscreen read; unknown stays vetoed for every cause.
+// A currently known fullscreen target may be focused only on an
+// explicit command (arrival/scope gates still apply elsewhere).
+// Minimized or unreadable-minimized targets never spend.
+function focusAdmissionVeto(
+    cause: WorldFocusCause,
+    fullscreen: boolean | null,
+    minimized: boolean | null,
+    observedFullscreen: boolean,
+): FocusNoCallReason | null {
+    const explicitCommand = cause === "explicit-command";
+    if (fullscreen === null) {
+        return "focus-fullscreen";
+    }
+    if (fullscreen === true && !explicitCommand) {
+        return "focus-fullscreen";
+    }
+    if (!explicitCommand && observedFullscreen) {
+        return "focus-fullscreen";
+    }
+    if (minimized !== false) {
+        return "focus-show-blocked";
+    }
+    return null;
 }
 
 function makeSelectionLane(ctx: SelectionLaneContext) {
@@ -494,25 +526,12 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
                     noCallReason = "focus-superseded";
                 }
             }
-            // Gaming fence: automatic focus never targets a live or
-            // previously observed fullscreen window, nor an unknown
-            // fullscreen read. A currently known fullscreen target may
-            // be focused only on an explicit command (arrival/scope
-            // gates above still apply); unknown stays vetoed for
-            // every cause.
-            const explicitCommand = focusRequest.cause === "explicit-command";
+            // Gaming fence (focusAdmissionVeto, shared with the
+            // first-turn activate_with_focus ride below).
             const observedFullscreen = observedByWin.get(targetId)?.fullScreen === true;
-            if (noCallReason === null && fullscreen === null) {
-                noCallReason = "focus-fullscreen";
-            }
-            if (noCallReason === null && fullscreen === true && !explicitCommand) {
-                noCallReason = "focus-fullscreen";
-            }
-            if (noCallReason === null && !explicitCommand && observedFullscreen) {
-                noCallReason = "focus-fullscreen";
-            }
-            if (noCallReason === null && minimized !== false) {
-                noCallReason = "focus-show-blocked";
+            const veto = focusAdmissionVeto(focusRequest.cause, fullscreen, minimized, observedFullscreen);
+            if (noCallReason === null && veto !== null) {
+                noCallReason = veto;
             }
             // Ordinary activation can switch workspaces. Require
             // fresh raw showability and home proof unless the
@@ -588,6 +607,13 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
 
 export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: ApplyOutcome): void {
     const { host, reply } = ctx;
+    // Accepted user selection-switch activations this pass, for
+    // the focusless-arrival fence at the end: a standalone view
+    // transfer carrying an explicit command correlation and no
+    // migration parent. Follow and post-retirement dispatches are
+    // not selection switches and never enter this list, so an
+    // unrelated follow/policy/refill apply can never defocus.
+    const selectionViews: Array<{ out: string; ws: string }> = [];
 
     // One shared dispatch for every view activation (follow,
     // post-retirement follow, standalone): sample the selector and
@@ -602,6 +628,10 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         out: string;
         ws: string;
         targetNative: string;
+        // True only for the standalone lane carrying a user's own
+        // selection switch (explicit cmdSeq, no parent). Gates both
+        // the first-turn focus ride and the focusless fence.
+        selectionSwitch: boolean;
     }): boolean => {
         let selector: boolean | null = null;
         let primaryOut: string | null = null;
@@ -658,13 +688,76 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             return false;
         }
         const preRef = viewRefFor(view, req.out, selector);
+        // Selection-bound focus rides the activation itself, on a
+        // user's own selection switch only: naming the focus window
+        // in activate_with_focus stops Mutter's default MRU pick
+        // (which can land on a sticky window homed on another
+        // output) from taking focus first. Follow sends keep the
+        // plain activation and the deferred spend: their arrival
+        // is not bracket-proven on this first turn, and the
+        // populated-switch default pick this ride fixes is the
+        // standalone selection shape. Fenced to the frozen target
+        // homing at this scope, or a sticky target (shown on every
+        // workspace), and to the shared focus-admission vetoes;
+        // anything else keeps the plain activation and the
+        // deferred spend lane decides later.
+        let focusWin: WindowLike | null = null;
+        const focusReq = reply.focusRequest;
+        // Two core shapes name the focus beside this view: bound to
+        // it (afterShown op) or scoped to its destination while the
+        // view is still pending (afterShown-less deferred spend).
+        // Either may ride; anything else stays plain.
+        if (req.selectionSwitch && focusReq !== null && focusReq !== undefined
+            && (focusReq.afterShown?.op === req.op
+                || (focusReq.afterShown == null && focusReq.out === req.out && focusReq.ws === req.ws))) {
+            try {
+                const candidate = ctx.resolveLive(focusReq.target);
+                if (candidate !== null) {
+                    const home = host.readLiveMembership(candidate);
+                    let sticky: boolean | null = null;
+                    try {
+                        sticky = host.readLiveSticky(candidate);
+                    } catch (error) {
+                        void error;
+                    }
+                    if (home !== null
+                        && ((home.out === req.out && home.ws === req.targetNative) || sticky === true)) {
+                        let fullscreen: boolean | null = null;
+                        try {
+                            fullscreen = host.readLiveFullscreen(candidate);
+                        } catch (error) {
+                            void error;
+                        }
+                        let minimized: boolean | null = null;
+                        try {
+                            const value = candidate.minimized;
+                            minimized = typeof value === "boolean" ? value : null;
+                        } catch (error) {
+                            void error;
+                        }
+                        const observedFullscreen = ctx.observedByWin.get(focusReq.target)?.fullScreen === true;
+                        if (focusAdmissionVeto(focusReq.cause, fullscreen, minimized, observedFullscreen) === null) {
+                            focusWin = candidate;
+                        }
+                    }
+                }
+            } catch (error) {
+                void error;
+                focusWin = null;
+            }
+        }
         let ok = false;
         let threw = false;
         try {
-            ok = compatActivateWorkspace(targetWs, host.displayLastUserTime());
+            const time = host.displayLastUserTime();
+            ok = (focusWin !== null && compatActivateWorkspaceWithFocus(targetWs, focusWin, time))
+                || compatActivateWorkspace(targetWs, time);
         } catch (error) {
             void error;
             threw = true;
+        }
+        if (ok && !threw && req.selectionSwitch) {
+            selectionViews.push({ out: req.out, ws: req.targetNative });
         }
         let postRef: { kind: "native"; out: string; ws: string } | null = null;
         try {
@@ -736,7 +829,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         if (liveScopeShows(host, transfer.out, targetNative)) {
             continue;
         }
-        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative });
+        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative, selectionSwitch: false });
     }
 
     // Post-retirement follow: core may retire the Window transfer on
@@ -777,7 +870,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         const targetRow = reply.workspaces.find((w) => w.id === retired.ws && w.out === retired.out);
         const targetNative = targetRow?.bind ?? "";
         if (targetNative !== "" && !liveScopeShows(host, retired.out, targetNative)) {
-            dispatchView({ op: retired.op, out: retired.out, ws: retired.ws, targetNative });
+            dispatchView({ op: retired.op, out: retired.out, ws: retired.ws, targetNative, selectionSwitch: false });
         }
     }
 
@@ -796,6 +889,76 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         if (targetNative === "") {
             continue;
         }
-        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative });
+        // A user's own selection switch is the standalone view
+        // carrying its originating explicit command with no
+        // migration parent; policy views (no cmdSeq) and refill
+        // views (parented) stay plain applies.
+        const selectionSwitch = transfer.cmdSeq !== null && transfer.parent === null;
+        dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative, selectionSwitch });
+    }
+
+    // Focusless arrival leaves nothing focused. Core named no focus
+    // target this reply (no focus request), and this pass either
+    // carried out a user's own selection switch or consumed its
+    // pager click on this very reply (a static-secondary click
+    // carries no view write): if the focused window lives outside
+    // every switched/clicked scope, it is Mutter's default pick
+    // after the switch, so clear it - an explicit user switch to
+    // an empty display unfocuses even a fullscreen window
+    // elsewhere. A window that opened or gained focus inside a
+    // target scope meanwhile is spared, as is every reply where
+    // core did name a focus target, and every unrelated
+    // follow/standalone apply. A click whose view arrives held
+    // was not carried out: its scope is dropped here.
+    let pendingClick: { out: string; ws: string } | null = null;
+    try {
+        pendingClick = host.takePendingPagerClickScope?.() ?? null;
+    } catch (error) {
+        void error;
+        pendingClick = null;
+    }
+    const clickScope = pendingClick;
+    if (clickScope !== null
+        && reply.transfers.some((t) => t.kind === "view" && t.held === true
+            && t.out === clickScope.out && t.ws === clickScope.ws)) {
+        pendingClick = null;
+    }
+    if ((reply.focusRequest === null || reply.focusRequest === undefined)
+        && (selectionViews.length > 0 || pendingClick !== null)) {
+        const targets = [...selectionViews];
+        if (pendingClick !== null) {
+            const row = reply.workspaces.find((w) => w.id === pendingClick.ws && w.out === pendingClick.out);
+            const native = row?.bind ?? "";
+            if (native !== "") {
+                targets.push({ out: pendingClick.out, ws: native });
+            }
+        }
+        if (targets.length > 0) {
+            let focusedId: string | null = null;
+            try {
+                focusedId = host.focusedWinId();
+            } catch (error) {
+                void error;
+                focusedId = null;
+            }
+            const focusedWin = focusedId === null ? null : ctx.resolveLive(focusedId);
+            if (focusedWin !== null) {
+                let home: { out: string; ws: string } | null = null;
+                try {
+                    home = host.readLiveMembership(focusedWin);
+                } catch (error) {
+                    void error;
+                    home = null;
+                }
+                if (home !== null
+                    && !targets.some((t) => t.out === home.out && t.ws === home.ws)) {
+                    try {
+                        host.unsetInputFocus?.();
+                    } catch (error) {
+                        void error;
+                    }
+                }
+            }
+        }
     }
 }

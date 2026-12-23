@@ -30,6 +30,11 @@ use crate::world_selection::PendingSelection;
 pub(crate) struct TransactionScratch {
     pub(crate) pending_forget: Vec<(DomainKey, WindowId)>,
     pub(crate) pending_selection: Option<PendingSelection>,
+    /// A workspace click latched its display active this run; the same
+    /// run's genuine-focus latch (staged before the click) must not
+    /// overwrite it. Per-run scratch: the next report latches genuine
+    /// focus normally again.
+    pub(crate) click_output_latched: bool,
     /// Command whose provisional selection was pruned before its focus could publish.
     pub(crate) pruned_selection_command: Option<u64>,
     pub(crate) pending_policy_selections: Vec<PendingSelection>,

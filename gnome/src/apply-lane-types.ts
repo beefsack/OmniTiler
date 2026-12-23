@@ -31,6 +31,16 @@ export interface PendingWaylandResize {
 
 export interface ApplyHost {
     readonly displayLastUserTime: () => number;
+    // Clear native input focus (nothing focused) for a focusless
+    // arrival; optional: hosts without it keep the native default.
+    readonly unsetInputFocus?: () => boolean;
+    // Consume-once pager-click scope for THIS apply only: the
+    // capture loop arms it synchronously before applying the
+    // click's own committed reply (static secondary: no view
+    // write, no focus request) and clears it after, so a
+    // focusless reply can still leave nothing focused while no
+    // unrelated apply can ever spend the click. Optional.
+    readonly takePendingPagerClickScope?: () => { out: string; ws: string } | null;
     readonly isStillListed: (win: WindowLike) => boolean;
     readonly overviewVisible: () => boolean | null;
     readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;

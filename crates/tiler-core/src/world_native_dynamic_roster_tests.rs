@@ -505,6 +505,141 @@ fn gn4_static_secondary_keeps_view_output_precedence() {
 }
 
 #[test]
+fn static_secondary_click_focuses_remembered_without_view_write() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![
+            host_fact("win-a", "out-a", "native-a1", 8),
+            host_fact("win-b", "out-b", "native-b1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-a1", "native-a2"], "native-a1"),
+        obs("out-b", &["native-b1"], "native-b1"),
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    let boot_reply = accepted(&mut engine, &base);
+    let b_ring = ring_ids(&boot_reply, "out-b");
+    assert_eq!(b_ring.len(), 1, "static secondary keeps one row");
+    let b_ws = b_ring[0].clone();
+
+    // Remember win-b on the static secondary, then genuinely focus win-a.
+    let mut remember = report_at(&base, 2);
+    remember.focused_global = "win-b".to_owned();
+    accepted(&mut engine, &remember);
+    let mut back = report_at(&base, 3);
+    back.focused_global = "win-a".to_owned();
+    accepted(&mut engine, &back);
+
+    let click = command_at(
+        &base,
+        4,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(b_ws.clone()),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &click);
+    assert_eq!(
+        refusal(&settlements, 4),
+        None,
+        "static click is not refused"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|req| req.target.clone()),
+        Some(WindowId("win-b".to_owned())),
+        "static click focuses the remembered window without a view write"
+    );
+    assert!(
+        !reply
+            .transfers
+            .iter()
+            .any(|row| row.kind == TransferKind::View && row.target_output.0 == "out-b"),
+        "no native view write for the static secondary: {:?}",
+        reply.transfers
+    );
+}
+
+#[test]
+fn static_secondary_empty_click_latches_without_focus_or_view_write() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0), screen("out-b", 1920)],
+        vec![host_fact("win-a", "out-a", "native-a1", 8)],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs("out-a", &["native-a1", "native-a2"], "native-a1"),
+        obs("out-b", &["native-b1"], "native-b1"),
+    ];
+    base.primary_output = Some(OutputId("out-a".to_owned()));
+    let boot_reply = accepted(&mut engine, &base);
+    let b_ring = ring_ids(&boot_reply, "out-b");
+    assert_eq!(b_ring.len(), 1);
+    let b_ws = b_ring[0].clone();
+
+    let click = command_at(
+        &base,
+        2,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(b_ws.clone()),
+        },
+    );
+    let (reply, settlements) = accepted_with_settlements(&mut engine, &click);
+    assert_eq!(
+        refusal(&settlements, 2),
+        None,
+        "empty static click is not refused"
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty static click focuses nothing"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "empty static click latches its display active"
+    );
+    assert!(
+        !reply
+            .transfers
+            .iter()
+            .any(|row| row.kind == TransferKind::View && row.target_output.0 == "out-b"),
+        "no native view write for the static secondary: {:?}",
+        reply.transfers
+    );
+
+    // An unknown workspace on the static secondary still refuses.
+    let stale = command_at(
+        &base,
+        3,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId("ws-gone".to_owned()),
+        },
+    );
+    let (_, settlements) = accepted_with_settlements(&mut engine, &stale);
+    assert_eq!(
+        refusal(&settlements, 3),
+        Some(CommandRejectKind::ViewTargetUnknown),
+        "unknown static workspace refuses as a stale click"
+    );
+}
+
+#[test]
 fn gn4_vanished_target_retires_flight_and_selection() {
     let mut engine = gn4_engine(NativeSelectorScope::AllOutputs);
     let base = boot();

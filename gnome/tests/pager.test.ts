@@ -1041,7 +1041,7 @@ describe("gnome top-bar pager", () => {
         pager.dispose();
     });
 
-    it("keeps a PrimaryOnly static secondary workspace listed but inert in the menu", () => {
+    it("keeps a PrimaryOnly static secondary workspace listed and actionable in the menu", () => {
         enablePagerSurface();
         const bound = new Set([
             boundKey("HDMI-A-1", "ws-a"),
@@ -1049,7 +1049,6 @@ describe("gnome top-bar pager", () => {
             boundKey("DP-1", "ws-c"),
         ]);
         const submitted: PagerWorkspaceSelectionEntry[] = [];
-        const primaryOnly = { value: true };
         const pager = new GnomeTopBarPager({
             workspaceBound: (out: string, wsId: string): boolean => bound.has(boundKey(out, wsId)),
             onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
@@ -1061,7 +1060,6 @@ describe("gnome top-bar pager", () => {
                 ["DP-1", { x: 1920, y: 0, w: 1920, h: 1080 }],
             ]),
             primaryOutput: (): string => "HDMI-A-1",
-            primaryOnly: (): boolean => primaryOnly.value,
         });
         assert.equal(pager.attach(), true);
         const rows: WorldPresentationPagerOutput[] = [
@@ -1094,29 +1092,21 @@ describe("gnome top-bar pager", () => {
         ]);
         const secondary = menu.items[11] as PopupMenuItem;
         assert.equal(secondary.label.text, "Workspace 1");
-        assert.equal(secondary.params?.["reactive"], false, "static secondary row inert");
-        assert.equal(secondary.params?.["can_focus"], false, "static secondary row unfocusable");
+        assert.equal(secondary.params?.["reactive"], true, "static secondary row actionable");
+        assert.equal(secondary.params?.["can_focus"], true, "static secondary row focusable");
         secondary.__fireActivate();
-        assert.equal(submitted.length, 0, "static secondary must not select");
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "DP-1",
+            ws: "ws-c",
+            rendererInput: { rev: "11", target: { kind: "workspace", out: "DP-1", ws: "ws-c" } },
+        }]);
         const primaryRow = menu.items[8] as PopupMenuItem;
         assert.equal(primaryRow.params?.["reactive"], true, "primary row stays live");
         primaryRow.__fireActivate();
-        assert.deepEqual(submitted, [{
-            op: "select-workspace",
-            out: "HDMI-A-1",
-            ws: "ws-b",
-            rendererInput: { rev: "11", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
-        }]);
-        // Control: dropping the PrimaryOnly scope arms the same
-        // secondary row under its fresh rendered revision.
-        primaryOnly.value = false;
-        pager.update(rows, "12");
-        const rearmed = menu.items[11] as PopupMenuItem;
-        assert.equal(rearmed.params?.["reactive"], true, "secondary arms once scope drops");
-        rearmed.__fireActivate();
-        assert.equal(submitted.at(-1)?.out, "DP-1");
-        assert.equal(submitted.at(-1)?.ws, "ws-c");
-        assert.equal(submitted.at(-1)?.rendererInput.rev, "12");
+        assert.equal(submitted.length, 2);
+        assert.equal(submitted[1]?.out, "HDMI-A-1");
+        assert.equal(submitted[1]?.ws, "ws-b");
         pager.dispose();
     });
 
@@ -1140,7 +1130,6 @@ describe("gnome top-bar pager", () => {
                 ["DP-1", { x: 1920, y: 0, w: 1920, h: 1080 }],
             ]),
             primaryOutput: (): string | undefined => primary.value,
-            primaryOnly: (): boolean => true,
         });
         assert.equal(pager.attach(), true);
         const singleRows: WorldPresentationPagerOutput[] = [
@@ -1155,19 +1144,19 @@ describe("gnome top-bar pager", () => {
         assert.equal(provedPrimary.params?.["reactive"], true, "proved primary singleton acts");
         provedPrimary.__fireActivate();
         assert.deepEqual(submitted.map((entry) => entry.ws), ["ws-a"]);
-        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], false);
+        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], true, "secondary singleton acts");
         (menu.items[10] as PopupMenuItem).__fireActivate();
-        assert.equal(submitted.length, 1, "secondary singleton stays inert");
-        // No guessed primary: with the primary unproved, no
-        // single-cell group is positively primary, so neither
-        // singleton arms (the strip's proof semantics).
+        assert.equal(submitted.length, 2);
+        assert.equal(submitted.at(-1)?.ws, "ws-c");
+        // With the primary unproved both singletons still act: a
+        // click needs no primary proof, only a proved binding.
         primary.value = undefined;
         pager.update(singleRows, "22");
-        assert.equal((menu.items[7] as PopupMenuItem).params?.["reactive"], false);
-        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], false);
+        assert.equal((menu.items[7] as PopupMenuItem).params?.["reactive"], true);
+        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], true);
         (menu.items[7] as PopupMenuItem).__fireActivate();
         (menu.items[10] as PopupMenuItem).__fireActivate();
-        assert.equal(submitted.length, 1, "unproved primary arms no singleton");
+        assert.equal(submitted.length, 4, "both singletons act without a primary proof");
         // A multi-cell group is never static, even unproved.
         const multiRows: WorldPresentationPagerOutput[] = [
             {
@@ -1185,7 +1174,7 @@ describe("gnome top-bar pager", () => {
         multiRow.__fireActivate();
         assert.equal(submitted.at(-1)?.ws, "ws-b");
         assert.equal(submitted.at(-1)?.rendererInput.rev, "23");
-        assert.equal((menu.items[11] as PopupMenuItem).params?.["reactive"], false);
+        assert.equal((menu.items[11] as PopupMenuItem).params?.["reactive"], true);
         pager.dispose();
     });
 

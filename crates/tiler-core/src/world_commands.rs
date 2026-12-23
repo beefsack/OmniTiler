@@ -561,7 +561,13 @@ impl WorldTransaction<'_> {
                         };
                     }
                 }
-                self.retain_explicit_view(command_seq, output, &workspace.0, held_scopes, by_id)
+                self.retain_workspace_click_view(
+                    command_seq,
+                    output,
+                    &workspace.0,
+                    held_scopes,
+                    by_id,
+                )
             }
             WorldCommand::SelectDetached {
                 surface,

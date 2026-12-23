@@ -253,25 +253,6 @@ function layoutMiniatures(
     return miniatures;
 }
 
-// The one static-secondary verdict both pager surfaces share:
-// under PrimaryOnly scope a non-primary output holding exactly
-// one workspace has no switchable workspace, so its single row
-// stays listed but inert. An unproved primary proves no
-// single-cell group primary (no guessed primary); a proved
-// primary or a multi-workspace group is never static on this
-// ground. The strip counts layout cells per output and the
-// menu counts projected workspaces; the verdict is identical.
-export function isStaticSecondaryWorkspace(
-    primaryOnly: boolean,
-    primary: string | undefined,
-    out: string,
-    workspaceCount: number,
-): boolean {
-    return primaryOnly === true
-        && workspaceCount === 1
-        && (primary === undefined || out !== primary);
-}
-
 // Lay out one complete strip: outputs ordered left to right by monitor
 // geometry (known x, then y, then primary, then code-unit output id;
 // unreadable geometries last in code-unit id order), workspaces in the

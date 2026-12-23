@@ -34,6 +34,12 @@ enum ViewIntent {
     Ordinary,
     Selection,
     ExplicitDesktop,
+    /// A pager/tray/menu workspace click (`SelectWorkspace` ordinary
+    /// fallthrough only): an unchanged target on another display still
+    /// activates that display (remembered focus, or the retained
+    /// focused-output latch when empty) instead of the redundant
+    /// no-effect return keyboard selection keeps.
+    WorkspaceClick,
 }
 
 /// Frozen per-output view plan for one eligible selection command, computed
@@ -439,6 +445,76 @@ impl WorldTransaction<'_> {
         )
     }
 
+    /// Pager/tray/menu workspace click: `SelectWorkspace` fallthrough
+    /// only (the GlobalUnique swap branch keeps `retain_view`). An
+    /// unchanged target already showing on another display focuses its
+    /// remembered window, or latches that display when empty; a static
+    /// secondary routes the same way with no view flight.
+    pub(crate) fn retain_workspace_click_view(
+        &mut self,
+        command_seq: u64,
+        output: &OutputId,
+        workspace: &str,
+        held_scopes: &BTreeSet<DomainKey>,
+        by_id: &BTreeMap<&WindowId, &EngineWindow>,
+    ) -> CommandApplied {
+        self.retain_view_planned(
+            command_seq,
+            output,
+            workspace,
+            held_scopes,
+            by_id,
+            ViewIntent::WorkspaceClick,
+        )
+    }
+
+    /// Focus route for one unchanged workspace click: a no-op when the
+    /// clicked display is already the active display, an explicit focus
+    /// effect to the remembered window when one is eligible, and the
+    /// focused-output latch when empty (no window focused; later
+    /// shortcuts and fresh windows start from the clicked display once
+    /// the host leaves nothing focused there). Callers validate the
+    /// output/workspace and the unchanged gate.
+    fn workspace_click_route(
+        &mut self,
+        command_seq: u64,
+        output: &OutputId,
+        workspace: &str,
+        held_scopes: &BTreeSet<DomainKey>,
+        by_id: &BTreeMap<&WindowId, &EngineWindow>,
+    ) -> CommandApplied {
+        self.note_command(command_seq);
+        let ctx = crate::world_engine::RawRouting::from_staged(&self.world.staged);
+        let active = self
+            .managed_focused_output(&ctx)
+            .or_else(|| self.world.focus.fresh_focus.last_output.clone());
+        if active.as_ref() == Some(output) {
+            return CommandApplied::NoEffect;
+        }
+        let target = DomainKey {
+            output: output.clone(),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        };
+        if held_scopes.contains(&target) {
+            return CommandApplied::NoEffect;
+        }
+        match self.remembered_view_focus(&target, held_scopes, by_id) {
+            Some(window) => {
+                let _ = self.record_command_focus(&window, held_scopes);
+                CommandApplied::Effect(OneShotEffect::explicit_focus(
+                    command_seq,
+                    window,
+                    self.world.state_revision + 1,
+                ))
+            }
+            None => {
+                self.world.focus.fresh_focus.last_output = Some(output.clone());
+                self.scratch.click_output_latched = true;
+                CommandApplied::NoEffect
+            }
+        }
+    }
+
     /// An exact-id or numbered choice can also leave a proved unhomed
     /// fullscreen source for the already-logical Desktop's existing binding.
     pub(crate) fn retain_explicit_view(
@@ -610,7 +686,8 @@ impl WorldTransaction<'_> {
             .is_some_and(|target| match target.preimage.as_ref() {
                 Some(crate::world_report::ViewRef::Native { .. }) => true,
                 Some(crate::world_report::ViewRef::Detached(source))
-                    if *intent == ViewIntent::ExplicitDesktop =>
+                    if *intent == ViewIntent::ExplicitDesktop
+                        || *intent == ViewIntent::WorkspaceClick =>
                 {
                     self.native_binding_for(&output.0, workspace)
                         .is_some_and(|binding| {
@@ -655,8 +732,45 @@ impl WorldTransaction<'_> {
         // A static primary-only secondary has no native view-write
         // authority: refuse through the existing output refusal path
         // instead of redirecting to the primary or retaining a (possibly
-        // redundant) native view flight.
+        // redundant) native view flight. A workspace click is the one
+        // exception: its sole workspace always already shows, so an
+        // unchanged click validates and takes the focus route with no
+        // flight, while a changed click keeps the refusal (there is no
+        // native view to write).
         if self.primary_only_static_output(&output.0) {
+            if intent != ViewIntent::WorkspaceClick {
+                return CommandApplied::Rejected {
+                    kind: KIND_VIEW_OUTPUT,
+                    message: MSG_VIEW_OUTPUT,
+                };
+            }
+            if !self.world.workspace.mapping.contains_key(&output.0) {
+                return CommandApplied::Rejected {
+                    kind: KIND_VIEW_OUTPUT,
+                    message: MSG_VIEW_OUTPUT,
+                };
+            }
+            let known = self
+                .world
+                .workspace
+                .mapping
+                .get(&output.0)
+                .is_some_and(|ring| ring.iter().any(|id| id == workspace));
+            if !known {
+                return CommandApplied::Rejected {
+                    kind: KIND_VIEW_TARGET,
+                    message: MSG_VIEW_TARGET,
+                };
+            }
+            if self.logical_command_view(output).as_deref() == Some(workspace) {
+                return self.workspace_click_route(
+                    command_seq,
+                    output,
+                    workspace,
+                    held_scopes,
+                    by_id,
+                );
+            }
             return CommandApplied::Rejected {
                 kind: KIND_VIEW_OUTPUT,
                 message: MSG_VIEW_OUTPUT,
@@ -958,6 +1072,18 @@ impl WorldTransaction<'_> {
             {
                 return CommandApplied::RedundantDetached(destination.clone());
             }
+            if intent == ViewIntent::WorkspaceClick && !changed && !detached_any {
+                // Clicking the workspace another display already shows
+                // makes that display active instead of returning the
+                // redundant no-effect keyboard selection keeps.
+                return self.workspace_click_route(
+                    command_seq,
+                    output,
+                    workspace,
+                    held_scopes,
+                    by_id,
+                );
+            }
             return CommandApplied::NoEffect;
         }
         let mut view_plan: BTreeMap<OutputId, crate::world_selection::PendingViewTarget> =
@@ -1011,6 +1137,14 @@ impl WorldTransaction<'_> {
                 && self.world.staged.observation.focused_global == window.0
         });
         let Some(window) = resolved.filter(|_| !focus_suppressed) else {
+            if intent == ViewIntent::WorkspaceClick {
+                // A clicked empty (or no-eligible-window) display
+                // becomes the active display with nothing focused: the
+                // latch governs fresh placement and implicit shortcuts
+                // once the host leaves nothing focused there.
+                self.world.focus.fresh_focus.last_output = Some(output.clone());
+                self.scratch.click_output_latched = true;
+            }
             let rev = self.world.state_revision + 1;
             let selected: Vec<DomainKey> = affected
                 .iter()
@@ -1378,10 +1512,23 @@ impl WorldTransaction<'_> {
         if let Some(output) = explicit {
             return Some(output.clone());
         }
+        // With no window focused, the retained focused-output latch (a
+        // clicked empty display, or the last genuine focus) names the
+        // active display before the primary fallback; genuine focused
+        // output still wins, and cursor-first settings still prefer
+        // the cursor where present.
+        let focused = self.focused_output(ctx).or_else(|| {
+            self.world
+                .focus
+                .fresh_focus
+                .last_output
+                .clone()
+                .filter(|latched| ctx.screens.iter().any(|screen| &screen.output == latched))
+        });
         let resolved = crate::cursor_targeting::resolve_switch_output(
             self.connection.switch_target_setting(),
             self.fresh_cursor_output(ctx).as_ref(),
-            self.focused_output(ctx).as_ref(),
+            focused.as_ref(),
             &self.primary_first_outputs(ctx),
         );
         if self.connection.primary_only_native_selector() {

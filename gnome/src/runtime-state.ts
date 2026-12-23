@@ -97,6 +97,12 @@ export interface QueuedInlineCommand {
     readonly stamp: LiveFocusStamp | null;
     readonly implicit: boolean;
     readonly token: string;
+    // Host-local pager-click scope for a pager-submitted
+    // select-workspace entry; null for every other entry. Cleared
+    // when a newer click or a selection switch supersedes this
+    // entry, and dropped with the entry itself on every queue
+    // retirement (cut drop, generation loss). Never on the wire.
+    pagerScope: { readonly out: string; readonly ws: string } | null;
 }
 
 // The one attempted inline cut retained across capture rounds
@@ -211,6 +217,13 @@ export function readLiveResizeSignature(): string | null {
 }
 
 export interface RuntimeState {
+    // Host-local pager-click scope armed only for the synchronous
+    // apply of that click's own committed reply (capture-loop arms
+    // it from the exact sent cut; see pagerClickScopeForReply) and
+    // consumed once by that apply pass (see
+    // ApplyHost.takePendingPagerClickScope). Null at every other
+    // time, so an unrelated apply can never spend a click.
+    activePagerClickScope: { readonly out: string; readonly ws: string } | null;
     client: GnomeWorldClient | null;
     transport: GnomeDbusTransport | null;
     log: OmnitilerLogger;
@@ -470,6 +483,7 @@ export function createState(): RuntimeState {
     return {
         client: null,
         transport: null,
+        activePagerClickScope: null,
         log: silentLogger,
         debugSettings: null,
         debugLoggingEnabled: false,
@@ -565,6 +579,7 @@ export function clearRetained(state: RuntimeState): void {
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];
+    state.activePagerClickScope = null;
     // A retained command cut belongs to the dead generation too.
     state.commandCut = null;
     // Authority loss is an origin reset: presses stamped before

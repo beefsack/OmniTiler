@@ -94,18 +94,15 @@ pub(super) fn poll_tray_select(
     // lanes re-observe the foreground per write through admission that
     // only proves medium-integrity windows, and any unreadable or
     // non-medium foreground fails closed at the write vetoes.
-    // Stale-scope fence: the rendered output must still be focused and the
-    // rendered workspace still live there. Anything else refuses with opaque
-    // tokens only, never raw scope ids. The focus recompute preserves the
-    // last genuine output across our own transient menu foreground, but a
-    // real other-output app focus moves it and refuses here.
-    let owner = tray.hwnd_value();
-    let focused = tray_focused_output(state, areas, owner);
+    // Stale-scope fence: liveness only. A rendered workspace on another
+    // display still selects as rendered (core makes that display
+    // active); a pruned workspace refuses here with opaque tokens only,
+    // never raw scope ids.
     let workspace_live = state
         .workspace_ids(&request.output)
         .iter()
         .any(|id| id == &request.workspace);
-    if !crate::tray_pager::verify_select_scope(&request, focused.as_deref(), workspace_live) {
+    if !crate::tray_pager::verify_select_scope(workspace_live) {
         let mut line = workspace_log(state, tick, "select", index, "tray", "refused-stale-scope");
         line["output"] = serde_json::Value::from(state.output_token(&request.output));
         line["workspace"] =

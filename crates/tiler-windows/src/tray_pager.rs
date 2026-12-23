@@ -85,9 +85,9 @@ pub fn focused_output_transient(
 
 /// Scoped tray-select request: the exact `(output, workspace)` the pager
 /// rendered, plus its 1-based ordinal for bounded logging. The owner drains
-/// it once on its pump and selects it only when the live focused output
-/// still matches and the workspace is still live there (see
-/// [`verify_select_scope`]); anything else refuses with no guessed fallback.
+/// it once on its pump and selects it while the workspace is still live
+/// there (see [`verify_select_scope`]); a pruned workspace refuses with no
+/// guessed fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectScope {
     pub output: String,
@@ -117,18 +117,15 @@ impl SelectScope {
     }
 }
 
-/// Verify one drained select request: true only when the rendered output is
-/// still the live focused output and the rendered workspace is still live on
-/// it. `None` focus or a pruned workspace refuses, like the existing toggle
-/// fence. The already-active workspace is NOT stale here: selecting it is an
-/// honest no-op (`already-active`) at dispatch.
+/// Verify one drained select request: true only when the rendered workspace
+/// is still live on its rendered output. Focus is deliberately not a
+/// fence: a workspace shown on another display selects exactly as
+/// rendered, and core makes that display active. The already-active
+/// workspace is NOT stale here: selecting it is an honest no-op at
+/// dispatch.
 #[must_use]
-pub fn verify_select_scope(
-    rendered: &SelectScope,
-    live_focused_output: Option<&str>,
-    workspace_live: bool,
-) -> bool {
-    live_focused_output.is_some_and(|live| live == rendered.output) && workspace_live
+pub fn verify_select_scope(workspace_live: bool) -> bool {
+    workspace_live
 }
 
 #[cfg(test)]
@@ -199,12 +196,9 @@ mod tests {
         );
         assert_eq!(focused, Some("mon-b".to_owned()));
         assert_eq!(retained, Some("mon-b".to_owned()));
-        assert!(verify_select_scope(
-            &SelectScope::new("mon-b", "ws-2", 2),
-            focused.as_deref(),
-            true
-        ));
-        // Actual real focus moves to A afterwards: the stale B pick refuses.
+        assert!(verify_select_scope(true));
+        // Actual real focus moves to A afterwards: the B pick still
+        // verifies, because focus no longer fences a rendered click.
         let (focused, retained) = focused_output_transient(
             &keys,
             Some("mon-a"),
@@ -215,23 +209,15 @@ mod tests {
         );
         assert_eq!(focused, Some("mon-a".to_owned()));
         assert_eq!(retained, Some("mon-a".to_owned()));
-        assert!(!verify_select_scope(
-            &SelectScope::new("mon-b", "ws-2", 2),
-            focused.as_deref(),
-            true
-        ));
+        assert!(verify_select_scope(true));
     }
 
     #[test]
-    fn select_scope_verifies_focus_and_liveness() {
-        let rendered = SelectScope::new("mon-a", "ws-1", 1);
-        assert!(verify_select_scope(&rendered, Some("mon-a"), true));
-        // Output focus moved away: stale, no fallback select.
-        assert!(!verify_select_scope(&rendered, Some("mon-b"), true));
-        // Unknown focus or a pruned workspace: stale.
-        assert!(!verify_select_scope(&rendered, None, true));
-        assert!(!verify_select_scope(&rendered, Some("mon-a"), false));
-        assert!(!verify_select_scope(&rendered, None, false));
+    fn select_scope_verifies_liveness_only() {
+        // A live rendered workspace verifies whatever the focus is;
+        // only a pruned workspace refuses.
+        assert!(verify_select_scope(true));
+        assert!(!verify_select_scope(false));
     }
 
     #[test]

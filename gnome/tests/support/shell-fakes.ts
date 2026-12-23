@@ -460,9 +460,15 @@ export class FakeWindow implements WindowLike {
 export class FakeWorkspace implements WorkspaceLike {
     idx: number;
     activatedAt: number | null = null;
+    withFocusWin: WindowLike | null = null;
     manager: FakeManager | null = null;
     windows: WindowLike[] = [];
     activate(time: number): void { this.activatedAt = time; }
+    activate_with_focus(win: WindowLike, time: number): void {
+        this.withFocusWin = win;
+        this.activatedAt = time;
+        win.activate(time);
+    }
     constructor(idx: number) { this.idx = idx; }
     index(): number { return this.idx; }
     readonly workAreas = new Map<number, Rectangle>();

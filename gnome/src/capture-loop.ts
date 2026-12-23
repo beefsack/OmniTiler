@@ -35,12 +35,14 @@ import {
     readWorkspaceGates,
     updateFullscreenSuspension,
     type GnomeSettingsSnapshot,
+    type QueuedInlineCommand,
     type RuntimeState,
 } from "./runtime-state";
 import {
     classifyCommandOutcome,
     dropCommandCut,
     isImplicitSubjectCommand,
+    isSelectionSwitchCommand,
     markDrainCommitted,
     markDrainOwed,
     prepareCommandRound,
@@ -167,6 +169,7 @@ export function submitInlineCommand(
     command: WorldInlineCommandEntry,
     token: string,
     stamp?: { readonly focusId: string | null; readonly known: boolean; readonly epoch: number } | null,
+    pagerScope?: { readonly out: string; readonly ws: string } | null,
 ): boolean {
     // Unverified until the GN5 proof commits: a press landing
     // while awaiting proof fails closed here and never queues
@@ -179,9 +182,65 @@ export function submitInlineCommand(
         state.log.warn(`event=shortcut-submission-refused token=${token}`);
         return false;
     }
-    state.commandQueue.push({ command, stamp: stamp ?? null, implicit: isImplicitSubjectCommand(command), token });
+    // A newer pager click, or any selection switch (keyboard
+    // select-*, follow send), supersedes every still-queued pager
+    // click: their scopes clear here, in-flight entries included
+    // (they leave the queue only at commit), so no later reply can
+    // spend a click whose switch never carried out.
+    if ((pagerScope !== null && pagerScope !== undefined) || isSelectionSwitchCommand(command)) {
+        for (const entry of state.commandQueue) {
+            entry.pagerScope = null;
+        }
+    }
+    state.commandQueue.push({
+        command,
+        stamp: stamp ?? null,
+        implicit: isImplicitSubjectCommand(command),
+        token,
+        pagerScope: pagerScope ?? null,
+    });
     scheduleCaptureWake(state);
     return true;
+}
+
+// The pager-click scope this committed reply may spend, judged
+// from the exact cut that was sent beside it: the last pager
+// entry in the cut, still tagged (not superseded by a later
+// click, keyboard switch, or follow send queued behind it -
+// submission clearing handles those, and the later-entry scan
+// covers a batch queued before this cut was selected), with a
+// positional `ready` outcome that is not a rejection. Failed,
+// not-run, rejected, held-at-apply, stale (never armed), dropped,
+// or retried-without-commit outcomes yield null: the click's
+// unfocus licence exists only on its own carried-out reply.
+export function pagerClickScopeForReply(
+    send: readonly QueuedInlineCommand[],
+    reply: WorldReply,
+): { readonly out: string; readonly ws: string } | null {
+    const results = reply.inlineResults;
+    if (results === undefined) {
+        return null;
+    }
+    let clickIndex = -1;
+    for (let index = 0; index < send.length; index += 1) {
+        if (send[index]?.pagerScope !== null && send[index]?.pagerScope !== undefined) {
+            clickIndex = index;
+        }
+    }
+    if (clickIndex < 0) {
+        return null;
+    }
+    for (let index = clickIndex + 1; index < send.length; index += 1) {
+        const entry = send[index];
+        if (entry !== undefined && isSelectionSwitchCommand(entry.command)) {
+            return null;
+        }
+    }
+    const result = results[clickIndex];
+    if (result === undefined || result.outcome !== "ready" || result.result?.op === "rejected") {
+        return null;
+    }
+    return send[clickIndex]?.pagerScope ?? null;
 }
 
 // Effective binder pause: broker-proved lease pause OR the
@@ -338,7 +397,12 @@ export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerW
         if (boundLogicalWorkspaceId(state, entry.out, entry.ws) !== entry.ws) {
             return false;
         }
-        return submitInlineCommand(state, entry, "pager");
+        // The host-local click scope rides the queued entry itself
+        // (see pagerClickScopeForReply): a focusless reply to this
+        // click (static secondary: no view write, no focus
+        // request) leaves nothing focused on the clicked display,
+        // and only that reply may spend it.
+        return submitInlineCommand(state, entry, "pager", null, { out: entry.out, ws: entry.ws });
     } catch (error) {
         void error;
         return false;
@@ -1684,7 +1748,16 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 state.workspaceModes = new Map(
                     value.reply.workspaces.map((row) => [workspaceBindingKey(row.out, row.id), row.mode] as const),
                 );
-                const followup = applyOutcome(state, value.reply, snapshot);
+                // Arm the click scope only for this synchronous
+                // apply, and only when this committed reply is the
+                // click's own (exact cut + positional outcomes).
+                state.activePagerClickScope = pagerClickScopeForReply(job.send, value.reply);
+                let followup: "apply" | "member-only" | null;
+                try {
+                    followup = applyOutcome(state, value.reply, snapshot);
+                } finally {
+                    state.activePagerClickScope = null;
+                }
                 state.presentation?.acceptReply(value.reply);
                 if (followup === "apply") {
                     return "continue";

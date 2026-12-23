@@ -143,6 +143,9 @@ declare module "gi://Meta" {
         // Meta 51: activate with the display's current-time stamp
         // switches the view to this workspace.
         activate(time: number): void;
+        // Optional here: callers probe with typeof (compat.ts) and
+        // fall back to activate(time) when absent.
+        activate_with_focus?(focusThisWindow: WindowLike, time: number): void;
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
@@ -223,6 +226,9 @@ declare module "gi://Meta" {
         get_primary_monitor(): number;
         get_current_monitor(): number;
         get_current_time(): number;
+        // Optional here: callers probe with typeof (compat.ts) and
+        // fail closed when absent.
+        unset_input_focus?(time: number): void;
         get_monitor_in_fullscreen(monitor: number): boolean;
         get_compositor?(): CompositorLike | null;
         connect(signal: string, callback: (...args: never[]) => void): number;

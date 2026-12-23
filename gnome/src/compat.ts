@@ -338,6 +338,30 @@ export function compatActivateWorkspace(ws: WorkspaceLike, time: number): boolea
     return true;
 }
 
+// Activate naming the window to focus: Mutter then focuses that
+// window instead of its own default (the workspace MRU pick, which
+// can land on a sticky window homed on another output). Absent
+// setter refuses (false) so callers fall back to the plain form; a
+// throwing setter propagates like compatActivateWorkspace.
+export function compatActivateWorkspaceWithFocus(ws: WorkspaceLike, win: WindowLike, time: number): boolean {
+    if (typeof ws.activate_with_focus !== "function") {
+        return false;
+    }
+    ws.activate_with_focus(win, time);
+    return true;
+}
+
+// Clear input focus entirely (nothing focused): the native shape of
+// a focusless arrival on an empty workspace. Absent setter refuses
+// (false); a throwing setter propagates.
+export function compatUnsetInputFocus(display: DisplayLike, time: number): boolean {
+    if (typeof display.unset_input_focus !== "function") {
+        return false;
+    }
+    display.unset_input_focus(time);
+    return true;
+}
+
 // Static-roster creation/removal (Meta 51 GIR): append takes
 // (activate, timestamp) and remove takes (workspace, timestamp) -
 // GJS GI marshaling throws on missing required args, so both ride

@@ -48,7 +48,6 @@ import { silentLogger, type OmnitilerLogger } from "./log";
 import type { PagerWorkspaceSelectionEntry } from "./pager";
 import {
     buildPagerLayout,
-    isStaticSecondaryWorkspace,
     pagerLayoutsEqual,
     scaleActorUnits,
     PAGER_CELL_WIDTH,
@@ -184,8 +183,6 @@ export interface GnomePagerStripOptions {
     readonly outputGeometries?: () => ReadonlyMap<string, PagerOutputGeometry>;
     // Proved primary output id (primaryOutputId join).
     readonly primaryOutput?: () => string | undefined;
-    // Proved PrimaryOnly scope from the enable-time gates.
-    readonly primaryOnly?: () => boolean;
     // Window -> Shell.App icon resolution: the host resolves the
     // window live (resolveWindowLive only), asks the public
     // Shell.WindowTracker for its app, and returns the app only
@@ -238,7 +235,6 @@ export class GnomePagerStrip {
     private readonly generation: GnomePagerStripOptions["generation"];
     private readonly outputGeometries: GnomePagerStripOptions["outputGeometries"];
     private readonly primaryOutput: GnomePagerStripOptions["primaryOutput"];
-    private readonly primaryOnly: GnomePagerStripOptions["primaryOnly"];
     private readonly iconAppForWindow: GnomePagerStripOptions["iconAppForWindow"];
     private readonly onTrackedWindowsChangedOption: GnomePagerStripOptions["onTrackedWindowsChanged"];
     private pagerEnabled: boolean;
@@ -291,7 +287,6 @@ export class GnomePagerStrip {
         this.generation = options.generation;
         this.outputGeometries = options.outputGeometries;
         this.primaryOutput = options.primaryOutput;
-        this.primaryOnly = options.primaryOnly;
         this.iconAppForWindow = options.iconAppForWindow;
         this.onTrackedWindowsChangedOption = options.onTrackedWindowsChanged;
         this.pagerEnabled = options.enabled === undefined ? true : options.enabled === true;
@@ -945,17 +940,14 @@ export class GnomePagerStrip {
         const primary = this.readPrimary();
         const scaleFactor = this.readThemeScaleFactor();
         const layout = buildPagerLayout(input.rows, input.foreground, this.readGeometries(), primary, scaleFactor);
-        const primaryOnly = this.readPrimaryOnly();
         const renderGeneration = this.readGeneration();
         const generationReadable = this.generation === undefined || renderGeneration >= 0;
         const revValid = isCanonicalU64(input.rev);
-        const cellCounts = new Map<string, number>();
-        for (const cell of layout.cells) {
-            cellCounts.set(cell.out, (cellCounts.get(cell.out) ?? 0) + 1);
-        }
+        // A static secondary's single cell stays actionable: clicking
+        // it makes that display active (core focuses its remembered
+        // window, or latches it when empty) with no view write.
         const actionable = layout.cells.map((cell) => {
             return revValid
-                && !isStaticSecondaryWorkspace(primaryOnly, primary, cell.out, cellCounts.get(cell.out) ?? 0)
                 && this.onWorkspaceActivate !== undefined
                 && generationReadable
                 && isOpaqueId(cell.out)
@@ -1870,18 +1862,6 @@ export class GnomePagerStrip {
         } catch (error) {
             void error;
             return undefined;
-        }
-    }
-
-    private readPrimaryOnly(): boolean {
-        if (this.primaryOnly === undefined) {
-            return false;
-        }
-        try {
-            return this.primaryOnly() === true;
-        } catch (error) {
-            void error;
-            return false;
         }
     }
 

@@ -19,7 +19,7 @@ import {
     type OutputIdentityRow,
     type ShellHost,
 } from "./observe";
-import { compatAppendWorkspace, compatRemoveWorkspace, listWorkspaces, readFrameRect, readMaximized } from "./compat";
+import { compatAppendWorkspace, compatRemoveWorkspace, compatUnsetInputFocus, listWorkspaces, readFrameRect, readMaximized } from "./compat";
 import { primaryOutputId } from "./report";
 import type { PagerOutputGeometry } from "./pager-layout";
 import { createNativePresentationPort, type PresentationAdapterPort } from "./presentation";
@@ -161,6 +161,19 @@ export function applyHost(state: RuntimeState): ApplyHost {
         return membershipRoster;
     };
     return {
+        unsetInputFocus: (): boolean => {
+            try {
+                return compatUnsetInputFocus(global.display, displayTimeNow());
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
+        takePendingPagerClickScope: (): { out: string; ws: string } | null => {
+            const scope = state.activePagerClickScope ?? null;
+            state.activePagerClickScope = null;
+            return scope;
+        },
         displayLastUserTime: (): number => {
             try {
                 return global.display.get_current_time();
@@ -409,7 +422,6 @@ export function applyHost(state: RuntimeState): ApplyHost {
 export interface PagerStripHost {
     readonly outputGeometries: () => ReadonlyMap<string, PagerOutputGeometry>;
     readonly primaryOutput: () => string | undefined;
-    readonly primaryOnly: () => boolean;
     // Pager icon resolution: live window (resolveWindowLive only)
     // -> public Shell.WindowTracker app. Window-backed fake apps
     // and apps with a null icon resolve to null (their generic
@@ -493,7 +505,6 @@ export function pagerStripHost(state: RuntimeState): PagerStripHost {
                 return undefined;
             }
         },
-        primaryOnly: (): boolean => state.workspaceGates !== null && state.workspaceGates[0] === true,
         iconAppForWindow: (winId: string): ShellAppLike | null => pagerIconApp(state, winId),
         onTrackedWindowsChanged: onTrackerWindowsChanged,
     };

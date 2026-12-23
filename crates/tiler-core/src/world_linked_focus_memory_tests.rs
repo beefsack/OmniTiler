@@ -3333,3 +3333,309 @@ fn sticky_visibility_switch_mints_no_admission_and_no_spare_memory() {
         "return leaves the spare slot absent"
     );
 }
+
+fn click_windows() -> Vec<WindowFact> {
+    vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b1", "out-b", 800),
+        fact("win-b2", "out-b", 900),
+    ]
+}
+
+fn click_view(reply: &WorldReplyV4, output: &str) -> Option<String> {
+    reply
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == output)
+        .and_then(|row| row.logical_view.clone())
+}
+
+/// Boots out-a (win-a) and out-b (win-b1, win-b2), settles remembered
+/// focus on win-b2 for out-b's current workspace and genuine focus back
+/// on win-a, and returns both current views plus out-b's ring.
+fn click_boot() -> (WorldEngine, String, String, Vec<String>) {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let first = accepted(
+        &mut engine,
+        &report(1, two_screens(), click_windows(), "win-a", None, None),
+    );
+    let current_a = click_view(&first, "out-a").expect("view a");
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let ring_b: Vec<String> = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b")
+        .map(|row| row.id.clone())
+        .collect();
+    assert!(
+        ring_b.len() >= 2,
+        "click tests need a spare on out-b: {ring_b:?}"
+    );
+    accepted(
+        &mut engine,
+        &report(2, two_screens(), click_windows(), "win-b2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(3, two_screens(), click_windows(), "win-a", None, None),
+    );
+    (engine, current_a, current_b, ring_b)
+}
+
+#[test]
+fn workspace_click_other_display_focuses_remembered_window() {
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    assert_eq!(
+        focus_targets(&reply),
+        vec![WindowId("win-b2".to_owned())],
+        "clicking the workspace shown on out-b focuses its remembered window"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(current_b.as_str())
+    );
+}
+
+#[test]
+fn workspace_click_empty_other_display_latches_without_focus() {
+    let (mut engine, current_a, current_b, ring_b) = click_boot();
+    let empty_b = ring_b
+        .iter()
+        .find(|id| **id != current_b)
+        .expect("empty spare on out-b")
+        .clone();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(empty_b.clone()),
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty click invents no focus"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "clicked empty display latches active"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(empty_b.as_str())
+    );
+    assert_eq!(
+        click_view(&reply, "out-a").as_deref(),
+        Some(current_a.as_str())
+    );
+
+    // With nothing focused (host cleared it), an implicit window send
+    // has no subject and refuses instead of moving out-a's window.
+    let send = report(
+        5,
+        two_screens(),
+        click_windows(),
+        "",
+        Some(12),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::CurrentFocus,
+            target_output: OutputId("out-b".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(current_b.clone()),
+            follow: false,
+        }),
+    );
+    let (_, settlements) = engine.handle_report(&send, &[]);
+    assert!(
+        settlements.iter().any(|entry| entry.seq == 12
+            && entry.disposition == CommandDisposition::Refused(CommandRejectKind::FocusUnknown)),
+        "subjectless send refuses: {settlements:?}"
+    );
+
+    // A later implicit shortcut starts from the clicked display.
+    let index = (ring_b
+        .iter()
+        .position(|id| *id == current_b)
+        .expect("current in ring")
+        + 1) as u8;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "",
+            Some(13),
+            Some(WorldCommand::SelectNumbered {
+                output: None,
+                index,
+            }),
+        ),
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(current_b.as_str()),
+        "implicit shortcut resolves on the clicked display"
+    );
+    assert_eq!(
+        focus_targets(&reply),
+        vec![WindowId("win-b2".to_owned())],
+        "shortcut return focuses the clicked display's remembered window"
+    );
+    assert_eq!(
+        click_view(&reply, "out-a").as_deref(),
+        Some(current_a.as_str())
+    );
+}
+
+#[test]
+fn workspace_click_same_display_current_is_noop() {
+    let (mut engine, current_a, _current_b, _ring_b) = click_boot();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_a.clone()),
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "same-display click is a no-op"
+    );
+    assert!(
+        !reply
+            .transfers
+            .iter()
+            .any(|row| row.target_output.0 == "out-a"
+                && row.kind == crate::world_report::TransferKind::View),
+        "same-display click mints no view flight: {:?}",
+        reply.transfers
+    );
+}
+
+#[test]
+fn workspace_click_unknown_workspace_refused() {
+    let (mut engine, _current_a, _current_b, _ring_b) = click_boot();
+    let stale = report(
+        4,
+        two_screens(),
+        click_windows(),
+        "win-a",
+        Some(11),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId("ws-gone".to_owned()),
+        }),
+    );
+    let (_, settlements) = engine.handle_report(&stale, &[]);
+    assert!(
+        settlements.iter().any(|entry| entry.seq == 11
+            && entry.disposition
+                == CommandDisposition::Refused(CommandRejectKind::ViewTargetUnknown)),
+        "stale click refused: {settlements:?}"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-a".to_owned())),
+        "refused click leaves the active display untouched"
+    );
+}
+
+#[test]
+fn keyboard_numbered_current_stays_noop_and_empty_switch_focusless() {
+    let (mut engine, current_a, _current_b, _ring_b) = click_boot();
+    let first = accepted(
+        &mut engine,
+        &report(4, two_screens(), click_windows(), "win-a", None, None),
+    );
+    let ring_a: Vec<String> = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let cur_a = click_view(&first, "out-a").expect("view a");
+    assert_eq!(cur_a, current_a);
+    // Keyboard selection of the already-current workspace invents no
+    // focus (unchanged from the click route).
+    let current_index = (ring_a
+        .iter()
+        .position(|id| *id == cur_a)
+        .expect("current in ring")
+        + 1) as u8;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: current_index,
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "keyboard current selection stays quiet"
+    );
+
+    // Switching the focused display to an empty workspace mints no
+    // focus request: nothing is focused on arrival.
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != cur_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(12),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(empty_a.clone()),
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty switch carries no focus target"
+    );
+    assert_eq!(
+        click_view(&reply, "out-a").as_deref(),
+        Some(empty_a.as_str())
+    );
+}

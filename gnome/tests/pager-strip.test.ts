@@ -80,9 +80,8 @@ interface StripRig {
     readonly bound: Set<string>;
     readonly generation: { value: number };
     readonly primary: { value: string | undefined };
-    readonly primaryOnly: { value: boolean };
     readonly accept: { value: boolean };
-    readonly calls: { bound: number; geometries: number; primary: number; primaryOnly: number; icon: number };
+    readonly calls: { bound: number; geometries: number; primary: number; icon: number };
     readonly apps: Map<string, FakeApp | null>;
     trackedHandler: (() => void) | null;
     trackedUnsubscribed: number;
@@ -101,9 +100,8 @@ function makeStrip(overrides: Partial<GnomePagerStripOptions> = {}): StripRig {
     const bound = new Set<string>();
     const generation = { value: 0 };
     const primary: { value: string | undefined } = { value: OUT_A };
-    const primaryOnly = { value: false };
     const accept = { value: true };
-    const calls = { bound: 0, geometries: 0, primary: 0, primaryOnly: 0, icon: 0 };
+    const calls = { bound: 0, geometries: 0, primary: 0, icon: 0 };
     const apps = new Map<string, FakeApp | null>();
     const rig: { trackedHandler: (() => void) | null; trackedUnsubscribed: number } = {
         trackedHandler: null,
@@ -137,10 +135,6 @@ function makeStrip(overrides: Partial<GnomePagerStripOptions> = {}): StripRig {
             calls.primary += 1;
             return primary.value;
         },
-        primaryOnly: (): boolean => {
-            calls.primaryOnly += 1;
-            return primaryOnly.value;
-        },
         iconAppForWindow: (winId: string): ShellAppLike | null => {
             calls.icon += 1;
             const app = apps.get(winId);
@@ -155,7 +149,7 @@ function makeStrip(overrides: Partial<GnomePagerStripOptions> = {}): StripRig {
         ...overrides,
     });
     return {
-        strip, submitted, warns, bound, generation, primary, primaryOnly, accept, calls, apps,
+        strip, submitted, warns, bound, generation, primary, accept, calls, apps,
         get trackedHandler(): (() => void) | null {
             return rig.trackedHandler;
         },
@@ -726,7 +720,6 @@ describe("gnome pager strip", () => {
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
         assert.equal(rig.calls.geometries, 0);
         assert.equal(rig.calls.primary, 0);
-        assert.equal(rig.calls.primaryOnly, 0);
         assert.equal(rig.calls.bound, 0);
         assert.equal(rig.calls.icon, 0);
         assert.equal(area.repaintRequests, 0);
@@ -861,34 +854,33 @@ describe("gnome pager strip", () => {
         rig.strip.dispose();
     });
 
-    it("keeps a PrimaryOnly static secondary single cell inert while primary cells stay live", () => {
+    it("keeps a PrimaryOnly static secondary single cell actionable while primary cells stay live", () => {
         resetStrip();
         const rig = makeStrip();
         bindAll(rig);
-        rig.primaryOnly.value = true;
         const area = attachMapped(rig);
         rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
         pressCell(area, 2);
-        assert.equal(rig.submitted.length, 0, "static secondary must not select");
+        assert.equal(rig.submitted.length, 1, "static secondary selects");
+        assert.equal(rig.submitted[0]?.out, OUT_B);
+        assert.equal(rig.submitted[0]?.ws, "ws-c");
         pressCell(area, 1);
-        assert.equal(rig.submitted.length, 1);
-        assert.equal(rig.submitted[0]?.out, OUT_A);
-        // Dropping the PrimaryOnly scope (same pixels, new stamp)
-        // arms the formerly static cell through its own identity.
-        rig.primaryOnly.value = false;
+        assert.equal(rig.submitted.length, 2);
+        assert.equal(rig.submitted[1]?.out, OUT_A);
+        // A fresh stamp re-arms the same cell through its own
+        // identity.
         rig.strip.updatePresentation(presentation(twoOutputRows(), "102"));
         pressCell(area, 2);
-        assert.equal(rig.submitted.length, 2);
-        assert.equal(rig.submitted[1]?.out, OUT_B);
-        assert.equal(rig.submitted[1]?.ws, "ws-c");
+        assert.equal(rig.submitted.length, 3);
+        assert.equal(rig.submitted[2]?.out, OUT_B);
+        assert.equal(rig.submitted[2]?.ws, "ws-c");
         rig.strip.dispose();
     });
 
-    it("acts on a positively proved single-cell primary under PrimaryOnly; unproved primary arms no singleton", () => {
+    it("acts on single cells under PrimaryOnly with or without a primary proof", () => {
         resetStrip();
         const rig = makeStrip();
         bindAll(rig);
-        rig.primaryOnly.value = true;
         const area = attachMapped(rig);
         const singleRows: WorldPresentationPagerOutput[] = [
             {
@@ -905,21 +897,21 @@ describe("gnome pager strip", () => {
         assert.equal(rig.submitted.length, 1, "proved primary singleton acts");
         assert.equal(rig.submitted[0]?.ws, "ws-a");
         pressCell(area, 1);
-        assert.equal(rig.submitted.length, 1, "secondary singleton stays inert");
-        // No guessed primary: with the primary unproved, no
-        // single-cell group is positively primary.
+        assert.equal(rig.submitted.length, 2, "secondary singleton acts");
+        assert.equal(rig.submitted[1]?.ws, "ws-c");
+        // With the primary unproved both singletons still act: a
+        // click needs no primary proof, only a proved binding.
         rig.primary.value = undefined;
         rig.strip.updatePresentation(presentation(singleRows, "102"));
         pressCell(area, 0);
         pressCell(area, 1);
-        assert.equal(rig.submitted.length, 1, "unproved primary arms no singleton");
-        // A multi-cell group is never static, even unproved,
-        // while the secondary singleton stays inert.
+        assert.equal(rig.submitted.length, 4, "both singletons act without a primary proof");
+        // A multi-cell group acts the same, proved or not.
         rig.strip.updatePresentation(presentation(twoOutputRows(), "103"));
         pressCell(area, 1);
         assert.equal(rig.submitted.at(-1)?.ws, "ws-b");
         pressCell(area, 2);
-        assert.equal(rig.submitted.length, 2);
+        assert.equal(rig.submitted.length, 6);
         rig.strip.dispose();
     });
 
