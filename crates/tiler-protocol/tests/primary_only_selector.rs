@@ -387,7 +387,7 @@ fn primary_native_selection_changes_primary_only() {
 }
 
 #[test]
-fn static_secondary_selection_refuses_without_redirect() {
+fn static_secondary_click_focuses_and_numbered_refuses_without_view_write() {
     let (mut engine, generation) = primary_only_engine();
     let base = bound_report(&generation);
     let first = accepted(&mut engine, &base);
@@ -403,22 +403,54 @@ fn static_secondary_selection_refuses_without_redirect() {
             workspace: WorkspaceId(b_ws.clone()),
         },
     );
-    let reply = expect_rejected(
+    let (outcome, dispositions) = run(&mut engine, &report);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted click report, got {other:?}"),
+    };
+    assert!(
+        !matches!(
+            command_result(&dispositions, 2),
+            Some(CommandResult::Rejected { .. })
+        ),
+        "clicking the shown static workspace is accepted, not refused"
+    );
+    let focus = reply
+        .focus_request
+        .as_ref()
+        .expect("clicking the shown static workspace focuses its window");
+    assert_eq!(focus.target.0, "win-b");
+    assert_eq!(focus.output.0, "out-b");
+    assert_eq!(focus.workspace.as_str(), b_ws.as_str());
+    assert_eq!(focus.cmd_seq, Some(2));
+
+    let numbered = command_report_at(
+        &base,
+        3,
+        WorldCommand::SelectNumbered {
+            output: Some(OutputId("out-b".to_owned())),
+            index: 1,
+        },
+    );
+    let refused = expect_rejected(
         &mut engine,
-        &report,
-        2,
+        &numbered,
+        3,
         CommandRejectKind::ViewOutputUnknown,
     );
 
     // #primary-only-native-selector TBD (native/refusal UI acceptance):
-    // only the typed refusal is pinned; adapter refusal presentation is not.
-    assert_eq!(view_of(&reply, "out-a"), a_view);
-    assert_eq!(view_of(&reply, "out-b").as_deref(), Some(b_ws.as_str()));
-    assert_eq!(ring_snapshot(&reply, "out-b"), b_ring);
-    assert!(
-        reply.transfers.is_empty(),
-        "static refusal neither writes nor redirects a view"
-    );
+    // only the typed click outcome and numbered refusal are pinned;
+    // adapter refusal presentation is not.
+    for checked in [&reply, &refused] {
+        assert_eq!(view_of(checked, "out-a"), a_view);
+        assert_eq!(view_of(checked, "out-b").as_deref(), Some(b_ws.as_str()));
+        assert_eq!(ring_snapshot(checked, "out-b"), b_ring);
+        assert!(
+            checked.transfers.is_empty(),
+            "a static secondary neither writes nor redirects a view"
+        );
+    }
 }
 
 #[test]

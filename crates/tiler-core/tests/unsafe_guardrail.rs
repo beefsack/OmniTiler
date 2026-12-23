@@ -54,7 +54,11 @@
 //! (its value is checked semantically in `check_member_manifest`). Anything
 //! else in a lint-bearing or workspace section (triple-quoted strings, inline
 //! tables, unexpected lint tables, extra keys) is a hard error naming file
-//! and line, so an unsupported spelling can never read as approval.
+//! and line, so an unsupported spelling can never read as approval. Inline
+//! tables under `[profile...]` sections are likewise hard errors in root and
+//! member manifests, and the one wildcard table
+//! `[profile.dev.package."*"]` (valid only in the root, at most once) must
+//! contain exactly one `opt-level` entry.
 //! `[[bin]]`-style headers
 //! outside lint/workspace sections are accepted and ignored.
 //!
@@ -702,18 +706,23 @@ fn strip_toml_comment(line: &str, lineno: usize, origin: &str) -> Result<String,
     Ok(line.to_string())
 }
 
+/// The one wildcard table: optimises dependencies in debug builds. The root
+/// check allows only `opt-level` in it.
+const DEPENDENCY_PROFILE: &str = "profile.dev.package.\"*\"";
+
 fn valid_section_name(name: &str) -> bool {
     // Covers `[lints]`, `[workspace.lints.rust]`, and platform target tables
     // such as `[target.'cfg(windows)'.dependencies]`. Anything outside this
     // charset is rejected rather than silently accepted.
-    !name.is_empty()
-        && name.bytes().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(
-                    c,
-                    b'_' | b'-' | b'.' | b'\'' | b'"' | b'(' | b')' | b'=' | b' ' | b','
-                )
-        })
+    name == DEPENDENCY_PROFILE
+        || !name.is_empty()
+            && name.bytes().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        b'_' | b'-' | b'.' | b'\'' | b'"' | b'(' | b')' | b'=' | b' ' | b','
+                    )
+            })
 }
 
 fn valid_key(key: &str) -> bool {
@@ -938,6 +947,22 @@ fn is_nonempty_str(value: &TomlValue) -> bool {
     matches!(value, TomlValue::Str(s) if !s.trim().is_empty())
 }
 
+fn is_profile_section(name: &str) -> bool {
+    name == "profile" || name.starts_with("profile.")
+}
+
+fn is_inline_table(value: &TomlValue) -> bool {
+    matches!(value, TomlValue::Raw(s) if s.trim_start().starts_with('{'))
+}
+
+fn is_valid_opt_level(value: &TomlValue) -> bool {
+    match value {
+        TomlValue::Raw(s) => matches!(s.trim(), "0" | "1" | "2" | "3"),
+        TomlValue::Str(s) => matches!(s.trim(), "0" | "1" | "2" | "3" | "s" | "z"),
+        _ => false,
+    }
+}
+
 /// Validate the workspace root manifest; returns the member list.
 fn check_root_manifest(
     sections: &[Section],
@@ -948,6 +973,7 @@ fn check_root_manifest(
     let mut saw_workspace = false;
     let mut saw_workspace_forbid = false;
     let mut saw_workspace_package = false;
+    let mut saw_dependency_profile = false;
     for section in sections {
         if section.name == "workspace" {
             saw_workspace = true;
@@ -1019,6 +1045,35 @@ fn check_root_manifest(
                 "{origin}:{}: unexpected `[{}]` in the workspace root; crate lint posture belongs in member manifests",
                 section.line, section.name
             ));
+        } else if section.name == DEPENDENCY_PROFILE {
+            if saw_dependency_profile {
+                errors.push(format!(
+                    "{origin}:{}: duplicate `[{}]`; the gate understands at most one, with only `opt-level`",
+                    section.line, section.name
+                ));
+            } else {
+                saw_dependency_profile = true;
+                if !(section.entries.len() == 1
+                    && section.entries[0].key == "opt-level"
+                    && is_valid_opt_level(&section.entries[0].value))
+                {
+                    errors.push(format!(
+                        "{origin}:{}: `[{}]` must contain only `opt-level`",
+                        section.line, section.name
+                    ));
+                }
+            }
+        } else if is_profile_section(&section.name)
+            && section.entries.iter().any(|e| is_inline_table(&e.value))
+        {
+            // An inline table under a profile parent can spell the same
+            // package table (`package = { "*" = { ... } }`) past the
+            // canonical-section check above; profile tables here are
+            // expanded tables only.
+            errors.push(format!(
+                "{origin}:{}: inline tables under `[{}]` are outside the gate's restricted TOML syntax; the only dependency profile is the expanded `[profile.dev.package.\"*\"]` with only `opt-level`",
+                section.line, section.name
+            ));
         }
     }
     if !saw_workspace {
@@ -1082,6 +1137,19 @@ fn check_member_manifest(
         if section.name == "workspace" || section.name.starts_with("workspace.") {
             errors.push(format!(
                 "{origin}:{}: member crates must not define `[{}]`; workspace tables live in the root manifest",
+                section.line, section.name
+            ));
+        }
+        if section.name == DEPENDENCY_PROFILE {
+            errors.push(format!(
+                "{origin}:{}: member crates must not define `[{}]`; the dependency profile lives in the root manifest",
+                section.line, section.name
+            ));
+        } else if is_profile_section(&section.name)
+            && section.entries.iter().any(|e| is_inline_table(&e.value))
+        {
+            errors.push(format!(
+                "{origin}:{}: inline tables under `[{}]` are outside the gate's restricted TOML syntax; profile tables live in the root manifest",
                 section.line, section.name
             ));
         }
@@ -1693,6 +1761,59 @@ mod manifest_tests {
         ] {
             let (_, errors) = root_errors(&text);
             assert!(!errors.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn root_dependency_profile_allows_only_opt_level() {
+        let ok = format!("{ROOT_OK}\n[profile.dev.package.\"*\"]\nopt-level = 3\n");
+        let (_, errors) = root_errors(&ok);
+        assert!(errors.is_empty(), "{errors:?}");
+        for text in [
+            // Empty, wrong-key, extra-key, duplicate-key and duplicate-section
+            // spellings of the wildcard table are not the one-entry form.
+            format!("{ROOT_OK}\n[profile.dev.package.\"*\"]\n"),
+            format!("{ROOT_OK}\n[profile.dev.package.\"*\"]\noverflow-checks = false\n"),
+            format!("{ok}overflow-checks = false\n"),
+            format!("{ok}opt-level = 3\n"),
+            format!("{ok}\n[profile.dev.package.\"*\"]\nopt-level = 3\n"),
+            format!("{ROOT_OK}\n[profile.dev.package.\"*\"]\nopt-level = \"banana\"\n"),
+            // Inline tables spelling the same wildcard (or its release
+            // twin) from a parent profile table.
+            format!(
+                "{ROOT_OK}\n[profile.dev]\npackage = {{ \"*\" = {{ opt-level = 3, overflow-checks = false }} }}\n"
+            ),
+            format!(
+                "{ROOT_OK}\n[profile]\ndev = {{ package = {{ \"*\" = {{ opt-level = 3 }} }} }}\n"
+            ),
+            format!("{ROOT_OK}\n[profile.release]\npackage = {{ \"*\" = {{ opt-level = 3 }} }}\n"),
+        ] {
+            let (_, errors) = root_errors(&text);
+            assert!(!errors.is_empty(), "{text}");
+        }
+        // Spellings the restricted parser refuses outright: other profiles,
+        // single-quoted or dotted/quoted spellings of the wildcard table.
+        for text in [
+            "[profile.release.package.\"*\"]\n",
+            "[profile.dev.package.'*']\n",
+            "[profile.dev.package.\"*\"]\n\"opt-level\" = 3\n",
+            "[profile.dev]\npackage.\"*\".opt-level = 3\n",
+            "[profile.dev.package.\"*\"]\nopt-level.extra = 3\n",
+        ] {
+            assert!(parse_manifest(text, "fixture").is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn member_dependency_profile_rejected() {
+        // The wildcard exception is a root-manifest spelling only; a member
+        // manifest must not gain it via the shared parser.
+        for text in [
+            format!("{MEMBER_OK}\n[profile.dev.package.\"*\"]\nopt-level = 3\n"),
+            format!("{MEMBER_OK}\n[profile.dev.package.\"*\"]\noverflow-checks = false\n"),
+            format!("{MEMBER_OK}\n[profile.dev]\npackage = {{ \"*\" = {{ opt-level = 3 }} }}\n"),
+        ] {
+            member_bad("tiler-core", &text);
         }
     }
 
