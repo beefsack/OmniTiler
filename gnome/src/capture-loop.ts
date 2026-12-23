@@ -1833,6 +1833,24 @@ export function structuralInvalid(state: RuntimeState): void {
     noteInvalid(state, { structural: true });
 }
 
+// Floor-only invalidation fence for grab-op-begin: advance the
+// native-invalidation watermark so a reply sent before the grab
+// lands stale, but start no capture here. The coalesced wake
+// sends the covering capture: already armed by the started row
+// on the normal path, armed here on begun-but-rowless paths
+// (unresolvable token, unreadable frame, dropped row). A wake
+// firing mid-flight tickets in runCapture, so it is not lost.
+// Guards mirror noteInvalid; raising the floor alone would be
+// harmless in those states, but their wakes are parked anyway.
+export function raiseInvalidFloor(state: RuntimeState): void {
+    if (state.disposed || state.sleeping || recoveryDisplayBlocked(state)) {
+        return;
+    }
+    const watermark = advanceCounter(state, "invalid");
+    state.client?.noteNativeInvalid(watermark);
+    scheduleCaptureWake(state);
+}
+
 export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: boolean }): void {
     if (state.disposed || state.sleeping) {
         return;

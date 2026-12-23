@@ -98,6 +98,137 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("grab-op-begin fences an in-flight ordinary reply: no frame writes, started row rides the fresh capture, queued outcome still retires", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            // An ordinary capture is in flight carrying one queued
+            // inline command; its reply is held undelivered.
+            assert.equal(__pressWmAction("workspace-select-2"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const inFlight = pendingPlannerBody("DescribeWorld");
+            const inFlightReport = inFlight.report as {
+                gestureIngress?: Record<string, unknown>;
+                windows?: Array<{ win?: string; out?: string }>;
+            };
+            assert.equal(inFlightReport.gestureIngress, undefined, "in-flight capture is ordinary (no gesture row)");
+            const inFlightInline = inFlight.inlineCommands as Array<{ op: string }> | undefined;
+            assert.deepEqual(inFlightInline?.map((cmd) => cmd.op), ["select-numbered"]);
+            const out = inFlightReport.windows?.find((row) => row.win === "71")?.out;
+            assert.ok(out !== undefined, "in-flight report carries the window output");
+            const rectBefore = { ...win.rect };
+
+            // The grab begins with no intervening window motion:
+            // the grab-op-begin production signal alone must fence
+            // the in-flight reply (advance the invalidation floor)
+            // before that held reply lands.
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            // The armed gesture wake fires mid-flight: it tickets
+            // in runCapture rather than starting a second flight,
+            // and is not lost when the stale reply commits.
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld" && !call.completed).length,
+                1,
+                "grab-begin coalesces behind the in-flight capture; no second flight starts",
+            );
+
+            // Deliver the old ready reply: it would write a tile
+            // frame onto the grabbed window and settles the queued
+            // command outcome.
+            const windows: WorldReply["windows"] = [{
+                win: "71", out, ws: "ws-a", alloc: null, frame: [25, 25, 250, 250],
+                frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            }];
+            await acceptCapture({ windows, inlineResults: [{ outcome: "ready", result: null }] });
+            assert.deepEqual(win.moveCalls, [], "stale pre-grab reply must not write frames to the dragged window");
+            assert.deepEqual(win.rect, rectBefore, "stale pre-grab reply must not move the dragged window");
+
+            // The stale round is covered by a fresh capture riding
+            // the coalesced started row exactly once, and the queued
+            // command settled by the stale reply is not resent.
+            await flushMicrotasks();
+            const fresh = pendingPlannerBody("DescribeWorld");
+            const freshReport = fresh.report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(freshReport.gestureIngress?.phase, "started");
+            assert.equal(freshReport.gestureIngress?.win, "71");
+            const freshInline = fresh.inlineCommands as Array<{ op: string }> | undefined;
+            assert.deepEqual(
+                freshInline ?? [],
+                [],
+                "queued command outcome in the stale reply retires it; the fresh capture does not resend it",
+            );
+            const startedId = freshReport.gestureIngress?.id;
+            await acceptCapture();
+            await flushMicrotasks();
+            const startedSends = gjsFake.plannerCalls
+                .filter((call) => call.method === "DescribeWorld")
+                .map((call) => {
+                    const parsedBody = JSON.parse(call.body) as { report?: { gestureIngress?: { id?: string } } };
+                    return parsedBody.report?.gestureIngress?.id;
+                })
+                .filter((id) => id !== undefined && id === startedId);
+            assert.equal(startedSends.length, 1, "started row is carried exactly once");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("grab-op-begin in the idle case sends exactly one capture, via the armed wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const captureCount = (): number =>
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
+            const before = captureCount();
+            display.fire("grab-op-begin", display as never, win as never, 1 as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), before, "the floor-only fence itself sends no capture");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 1, "the armed wake sends exactly one capture");
+            const bodyReport = pendingPlannerBody("DescribeWorld").report as { gestureIngress?: Record<string, unknown> };
+            assert.equal(bodyReport.gestureIngress?.phase, "started");
+            assert.equal(bodyReport.gestureIngress?.win, "71");
+            await acceptCapture();
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 1, "no duplicate capture follows the idle grab-begin");
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld" && !call.completed).length,
+                0,
+            );
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     it("managed title-only change does not capture; unrelated event refreshes native title", async () => {
         gjsFake.reset();
         __resetMain();

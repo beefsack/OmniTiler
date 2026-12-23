@@ -15,6 +15,7 @@ import {
     connectSafe,
     noteInvalid,
     noteSettingsChanged,
+    raiseInvalidFloor,
     releaseShowSettleCapture,
     requestBind,
     retireAuthority,
@@ -113,6 +114,12 @@ export function wireSignals(state: RuntimeState): void {
         if (begun) {
             state.grabWindow = win as WindowLike;
             state.grabUnmanaging = false;
+            // Replies sent before the grab must not write frames
+            // to the dragged window: raise the invalidation floor
+            // only (no structural bump, no presentation hide, no
+            // immediate capture); the scheduled gesture wake sends
+            // the single covering capture carrying the started row.
+            raiseInvalidFloor(state);
         }
     }, bag);
     connectSafe(display, "grab-op-end", (...args: unknown[]): void => {
