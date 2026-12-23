@@ -1,6 +1,6 @@
 [package]
 name = "tiler-live-fixture"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 description = "Development-only controllable live test windows (winit + softbuffer), driven over a private local JSON-lines protocol."

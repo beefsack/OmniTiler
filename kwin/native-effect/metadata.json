@@ -5,7 +5,8 @@
         "Description": "OmniTiler active border with group overlay and drag oracle.",
         "EnabledByDefault": false,
         "Icon": "omnitiler",
-        "License": "GPL-2.0-or-later"
+        "License": "GPL-2.0-or-later",
+        "Version": "0.1.0"
     },
     "X-KDE-ConfigModule": "omnitiler-active-border_config"
 }

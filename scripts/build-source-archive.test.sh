@@ -114,7 +114,7 @@ if ! git -C "$CLONE" diff --cached --quiet; then
 fi
 VERSION="$(node -e "process.stdout.write(require('$CLONE/kwin/package.json').version)")" \
   || { fail "could not read clone kwin version"; exit 1; }
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { fail "clone version is not X.Y.Z: $VERSION"; exit 1; }
+[[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc[1-9][0-9]*)?$ ]] || { fail "clone version is not X.Y.Z[-rcN]: $VERSION"; exit 1; }
 # Offline toolchain stubs for the default suite: emulate npm ci, the
 # SOURCE_REV-baked bundle build, cargo vendor, and a successful offline
 # cargo build. cargo metadata always forwards to the real frozen tool (no
@@ -231,6 +231,13 @@ TAG_SHA="$(git -C "$CLONE" rev-parse "$TAG^{commit}")" || { fail "could not reso
 expect_failure "missing --tag" bash "$ARCHIVE_SCRIPT" --output-dir "$OUT"
 expect_failure "malformed tag" bash "$ARCHIVE_SCRIPT" --tag HEAD --output-dir "$OUT"
 expect_failure "non-release tag shape" bash "$ARCHIVE_SCRIPT" --tag v0.1 --output-dir "$OUT"
+expect_failure "rc0 tag" bash "$ARCHIVE_SCRIPT" --tag "v$VERSION-rc0" --output-dir "$OUT"
+expect_failure "rc tag without number" bash "$ARCHIVE_SCRIPT" --tag "v$VERSION-rc" --output-dir "$OUT"
+expect_failure "alpha tag" bash "$ARCHIVE_SCRIPT" --tag "v$VERSION-alpha1" --output-dir "$OUT"
+expect_failure "rc tag with trailing junk" bash "$ARCHIVE_SCRIPT" --tag "v$VERSION-rc1.2" --output-dir "$OUT"
+expect_failure "leading-zero major tag" bash "$ARCHIVE_SCRIPT" --tag v01.2.3 --output-dir "$OUT"
+expect_failure "leading-zero minor tag" bash "$ARCHIVE_SCRIPT" --tag v1.02.3 --output-dir "$OUT"
+expect_failure "uppercase RC tag" bash "$ARCHIVE_SCRIPT" --tag v1.2.3-RC1 --output-dir "$OUT"
 expect_failure "unknown tag" bash "$ARCHIVE_SCRIPT" --tag v9.9.9 --output-dir "$OUT"
 git -C "$CLONE" tag "v9.9.9" >/dev/null 2>&1 \
   || fail "could not tag clone for mismatch check"
@@ -328,7 +335,7 @@ REGRESSION="$WORK/regression"
 git clone -q --no-tags "$CLONE" "$REGRESSION" >/dev/null 2>&1 \
   || { fail "could not clone archive regression fixture"; exit 1; }
 FIXTURE_MANIFEST="$REGRESSION/crates/tiler-live-fixture/Cargo.toml"
-sed -i '0,/^version = /s/^version = .*/version = "9.9.9"/' "$FIXTURE_MANIFEST" \
+sed -i 's/^version\.workspace = true$/version = "9.9.9"/' "$FIXTURE_MANIFEST" \
   || fail "could not change fixture crate version"
 grep -Fxq -- 'version = "9.9.9"' "$FIXTURE_MANIFEST" \
   || fail "fixture crate version was not changed"
@@ -403,29 +410,107 @@ elif [[ "$PROBE_OUT" != *"tagged workspace crate 'tiler-archive-probe' version '
 fi
 [[ ! -e "$REG_MISMATCH_OUT/$TOP_DIR.tar.gz" ]] || fail "failed new-crate run left an archive behind"
 
+# Prerelease contract: an -rcN tag archives under the canonical rc version
+# (archive name, top-level directory and VERSION file all carry it).
+RC_CLONE="$WORK/rc-clone"
+git clone -q --no-tags "$CLONE" "$RC_CLONE" >/dev/null 2>&1 \
+  || { fail "could not clone rc fixture"; exit 1; }
+# Derive the prerelease fixture from the tree version's base so this suite
+# also passes on an RC tree (where $VERSION already carries -rcN).
+BASE_VERSION="${VERSION%%-*}"
+if [[ "$VERSION" == *-rc* ]]; then
+  RC_VERSION="${BASE_VERSION}-rc$(( ${VERSION##*-rc} + 1 ))"
+else
+  RC_VERSION="${BASE_VERSION}-rc1"
+fi
+RC_TAG="v$RC_VERSION"
+# All crate manifests must inherit the rc version through the root
+# manifest, including crates the main fixture only carries at HEAD.
+for manifest in "$REPO_ROOT"/crates/*/Cargo.toml; do
+  cp -- "$manifest" "$RC_CLONE/${manifest#"$REPO_ROOT"/}" \
+    || fail "could not copy manifest $manifest into rc fixture"
+done
+sed -i "s/^version = \"$VERSION\"\$/version = \"$RC_VERSION\"/" \
+  "$RC_CLONE/Cargo.toml" \
+  || fail "could not set rc version in rc fixture root manifest"
+sed -i "s/\"version\": \"$VERSION\"/\"version\": \"$RC_VERSION\"/" \
+  "$RC_CLONE/kwin/package.json" \
+  || fail "could not set rc version in rc fixture kwin package"
+grep -Fxq -- "version = \"$RC_VERSION\"" "$RC_CLONE/Cargo.toml" \
+  || fail "rc fixture root version was not changed"
+grep -Fq -- "\"version\": \"$RC_VERSION\"" "$RC_CLONE/kwin/package.json" \
+  || fail "rc fixture kwin version was not changed"
+python3 - "$RC_CLONE/Cargo.lock" "$VERSION" "$RC_VERSION" <<'PYEOF' \
+  || fail "could not set rc lockfile versions"
+import re, sys
+
+path, old, new = sys.argv[1:4]
+members = [
+    "omnitiler", "tiler-broker", "tiler-core", "tiler-kde-settings-exporter",
+    "tiler-live-fixture", "tiler-log", "tiler-macos", "tiler-protocol",
+    "tiler-settings", "tiler-settings-ui", "tiler-windows",
+]
+with open(path, encoding="utf-8") as handle:
+    text = handle.read()
+for name in members:
+    pattern = re.compile(
+        r'(name = "' + re.escape(name) + r'"\nversion = ")' + re.escape(old) + r'(")'
+    )
+    text, count = pattern.subn(r"\g<1>" + new + r"\g<2>", text, count=1)
+    if count != 1:
+        sys.exit(f"workspace member {name} not found exactly once at {old}")
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write(text)
+PYEOF
+git -C "$RC_CLONE" -c user.email=release-test@local -c user.name=release-test \
+  add Cargo.toml Cargo.lock kwin/package.json crates >/dev/null 2>&1 \
+  || fail "could not stage rc fixture"
+git -C "$RC_CLONE" -c user.email=release-test@local -c user.name=release-test \
+  commit -qm "rc version fixture" >/dev/null 2>&1 \
+  || fail "could not commit rc fixture"
+git -C "$RC_CLONE" tag "$RC_TAG" >/dev/null 2>&1 \
+  || { fail "could not tag rc fixture"; exit 1; }
+RC_OUT="$WORK/rc-out"
+mkdir -p -- "$RC_OUT"
+bash "$RC_CLONE/scripts/build-source-archive.sh" --tag "$RC_TAG" --output-dir "$RC_OUT" >/dev/null 2>&1 \
+  || fail "archive build from $RC_TAG failed"
+[[ -f "$RC_OUT/omnitiler-$RC_VERSION.tar.gz" ]] \
+  || fail "rc archive missing: omnitiler-$RC_VERSION.tar.gz"
+[[ "$(tar -xzOf "$RC_OUT/omnitiler-$RC_VERSION.tar.gz" "omnitiler-$RC_VERSION/VERSION" 2>/dev/null)" == "$RC_VERSION" ]] \
+  || fail "rc archive VERSION file mismatch"
+
 # Webhook trigger contract: inert without credentials, strict otherwise, and
 # byte-exact delivery against a local capture server. No OBS contact.
 SECRET="sekrit-ABCDEF-12345"
 TOKEN="12345:$SECRET"
-expect_failure "webhook missing args" bash "$WEBHOOK_SCRIPT" --tag "$TAG"
+# The webhook trigger is final-tags-only by design, so its cases use a
+# fixed stable tag instead of $TAG: this suite must also pass on an RC tree.
+WEBHOOK_TAG="v9.9.9"
+expect_failure "webhook missing args" bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG"
 expect_failure "webhook bad tag" env OBS_TOKEN="$TOKEN" \
   bash "$WEBHOOK_SCRIPT" --tag HEAD --sha "$TAG_SHA" --repo owner/repo
+expect_failure "webhook leading-zero major tag" env OBS_TOKEN="$TOKEN" \
+  bash "$WEBHOOK_SCRIPT" --tag v01.2.3 --sha "$TAG_SHA" --repo owner/repo
+expect_failure "webhook leading-zero minor tag" env OBS_TOKEN="$TOKEN" \
+  bash "$WEBHOOK_SCRIPT" --tag v1.02.3 --sha "$TAG_SHA" --repo owner/repo
+expect_failure "webhook uppercase RC tag" env OBS_TOKEN="$TOKEN" \
+  bash "$WEBHOOK_SCRIPT" --tag v1.2.3-RC1 --sha "$TAG_SHA" --repo owner/repo
 expect_failure "webhook bad sha" env OBS_TOKEN="$TOKEN" \
-  bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha deadbeef --repo owner/repo
+  bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha deadbeef --repo owner/repo
 expect_failure "webhook bad repo" env OBS_TOKEN="$TOKEN" \
-  bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha "$TAG_SHA" --repo "not a slug"
+  bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha "$TAG_SHA" --repo "not a slug"
 expect_failure "webhook token without colon" env OBS_TOKEN="nocolon" \
-  bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha "$TAG_SHA" --repo owner/repo
+  bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha "$TAG_SHA" --repo owner/repo
 expect_failure "webhook non-numeric token id" env OBS_TOKEN="abc:$SECRET" \
-  bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha "$TAG_SHA" --repo owner/repo
+  bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha "$TAG_SHA" --repo owner/repo
 
 # Inert paths must exit 0 without attempting any connection: point at a
 # closed port so any delivery attempt would fail loudly.
-INERT_OUT="$(env -u OBS_TOKEN bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha "$TAG_SHA" \
+INERT_OUT="$(env -u OBS_TOKEN bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha "$TAG_SHA" \
   --repo owner/repo --endpoint http://127.0.0.1:9/trigger/workflow 2>&1)" \
   || fail "inert run without OBS_TOKEN failed"
 [[ "$INERT_OUT" == *"inert"* ]] || fail "inert run did not report inert status"
-INERT_OUT="$(env OBS_TOKEN="" bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha "$TAG_SHA" \
+INERT_OUT="$(env OBS_TOKEN="" bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha "$TAG_SHA" \
   --repo owner/repo --endpoint http://127.0.0.1:9/trigger/workflow 2>&1)" \
   || fail "inert run with empty OBS_TOKEN failed"
 
@@ -466,7 +551,7 @@ for _ in $(seq 1 50); do
 done
 [[ "$PORT" =~ ^[0-9]+$ ]] || { fail "capture server did not start"; }
 if [[ -n "$PORT" ]]; then
-  DELIVER_OUT="$(env OBS_TOKEN="$TOKEN" bash "$WEBHOOK_SCRIPT" --tag "$TAG" \
+  DELIVER_OUT="$(env OBS_TOKEN="$TOKEN" bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" \
     --sha "$TAG_SHA" --repo owner/repo \
     --endpoint "http://127.0.0.1:$PORT/trigger/workflow" 2>&1)" \
     || fail "webhook delivery to capture server failed: $DELIVER_OUT"
@@ -481,7 +566,7 @@ if [[ -f "$CAPTURE" ]]; then
   [[ "$BODY_HEX" =~ ^[0-9a-f]+$ ]] || fail "body hex malformed"
   BODY_JSON="$WORK/body.json"
   python3 -c "import binascii; open('$BODY_JSON','wb').write(binascii.unhexlify('$BODY_HEX'))"
-  [[ "$(jq -r .ref "$BODY_JSON")" == "refs/tags/$TAG" ]] || fail "payload ref mismatch"
+  [[ "$(jq -r .ref "$BODY_JSON")" == "refs/tags/$WEBHOOK_TAG" ]] || fail "payload ref mismatch"
   [[ "$(jq -r .head_commit.id "$BODY_JSON")" == "$TAG_SHA" ]] || fail "payload sha mismatch"
   [[ "$(jq -r .repository.full_name "$BODY_JSON")" == "owner/repo" ]] || fail "payload repo mismatch"
   [[ "$(jq -r .created "$BODY_JSON")" == "true" ]] || fail "payload created flag mismatch"
@@ -494,7 +579,7 @@ if [[ -f "$CAPTURE" ]]; then
   fi
   # Existing-query endpoint shape (?id= appends with &).
   rm -f -- "$CAPTURE"
-  env OBS_TOKEN="$TOKEN" bash "$WEBHOOK_SCRIPT" --tag "$TAG" --sha "$TAG_SHA" \
+  env OBS_TOKEN="$TOKEN" bash "$WEBHOOK_SCRIPT" --tag "$WEBHOOK_TAG" --sha "$TAG_SHA" \
     --repo owner/repo --endpoint "http://127.0.0.1:$PORT/trigger/workflow?foo=bar" \
     >/dev/null 2>&1 || fail "delivery with query endpoint failed"
   [[ "$(jq -r .path "$CAPTURE")" == "/trigger/workflow?foo=bar&id=12345" ]] \

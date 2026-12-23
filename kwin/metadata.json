@@ -6,6 +6,7 @@
     "Description": "COSMIC-style automatic tiling for KWin.",
     "EnabledByDefault": false,
     "License": "MIT",
+    "Version": "0.1.0",
     "Icon": "omnitiler"
   },
   "X-Plasma-API": "javascript",

@@ -13,6 +13,12 @@
 pkgbase=omnitiler
 pkgname=(omnitiler omnitiler-native-effect)
 pkgver=0.1.0
+# Canonical upstream version (tag/archive form, e.g. 0.1.0-rc1). pkgver
+# drops the hyphen: makepkg forbids '-' there, and pacman sorts 0.1.0rc1
+# before 0.1.0. Source URLs, extracted-dir paths and the VERSION check
+# therefore use $_srcver, never $pkgver. Kept in sync by
+# packaging/bump-version.sh.
+_srcver=0.1.0
 pkgrel=1
 pkgdesc='COSMIC-style automatic tiling for KWin (core: script, planner, tray)'
 arch=(x86_64)
@@ -22,7 +28,7 @@ license=('MIT' 'GPL-2.0-or-later')
 # packaging/bump-version.sh fills this from the published .sha256 sidecar;
 # until then the checksum stays SKIP and the prepare() VERSION assertion
 # below is the fail-closed identity check.
-source=("https://github.com/beefsack/OmniTiler/releases/download/v$pkgver/omnitiler-$pkgver.tar.gz")
+source=("https://github.com/beefsack/OmniTiler/releases/download/v$_srcver/omnitiler-$_srcver.tar.gz")
 sha256sums=(SKIP)
 # KWin headers ship in the main kwin package on Arch (no -dev split).
 # The rust package provides both rustc and cargo.
@@ -32,9 +38,9 @@ makedepends=(cmake gcc rust extra-cmake-modules kwin qt6-base
              hicolor-icon-theme vulkan-headers)
 
 prepare() {
-  cd "$pkgbase-$pkgver"
+  cd "$pkgbase-$_srcver"
   # Fail closed: the recipe version must match the immutable release tarball.
-  [[ "$(cat VERSION)" == "$pkgver" ]] || exit 1
+  [[ "$(cat VERSION)" == "$_srcver" ]] || exit 1
   grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$' SOURCE_REV || exit 1
   grep -Fq "$(cat SOURCE_REV)" kwin/contents/code/main.js || exit 1
   test -d vendor || exit 1
@@ -42,7 +48,7 @@ prepare() {
 }
 
 build() {
-  cd "$pkgbase-$pkgver"
+  cd "$pkgbase-$_srcver"
   # Offline Rust core build, exactly per scripts/build-source-archive.sh.
   # (The --config directory value carries inner double quotes: cargo's CLI
   # expression parser requires quoted strings.)
@@ -73,7 +79,7 @@ package_omnitiler() {
   depends=(kwin hicolor-icon-theme qt6-base kconfig kcoreaddons kcmutils ki18n kwidgetsaddons wayland libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxcb)
   install=omnitiler.install
   optdepends=('omnitiler-native-effect: ABI-matched active-border effect (Settings live in core)' 'xdg-utils: xdg-open for logs and reveal (omnitiler-settings)' 'glib2: gsettings for GNOME settings (omnitiler-settings)')
-  cd "$pkgbase-$pkgver"
+  cd "$pkgbase-$_srcver"
   install -Dm755 target/release/omnitiler "$pkgdir/usr/bin/omnitiler"
   install -Dm755 target/release/omnitiler-settings "$pkgdir/usr/bin/omnitiler-settings"
   # KWin script: the exact prebuilt four-file set, no npm involved.
@@ -119,7 +125,7 @@ package_omnitiler-native-effect() {
   # limitation and the versioned factory IID check.
   depends=("omnitiler=$pkgver-$pkgrel" kwin)
   install=omnitiler-native-effect.install
-  cd "$pkgbase-$pkgver"
+  cd "$pkgbase-$_srcver"
   # Effect plugin only; Settings/Revert live in core, so removing this
   # package alone leaves them available. The exact-version core dependency
   # keeps effect/core installs paired. This split layout (both KCM plugins

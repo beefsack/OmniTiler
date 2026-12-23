@@ -11,6 +11,16 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
+      # Single source of truth: [workspace.package] version in the root
+      # Cargo.toml, rewritten by packaging/bump-version.sh. Flakes only
+      # see git-tracked files and Cargo.toml is tracked, so evals and
+      # builds pick up the committed version.
+      omnitilerVersion =
+        let
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+        in
+        cargoToml.workspace.package.version;
+
       kwinScriptSource = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
@@ -103,7 +113,7 @@
         in
         pkgs.stdenv.mkDerivation {
           pname = "omnitiler-native-effect";
-          version = "0.1.0";
+          version = omnitilerVersion;
           meta.license = pkgs.lib.licenses.gpl2Plus;
           src = nativeEffectSource pkgs;
           sourceRoot = "source/kwin/native-effect";
@@ -193,7 +203,7 @@
         in
         pkgs.stdenv.mkDerivation {
           pname = "omnitiler-native-settings";
-          version = "0.1.0";
+          version = omnitilerVersion;
           meta.license = pkgs.lib.licenses.mit;
           src = nativeEffectSource pkgs;
           sourceRoot = "source/kwin/native-effect";
@@ -259,7 +269,7 @@
         }:
         pkgs.buildNpmPackage {
           pname = "omnitiler-kwin";
-          version = "0.1.0";
+          version = omnitilerVersion;
           meta.license = pkgs.lib.licenses.mit;
           src = kwinScriptSource pkgs;
           sourceRoot = "source/kwin";
@@ -279,7 +289,7 @@
             mkdir -p "$out/share/licenses/omnitiler-kwin"
             cp "$src/LICENSE" "$out/share/licenses/omnitiler-kwin/LICENSE"
             # Static build-id marker, no paths.
-            printf '%s\n' "package=omnitiler-kwin" "version=0.1.0" "source=${sourceRev}" > "$installRoot/build-id"
+            printf '%s\n' "package=omnitiler-kwin" "version=${omnitilerVersion}" "source=${sourceRev}" > "$installRoot/build-id"
             runHook postInstall
           '';
 
@@ -289,7 +299,7 @@
             grep -Fq "Permission is hereby granted" "$out/share/licenses/omnitiler-kwin/LICENSE"
             installRoot="$out/share/kwin/scripts/omnitiler-kwin"
             grep -Fx "package=omnitiler-kwin" "$installRoot/build-id"
-            grep -Fx "version=0.1.0" "$installRoot/build-id"
+            grep -Fx "version=${omnitilerVersion}" "$installRoot/build-id"
             grep -Fx "source=${sourceRev}" "$installRoot/build-id"
             # Script-only package keeps the qualified native script KCM
             # reference; the Configure page resolves only alongside the
@@ -307,7 +317,7 @@
         }:
         pkgs.rustPlatform.buildRustPackage {
           pname = "omnitiler";
-          version = "0.1.0";
+          version = omnitilerVersion;
           meta.license = pkgs.lib.licenses.mit;
           src = traySource pkgs;
           cargoLock.lockFile = ./Cargo.lock;
@@ -357,7 +367,7 @@
             substitute "${plannerDbusServiceSource pkgs}/nix/com.omnitiler.Planner.service" "$out/share/dbus-1/services/com.omnitiler.Planner.service" --replace-fail "@out@" "$out"
             # Static build-id marker, no paths.
             mkdir -p "$out/share/omnitiler"
-            printf '%s\n' "package=omnitiler" "version=0.1.0" "source=${sourceRev}" > "$out/share/omnitiler/build-id"
+            printf '%s\n' "package=omnitiler" "version=${omnitilerVersion}" "source=${sourceRev}" > "$out/share/omnitiler/build-id"
             # MIT notice in the installed output ($src: fileset store path).
             mkdir -p "$out/share/licenses/omnitiler"
             cp "$src/LICENSE" "$out/share/licenses/omnitiler/LICENSE"
@@ -392,7 +402,7 @@
             grep -Fx "Exec=$out/bin/omnitiler planner-service" "$out/share/dbus-1/services/com.omnitiler.Planner.service"
             grep -Fx "SystemdService=omnitiler-planner.service" "$out/share/dbus-1/services/com.omnitiler.Planner.service"
             grep -Fx "package=omnitiler" "$out/share/omnitiler/build-id"
-            grep -Fx "version=0.1.0" "$out/share/omnitiler/build-id"
+            grep -Fx "version=${omnitilerVersion}" "$out/share/omnitiler/build-id"
             grep -Fx "source=${sourceRev}" "$out/share/omnitiler/build-id"
             runHook postInstallCheck
           '';

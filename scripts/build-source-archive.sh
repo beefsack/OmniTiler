@@ -12,7 +12,7 @@
 #       kwin/contents/code/main.js   prebuilt KWin bundle with the tag commit
 #                                    SHA baked in as OMNITILER_SOURCE_REV
 #       vendor/                      cargo vendor output for fully offline Rust builds
-#       VERSION                      <VERSION> (e.g. 0.1.0)
+#       VERSION                      <VERSION> (e.g. 0.1.0 or 0.1.0-rc1)
 #       SOURCE_REV                   full commit SHA of the tag
 #   - The tag must already carry the committed generated union notice at
 #     root THIRD-PARTY-NOTICES (declared shipping roots and targets);
@@ -30,9 +30,12 @@
 #       KWin script: install kwin/contents/code/main.js directly, no npm needed.
 #         scripts/build-kpackage.sh skips its npm build step when
 #         OMNITILER_PREBUILT_BUNDLE=1.
-#   - Build identity: the tag must be vX.Y.Z and match kwin/package.json plus
-#     every non-fixture workspace member version (including source-release
-#     tools such as tiler-kde-settings-exporter). Members and roles come from
+#   - Build identity: the tag must be vX.Y.Z or a prerelease vX.Y.Z-rcN and
+#     match kwin/package.json plus every non-fixture workspace member version
+#     (including source-release tools such as tiler-kde-settings-exporter).
+#     The archive name, top-level directory and VERSION file carry the
+#     canonical version without the leading v (0.1.0-rc1 for v0.1.0-rc1).
+#     Members and roles come from
 #     the extracted tagged tree via `cargo metadata --no-deps --frozen` and
 #     [package.metadata.omnitiler]; fixture-only crates are version-exempt but
 #     still packaged. The baked SOURCE_REV is the tag commit SHA, never the tag
@@ -44,7 +47,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 usage() {
-  printf 'usage: build-source-archive.sh --tag <vX.Y.Z> [--output-dir <dir>]\n' >&2
+  printf 'usage: build-source-archive.sh --tag <vX.Y.Z[-rcN]> [--output-dir <dir>]\n' >&2
 }
 
 die() {
@@ -78,8 +81,8 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$TAG" ]] || { usage; exit 1; }
 
-[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || die "tag must look like vX.Y.Z (got '$TAG'); stable releases only"
+[[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc[1-9][0-9]*)?$ ]] \
+  || die "tag must look like vX.Y.Z or vX.Y.Z-rcN (got '$TAG')"
 VERSION="${TAG#v}"
 TAG_REF="refs/tags/$TAG"
 

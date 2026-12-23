@@ -1,9 +1,13 @@
 name: Release
 
-# Stable releases only: runs on version tags (vX.Y.Z). The archive script
-# fails closed on any other tag shape, so a mistagged push fails loudly
-# instead of publishing. No accounts, tokens, or external publishing beyond
-# the GitHub Release itself.
+# Final (vX.Y.Z) and prerelease (vX.Y.Z-rcN) tags: runs on version tags
+# (v*). The archive script fails closed on any other tag shape, so a
+# mistagged push fails loudly instead of publishing. RC tags publish as
+# GitHub prereleases (--prerelease --latest=false); the OBS job below is
+# gated to final tags only. No other public package-manager publishing
+# jobs exist in this workflow yet; when they are added they must carry
+# the same final-tag gate. No accounts or tokens beyond the GitHub
+# Release itself and the optional OBS secret.
 on:
   push:
     tags:
@@ -45,8 +49,16 @@ jobs:
             echo ""
             cat "$archive.sha256"
           } > "$RUNNER_TEMP/release-notes.md"
+          release_flags=()
+          if [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc[1-9][0-9]*$ ]]; then
+            release_flags=(--prerelease --latest=false)
+          elif [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "error: tag $TAG is neither vX.Y.Z nor vX.Y.Z-rcN; refusing" >&2
+            exit 1
+          fi
           gh release create "$TAG" --title "OmniTiler $TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${release_flags[@]}" \
             "$archive" "$archive.sha256"
           # Fail closed unless the release and both assets are visible back.
           names="$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)"
@@ -59,6 +71,11 @@ jobs:
   # resolves that handoff. Read-only and inert without the optional secret.
   obs-trigger:
     needs: source-release
+    # Final tags only (public OBS publishing). GitHub expressions have no
+    # regex; the archive job has already rejected every malformed shape,
+    # so a '-rc' substring check is exact here: vX.Y.Z-rcN is the only
+    # valid tag that can reach this job and contain it.
+    if: ${{ !contains(github.ref_name, '-rc') }}
     permissions:
       contents: read
     uses: ./.github/workflows/obs-trigger.yml

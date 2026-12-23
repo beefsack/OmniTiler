@@ -4,5 +4,6 @@
   "description": "Automatic window tiling with the OmniTiler planner service",
   "shell-version": ["48", "49", "50", "51"],
   "settings-schema": "org.gnome.shell.extensions.omnitiler",
-  "url": "https://github.com/beefsack/OmniTiler"
+  "url": "https://github.com/beefsack/OmniTiler",
+  "version-name": "0.1.0"
 }

@@ -43,7 +43,9 @@ override_dh_clean:
 
 override_dh_auto_build:
 	# Fail closed: the recipe version must match the release tarball.
-	test "$$(cat VERSION)" = "$$(dpkg-parsechangelog -S Version | cut -d- -f1)"
+	# The changelog upstream version is the Debian form (0.1.0~rc1), while
+	# the tarball VERSION file holds the canonical form (0.1.0-rc1).
+	test "$$(cat VERSION)" = "$$(dpkg-parsechangelog -S Version | cut -d- -f1 | sed 's/~rc/-rc/')"
 	grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$$' SOURCE_REV
 	grep -Fq "$$(cat SOURCE_REV)" kwin/contents/code/main.js
 	test -d vendor

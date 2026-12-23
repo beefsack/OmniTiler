@@ -11,13 +11,20 @@
 # offline. A raw git checkout (tar_scm) would lack both and must not be
 # substituted here.
 
+# Canonical upstream version (tag/archive form, e.g. 0.1.0-rc1). The
+# Version: tag below carries the RPM form (0.1.0~rc1) so prereleases sort
+# before the final release; Source0, %setup and the VERSION check must use
+# this macro, never %{version}, or an RC build would fetch a nonexistent
+# archive. Kept in sync by packaging/bump-version.sh.
+%global omnitiler_src_version 0.1.0
+
 Name:           omnitiler
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        COSMIC-style automatic tiling for KWin (core)
 License:        MIT
 URL:            https://github.com/beefsack/OmniTiler
-Source0:        https://github.com/beefsack/OmniTiler/releases/download/v%{version}/omnitiler-%{version}.tar.gz
+Source0:        https://github.com/beefsack/OmniTiler/releases/download/v%{omnitiler_src_version}/omnitiler-%{omnitiler_src_version}.tar.gz
 
 BuildRequires:  cargo
 BuildRequires:  rust
@@ -154,9 +161,9 @@ Revert.
 Disabling the script or unloading the effect is separate.
 
 %prep
-%setup -q -n %{name}-%{version}
+%setup -q -n %{name}-%{omnitiler_src_version}
 # Fail closed: the recipe version must match the immutable release tarball.
-[ "$(cat VERSION)" = "%{version}" ] || exit 1
+[ "$(cat VERSION)" = "%{omnitiler_src_version}" ] || exit 1
 grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$' SOURCE_REV || exit 1
 grep -Fq "$(cat SOURCE_REV)" kwin/contents/code/main.js || exit 1
 test -d vendor || exit 1

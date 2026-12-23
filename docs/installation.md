@@ -288,7 +288,7 @@ unset until the source handoff is resolved and tested.
    tarball and checksum; its OBS job reports an inert skip.
 3. For a manual source-service trial after that release, run
    `packaging/bump-version.sh --version X.Y.Z --sha256 <64-hex-digest>` in
-   a packaging checkout, then commit the bumped spec, Debian files and
+   the repository checkout, then commit the bumped spec, Debian files and
    `_service` to the OBS package using `osc`. This is a manual fallback,
    not completed tag-to-stable automation. Source services download and
    verify the release archive before the network-free build runs.
@@ -322,6 +322,9 @@ transaction/rebuild verification; no solver simulation of those cases was run.
   `omnitiler_0.1.0.orig.tar.gz` (adjust the version for later
   releases; the rename is required by the `3.0 (quilt)` source format),
   extract it, overlay `packaging/debian/` as `debian/` inside the extracted
-  directory, then run `dpkg-buildpackage -us -uc` there.
+  directory, then run `dpkg-buildpackage -us -uc` there. For an RC tarball
+  (`omnitiler-X.Y.Z-rcN.tar.gz`), rename it to
+  `omnitiler_X.Y.Z~rcN.orig.tar.gz` and rename the extracted directory to
+  `omnitiler-X.Y.Z~rcN` first.
 - Version bump check: `packaging/bump-version.sh --version <current>`
   must be a no-op.

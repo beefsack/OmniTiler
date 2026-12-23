@@ -53,7 +53,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$TAG" && -n "$SHA" && -n "$REPO_SLUG" ]] || { usage; exit 1; }
-[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag must look like vX.Y.Z (got '$TAG')"
+[[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "tag must look like vX.Y.Z (got '$TAG')"
 [[ "$SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || die "sha must be 40/64 lowercase hex"
 [[ "$REPO_SLUG" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "repo must look like owner/name"
 
