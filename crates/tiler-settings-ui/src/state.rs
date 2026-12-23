@@ -259,6 +259,15 @@ pub(crate) enum Effect {
     CaptureLease(crate::capture_lease::Effect),
 }
 
+/// Why the header lock notice currently shows (see
+/// [`State::edit_notice`]); `NotLoaded` reads "aren't available yet",
+/// `Blocked` reads "can't be changed right now".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditNotice {
+    NotLoaded,
+    Blocked,
+}
+
 /// Inline error. `page: None` is global (load/unsupported) and shows on
 /// every page; a page-bound error only shows while that page is current,
 /// so feedback never appears on the wrong page.
@@ -507,6 +516,31 @@ impl State {
     #[must_use]
     pub(crate) fn can_edit(&self) -> bool {
         self.loaded && !self.saving_unavailable()
+    }
+
+    /// Why the page header shows the "can't be changed right now"
+    /// notice, when it does. `None` means no notice: a short write of
+    /// our own in flight (a host-toggle write) disables editing
+    /// without the notice, so toggling a System host field never
+    /// inserts the notice at the top and shifts every field down and
+    /// back. Real blocks (not loaded yet, authoritative state must
+    /// be reread, a read-only reload in flight, or a close pending)
+    /// still show it.
+    #[must_use]
+    pub(crate) fn edit_notice(&self) -> Option<EditNotice> {
+        if !self.loaded {
+            return Some(EditNotice::NotLoaded);
+        }
+        if self.awaiting_reload
+            || self.close_pending
+            || matches!(
+                self.loading_purpose,
+                Some(LoadPurpose::Manual | LoadPurpose::AfterSaveFailure)
+            )
+        {
+            return Some(EditNotice::Blocked);
+        }
+        None
     }
 
     /// Inline error for the current page, if any. Save-originated errors

@@ -17,7 +17,7 @@ import { __setPagerSurfacePresent } from "./gjs/main";
 import { FakeFileIcon } from "./gjs/Gio";
 import { Button as PanelButton } from "./gjs/panelMenu";
 import { BoxLayout, Icon as StIcon } from "./gjs/St";
-import { PopupMenuItem } from "./gjs/popupMenu";
+import { PopupMenuItem, PopupSubMenuMenuItem } from "./gjs/popupMenu";
 import type { FakePopupMenu } from "./gjs/popupMenu";
 
 function resetPager(): void {
@@ -88,6 +88,24 @@ function rowItem(menu: FakePopupMenu, label: string): PopupMenuItem {
     return item;
 }
 
+function submenuItem(menu: FakePopupMenu, label: string): PopupSubMenuMenuItem {
+    const item = menu.items.find(
+        (candidate): candidate is PopupSubMenuMenuItem =>
+            candidate instanceof PopupSubMenuMenuItem && candidate.label.text === label,
+    );
+    assert.ok(item !== undefined, `pager submenu ${label} missing`);
+    return item;
+}
+
+function childItem(parent: PopupSubMenuMenuItem, label: string): PopupMenuItem {
+    const item = parent.menu.items.find(
+        (candidate): candidate is PopupMenuItem =>
+            candidate instanceof PopupMenuItem && candidate.label.text === label,
+    );
+    assert.ok(item !== undefined, `submenu child ${label} missing`);
+    return item;
+}
+
 function settingsItem(menu: FakePopupMenu): PopupMenuItem {
     const item = menu.items.find(
         (candidate): candidate is PopupMenuItem =>
@@ -103,8 +121,7 @@ const SKELETON_LABELS = [
     "Status unavailable",
     "(separator)",
     "Tile current workspace",
-    "New workspaces: Tiled",
-    "New workspaces: Floating",
+    "New workspaces",
     "(separator)",
 ];
 
@@ -185,21 +202,21 @@ describe("gnome top-bar pager", () => {
         ]);
         // Unknown host state: the current/default rows and the
         // (always-labelled) Settings row render disabled.
-        for (const label of ["Status unavailable", "Tile current workspace", "New workspaces: Tiled", "New workspaces: Floating", "Settings..."]) {
+        for (const label of ["Status unavailable", "Tile current workspace", "New workspaces", "Settings..."]) {
             const row = rowItem(menu, label);
             assert.equal(row.params?.["reactive"], false, `${label} reactive`);
             assert.equal(row.params?.["can_focus"], false, `${label} can_focus`);
         }
-        const current = menu.items[11] as PopupMenuItem;
+        const current = menu.items[10] as PopupMenuItem;
         assert.equal(current.label.text, "Workspace 1");
         assert.equal(current.ornament, 2);
         assert.equal(current.label.style, "font-weight: bold;");
         assert.equal(current.params?.["reactive"], false);
         assert.equal(current.params?.["can_focus"], false);
-        const inactive = menu.items[12] as PopupMenuItem;
+        const inactive = menu.items[11] as PopupMenuItem;
         assert.equal(inactive.ornament, 0);
         assert.equal(inactive.label.style, null);
-        const trailing = menu.items[8] as PopupMenuItem;
+        const trailing = menu.items[7] as PopupMenuItem;
         assert.equal(trailing.label.text, "Workspace 2 (spare)");
         pager.dispose();
     });
@@ -255,15 +272,15 @@ describe("gnome top-bar pager", () => {
         // No dispatch at rebuild time, and the unbound spare row
         // stays inert under its sorted position.
         assert.deepEqual(submitted, []);
-        assert.equal((menu.items[8] as PopupMenuItem).params?.["reactive"], false);
+        assert.equal((menu.items[7] as PopupMenuItem).params?.["reactive"], false);
         // Display 2's Workspace 2 is the second input group's
         // second row (HDMI ws-b): sorted order must not retarget
         // its route onto a render-order cursor neighbour.
-        const hdmiRow = menu.items[12] as PopupMenuItem;
+        const hdmiRow = menu.items[11] as PopupMenuItem;
         assert.equal(hdmiRow.label.text, "Workspace 2");
         assert.equal(hdmiRow.params?.["reactive"], true);
         hdmiRow.__fireActivate();
-        const dpRow = menu.items[7] as PopupMenuItem;
+        const dpRow = menu.items[6] as PopupMenuItem;
         assert.equal(dpRow.label.text, "Workspace 1");
         dpRow.__fireActivate();
         assert.deepEqual(submitted, [
@@ -307,7 +324,7 @@ describe("gnome top-bar pager", () => {
         pager.update(rows, "9");
         const menu = menuOf(pager);
         const drawnItems = [...menu.items];
-        const drawn = menu.items[7] as PopupMenuItem;
+        const drawn = menu.items[6] as PopupMenuItem;
         assert.equal(drawn.label.text, "Workspace 1");
         // Both origins shift by the same offset: rendered order,
         // paint and routes are unchanged, so the drawn rows (and
@@ -880,7 +897,6 @@ describe("gnome top-bar pager", () => {
             "Status: Running",
             "(separator)",
             "Tile current workspace",
-            "New workspaces: Tiled",
             "New workspaces: Floating",
             "(separator)",
             "Settings...",
@@ -888,12 +904,14 @@ describe("gnome top-bar pager", () => {
         const current = rowItem(menu, "Tile current workspace");
         assert.equal(current.ornament, 2);
         assert.equal(current.params?.["reactive"], true);
-        assert.equal(rowItem(menu, "New workspaces: Tiled").ornament, 0);
-        assert.equal(rowItem(menu, "New workspaces: Floating").ornament, 1);
+        const defaultsSubmenu = submenuItem(menu, "New workspaces: Floating");
+        assert.equal(defaultsSubmenu.params?.["reactive"], true);
+        assert.equal(childItem(defaultsSubmenu, "Tiled").ornament, 0);
+        assert.equal(childItem(defaultsSubmenu, "Floating").ornament, 1);
         assert.equal(labels(menu).includes("Quit"), false);
         current.__fireActivate();
         assert.deepEqual(toggles, ["toggle"]);
-        rowItem(menu, "New workspaces: Tiled").__fireActivate();
+        childItem(defaultsSubmenu, "Tiled").__fireActivate();
         assert.deepEqual(defaults, [true]);
         rowItem(menu, "Conflicting GNOME settings...").__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, [
@@ -929,7 +947,7 @@ describe("gnome top-bar pager", () => {
         assert.equal(pager.attach(), true);
         const menu = menuOf(pager);
         assert.deepEqual(labels(menu), [...SKELETON_LABELS, "Settings..."]);
-        for (const label of ["Tile current workspace", "New workspaces: Tiled", "New workspaces: Floating", "Settings..."]) {
+        for (const label of ["Tile current workspace", "New workspaces", "Settings..."]) {
             const row = rowItem(menu, label);
             assert.equal(row.params?.["reactive"], false, label);
             row.__fireActivate();
@@ -984,7 +1002,9 @@ describe("gnome top-bar pager", () => {
         const newRow = rowItem(menu, "Workspace 1");
         assert.notEqual(newRow, oldRow);
         assert.equal(rowItem(menu, "Tile current workspace").ornament, 0);
-        assert.equal(rowItem(menu, "New workspaces: Floating").ornament, 1);
+        const flippedSubmenu = submenuItem(menu, "New workspaces: Floating");
+        assert.equal(childItem(flippedSubmenu, "Tiled").ornament, 0);
+        assert.equal(childItem(flippedSubmenu, "Floating").ornament, 1);
         oldRow.__fireActivate();
         assert.equal(submitted.length, 1);
         newRow.__fireActivate();
@@ -1090,7 +1110,7 @@ describe("gnome top-bar pager", () => {
             "(separator)",
             "Settings...",
         ]);
-        const secondary = menu.items[11] as PopupMenuItem;
+        const secondary = menu.items[10] as PopupMenuItem;
         assert.equal(secondary.label.text, "Workspace 1");
         assert.equal(secondary.params?.["reactive"], true, "static secondary row actionable");
         assert.equal(secondary.params?.["can_focus"], true, "static secondary row focusable");
@@ -1101,7 +1121,7 @@ describe("gnome top-bar pager", () => {
             ws: "ws-c",
             rendererInput: { rev: "11", target: { kind: "workspace", out: "DP-1", ws: "ws-c" } },
         }]);
-        const primaryRow = menu.items[8] as PopupMenuItem;
+        const primaryRow = menu.items[7] as PopupMenuItem;
         assert.equal(primaryRow.params?.["reactive"], true, "primary row stays live");
         primaryRow.__fireActivate();
         assert.equal(submitted.length, 2);
@@ -1138,24 +1158,24 @@ describe("gnome top-bar pager", () => {
         ];
         pager.update(singleRows, "21");
         const menu = menuOf(pager);
-        // Indices: skeleton 0-5, Display 1 at 6, its row at 7,
-        // separator 8, Display 2 at 9, its row at 10.
-        const provedPrimary = menu.items[7] as PopupMenuItem;
+        // Indices: skeleton 0-4, Display 1 at 5, its row at 6,
+        // separator 7, Display 2 at 8, its row at 9.
+        const provedPrimary = menu.items[6] as PopupMenuItem;
         assert.equal(provedPrimary.params?.["reactive"], true, "proved primary singleton acts");
         provedPrimary.__fireActivate();
         assert.deepEqual(submitted.map((entry) => entry.ws), ["ws-a"]);
-        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], true, "secondary singleton acts");
-        (menu.items[10] as PopupMenuItem).__fireActivate();
+        assert.equal((menu.items[9] as PopupMenuItem).params?.["reactive"], true, "secondary singleton acts");
+        (menu.items[9] as PopupMenuItem).__fireActivate();
         assert.equal(submitted.length, 2);
         assert.equal(submitted.at(-1)?.ws, "ws-c");
         // With the primary unproved both singletons still act: a
         // click needs no primary proof, only a proved binding.
         primary.value = undefined;
         pager.update(singleRows, "22");
-        assert.equal((menu.items[7] as PopupMenuItem).params?.["reactive"], true);
-        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], true);
-        (menu.items[7] as PopupMenuItem).__fireActivate();
-        (menu.items[10] as PopupMenuItem).__fireActivate();
+        assert.equal((menu.items[6] as PopupMenuItem).params?.["reactive"], true);
+        assert.equal((menu.items[9] as PopupMenuItem).params?.["reactive"], true);
+        (menu.items[6] as PopupMenuItem).__fireActivate();
+        (menu.items[9] as PopupMenuItem).__fireActivate();
         assert.equal(submitted.length, 4, "both singletons act without a primary proof");
         // A multi-cell group is never static, even unproved.
         const multiRows: WorldPresentationPagerOutput[] = [
@@ -1169,12 +1189,12 @@ describe("gnome top-bar pager", () => {
             { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
         ];
         pager.update(multiRows, "23");
-        const multiRow = menu.items[8] as PopupMenuItem;
+        const multiRow = menu.items[7] as PopupMenuItem;
         assert.equal(multiRow.params?.["reactive"], true, "multi-cell group acts without primary proof");
         multiRow.__fireActivate();
         assert.equal(submitted.at(-1)?.ws, "ws-b");
         assert.equal(submitted.at(-1)?.rendererInput.rev, "23");
-        assert.equal((menu.items[11] as PopupMenuItem).params?.["reactive"], true);
+        assert.equal((menu.items[10] as PopupMenuItem).params?.["reactive"], true);
         pager.dispose();
     });
 

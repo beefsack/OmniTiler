@@ -159,13 +159,17 @@ pub const KWIN_RECONFIGURE_IFACE: &str = "org.kde.KWin";
 pub const KWIN_RECONFIGURE_METHOD: &str = "reconfigure";
 
 /// DBusMenu item ids. Status (2) and Settings (1) retain their existing ids;
-/// id 4 retired with the removed new-workspace heading row.
+/// id 4 retired with the removed new-workspace heading row. The
+/// new-workspaces submenu parent is `MENU_ID_DEFAULT` (5); its
+/// `Tiled`/`Floating` children are `MENU_ID_DEFAULT_TILED` (10) and
+/// `MENU_ID_DEFAULT_FLOATING` (11), all below the dynamic range.
 pub const MENU_ID_SETTINGS: i32 = 1;
 pub const MENU_ID_STATUS: i32 = 2;
 pub const MENU_ID_TILE_TOGGLE: i32 = 3;
-pub const MENU_ID_DEFAULT_TILED: i32 = 5;
-pub const MENU_ID_DEFAULT_FLOATING: i32 = 6;
+pub const MENU_ID_DEFAULT: i32 = 5;
 pub const MENU_ID_CONFLICT: i32 = 7;
+pub const MENU_ID_DEFAULT_TILED: i32 = 10;
+pub const MENU_ID_DEFAULT_FLOATING: i32 = 11;
 pub const CONFLICT_LABEL: &str = "Conflicting KDE settings...";
 #[cfg(test)]
 const MENU_ID_SEPARATOR_CURRENT: i32 = 8;
@@ -1282,8 +1286,7 @@ fn menu_id_for_kind(kind: AppMenuRowKind) -> i32 {
         AppMenuRowKind::Conflict => MENU_ID_CONFLICT,
         AppMenuRowKind::Status => MENU_ID_STATUS,
         AppMenuRowKind::Current => MENU_ID_TILE_TOGGLE,
-        AppMenuRowKind::DefaultTiled => MENU_ID_DEFAULT_TILED,
-        AppMenuRowKind::DefaultFloating => MENU_ID_DEFAULT_FLOATING,
+        AppMenuRowKind::Default => MENU_ID_DEFAULT,
         AppMenuRowKind::Settings => MENU_ID_SETTINGS,
         AppMenuRowKind::Output | AppMenuRowKind::Workspace => {
             unreachable!("heading and workspace rows allocate dynamic ids")
@@ -1305,6 +1308,9 @@ struct RenderedRow {
     enabled: bool,
     checked: bool,
     workspace_index: Option<(usize, usize)>,
+    /// Submenu children (only the `Default` parent carries any):
+    /// `(id, label, checked)` per choice, in menu order.
+    children: Vec<(i32, String, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1496,8 +1502,22 @@ impl DbusMenu {
                     enabled: true,
                     checked: false,
                     workspace_index: None,
+                    children: Vec::new(),
                 });
             }
+            let children = row
+                .children
+                .iter()
+                .map(|child| {
+                    let child_id = match child.choice {
+                        tiler_core::app_menu::AppMenuDefaultChoice::Tiled => MENU_ID_DEFAULT_TILED,
+                        tiler_core::app_menu::AppMenuDefaultChoice::Floating => {
+                            MENU_ID_DEFAULT_FLOATING
+                        }
+                    };
+                    (child_id, child.label.to_owned(), child.checked)
+                })
+                .collect();
             rendered.push(RenderedRow {
                 id,
                 kind: Some(row.kind),
@@ -1505,6 +1525,7 @@ impl DbusMenu {
                 enabled: row.enabled,
                 checked: row.checked,
                 workspace_index: row.workspace_index,
+                children,
             });
             rendered_any = true;
         }
@@ -1545,12 +1566,14 @@ impl DbusMenu {
             ("enabled".to_owned(), OwnedValue::from(row.enabled)),
             ("visible".to_owned(), OwnedValue::from(true)),
         ]);
+        if !row.children.is_empty() {
+            properties.insert("children-display".to_owned(), owned_string("submenu"));
+        }
         // Checkmarks strictly mirror published state: workspace rows
         // carry `active` from the roster and the current row its
         // tiled state. Nothing flips on click; the next snapshot does.
         let toggle_type = match row.kind {
             Some(AppMenuRowKind::Current | AppMenuRowKind::Workspace) => Some("checkmark"),
-            Some(AppMenuRowKind::DefaultTiled | AppMenuRowKind::DefaultFloating) => Some("radio"),
             _ => None,
         };
         if let Some(toggle_type) = toggle_type {
@@ -1560,11 +1583,77 @@ impl DbusMenu {
                 OwnedValue::from(if row.checked { 1_i32 } else { 0_i32 }),
             );
         }
+        let children = row
+            .children
+            .iter()
+            .map(|(child_id, label, checked)| {
+                menu_value(Self::submenu_child_item(*child_id, label, *checked))
+            })
+            .collect();
         MenuLayout {
             id: row.id,
             properties,
+            children,
+        }
+    }
+
+    /// One submenu child item (`Tiled`/`Floating`): radio toggle
+    /// mirroring the core-checked state; no children of its own.
+    fn submenu_child_item(child_id: i32, label: &str, checked: bool) -> MenuLayout {
+        MenuLayout {
+            id: child_id,
+            properties: HashMap::from([
+                ("label".to_owned(), owned_string(label)),
+                ("enabled".to_owned(), OwnedValue::from(true)),
+                ("visible".to_owned(), OwnedValue::from(true)),
+                ("toggle-type".to_owned(), owned_string("radio")),
+                (
+                    "toggle-state".to_owned(),
+                    OwnedValue::from(if checked { 1_i32 } else { 0_i32 }),
+                ),
+            ]),
             children: Vec::new(),
         }
+    }
+
+    /// Resolve any rendered item id against one render: top-level
+    /// rows and separators first, then submenu children (the
+    /// new-workspaces choices), which live only inside their parent
+    /// row. Ids absent from this render (unknown default, stale or
+    /// retired) resolve to `None`.
+    fn resolve_item(&self, rows: &[RenderedRow], id: i32) -> Option<MenuLayout> {
+        for row in rows {
+            if row.id == id {
+                return Some(match row.kind {
+                    Some(_) => self.row_item(row),
+                    None => Self::separator_item(row.id),
+                });
+            }
+        }
+        for row in rows {
+            for (child_id, label, checked) in &row.children {
+                if *child_id == id {
+                    return Some(Self::submenu_child_item(*child_id, label, *checked));
+                }
+            }
+        }
+        None
+    }
+
+    /// Every rendered item in depth-first order (parent, then its
+    /// submenu children), for the empty-ids group-properties case.
+    fn all_items(&self, rows: &[RenderedRow]) -> Vec<MenuLayout> {
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(match row.kind {
+                Some(_) => self.row_item(row),
+                None => Self::separator_item(row.id),
+            });
+            for (child_id, label, checked) in &row.children {
+                items.push(Self::submenu_child_item(*child_id, label, *checked));
+            }
+        }
+        items
     }
 
     /// Resolve one dynamic workspace row id against the *current*
@@ -1705,24 +1794,56 @@ impl DbusMenu {
         } else {
             // Resolve against the current render only: an id from a
             // superseded snapshot (or a retired separator id) refuses
-            // instead of answering for a different row.
+            // instead of answering for a different row. Submenu
+            // children (ids 10/11) resolve inside their parent row.
             let (_view, rows) = self.render();
-            let item = rows
-                .iter()
-                .find(|row| row.id == parent_id)
-                .map(|row| match row.kind {
-                    Some(_) => self.row_item(row),
-                    None => Self::separator_item(row.id),
-                });
-            match item {
+            match self.resolve_item(&rows, parent_id) {
                 Some(item) => item,
                 None => return Err(zbus::fdo::Error::Failed("unknown menu item".to_owned())),
             }
         };
-        if recursion_depth == 0 {
-            layout.children.clear();
-        }
+        limit_layout_depth(&mut layout, recursion_depth);
         Ok((self.projection.current_menu_revision(), layout))
+    }
+
+    fn get_property(&self, id: i32, property: String) -> zbus::fdo::Result<OwnedValue> {
+        let (_view, rows) = self.render();
+        let item = self
+            .resolve_item(&rows, id)
+            .ok_or_else(|| zbus::fdo::Error::Failed("unknown menu item".to_owned()))?;
+        item.properties
+            .get(&property)
+            .cloned()
+            .ok_or_else(|| zbus::fdo::Error::Failed("unknown menu property".to_owned()))
+    }
+
+    fn get_group_properties(
+        &self,
+        ids: Vec<i32>,
+        property_names: Vec<String>,
+    ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+        let (_view, rows) = self.render();
+        let items: Vec<MenuLayout> = if ids.is_empty() {
+            self.all_items(&rows)
+        } else {
+            ids.iter()
+                .filter_map(|id| self.resolve_item(&rows, *id))
+                .collect()
+        };
+        items
+            .into_iter()
+            .map(|item| {
+                let properties = if property_names.is_empty() {
+                    item.properties
+                } else {
+                    item.properties
+                        .into_iter()
+                        .filter(|(name, _)| property_names.contains(name))
+                        .collect()
+                };
+                (item.id, properties)
+            })
+            .collect()
     }
 
     async fn event(
@@ -1747,6 +1868,34 @@ impl DbusMenu {
         revision: u32,
         parent_id: i32,
     ) -> zbus::Result<()>;
+}
+
+/// Bound a built layout to `recursion_depth` (canonical DBusMenu
+/// semantics): any negative depth keeps every level, `0` keeps no
+/// children, `n > 0` keeps children up to `n` levels below the
+/// requested item. Children travel as opaque variants, so each is
+/// decoded, trimmed, and re-encoded in place.
+fn limit_layout_depth(layout: &mut MenuLayout, recursion_depth: i32) {
+    if recursion_depth == 0 {
+        layout.children.clear();
+        return;
+    }
+    if recursion_depth < 0 {
+        return;
+    }
+    for child in &mut layout.children {
+        if let Ok((id, properties, children)) =
+            child.downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+        {
+            let mut inner = MenuLayout {
+                id,
+                properties,
+                children,
+            };
+            limit_layout_depth(&mut inner, recursion_depth - 1);
+            *child = menu_value(inner);
+        }
+    }
 }
 
 fn menu_value(layout: MenuLayout) -> OwnedValue {
@@ -2038,10 +2187,12 @@ mod tests {
     }
 
     #[test]
-    fn menu_layout_has_status_toggle_default_radios_and_settings() {
+    fn menu_layout_has_status_toggle_default_submenu_and_settings() {
         let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
         // No conflict: the optional row is absent. The retired heading
         // (id 4) and Quit do not exist; retained ids keep their order.
+        // The new-workspaces default is one submenu parent row whose
+        // Tiled/Floating children carry the radio state.
         assert_eq!(
             layout_rows(&menu),
             vec![
@@ -2062,19 +2213,11 @@ mod tests {
                     Some(true),
                 ),
                 (
-                    MENU_ID_DEFAULT_TILED,
+                    MENU_ID_DEFAULT,
                     "New workspaces: Tiled".to_owned(),
                     true,
-                    Some(1),
-                    Some("radio".to_owned()),
-                    Some(true),
-                ),
-                (
-                    MENU_ID_DEFAULT_FLOATING,
-                    "New workspaces: Floating".to_owned(),
-                    true,
-                    Some(0),
-                    Some("radio".to_owned()),
+                    None,
+                    None,
                     Some(true),
                 ),
                 (
@@ -2083,6 +2226,27 @@ mod tests {
                     TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
                     None,
                     None,
+                    Some(true),
+                ),
+            ]
+        );
+        assert_eq!(
+            child_rows(&menu, MENU_ID_DEFAULT),
+            vec![
+                (
+                    MENU_ID_DEFAULT_TILED,
+                    "Tiled".to_owned(),
+                    true,
+                    Some(1),
+                    Some("radio".to_owned()),
+                    Some(true),
+                ),
+                (
+                    MENU_ID_DEFAULT_FLOATING,
+                    "Floating".to_owned(),
+                    true,
+                    Some(0),
+                    Some("radio".to_owned()),
                     Some(true),
                 ),
             ]
@@ -2126,19 +2290,11 @@ mod tests {
                     Some(true),
                 ),
                 (
-                    MENU_ID_DEFAULT_TILED,
-                    "New workspaces: Tiled".to_owned(),
-                    true,
-                    Some(0),
-                    Some("radio".to_owned()),
-                    Some(true),
-                ),
-                (
-                    MENU_ID_DEFAULT_FLOATING,
+                    MENU_ID_DEFAULT,
                     "New workspaces: Floating".to_owned(),
                     true,
-                    Some(1),
-                    Some("radio".to_owned()),
+                    None,
+                    None,
                     Some(true),
                 ),
                 (
@@ -2151,6 +2307,9 @@ mod tests {
                 ),
             ]
         );
+        let children = child_rows(&menu, MENU_ID_DEFAULT);
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_TILED).3, Some(0));
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_FLOATING).3, Some(1));
     }
 
     #[test]
@@ -2158,14 +2317,21 @@ mod tests {
         let tiled = projection_full(Some(true), Some(true), Some(false), Instant::now());
         let rows = layout_rows(&tiled.menu());
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(1));
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(0));
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).3, Some(1));
+        assert_eq!(
+            row_by_id(&rows, MENU_ID_DEFAULT).1,
+            "New workspaces: Floating"
+        );
+        let children = child_rows(&tiled.menu(), MENU_ID_DEFAULT);
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_TILED).3, Some(0));
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_FLOATING).3, Some(1));
 
         let floating = projection_full(Some(true), Some(false), Some(true), Instant::now());
         let rows = layout_rows(&floating.menu());
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(1));
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).3, Some(0));
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT).1, "New workspaces: Tiled");
+        let children = child_rows(&floating.menu(), MENU_ID_DEFAULT);
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_TILED).3, Some(1));
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_FLOATING).3, Some(0));
     }
 
     #[test]
@@ -2201,19 +2367,11 @@ mod tests {
                     Some(true),
                 ),
                 (
-                    MENU_ID_DEFAULT_TILED,
-                    "New workspaces: Tiled".to_owned(),
+                    MENU_ID_DEFAULT,
+                    "New workspaces".to_owned(),
                     false,
-                    Some(0),
-                    Some("radio".to_owned()),
-                    Some(true),
-                ),
-                (
-                    MENU_ID_DEFAULT_FLOATING,
-                    "New workspaces: Floating".to_owned(),
-                    false,
-                    Some(0),
-                    Some("radio".to_owned()),
+                    None,
+                    None,
                     Some(true),
                 ),
                 (
@@ -2225,6 +2383,10 @@ mod tests {
                     Some(true),
                 ),
             ]
+        );
+        assert!(
+            child_rows(&stale.menu(), MENU_ID_DEFAULT).is_empty(),
+            "unknown default carries no submenu children"
         );
 
         let absent = projection_full(None, None, None, Instant::now());
@@ -2257,8 +2419,9 @@ mod tests {
         assert_eq!(row_by_id(&rows, MENU_ID_STATUS).1, "Status unavailable");
         assert!(!row_by_id(&rows, MENU_ID_TILE_TOGGLE).2);
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
-        assert!(!row_by_id(&rows, MENU_ID_DEFAULT_TILED).2);
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(0));
+        assert!(!row_by_id(&rows, MENU_ID_DEFAULT).2);
+        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT).1, "New workspaces");
+        assert!(child_rows(&invalidated.menu(), MENU_ID_DEFAULT).is_empty());
     }
 
     #[test]
@@ -2710,7 +2873,11 @@ mod tests {
         }
         // No optimistic radio flip: the snapshot still projects default true.
         assert_eq!(
-            row_by_id(&layout_rows(&made.menu()), MENU_ID_DEFAULT_TILED).3,
+            row_by_id(
+                &child_rows(&made.menu(), MENU_ID_DEFAULT),
+                MENU_ID_DEFAULT_TILED
+            )
+            .3,
             Some(1)
         );
     }
@@ -2750,15 +2917,14 @@ mod tests {
         let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
         let (_, layout) = menu.get_layout(0, -1, Vec::new()).unwrap();
         let ids = child_ids(&layout);
-        assert_eq!(ids.len(), 7);
+        assert_eq!(ids.len(), 6);
         assert_eq!(ids[0], MENU_ID_STATUS);
         assert_eq!(ids[2], MENU_ID_TILE_TOGGLE);
-        assert_eq!(ids[3], MENU_ID_DEFAULT_TILED);
-        assert_eq!(ids[4], MENU_ID_DEFAULT_FLOATING);
-        assert_eq!(ids[6], MENU_ID_SETTINGS);
+        assert_eq!(ids[3], MENU_ID_DEFAULT);
+        assert_eq!(ids[5], MENU_ID_SETTINGS);
         // Separators carry unique dynamic ids (retired 8/9 never render);
         // each resolves only to itself through GetLayout.
-        let separator_ids = [ids[1], ids[5]];
+        let separator_ids = [ids[1], ids[4]];
         assert!(separator_ids.iter().all(|id| *id >= FIRST_DYNAMIC_MENU_ID));
         assert_ne!(separator_ids[0], separator_ids[1]);
         for id in [MENU_ID_SEPARATOR_CURRENT, MENU_ID_SEPARATOR_SETTINGS] {
@@ -2785,6 +2951,154 @@ mod tests {
                 Some(true)
             );
         }
+    }
+
+    #[test]
+    fn submenu_parent_uses_children_display_and_children_resolve() {
+        let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
+        let root = menu.layout();
+        // The root carries no properties (kept): it is the menu
+        // itself, not a submenu item, so it takes no children-display.
+        assert!(root.properties.is_empty());
+        let parent = find_properties(&root, MENU_ID_DEFAULT).expect("parent present");
+        assert_eq!(
+            string_property(&parent, "children-display").as_deref(),
+            Some("submenu")
+        );
+        assert!(!parent.contains_key("type"), "parent type stays unset");
+        for id in [
+            MENU_ID_STATUS,
+            MENU_ID_TILE_TOGGLE,
+            MENU_ID_SETTINGS,
+            MENU_ID_DEFAULT_TILED,
+            MENU_ID_DEFAULT_FLOATING,
+        ] {
+            let properties = find_properties(&root, id).expect("row present");
+            assert!(
+                !properties.contains_key("children-display"),
+                "childless row {id} carries no children-display"
+            );
+        }
+        // GetLayout resolves the parent and both nested children.
+        let (_, parent_layout) = menu.get_layout(MENU_ID_DEFAULT, -1, Vec::new()).unwrap();
+        assert_eq!(parent_layout.id, MENU_ID_DEFAULT);
+        assert_eq!(
+            child_ids(&parent_layout),
+            vec![MENU_ID_DEFAULT_TILED, MENU_ID_DEFAULT_FLOATING]
+        );
+        for (id, label, state) in [
+            (MENU_ID_DEFAULT_TILED, "Tiled", 1),
+            (MENU_ID_DEFAULT_FLOATING, "Floating", 0),
+        ] {
+            let (_, child) = menu.get_layout(id, -1, Vec::new()).unwrap();
+            assert_eq!(child.id, id);
+            assert!(child.children.is_empty());
+            assert_eq!(
+                string_property(&child.properties, "label").as_deref(),
+                Some(label)
+            );
+            assert_eq!(
+                child
+                    .properties
+                    .get("toggle-state")
+                    .and_then(|value| value.downcast_ref::<i32>().ok()),
+                Some(state)
+            );
+            assert!(!child.properties.contains_key("children-display"));
+            assert!(!child.properties.contains_key("type"));
+        }
+        // Property reads resolve nested ids the same way.
+        assert_eq!(
+            menu.get_property(MENU_ID_DEFAULT, "children-display".to_owned())
+                .unwrap()
+                .downcast_ref::<String>()
+                .ok(),
+            Some("submenu".to_owned())
+        );
+        assert_eq!(
+            menu.get_property(MENU_ID_DEFAULT_TILED, "label".to_owned())
+                .unwrap()
+                .downcast_ref::<String>()
+                .ok(),
+            Some("Tiled".to_owned())
+        );
+        assert!(menu.get_property(99, "label".to_owned()).is_err());
+        assert!(
+            menu.get_property(MENU_ID_DEFAULT_TILED, "children-display".to_owned())
+                .is_err()
+        );
+        let group = menu.get_group_properties(
+            vec![MENU_ID_DEFAULT, MENU_ID_DEFAULT_TILED, 999],
+            Vec::new(),
+        );
+        assert_eq!(
+            group.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![MENU_ID_DEFAULT, MENU_ID_DEFAULT_TILED]
+        );
+        let filtered =
+            menu.get_group_properties(vec![MENU_ID_DEFAULT_TILED], vec!["label".to_owned()]);
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].1.contains_key("label"));
+        assert!(!filtered[0].1.contains_key("enabled"));
+        let all = menu.get_group_properties(Vec::new(), Vec::new());
+        for id in [
+            MENU_ID_DEFAULT,
+            MENU_ID_DEFAULT_TILED,
+            MENU_ID_DEFAULT_FLOATING,
+        ] {
+            assert!(all.iter().any(|(item, _)| *item == id));
+        }
+    }
+
+    #[test]
+    fn get_layout_recursion_depth_bounds_nested_children() {
+        let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
+        // Depth 0: the requested item only, no children.
+        let (_, root) = menu.get_layout(0, 0, Vec::new()).unwrap();
+        assert!(root.children.is_empty());
+        let (_, parent) = menu.get_layout(MENU_ID_DEFAULT, 0, Vec::new()).unwrap();
+        assert!(parent.children.is_empty());
+        assert_eq!(
+            string_property(&parent.properties, "children-display").as_deref(),
+            Some("submenu")
+        );
+        // Depth 1: direct children only.
+        let (_, parent) = menu.get_layout(MENU_ID_DEFAULT, 1, Vec::new()).unwrap();
+        assert_eq!(
+            child_ids(&parent),
+            vec![MENU_ID_DEFAULT_TILED, MENU_ID_DEFAULT_FLOATING]
+        );
+        let (_, root) = menu.get_layout(0, 1, Vec::new()).unwrap();
+        let root_parent =
+            find_properties(&root, MENU_ID_DEFAULT).expect("parent present at depth 1");
+        assert_eq!(
+            string_property(&root_parent, "children-display").as_deref(),
+            Some("submenu")
+        );
+        assert!(
+            find_properties(&root, MENU_ID_DEFAULT_TILED).is_none(),
+            "depth 1 from the root stops above the submenu children"
+        );
+        // Unknown default: children absent from the render do not resolve.
+        let stale = projection_full(None, None, None, Instant::now()).menu();
+        assert!(
+            stale
+                .get_layout(MENU_ID_DEFAULT_TILED, -1, Vec::new())
+                .is_err()
+        );
+        assert!(menu.get_layout(99, -1, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn submenu_parent_click_writes_nothing() {
+        // The parent is not an event row; a stray click on it falls
+        // through dispatch without reaching the default write. Child
+        // dispatch reaches `request_default` by id match (10/11 in
+        // `dispatch_event`), exercised via `request_default_with`
+        // elsewhere so no real writer runs here.
+        assert!(!is_menu_event(MENU_ID_DEFAULT, "clicked"));
+        let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
+        assert!(zbus::block_on(menu.dispatch_event(MENU_ID_DEFAULT, "clicked", None)).is_ok());
     }
 
     #[test]
@@ -3013,10 +3327,10 @@ mod tests {
         let rows = layout_rows(&made.menu());
         assert!(!row_by_id(&rows, MENU_ID_TILE_TOGGLE).2);
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
-        assert!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).2);
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_TILED).3, Some(1));
-        assert!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).2);
-        assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT_FLOATING).3, Some(0));
+        assert!(row_by_id(&rows, MENU_ID_DEFAULT).2);
+        let children = child_rows(&made.menu(), MENU_ID_DEFAULT);
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_TILED).3, Some(1));
+        assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_FLOATING).3, Some(0));
     }
 
     #[test]
@@ -3174,6 +3488,80 @@ mod tests {
             .find(|row| row.0 == id)
             .expect("row present")
             .clone()
+    }
+
+    /// Properties of the layout item with `id`, searching nested
+    /// submenu children as well as top-level rows (`None` if absent).
+    fn find_properties(layout: &MenuLayout, id: i32) -> Option<HashMap<String, OwnedValue>> {
+        for child in &layout.children {
+            let (child_id, properties, children) = child
+                .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+                .expect("layout child decodes");
+            if child_id == id {
+                return Some(properties);
+            }
+            let nested = MenuLayout {
+                id: child_id,
+                properties,
+                children,
+            };
+            if let Some(found) = find_properties(&nested, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn string_property(properties: &HashMap<String, OwnedValue>, name: &str) -> Option<String> {
+        properties
+            .get(name)
+            .and_then(|value| value.downcast_ref::<String>().ok())
+    }
+
+    /// Child rows of one top-level layout item, decoded the same way
+    /// as `layout_rows` (empty when the item has no submenu).
+    fn child_rows(menu: &DbusMenu, parent_id: i32) -> Vec<LayoutRow> {
+        let layout = menu.layout();
+        let parent = layout
+            .children
+            .iter()
+            .find_map(|child| {
+                let (id, _properties, children) = child
+                    .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+                    .expect("layout child decodes");
+                (id == parent_id).then_some(children)
+            })
+            .expect("parent row present");
+        parent
+            .iter()
+            .filter_map(|child| {
+                let (id, properties, _children) = child
+                    .downcast_ref::<(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>()
+                    .expect("layout child decodes");
+                if properties.contains_key("label") {
+                    Some((
+                        id,
+                        properties["label"]
+                            .downcast_ref::<String>()
+                            .expect("label present"),
+                        properties["enabled"]
+                            .downcast_ref::<bool>()
+                            .expect("enabled present"),
+                        properties
+                            .get("toggle-state")
+                            .and_then(|value| value.downcast_ref::<i32>().ok()),
+                        properties
+                            .get("toggle-type")
+                            .and_then(|value| value.downcast_ref::<String>().ok()),
+                        properties
+                            .get("visible")
+                            .and_then(|value| value.downcast_ref::<bool>().ok()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     #[test]

@@ -207,6 +207,7 @@ export class CairoContext {
     translate(x: number, y: number): void { this.record("translate", [x, y]); }
     setSourceRGBA(r: number, g: number, b: number, a: number): void { this.record("setSourceRGBA", [r, g, b, a]); }
     rectangle(x: number, y: number, w: number, h: number): void { this.record("rectangle", [x, y, w, h]); }
+    arc(x: number, y: number, r: number, start: number, end: number): void { this.record("arc", [x, y, r, start, end]); }
     fill(): void { this.record("fill", []); }
     setLineWidth(w: number): void { this.record("setLineWidth", [w]); }
     newPath(): void { this.record("newPath", []); }

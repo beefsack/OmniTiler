@@ -62,6 +62,10 @@ pub struct SettingsState {
     revision: Option<u64>,
     last_values: Option<Vec<(String, RawSettingValue)>>,
     last_diagnostics: Vec<SettingsDiagnostic>,
+    /// Float fields with a caller-seeded pre-snapshot default
+    /// (see [`SettingsState::seed_float_default`]); retained so a
+    /// handshake reset can re-seed the fresh state.
+    float_seeds: BTreeMap<&'static str, f64>,
     started: bool,
 }
 
@@ -88,6 +92,7 @@ impl Default for SettingsState {
             revision: None,
             last_values: None,
             last_diagnostics: Vec::new(),
+            float_seeds: BTreeMap::new(),
             started: false,
         };
         state.refresh_policy_enums();
@@ -112,6 +117,46 @@ impl SettingsState {
     #[must_use]
     pub fn revision(&self) -> Option<u64> {
         self.revision
+    }
+
+    /// Seed one float field's pre-snapshot default. Host-default
+    /// construction only: a host-selected broker seeds its sole
+    /// engine's fresh state before any adapter snapshot arrives,
+    /// so a snapshot omitting (or refusing) the field retains the
+    /// seed in `prepare` while a valid supplied value overwrites
+    /// it. Both maps are seeded. No-op once settings have started,
+    /// or when the field is not a seeded float slot.
+    pub fn seed_float_default(&mut self, field_id: &'static str, value: f64) {
+        if self.started
+            || !matches!(
+                self.requested.get(field_id),
+                Some(EffectiveSetting::Float(_))
+            )
+        {
+            return;
+        }
+        self.float_seeds.insert(field_id, value);
+        if let Some(slot) = self.requested.get_mut(field_id) {
+            *slot = EffectiveSetting::Float(value);
+        }
+        if let Some(slot) = self.effective.get_mut(field_id) {
+            *slot = EffectiveSetting::Float(value);
+        }
+    }
+
+    /// Re-apply this state's float seeds to a fresh state. A
+    /// handshake reset replaces the whole connection (fresh
+    /// settings included); propagating the seeds keeps the host
+    /// default across rebinds.
+    pub(crate) fn apply_float_seeds_to(&self, fresh: &mut SettingsState) {
+        let seeds: Vec<(&'static str, f64)> = self
+            .float_seeds
+            .iter()
+            .map(|(field, value)| (*field, *value))
+            .collect();
+        for (field_id, value) in seeds {
+            fresh.seed_float_default(field_id, value);
+        }
     }
 
     pub fn process(&mut self, request: &SettingsRequest, caps: &HostCapabilities) -> SettingsReply {
@@ -539,6 +584,46 @@ mod tests {
         assert_eq!(
             state.requested[catalog::FIELD_INNER_GAP],
             EffectiveSetting::Int(12)
+        );
+    }
+
+    #[test]
+    fn seeded_float_default_retained_on_omission_overwritten_when_supplied_and_propagates() {
+        let mut state = SettingsState::default();
+        state.seed_float_default(catalog::FIELD_BORDER_RADIUS, 10.0);
+        assert_eq!(
+            state.effective[catalog::FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(10.0)
+        );
+        assert_eq!(
+            state.requested[catalog::FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(10.0)
+        );
+        let c = caps(NativeSelectorScope::PerOutput, true);
+        // An omitted border group retains the seed, not catalog 6.
+        state.process(&req(1, vec![]), &c);
+        assert_eq!(
+            state.effective[catalog::FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(10.0)
+        );
+        // Seeds propagate onto a fresh state (the handshake reset).
+        let mut fresh = SettingsState::default();
+        state.apply_float_seeds_to(&mut fresh);
+        assert_eq!(
+            fresh.effective[catalog::FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(10.0)
+        );
+        // A valid supplied value overwrites the seed.
+        state.process(&req(2, vec![("borderRadius", n(4.0))]), &c);
+        assert_eq!(
+            state.effective[catalog::FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(4.0)
+        );
+        // Once started, reseeding is a no-op.
+        state.seed_float_default(catalog::FIELD_BORDER_RADIUS, 9.0);
+        assert_eq!(
+            state.effective[catalog::FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(4.0)
         );
     }
 

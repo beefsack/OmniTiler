@@ -37,6 +37,9 @@ export function scaleActorUnits(value: number, scaleFactor: number): number {
 export const PAGER_CELL_WIDTH = 48;
 // Logical strip height in the same drawing-area pixels.
 export const PAGER_HEIGHT = 28;
+// Real gap between two output groups: no cell occupies it and no
+// press in it dispatches. `separators` holds each gap's starting x.
+export const PAGER_SEPARATOR_GAP = 8;
 
 // The miniature band inside every cell, in drawing-area-local logical
 // pixels relative to the cell's left edge: a 1px inset on every side,
@@ -124,6 +127,7 @@ export interface PagerLayout {
     readonly width: number;
     readonly height: number;
     readonly cells: readonly PagerCellLayout[];
+    // Gap-start x of each output-group separator, in layout order.
     readonly separators: readonly number[];
 }
 
@@ -257,8 +261,8 @@ function layoutMiniatures(
 // geometry (known x, then y, then primary, then code-unit output id;
 // unreadable geometries last in code-unit id order), workspaces in the
 // core's given order with their 1-based ordinals verbatim, and one
-// separator x at the first cell of each output group after the first.
-// Empty output groups place no cells and introduce no separator.
+// separator gap before each output group after the first. Empty
+// output groups place no cells and introduce no separator.
 export function buildPagerLayout(
     rows: readonly WorldPresentationPagerOutput[],
     foreground: string,
@@ -279,6 +283,7 @@ export function buildPagerLayout(
         }
         if (placedGroup) {
             separators.push(x);
+            x += scaleActorUnits(PAGER_SEPARATOR_GAP, scaleFactor);
         }
         placedGroup = true;
         for (const workspace of row.workspaces) {

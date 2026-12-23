@@ -221,6 +221,7 @@ interface BinderFixture {
     readonly wm: FakeWm;
     readonly display: FakeDisplayProbe;
     readonly scheduler: FakeNativeScheduler;
+    readonly retryScheduler: FakeNativeScheduler;
     runNativeIdle: () => void;
     binder: GnomeShortcutBinder;
     readonly submitted: Array<{ token: string; command: WorldCommand }>;
@@ -239,6 +240,7 @@ function makeBinder(overrides?: {
     readonly held?: readonly string[];
     readonly wmNone?: readonly string[];
     readonly wmThrows?: readonly string[];
+    readonly withConflictRetry?: boolean;
     readonly omitUngrabFailedCallback?: boolean;
     readonly onRefused?: GnomeShortcutBinderOptions["onRefused"];
     readonly onBindPassComplete?: GnomeShortcutBinderOptions["onBindPassComplete"];
@@ -260,6 +262,7 @@ function makeBinder(overrides?: {
         display.held.add(chord);
     }
     const scheduler = new FakeNativeScheduler();
+    const retryScheduler = new FakeNativeScheduler();
     wm.onRemove = (_name, chords) => {
         for (const chord of chords) {
             display.staleHeld.add(chord);
@@ -275,6 +278,7 @@ function makeBinder(overrides?: {
         wm,
         display,
         scheduler,
+        retryScheduler,
         runNativeIdle: () => undefined,
         submitted,
         submittedStamps,
@@ -297,6 +301,9 @@ function makeBinder(overrides?: {
         display,
         constants: CONSTANTS,
         scheduleAfterNativeUpdate: (callback) => scheduler.schedule(callback),
+        ...(overrides?.withConflictRetry === true
+            ? { scheduleConflictRetry: (callback: () => void) => retryScheduler.schedule(callback) }
+            : {}),
         submitCommand: (command, token, stamp) => {
             if (fixture.submitThrows) {
                 throw new Error("inline capture refused");
@@ -560,6 +567,123 @@ describe("GnomeShortcutBinder binding", () => {
             fixture.events.filter((event) => event.startsWith("add:") || event.startsWith("remove:")),
             [`add:${gnomeShortcutKeyForToken("focus-left")}`],
         );
+    });
+
+    it("retries a conflict after the foreign grab releases late, with no new settings signal", () => {
+        const fixture = makeBinder({
+            withConflictRetry: true,
+            settings: { "focus-left": ["<Super>z"] },
+            held: ["<Super>z"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        // First delayed retry: grab still held, still refused.
+        fixture.retryScheduler.flush();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        // The foreign daemon releases its grab afterwards; the
+        // next bounded retry binds without any settings write.
+        fixture.display.held.delete("<Super>z");
+        fixture.retryScheduler.flush();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), true);
+        fixture.binder.dispose();
+    });
+
+    it("stops conflict retries after the bound, leaving the refusal standing", () => {
+        const fixture = makeBinder({
+            withConflictRetry: true,
+            settings: { "focus-left": ["<Super>z"] },
+            held: ["<Super>z"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+            fixture.retryScheduler.flush();
+        }
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        // Initial pass plus exactly the bounded retries probed
+        // the chord; further flushes probe nothing (no polling).
+        const probes = fixture.display.probed.filter((chord) => chord === "<Super>z").length;
+        assert.equal(probes, 5, "initial pass plus four bounded retries");
+        fixture.retryScheduler.flush();
+        assert.equal(
+            fixture.display.probed.filter((chord) => chord === "<Super>z").length,
+            probes,
+            "no further probes after the bound",
+        );
+        fixture.binder.dispose();
+    });
+
+    it("cancels a pending conflict retry on dispose (disable)", () => {
+        const fixture = makeBinder({
+            withConflictRetry: true,
+            settings: { "focus-left": ["<Super>z"] },
+            held: ["<Super>z"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        const probes = fixture.display.probed.filter((chord) => chord === "<Super>z").length;
+        fixture.binder.dispose();
+        fixture.display.held.delete("<Super>z");
+        fixture.retryScheduler.flush();
+        assert.equal(
+            fixture.display.probed.filter((chord) => chord === "<Super>z").length,
+            probes,
+            "disposed binder never re-probes",
+        );
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), false);
+    });
+
+    it("a newer rebind cancels the pending conflict retry", () => {
+        const fixture = makeBinder({
+            withConflictRetry: true,
+            settings: { "focus-left": ["<Super>z"] },
+            held: ["<Super>z"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        const probesAtConflict = fixture.display.probed.filter((chord) => chord === "<Super>z").length;
+        // A settings change to an unheld chord supersedes the
+        // pending retry: its deferred rebind binds the new chord.
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-left"), ["<Super>w"]);
+        fixture.runNativeIdle();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        // The cancelled retry never probes the old chord again,
+        // even after the old grab releases.
+        fixture.display.held.delete("<Super>z");
+        fixture.retryScheduler.flush();
+        assert.equal(
+            fixture.display.probed.filter((chord) => chord === "<Super>z").length,
+            probesAtConflict,
+            "superseded retry stays cancelled",
+        );
+        fixture.binder.dispose();
+    });
+
+    it("carries another token's pending conflict retry across a partial rebind", () => {
+        const fixture = makeBinder({
+            withConflictRetry: true,
+            settings: { "focus-left": ["<Super>z"], "focus-right": ["<Super>x"] },
+            held: ["<Super>z"],
+        });
+        fixture.binder.bindAll();
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        assert.equal(statusOf(fixture, "focus-right"), "bound");
+        // A settings change on focus-right only rebinds that one
+        // token; it supersedes the pending retry timer but must
+        // carry focus-left's still-outstanding conflict into the
+        // new chain instead of dropping it.
+        fixture.settings.foreignWrite(gnomeShortcutKeyForToken("focus-right"), ["<Super>c"]);
+        fixture.runNativeIdle();
+        assert.equal(statusOf(fixture, "focus-right"), "bound");
+        assert.equal(statusOf(fixture, "focus-left"), "refused-conflict");
+        // focus-left's foreign grab releases late: the carried
+        // retry binds it with no further settings signal.
+        fixture.display.held.delete("<Super>z");
+        fixture.retryScheduler.flush();
+        assert.equal(statusOf(fixture, "focus-left"), "bound");
+        assert.equal(fixture.wm.actions.has("omnitiler-focus-left"), true);
+        fixture.binder.dispose();
     });
 
     it("refuses the whole action on a probe conflict without registering", () => {

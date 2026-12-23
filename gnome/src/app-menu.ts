@@ -51,12 +51,20 @@ export type AppMenuRowKind =
     | "conflict"
     | "status"
     | "current"
-    | "default-tiled"
-    | "default-floating"
+    | "default"
     | "output"
     | "workspace"
     | "settings"
     | "quit";
+
+// One Tiled/Floating choice inside the "default" row's submenu.
+// Only the default parent carries children: the Tiled then
+// Floating choices with exactly one checked when the default is
+// known, and none when it is unknown.
+export interface AppMenuChild {
+    readonly label: string;
+    readonly checked: boolean;
+}
 
 export interface AppMenuRow {
     readonly kind: AppMenuRowKind;
@@ -73,12 +81,15 @@ export interface AppMenuRow {
     // row's index within that group, before any sorting or
     // empty-group suppression. Null on every other kind.
     readonly workspaceIndex: readonly [number, number] | null;
+    // Submenu children: non-empty only on the "default" parent.
+    readonly children: readonly AppMenuChild[];
 }
 
 const STATUS_UNAVAILABLE_LABEL = "Status unavailable";
 const CURRENT_LABEL = "Tile current workspace";
-const DEFAULT_TILED_LABEL = "New workspaces: Tiled";
-const DEFAULT_FLOATING_LABEL = "New workspaces: Floating";
+const DEFAULT_LABEL = "New workspaces";
+const DEFAULT_TILED_LABEL = "Tiled";
+const DEFAULT_FLOATING_LABEL = "Floating";
 const SETTINGS_LABEL = "Settings...";
 const QUIT_LABEL = "Quit";
 
@@ -114,10 +125,10 @@ function workspaceEnabled(workspace: AppMenuWorkspaceInput): boolean {
     return workspace.selectable === true;
 }
 
-// Ordered flattened rows: conflict (only when present, enabled
+// Ordered rows: conflict (only when present, enabled
 // exactly when Settings is available), the always-disabled status,
-// the current-workspace toggle, the new-workspace default pair,
-// the shown output groups, Settings, and Quit only where the host
+// the current-workspace toggle, the single new-workspace default
+// submenu parent, the shown output groups, Settings, and Quit only where the host
 // supports it. Shown groups are the nonempty ones, ordered by
 // known origin (x, then y, then primary first, then stable key)
 // with unknown positions last by key alone; with two or more shown
@@ -137,6 +148,7 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
             checked: false,
             separatorBefore: false,
             workspaceIndex: null,
+            children: [],
         });
     }
     rows.push({
@@ -146,6 +158,7 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
         checked: false,
         separatorBefore: false,
         workspaceIndex: null,
+        children: [],
     });
     rows.push({
         kind: "current",
@@ -154,23 +167,24 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
         checked: input.currentTiled === true,
         separatorBefore: true,
         workspaceIndex: null,
+        children: [],
     });
     const defaultKnown = input.defaultTiled === true || input.defaultTiled === false;
     rows.push({
-        kind: "default-tiled",
-        label: DEFAULT_TILED_LABEL,
+        kind: "default",
+        label: defaultKnown
+            ? `New workspaces: ${input.defaultTiled === true ? DEFAULT_TILED_LABEL : DEFAULT_FLOATING_LABEL}`
+            : DEFAULT_LABEL,
         enabled: defaultKnown,
-        checked: input.defaultTiled === true,
+        checked: false,
         separatorBefore: false,
         workspaceIndex: null,
-    });
-    rows.push({
-        kind: "default-floating",
-        label: DEFAULT_FLOATING_LABEL,
-        enabled: defaultKnown,
-        checked: input.defaultTiled === false,
-        separatorBefore: false,
-        workspaceIndex: null,
+        children: defaultKnown
+            ? [
+                  { label: DEFAULT_TILED_LABEL, checked: input.defaultTiled === true },
+                  { label: DEFAULT_FLOATING_LABEL, checked: input.defaultTiled === false },
+              ]
+            : [],
     });
     const shown = input.outputs
         .map((output, index) => ({ output, index }))
@@ -207,6 +221,7 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
                 checked: false,
                 separatorBefore: true,
                 workspaceIndex: null,
+                children: [],
             });
         }
         output.workspaces.forEach((workspace, rowIndex) => {
@@ -217,6 +232,7 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
                 checked: workspace.active === true,
                 separatorBefore: shown.length < 2 && rowIndex === 0,
                 workspaceIndex: [index, rowIndex],
+                children: [],
             });
         });
     });
@@ -227,6 +243,7 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
         checked: false,
         separatorBefore: true,
         workspaceIndex: null,
+        children: [],
     });
     if (input.quitSupported === true) {
         rows.push({
@@ -236,6 +253,7 @@ export function appMenuRows(input: AppMenuInput): AppMenuRow[] {
             checked: false,
             separatorBefore: false,
             workspaceIndex: null,
+            children: [],
         });
     }
     return rows;

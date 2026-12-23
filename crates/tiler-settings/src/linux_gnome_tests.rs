@@ -259,6 +259,46 @@ fn gated_schema_resolution_checks_before_each_probe() {
 }
 
 #[test]
+fn load_from_raw_gnome_radius_default_ten_and_saved_values_win() {
+    // Missing raw key: the seed is the GNOME default 10, not the
+    // shared catalog 6.
+    let (settings, refusals) = load_from_raw(&BTreeMap::new());
+    assert!(
+        refusals.is_empty(),
+        "empty raw is not a refusal: {refusals:?}"
+    );
+    assert_eq!(
+        settings.get(catalog::FIELD_BORDER_RADIUS),
+        Some(PortableValue::Float(10.0)),
+        "missing radius falls back to the GNOME default"
+    );
+    // A saved value always wins over the seed.
+    let mut raw = BTreeMap::new();
+    raw.insert("border-radius".to_owned(), "4.0".to_owned());
+    let (settings, _) = load_from_raw(&raw);
+    assert_eq!(
+        settings.get(catalog::FIELD_BORDER_RADIUS),
+        Some(PortableValue::Float(4.0)),
+        "saved radius is untouched"
+    );
+    // A refused raw value also falls back to the GNOME default.
+    let mut raw = BTreeMap::new();
+    raw.insert("border-radius".to_owned(), "not-a-number".to_owned());
+    let (settings, refusals) = load_from_raw(&raw);
+    assert_eq!(
+        settings.get(catalog::FIELD_BORDER_RADIUS),
+        Some(PortableValue::Float(10.0)),
+        "refused radius falls back to the GNOME default"
+    );
+    assert!(
+        refusals
+            .iter()
+            .any(|r| r.path == catalog::FIELD_BORDER_RADIUS),
+        "refusal still recorded: {refusals:?}"
+    );
+}
+
+#[test]
 fn fake_round_trip_load_save_and_stale_refusal() {
     let fake = Arc::new(FakeRunner::with_values(&[
         ("gaps-inner", "8"),

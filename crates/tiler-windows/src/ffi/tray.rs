@@ -994,8 +994,8 @@ fn snapshot_of(inner: &Inner) -> MenuSnapshot {
 fn show_menu(hwnd: HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, GetCursorPos, KillTimer,
-        MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
-        SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
+        MF_BYCOMMAND, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+        PostMessageW, SetForegroundWindow, SetTimer, TPM_RETURNCMD, TrackPopupMenu, WM_NULL,
     };
     let tracking_enter = with_inner(hwnd, |inner| inner.menu_tracking);
     let Some(currently_tracking) = tracking_enter else {
@@ -1023,8 +1023,66 @@ fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
+    // Attached submenus are destroyed recursively with the top
+    // menu; only a submenu that was created but never attached
+    // (child build failure, or the popup append failing) is
+    // destroyed explicitly below.
+    let mut build_failed = false;
     for item in &items {
-        let (id, flags, text) = match item {
+        match item {
+            crate::tray::MenuItem::Submenu {
+                label,
+                enabled,
+                children,
+            } => {
+                let submenu = unsafe { CreatePopupMenu() };
+                if submenu.is_null() {
+                    build_failed = true;
+                    break;
+                }
+                for child in children {
+                    let crate::tray::MenuItem::Command {
+                        id,
+                        label: child_label,
+                        enabled: child_enabled,
+                        checked,
+                        ..
+                    } = child
+                    else {
+                        build_failed = true;
+                        break;
+                    };
+                    let mut flags = MF_STRING;
+                    if *checked {
+                        flags |= MF_CHECKED;
+                    }
+                    if !child_enabled {
+                        flags |= MF_DISABLED | MF_GRAYED;
+                    }
+                    let text = wide(child_label);
+                    unsafe {
+                        AppendMenuW(submenu, flags, *id as usize, text.as_ptr());
+                    }
+                }
+                if build_failed {
+                    unsafe {
+                        DestroyMenu(submenu);
+                    }
+                    break;
+                }
+                let mut flags = MF_STRING | MF_POPUP;
+                if !enabled {
+                    flags |= MF_DISABLED | MF_GRAYED;
+                }
+                let text = wide(label);
+                if unsafe { AppendMenuW(menu, flags, submenu as usize, text.as_ptr()) } == 0 {
+                    unsafe {
+                        DestroyMenu(submenu);
+                    }
+                    build_failed = true;
+                    break;
+                }
+            }
             crate::tray::MenuItem::Command {
                 id,
                 label,
@@ -1042,17 +1100,27 @@ fn show_menu(hwnd: HWND) {
                 if !enabled {
                     flags |= MF_DISABLED | MF_GRAYED;
                 }
-                (*id, flags, Some(wide(label)))
+                let text = wide(label);
+                unsafe {
+                    AppendMenuW(menu, flags, *id as usize, text.as_ptr());
+                }
             }
             crate::tray::MenuItem::Heading { label } => {
-                (0, MF_STRING | MF_DISABLED | MF_GRAYED, Some(wide(label)))
+                let text = wide(label);
+                unsafe {
+                    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, text.as_ptr());
+                }
             }
-            crate::tray::MenuItem::Separator => (0, MF_SEPARATOR, None),
-        };
-        let text_ptr = text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
-        unsafe {
-            AppendMenuW(menu, flags, id as usize, text_ptr);
+            crate::tray::MenuItem::Separator => unsafe {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            },
         }
+    }
+    if build_failed {
+        unsafe {
+            DestroyMenu(menu);
+        }
+        return;
     }
     let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut point) } == 0 {
@@ -1114,9 +1182,11 @@ fn show_menu(hwnd: HWND) {
         }
         unsafe {
             PostMessageW(hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
         }
     });
+    unsafe {
+        DestroyMenu(menu);
+    }
     // A `WM_QUIT` preserved across the modal menu loop stays queued
     // for the owner drain; latch it now (non-removing peek) so the
     // stop decision below and the loop head both observe it even if

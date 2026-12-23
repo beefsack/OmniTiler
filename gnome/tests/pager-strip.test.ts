@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 
 import type { WorldPresentation, WorldPresentationPagerOutput } from "../../ts/world-client/src/index";
 import { GnomePagerStrip, gnomePagerStripReady, PAGER_STRIP_ROLE, type GnomePagerStripOptions } from "../src/pager-strip";
-import { buildPagerLayout, PAGER_CELL_WIDTH, PAGER_HEIGHT } from "../src/pager-layout";
+import { buildPagerLayout, PAGER_CELL_WIDTH, PAGER_HEIGHT, PAGER_SEPARATOR_GAP } from "../src/pager-layout";
 import type { PagerWorkspaceSelectionEntry } from "../src/pager";
 import type { OmnitilerLogger } from "../src/log";
 import { gjsFake } from "./gjs/state";
@@ -394,9 +394,10 @@ describe("gnome pager strip", () => {
         // Button -> outer Bin surface -> centred FixedLayout
         // viewport -> two Cairo layers (base + top).
         assert.equal(DrawingArea.instances.length, 2);
-        const button = (rig.strip as unknown as { button: { dontCreateMenu: boolean; menu: unknown; children: unknown[] } | null }).button;
+        const button = (rig.strip as unknown as { button: { dontCreateMenu: boolean; menu: unknown; children: unknown[]; track_hover: boolean } | null }).button;
         assert.ok(button !== null);
         assert.equal(button.dontCreateMenu, true);
+        assert.equal(button.track_hover, false, "strip button must not track hover (no whole-button hover pill)");
         assert.equal(button.menu, null);
         assert.equal(button.children.length, 1);
         const surface = button.children[0] as Widget;
@@ -479,7 +480,7 @@ describe("gnome pager strip", () => {
         // viewport: paints use no centring translate at all.
         assert.equal(callsOf(cr, "translate").length, 0);
         assert.equal(callsOf(topCr, "translate").length, 0);
-        assert.equal(area.widthValue, 3 * PAGER_CELL_WIDTH);
+        assert.equal(area.widthValue, 3 * PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP);
         assert.equal(area.heightValue, PAGER_HEIGHT);
         assert.equal(viewportOf(rig.strip).setWidthCalls.length, 0);
         assert.equal(viewportOf(rig.strip).setHeightCalls.length, 0);
@@ -524,12 +525,19 @@ describe("gnome pager strip", () => {
         assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 46, 26]);
         assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);");
         assert.equal(bin.reactive, false);
-        // One separator line at the second output group's edge on
-        // the base layer.
+        // One rounded pill centred in the separator gap before
+        // the second output group (gap x 96, centre 100, radius
+        // 2, insets 4..24) on the base layer: capsule arcs plus a
+        // fill, never a stroked line.
         assert.equal(callsOf(cr, "newPath").length, 1);
-        assert.ok(callsOf(cr, "moveTo").some((args) => args[0] === 2 * PAGER_CELL_WIDTH + 0.5 && args[1] === 2));
-        assert.ok(callsOf(cr, "lineTo").some((args) => args[0] === 2 * PAGER_CELL_WIDTH + 0.5));
-        assert.equal(callsOf(cr, "stroke").length, 1);
+        assert.deepEqual(callsOf(cr, "arc"), [
+            [100, 6, 2, Math.PI, 2 * Math.PI],
+            [100, 22, 2, 0, Math.PI],
+        ]);
+        assert.ok(callsOf(cr, "moveTo").some((args) => args[0] === 98 && args[1] === 6));
+        assert.equal(callsOf(cr, "stroke").length, 0);
+        assert.equal(callsOf(cr, "setLineWidth").length, 0);
+        assert.equal(callsOf(cr, "fill").length, 2, "pill fill plus current-cell fill");
         // Each workspace number verbatim from its layout ordinal
         // on the top layer: eight black halo copies plus the
         // final white glyph; no rectangles there.
@@ -603,13 +611,13 @@ describe("gnome pager strip", () => {
         // The fake extents (xBearing 1, yBearing -8, width 6,
         // height 9 for a one-digit label) centre the ink box on
         // the cell: origin x = cellX + 24 - 1 - 3, y = 14 + 8 - 4.5.
-        // The separator moveTo (96.5, 2) is the only other moveTo.
+        // The separator pill moveTo (98, 6) is the only other moveTo.
         const haloOffsets: Array<readonly [number, number]> = [
             [-1, 0], [1, 0], [0, -1], [0, 1],
             [-1, -1], [-1, 1], [1, -1], [1, 1],
         ];
         const expectedMoveTos: Array<readonly unknown[]> = [];
-        for (const cellX of [0, PAGER_CELL_WIDTH, 2 * PAGER_CELL_WIDTH]) {
+        for (const cellX of [0, PAGER_CELL_WIDTH, 2 * PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP]) {
             const originX = cellX + 20;
             for (const [dx, dy] of haloOffsets) {
                 expectedMoveTos.push([originX + dx, 17.5 + dy]);
@@ -617,7 +625,7 @@ describe("gnome pager strip", () => {
             expectedMoveTos.push([originX, 17.5]);
         }
         assert.deepEqual(
-            callsOf(cr, "moveTo").filter((args) => !(args[0] === 2 * PAGER_CELL_WIDTH + 0.5 && args[1] === 2)),
+            callsOf(cr, "moveTo").filter((args) => !(args[0] === 98 && args[1] === 6)),
             expectedMoveTos,
         );
         // First number's full call chunk: measured under the once-
@@ -874,6 +882,29 @@ describe("gnome pager strip", () => {
         assert.equal(rig.submitted.length, 3);
         assert.equal(rig.submitted[2]?.out, OUT_B);
         assert.equal(rig.submitted[2]?.ws, "ws-c");
+        rig.strip.dispose();
+    });
+
+    it("dispatches nothing for a press in the separator gap, and the cell after the gap still acts", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
+        const container = area.parent as Widget;
+        // Gap spans layout x 96..104 (after the second cell of
+        // the first group, before the second group's cell).
+        for (const gapX of [96, 100, 103]) {
+            container.fire("button-press-event", container, {
+                get_button: (): number => 1,
+                get_coords: (): [number, number] => [container.stageX + gapX, container.stageY + 10],
+            });
+            assert.equal(rig.submitted.length, 0, `gap press at x=${gapX} must not dispatch`);
+        }
+        pressCell(area, 2);
+        assert.equal(rig.submitted.length, 1, "cell after the gap still acts");
+        assert.equal(rig.submitted[0]?.out, OUT_B);
+        assert.equal(rig.submitted[0]?.ws, "ws-c");
         rig.strip.dispose();
     });
 
@@ -1924,12 +1955,15 @@ describe("gnome pager strip", () => {
         ];
         rig.strip.updatePresentation(presentation(rows, "101", "win-1"));
         // Strip and layers allocate at twice the base size.
-        assert.equal(area.widthValue, 3 * PAGER_CELL_WIDTH * 2);
+        assert.equal(area.widthValue, (3 * PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP) * 2);
         assert.equal(area.heightValue, PAGER_HEIGHT * 2);
-        // Separator line width and number font scale in Cairo
+        // Separator pill arcs and number font scale in Cairo
         // actor units (device scale handles rasterisation).
         const baseCr = area.contexts.at(-1) as CairoContext;
-        assert.deepEqual(callsOf(baseCr, "setLineWidth"), [[2]]);
+        assert.deepEqual(callsOf(baseCr, "arc"), [
+            [200, 12, 4, Math.PI, 2 * Math.PI],
+            [200, 44, 4, 0, Math.PI],
+        ]);
         const topCr = topOf(rig.strip).contexts.at(-1) as CairoContext;
         assert.deepEqual(callsOf(topCr, "setFontSize"), [[20]]);
         // Miniature bin sits at doubled actor-unit coords; its

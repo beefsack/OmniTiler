@@ -190,7 +190,19 @@ impl WorldBroker {
 
     fn fresh(host: Host) -> Self {
         let generation = crate::world_service::mint_core_generation();
-        let engine = WorldEngine::new(&generation).expect("minted generation is valid");
+        // Host-default settings seed: GNOME's border radius default
+        // is 10 (its schema default), not the shared catalog 6.
+        // Seeded values only fill snapshots that omit/refuse the
+        // field; saved values always overwrite.
+        let mut settings = tiler_core::settings_state::SettingsState::default();
+        if host == Host::Gnome {
+            settings.seed_float_default(
+                tiler_core::settings_catalog::FIELD_BORDER_RADIUS,
+                crate::host::GNOME_BORDER_RADIUS_DEFAULT,
+            );
+        }
+        let engine = WorldEngine::new_with_settings(&generation, settings)
+            .expect("minted generation is valid");
         let generation_token: Arc<str> = Arc::from(generation.as_str());
         Self {
             engine,
@@ -444,5 +456,28 @@ impl WorldBroker {
 impl Default for WorldBroker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiler_core::settings_catalog::{DEFAULT_CATALOG_BORDER_RADIUS, FIELD_BORDER_RADIUS};
+    use tiler_core::settings_state::EffectiveSetting;
+
+    #[test]
+    fn gnome_host_seeds_border_radius_ten_kde_keeps_catalog_default() {
+        let gnome = WorldBroker::with_host(Host::Gnome);
+        assert_eq!(
+            gnome.engine.settings().effective[FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(10.0),
+            "GNOME broker construction seeds the schema default 10"
+        );
+        let kde = WorldBroker::with_host(Host::Kde);
+        assert_eq!(
+            kde.engine.settings().effective[FIELD_BORDER_RADIUS],
+            EffectiveSetting::Float(DEFAULT_CATALOG_BORDER_RADIUS),
+            "KDE keeps the shared catalog default"
+        );
     }
 }

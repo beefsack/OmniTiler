@@ -38,6 +38,13 @@ impl Host {
     }
 }
 
+/// GNOME schema `border-radius` default
+/// (`gnome/schemas/org.gnome.shell.extensions.omnitiler.gschema.xml`).
+/// The GNOME broker seeds core settings with it at construction so a
+/// snapshot omitting the border group retains 10; KDE (and every
+/// engine not constructed through the broker) keeps the catalog 6.
+pub(crate) const GNOME_BORDER_RADIUS_DEFAULT: f64 = 10.0;
+
 /// Why the service selected its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostReason {

@@ -856,13 +856,20 @@ export const EXTENSION_SETTINGS_KEYS: ReadonlyArray<string> = [
     "underlay-extension",
 ];
 
+// GNOME host default for border radius (the schema default):
+// used only when its double read is unreadable, so the border
+// group still rides complete instead of falling back to the
+// shared core default. A readable read always wins.
+const GNOME_DEFAULT_BORDER_RADIUS = 10;
+
 export interface GnomeSettingsSnapshot {
     // Raw values in canonical wire order (the shared client orders
     // again on encode). Only honestly read values ride: a missing
     // settings object, a missing getter, a throw, or a wrong-typed
-    // read omits that key - never a guessed or clamped substitute -
-    // and the core keeps its last-good/default for the omission
-    // while valid siblings still apply.
+    // read omits that key - never a guessed or clamped substitute,
+    // the one exception being borderRadius's GNOME schema default
+    // above - and the core keeps its last-good/default for the
+    // omission while valid siblings still apply.
     readonly values: Array<readonly [string, unknown]>;
     // Canonical content key of `values`, for change suppression.
     readonly key: string;
@@ -916,7 +923,9 @@ function extensionStringTri(state: RuntimeState, key: string): string | null {
 // workspace-mode key; an unreadable gate omits it and the core
 // still derives the effective mode from the declared capability.
 // The border/underlay presentation group rides only complete:
-// any unreadable member omits the whole group. cursorWarp is
+// any unreadable member omits the whole group, except
+// borderRadius, which falls back to the GNOME schema default.
+// cursorWarp is
 // omitted always (unsupported here, as on KDE).
 export function readGnomeSettingsSnapshot(state: RuntimeState): GnomeSettingsSnapshot {
     const values: Array<readonly [string, unknown]> = [];
@@ -968,7 +977,7 @@ export function readGnomeSettingsSnapshot(state: RuntimeState): GnomeSettingsSna
     const underlayEnabled = extensionBoolTri(state, "underlay-enabled");
     const borderWidth = extensionDoubleTri(state, "border-width");
     const borderGap = extensionDoubleTri(state, "border-gap");
-    const borderRadius = extensionDoubleTri(state, "border-radius");
+    const borderRadius = extensionDoubleTri(state, "border-radius") ?? GNOME_DEFAULT_BORDER_RADIUS;
     const underlayExtension = extensionDoubleTri(state, "underlay-extension");
     if (borderEnabled !== null && underlayEnabled !== null && borderWidth !== null
         && borderGap !== null && borderRadius !== null && underlayExtension !== null) {

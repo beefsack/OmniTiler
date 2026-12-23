@@ -14,6 +14,7 @@ import {
     pagerLayoutsEqual,
     PAGER_CELL_WIDTH,
     PAGER_HEIGHT,
+    PAGER_SEPARATOR_GAP,
     type PagerLayout,
     type PagerOutputGeometry,
 } from "../src/pager-layout";
@@ -90,14 +91,14 @@ describe("buildPagerLayout miniatures", () => {
         );
 
         assert.equal(layout.height, PAGER_HEIGHT);
-        assert.equal(layout.width, 3 * PAGER_CELL_WIDTH);
-        assert.deepEqual(layout.separators, [PAGER_CELL_WIDTH, 2 * PAGER_CELL_WIDTH]);
+        assert.equal(layout.width, 3 * PAGER_CELL_WIDTH + 2 * PAGER_SEPARATOR_GAP);
+        assert.deepEqual(layout.separators, [PAGER_CELL_WIDTH, 2 * PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP]);
         assert.deepEqual(
             layout.cells.map((cell) => [cell.out, cell.ws, cell.x, cell.number, cell.current]),
             [
                 ["out-a", "ws-a", 0, 1, false],
-                ["out-b", "ws-b", PAGER_CELL_WIDTH, 1, false],
-                ["out-c", "ws-c", 2 * PAGER_CELL_WIDTH, 1, false],
+                ["out-b", "ws-b", PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP, 1, false],
+                ["out-c", "ws-c", 2 * PAGER_CELL_WIDTH + 2 * PAGER_SEPARATOR_GAP, 1, false],
             ],
         );
         // Inside frame: relative (0,0,640,360) at scale 46/1280 from
@@ -109,7 +110,7 @@ describe("buildPagerLayout miniatures", () => {
             { x: 40, y: 20, w: 7, h: 7, focused: false, win: "partial", icon: null },
         ]);
         assert.deepEqual(cellAt(layout, 1).miniatures, [
-            { x: 1 + PAGER_CELL_WIDTH, y: 1, w: 23, h: 13, focused: false, win: "inside-b", icon: { x: 56, y: 3, w: 9, h: 9 } },
+            { x: 1 + PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP, y: 1, w: 23, h: 13, focused: false, win: "inside-b", icon: { x: 8 + PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP, y: 3, w: 9, h: 9 } },
         ]);
         assert.deepEqual(cellAt(layout, 2).miniatures, []);
     });
@@ -269,11 +270,11 @@ describe("buildPagerLayout output order", () => {
         ]);
         assert.deepEqual(
             layout.cells.map((cell) => cell.x),
-            layout.cells.map((_, index) => index * PAGER_CELL_WIDTH),
+            layout.cells.map((_, index) => index * (PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP)),
         );
         assert.deepEqual(
             layout.separators,
-            [1, 2, 3, 4, 5, 6].map((index) => index * PAGER_CELL_WIDTH),
+            [1, 2, 3, 4, 5, 6].map((index) => index * (PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP) - PAGER_SEPARATOR_GAP),
         );
     });
 
@@ -292,9 +293,52 @@ describe("buildPagerLayout output order", () => {
             }),
             undefined,
         );
-        assert.equal(layout.width, 2 * PAGER_CELL_WIDTH);
+        assert.equal(layout.width, 2 * PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP);
         assert.deepEqual(layout.cells.map((cell) => cell.out), ["out-a", "out-b"]);
         assert.deepEqual(layout.separators, [PAGER_CELL_WIDTH]);
+    });
+
+    it("a single output group has no separator gap and no uncovered interior", () => {
+        const layout = buildPagerLayout(
+            [row("out-a", [ws({ id: "ws-a" }), ws({ id: "ws-b" })])],
+            "",
+            geoMap({ "out-a": { x: 0, y: 0, w: 800, h: 600 } }),
+            undefined,
+        );
+        assert.deepEqual(layout.separators, []);
+        assert.equal(layout.width, 2 * PAGER_CELL_WIDTH);
+        // Every x in [0, width) lies inside some cell: no gap.
+        for (let x = 0; x < layout.width; x += 1) {
+            assert.ok(
+                layout.cells.some((cell) => x >= cell.x && x < cell.x + PAGER_CELL_WIDTH),
+                `x ${x} uncovered`,
+            );
+        }
+    });
+
+    it("the separator gap between groups is covered by no cell", () => {
+        const layout = buildPagerLayout(
+            [
+                row("out-a", [ws({ id: "ws-a" })]),
+                row("out-b", [ws({ id: "ws-b" })]),
+            ],
+            "",
+            geoMap({
+                "out-a": { x: 0, y: 0, w: 800, h: 600 },
+                "out-b": { x: 800, y: 0, w: 800, h: 600 },
+            }),
+            undefined,
+        );
+        assert.deepEqual(layout.separators, [PAGER_CELL_WIDTH]);
+        const gapStart = PAGER_CELL_WIDTH;
+        for (let x = gapStart; x < gapStart + PAGER_SEPARATOR_GAP; x += 1) {
+            assert.equal(
+                layout.cells.some((cell) => x >= cell.x && x < cell.x + PAGER_CELL_WIDTH),
+                false,
+                `gap x ${x} covered by a cell`,
+            );
+        }
+        assert.equal(layout.cells[1]?.x, gapStart + PAGER_SEPARATOR_GAP);
     });
 });
 

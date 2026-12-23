@@ -573,7 +573,16 @@ fn parse_bool_raw(raw: &str) -> Result<bool, String> {
     }
 }
 
+/// GNOME's border-radius default (the schema default above): GNOME
+/// reads 10 where the shared catalog default is 6. Saved gsettings
+/// values always win on load; this only seeds missing/invalid reads
+/// and the save fallback.
+const GNOME_DEFAULT_BORDER_RADIUS: f64 = 10.0;
+
 fn catalog_default_value(field: &FieldDef) -> PortableValue {
+    if field.id == catalog::FIELD_BORDER_RADIUS {
+        return PortableValue::Float(GNOME_DEFAULT_BORDER_RADIUS);
+    }
     match field.default {
         SettingValue::Bool(v) => PortableValue::Bool(v),
         SettingValue::Int(v) => PortableValue::Int(v),
@@ -932,6 +941,15 @@ impl DaemonControlClient for OfflineControl {
 fn load_from_raw(raw: &BTreeMap<String, String>) -> (PortableSettingsV2, Vec<SettingsRefusal>) {
     let mut settings = PortableSettingsV2::platform_default(HostPlatform::Gnome);
     let mut refusals = Vec::new();
+    // Seed the GNOME radius default so a missing or refused raw
+    // value falls back to 10, not the shared catalog 6; a valid
+    // raw value (saved or schema default) overwrites it below.
+    if let Err(error) = settings.set(
+        catalog::FIELD_BORDER_RADIUS,
+        PortableValue::Float(GNOME_DEFAULT_BORDER_RADIUS),
+    ) {
+        refusals.push(error);
+    }
     for field in catalog::ALL_FIELDS {
         let Some(key) = gsettings_key_for_field(field.id) else {
             continue;

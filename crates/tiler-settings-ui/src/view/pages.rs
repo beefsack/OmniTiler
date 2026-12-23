@@ -141,11 +141,11 @@ fn page_content(state: &State) -> Element<'_, Message> {
         header = header.push(error_banner(error));
     }
 
-    if !state.can_edit() {
+    if let Some(notice) = state.edit_notice() {
         header = header.push(
             text(if page == SettingsPageId::Keybindings {
                 "Keybindings can't be edited or applied right now."
-            } else if state.has_loaded_settings() {
+            } else if notice == crate::state::EditNotice::Blocked {
                 "These settings can't be changed right now; your saved values are shown below."
             } else {
                 "Settings aren't available yet."

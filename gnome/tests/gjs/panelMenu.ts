@@ -72,6 +72,9 @@ export class Button {
     readonly menu: FakePopupMenu | null;
     readonly container: ButtonContainer;
     readonly children: unknown[] = [];
+    // Mirrors Shell's Button constructor (track_hover: true);
+    // a strip attach must switch its own button off.
+    track_hover = true;
     destroyed = false;
     visible = true;
     showCalls = 0;

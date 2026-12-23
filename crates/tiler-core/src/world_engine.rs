@@ -581,9 +581,23 @@ impl WorldEngine {
     /// effects, or logical creation tokens across generations.
     #[must_use]
     pub fn new(core_generation: &str) -> Option<Self> {
+        Self::new_with_settings(
+            core_generation,
+            crate::settings_state::SettingsState::default(),
+        )
+    }
+
+    /// Fresh engine carrying a caller-seeded settings state (host
+    /// defaults; see `SettingsState::seed_float_default`). Seeds
+    /// survive handshake resets inside the engine.
+    #[must_use]
+    pub fn new_with_settings(
+        core_generation: &str,
+        settings: crate::settings_state::SettingsState,
+    ) -> Option<Self> {
         GenerationId::parse(core_generation)?;
         Some(Self {
-            connection: WorldConnectionState::new(core_generation),
+            connection: WorldConnectionState::new_with_settings(core_generation, settings),
             replay: None,
             world: WorldState::new(),
             retention: crate::world_retention::RetentionState::default(),
@@ -698,6 +712,11 @@ impl WorldEngine {
                 Some(ProtocolKind::RevisionExhausted),
             );
         };
+        // Host-default settings seeds survive the reset: the new
+        // connection's snapshot retention starts from them again.
+        self.connection
+            .settings
+            .apply_float_seeds_to(&mut fresh.connection.settings);
         fresh
             .connection
             .generation_seed

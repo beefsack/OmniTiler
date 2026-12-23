@@ -77,6 +77,22 @@ export class PopupSeparatorMenuItem {
     }
 }
 
+// Submenu opener: a labelled item owning a nested FakePopupMenu
+// for its children; destroying it destroys the children too.
+export class PopupSubMenuMenuItem extends PopupMenuItem {
+    readonly menu: FakePopupMenu;
+
+    constructor(text: string, params?: Record<string, unknown>) {
+        super(text, params);
+        this.menu = new FakePopupMenu();
+    }
+
+    override destroy(): void {
+        this.menu.removeAll();
+        super.destroy();
+    }
+}
+
 // The exports pager.ts probes may be absent; the shims export
 // undefined-valued bindings when the surface is disabled by
 // re-exporting through getters is not possible in ESM, so the

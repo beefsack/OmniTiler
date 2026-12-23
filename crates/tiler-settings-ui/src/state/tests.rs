@@ -909,6 +909,114 @@ fn validation_refusal_sets_inline_error_without_saving() {
 }
 
 #[test]
+fn own_host_write_flight_shows_no_notice_but_still_gates_edits() {
+    // A host toggle's own write in flight disables editing (no
+    // edit queues behind it) but must not raise the header lock
+    // notice: the notice would flash at the top and shift every
+    // field down and back. The toggle's own "Saving..." text is
+    // the only in-flight feedback.
+    let mut state = ready_state(&[]);
+    assert_eq!(state.edit_notice(), None);
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Initial,
+        outcome: LoadOutcome::Ready {
+            loaded: Box::new(loaded(1, &[])),
+            excluded_fields: &[],
+            workspace_sections: Some(Vec::new()),
+            system_facts: Some(system::SystemFacts {
+                health: Vec::new(),
+                destination_suggestion: "/tmp/suggested.zip".to_owned(),
+                debug: Ok(Some(false)),
+                top_bar_pager: Ok(Some(true)),
+                replace_activities_button: Ok(Some(false)),
+            }),
+        },
+    });
+    state.apply(Message::Navigate(SettingsPageId::System));
+    for field_id in [
+        system::TOP_BAR_PAGER_FIELD_ID,
+        system::REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+        system::DEBUG_LOGGING_FIELD_ID,
+    ] {
+        let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+            field_id, true,
+        ))));
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::System(system::Effect::WriteHostField(found, true)) if *found == field_id
+            )),
+            "toggle admitted for {field_id}: {effects:?}"
+        );
+        assert!(state.system().host_busy(), "{field_id} in flight");
+        assert!(!state.can_edit(), "{field_id} flight still gates edits");
+        assert_eq!(
+            state.edit_notice(),
+            None,
+            "{field_id} flight raises no lock notice"
+        );
+        // Ordinary edits are still refused while the flight runs.
+        assert!(
+            state
+                .apply(Message::Edit("gaps.inner", PortableValue::Int(30)))
+                .is_empty(),
+            "{field_id} flight refuses edits outright"
+        );
+        state.apply(Message::System(Box::new(system::Message::HostFinished(
+            system::HostOutcome::Adopted {
+                loaded: Box::new(loaded(1, &[])),
+                field_id,
+                value: Ok(Some(true)),
+            },
+        ))));
+        assert!(state.can_edit(), "{field_id} completion re-enables edits");
+        assert_eq!(state.edit_notice(), None);
+    }
+}
+
+#[test]
+fn real_blocks_still_raise_the_lock_notice() {
+    // Not loaded yet.
+    let state = State::default();
+    assert_eq!(state.edit_notice(), Some(EditNotice::NotLoaded));
+
+    // Manual reload in flight.
+    let mut state = ready_state(&[]);
+    state.apply(Message::Reload);
+    assert!(!state.can_edit());
+    assert_eq!(state.edit_notice(), Some(EditNotice::Blocked));
+
+    // Awaiting reload after an unverified reconcile.
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let (save_id, _, saved_draft) = the_save(&effects);
+    state.apply(Message::SaveFinished {
+        save_id,
+        outcome: SaveOutcome::Saved {
+            token: RevisionToken::json_v2(2),
+        },
+    });
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::ReconcileAfterSave {
+            saved_draft,
+            saved_token: RevisionToken::json_v2(2),
+            origin_page: SettingsPageId::Tiling,
+        },
+        outcome: LoadOutcome::Failed("boom".to_owned()),
+    });
+    assert!(!state.can_edit());
+    assert_eq!(state.edit_notice(), Some(EditNotice::Blocked));
+
+    // Close pending.
+    let mut state = ready_state(&[]);
+    let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
+    let _ = the_save(&effects);
+    state.apply(Message::CloseRequested);
+    assert!(!state.can_edit());
+    assert_eq!(state.edit_notice(), Some(EditNotice::Blocked));
+}
+
+#[test]
 fn edits_rejected_while_saving_unavailable() {
     // Manual load in flight: Edit/Slide/CommitHex/HexDraft are rejected,
     // the draft is untouched, and no new error appears.

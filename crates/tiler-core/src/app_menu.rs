@@ -1,6 +1,6 @@
 //! Shared app menu order, labels and state rules
 //! (`docs/decisions/settings.md#shared-app-menu`): optional conflict,
-//! status, current-workspace toggle, new-workspace defaults,
+//! status, current-workspace toggle, new-workspace default submenu,
 //! workspaces grouped by output, Settings, and Quit where supported.
 //! An item is disabled when its state is unknown. Hosts supply only
 //! the conflict and status labels verbatim (only the conflict label
@@ -12,26 +12,36 @@ use std::borrow::Cow;
 
 pub const STATUS_UNAVAILABLE_LABEL: &str = "Status unavailable";
 pub const CURRENT_LABEL: &str = "Tile current workspace";
-pub const DEFAULT_TILED_LABEL: &str = "New workspaces: Tiled";
-pub const DEFAULT_FLOATING_LABEL: &str = "New workspaces: Floating";
+pub const DEFAULT_LABEL: &str = "New workspaces";
+pub const DEFAULT_TILED_LABEL: &str = "Tiled";
+pub const DEFAULT_FLOATING_LABEL: &str = "Floating";
 pub const NEW_WORKSPACE_LABEL: &str = "New workspace";
 pub const NEW_WORKSPACE_UNKNOWN_LABEL: &str = "New workspace (occupancy unknown)";
 pub const FULLSCREEN_LABEL: &str = "Fullscreen";
 pub const SETTINGS_LABEL: &str = "Settings...";
 pub const QUIT_LABEL: &str = "Quit";
 
-/// One flattened app-menu row kind, in menu order.
+/// One app-menu row kind, in menu order. `Default` is the single
+/// new-workspaces submenu parent; its children carry the
+/// `Tiled`/`Floating` choices (see [`AppMenuRow::children`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppMenuRowKind {
     Conflict,
     Status,
     Current,
-    DefaultTiled,
-    DefaultFloating,
+    Default,
     Output,
     Workspace,
     Settings,
     Quit,
+}
+
+/// Which new-workspace default one [`AppMenuRowKind::Default`] child
+/// selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppMenuDefaultChoice {
+    Tiled,
+    Floating,
 }
 
 /// What a workspace row selects. `Numbered` carries the 1-based
@@ -84,13 +94,16 @@ pub struct AppMenuInput {
     pub quit_supported: bool,
 }
 
-/// One flattened row; `label` borrows a host-supplied label or owns a
+/// One app-menu row; `label` borrows a host-supplied label or owns a
 /// minted platform-neutral label. `separator_before` marks the
 /// current-workspace toggle, the first row of each shown output
 /// group, and the Settings row. `workspace_index` is set only on
 /// workspace rows and identifies the row by its original input
 /// group index and its row index within that group, so hosts keep
-/// their exact click routes whatever the display order.
+/// their exact click routes whatever the display order. Only the
+/// `Default` parent carries `children`: the `Tiled` then `Floating`
+/// choices with exactly one checked when the default is known, and
+/// none when it is unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMenuRow<'a> {
     pub kind: AppMenuRowKind,
@@ -99,6 +112,18 @@ pub struct AppMenuRow<'a> {
     pub checked: bool,
     pub separator_before: bool,
     pub workspace_index: Option<(usize, usize)>,
+    pub children: Vec<AppMenuChild>,
+}
+
+/// One `Tiled`/`Floating` choice inside the `Default` row's submenu.
+/// The parent row is disabled exactly when the default state is
+/// unknown, in which case it carries no children; known children
+/// are enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppMenuChild {
+    pub choice: AppMenuDefaultChoice,
+    pub label: &'static str,
+    pub checked: bool,
 }
 
 /// Minted label for one workspace row. A numbered row reads
@@ -156,14 +181,17 @@ fn output_order(a: &AppMenuOutput, b: &AppMenuOutput) -> std::cmp::Ordering {
 
 /// Render the ordered rows: conflict (only when present; enabled iff
 /// Settings is available, its link target), status (always disabled),
-/// current (checked = tiled; disabled when unknown), both defaults
-/// (exactly one checked when known; disabled when unknown), then per
-/// shown output group its workspace rows - with a disabled
-/// `Display N` heading only when two or more groups are shown -
-/// settings (enabled iff available), and quit (only when supported).
-/// Empty output groups are not shown and do not consume a display
-/// number. `separator_before` is set on the current row, the first
-/// row of each shown group, and the settings row.
+/// current (checked = tiled; disabled when unknown), the default
+/// submenu parent (`New workspaces: Tiled` or
+/// `New workspaces: Floating` when known, carrying the `Tiled` /
+/// `Floating` children with exactly one checked; plain
+/// `New workspaces`, disabled and childless, when the default is
+/// unknown), then per shown output group its workspace rows - with
+/// a disabled `Display N` heading only when two or more groups are
+/// shown - settings (enabled iff available), and quit (only when
+/// supported). Empty output groups are not shown and do not consume
+/// a display number. `separator_before` is set on the current row,
+/// the first row of each shown group, and the settings row.
 #[must_use]
 pub fn app_menu_rows(input: &AppMenuInput) -> Vec<AppMenuRow<'_>> {
     use AppMenuRowKind as Kind;
@@ -174,6 +202,7 @@ pub fn app_menu_rows(input: &AppMenuInput) -> Vec<AppMenuRow<'_>> {
         checked,
         separator_before,
         workspace_index,
+        children: Vec::new(),
     };
     let mut rows = Vec::new();
     if let Some(label) = input.conflict_label.as_deref() {
@@ -207,23 +236,36 @@ pub fn app_menu_rows(input: &AppMenuInput) -> Vec<AppMenuRow<'_>> {
         true,
         None,
     ));
-    let default_known = input.default_tiled.is_some();
-    rows.push(row(
-        Kind::DefaultTiled,
-        Cow::Borrowed(DEFAULT_TILED_LABEL),
-        default_known,
-        input.default_tiled == Some(true),
+    let default_children = match input.default_tiled {
+        Some(tiled) => vec![
+            AppMenuChild {
+                choice: AppMenuDefaultChoice::Tiled,
+                label: DEFAULT_TILED_LABEL,
+                checked: tiled,
+            },
+            AppMenuChild {
+                choice: AppMenuDefaultChoice::Floating,
+                label: DEFAULT_FLOATING_LABEL,
+                checked: !tiled,
+            },
+        ],
+        None => Vec::new(),
+    };
+    let default_label: Cow<'_, str> = match input.default_tiled {
+        Some(true) => Cow::Owned(format!("New workspaces: {DEFAULT_TILED_LABEL}")),
+        Some(false) => Cow::Owned(format!("New workspaces: {DEFAULT_FLOATING_LABEL}")),
+        None => Cow::Borrowed(DEFAULT_LABEL),
+    };
+    let mut default_row = row(
+        Kind::Default,
+        default_label,
+        input.default_tiled.is_some(),
+        false,
         false,
         None,
-    ));
-    rows.push(row(
-        Kind::DefaultFloating,
-        Cow::Borrowed(DEFAULT_FLOATING_LABEL),
-        default_known,
-        input.default_tiled == Some(false),
-        false,
-        None,
-    ));
+    );
+    default_row.children = default_children;
+    rows.push(default_row);
     // Shown groups in display order, keeping each group's original
     // input index so workspace rows retain their input identity.
     let mut shown: Vec<(usize, &AppMenuOutput)> = input
@@ -293,8 +335,7 @@ mod tests {
             AppMenuRowKind::Conflict => "conflict",
             AppMenuRowKind::Status => "status",
             AppMenuRowKind::Current => "current",
-            AppMenuRowKind::DefaultTiled => "default-tiled",
-            AppMenuRowKind::DefaultFloating => "default-floating",
+            AppMenuRowKind::Default => "default",
             AppMenuRowKind::Output => "output",
             AppMenuRowKind::Workspace => "workspace",
             AppMenuRowKind::Settings => "settings",
@@ -441,6 +482,10 @@ mod tests {
                         "checked": row.checked,
                         "separatorBefore": row.separator_before,
                         "workspaceIndex": row.workspace_index,
+                        "children": row.children.iter().map(|child| json!({
+                            "label": child.label,
+                            "checked": child.checked,
+                        })).collect::<Vec<_>>(),
                     })
                 })
                 .collect();

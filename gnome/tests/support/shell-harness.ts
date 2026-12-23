@@ -107,7 +107,7 @@ const SETTINGS_INT_DEFAULTS: Record<string, number> = {
 const SETTINGS_DOUBLE_DEFAULTS: Record<string, number> = {
     "border-width": 3,
     "border-gap": 0,
-    "border-radius": 6,
+    "border-radius": 10,
     "underlay-extension": -1,
 };
 

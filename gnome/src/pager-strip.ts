@@ -52,6 +52,7 @@ import {
     scaleActorUnits,
     PAGER_CELL_WIDTH,
     PAGER_ICON_MAX_SIDE,
+    PAGER_SEPARATOR_GAP,
     type PagerLayout,
     type PagerMiniatureLayout,
     type PagerOutputGeometry,
@@ -83,6 +84,11 @@ const NUMBER_HALO_OFFSETS: readonly (readonly [number, number])[] = [
     [-1, -1], [-1, 1], [1, -1], [1, 1],
 ];
 const SEPARATOR_ALPHA = 0.35;
+// Rounded vertical pill centred in each separator gap: 4px wide
+// (semicircular ends) with a 4px inset at both strip edges, in
+// base units scaled by the stamp's factor at paint time.
+const SEPARATOR_PILL_WIDTH = 4;
+const SEPARATOR_PILL_INSET = 4;
 // App artwork is created once at the logical icon side (16px)
 // and scaled on the actor to each miniature's icon rect;
 // icon_size never changes during drags/resizes, so the shared
@@ -318,6 +324,15 @@ export class GnomePagerStrip {
         const topHandlerIds: number[] = [];
         try {
             button = new PanelMenu.Button(0.5, "OmniTiler Workspaces", true);
+            // No whole-button hover pill: Shell's Button enables
+            // track_hover, which adds the `:hover` pseudo-class the
+            // panel-button theme paints on entry. The viewport
+            // child stays reactive and owns presses; nothing here
+            // is sensitive-gated, so nothing re-enables tracking
+            // (only Button.setSensitive(true) would, and this
+            // strip never calls it). The app-icon button in
+            // pager.ts is a separate actor and keeps its hover.
+            button.track_hover = false;
             surface = new St.Bin({ reactive: false });
             // Non-expanding and non-fixed: BinLayout centres it
             // (factor 0.5) and clamps it to the available box;
@@ -1144,15 +1159,23 @@ export class GnomePagerStrip {
             if (layout !== null) {
                 if (layout.separators.length > 0) {
                     cr.setSourceRGBA(foreground.r, foreground.g, foreground.b, foreground.a * SEPARATOR_ALPHA);
-                    cr.setLineWidth(scaleActorUnits(1, factor));
                     cr.newPath();
+                    const pillRadius = scaleActorUnits(SEPARATOR_PILL_WIDTH / 2, factor);
+                    const pillTop = scaleActorUnits(SEPARATOR_PILL_INSET, factor);
+                    const pillBottom = Math.max(pillTop, height - scaleActorUnits(SEPARATOR_PILL_INSET, factor));
                     for (const x of layout.separators) {
-                        // Separator x is already in actor units;
-                        // only the base-unit offsets scale.
-                        cr.moveTo(x + scaleActorUnits(0.5, factor), scaleActorUnits(2, factor));
-                        cr.lineTo(x + scaleActorUnits(0.5, factor), Math.max(scaleActorUnits(2, factor), height - scaleActorUnits(2, factor)));
+                        // Separator x is the gap start, already in
+                        // actor units; only base-unit offsets scale.
+                        // Capsule: top semicircle, right side, bottom
+                        // semicircle, back to the start (fill closes).
+                        const cx = x + scaleActorUnits(PAGER_SEPARATOR_GAP / 2, factor);
+                        cr.moveTo(cx - pillRadius, pillTop + pillRadius);
+                        cr.arc(cx, pillTop + pillRadius, pillRadius, Math.PI, 2 * Math.PI);
+                        cr.lineTo(cx + pillRadius, pillBottom - pillRadius);
+                        cr.arc(cx, pillBottom - pillRadius, pillRadius, 0, Math.PI);
+                        cr.lineTo(cx - pillRadius, pillTop + pillRadius);
                     }
-                    cr.stroke();
+                    cr.fill();
                 }
                 for (const cell of layout.cells) {
                     if (cell.current) {
@@ -1234,9 +1257,12 @@ export class GnomePagerStrip {
             return true;
         }
         const cellWidth = scaleActorUnits(PAGER_CELL_WIDTH, stamp.scaleFactor);
-        const index = Math.floor(pressX / cellWidth);
-        const cell = stamp.layout.cells[index];
-        if (cell === undefined || pressX < cell.x || pressX >= cell.x + cellWidth) {
+        const index = stamp.layout.cells.findIndex(
+            (cell) => pressX >= cell.x && pressX < cell.x + cellWidth,
+        );
+        const cell = index >= 0 ? stamp.layout.cells[index] : undefined;
+        if (cell === undefined) {
+            // Press in a separator gap: handled, never dispatched.
             return true;
         }
         if (stamp.actionable[index] !== true || this.onWorkspaceActivate === undefined) {

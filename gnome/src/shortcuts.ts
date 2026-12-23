@@ -660,12 +660,31 @@ export interface GnomeShortcutBinderOptions {
     // cancelled on pause/dispose. When absent, rebinds run
     // immediately (the false-conflict window then applies).
     readonly scheduleAfterNativeUpdate?: (callback: () => void) => () => void;
+    // One-shot delayed scheduling port for conflict retries. A
+    // foreign grab (e.g. gnome-settings-daemon's) can outlive the
+    // deferred rebind above and release only afterwards, leaving
+    // the action refused-conflict with no later signal to heal
+    // it. When a bind pass ends in refused-conflict the binder
+    // re-probes exactly those tokens after a delay supplied here,
+    // a bounded number of times (no steady polling), cancelling
+    // the pending retry on pause/dispose; a newer rebind cancels
+    // the timer but carries tokens still refused-conflict (not
+    // rebound by that pass) into its own chain. The returned
+    // function cancels.
+    // When absent, conflicts wait for the next settings signal.
+    readonly scheduleConflictRetry?: (callback: () => void) => () => void;
 }
 
 // Bounded immediate cleanup: tries per probe id in one release
 // pass. Lifecycle retries (bind/pause/dispose) run further
 // bounded passes; there is no polling.
 const PROBE_RELEASE_MAX_ATTEMPTS = 3;
+
+// Delayed re-probes after a bind pass that ended in
+// refused-conflict, per conflict chain: the initial pass plus
+// at most this many scheduled retries, then the refusal stands
+// until a settings signal starts a new chain.
+const CONFLICT_RETRY_MAX_ATTEMPTS = 4;
 
 // Probe grabs whose release outcome is unknown because the seam
 // threw (or returned a non-boolean): the grab may or may not
@@ -694,6 +713,10 @@ export class GnomeShortcutBinder {
     private readonly onUngrabFailed: GnomeShortcutBinderOptions["onUngrabFailed"];
     private readonly env: GnomeShortcutCommandEnv | undefined;
     private readonly scheduleAfterNativeUpdate: ((callback: () => void) => () => void) | undefined;
+    private readonly scheduleConflictRetryPort: ((callback: () => void) => () => void) | undefined;
+    private conflictRetryCancel: (() => void) | null = null;
+    private conflictRetryGeneration = 0;
+    private conflictRetryAttempts = 0;
     private readonly pendingRebindTokens = new Set<string>();
     private pendingRebindAll = false;
     private scheduledCancel: (() => void) | null = null;
@@ -725,6 +748,7 @@ export class GnomeShortcutBinder {
         this.onUngrabFailed = options.onUngrabFailed;
         this.env = options.env;
         this.scheduleAfterNativeUpdate = options.scheduleAfterNativeUpdate;
+        this.scheduleConflictRetryPort = options.scheduleConflictRetry;
         const byToken = new Map<string, CatalogEntry>();
         for (const entry of CATALOG) {
             byToken.set(entry.token, entry);
@@ -887,6 +911,7 @@ export class GnomeShortcutBinder {
         }
         this.paused = paused;
         if (paused) {
+            this.cancelConflictRetry();
             this.cancelPendingRebinds();
             for (const token of [...this.boundIds.keys()]) {
                 this.unbindAction(token);
@@ -914,6 +939,7 @@ export class GnomeShortcutBinder {
             return;
         }
         this.disposed = true;
+        this.cancelConflictRetry();
         this.cancelPendingRebinds();
         if (typeof this.settings.disconnect === "function") {
             for (const id of this.changedIds) {
@@ -1084,7 +1110,20 @@ export class GnomeShortcutBinder {
         return status;
     }
 
-    private bindActions(tokens: readonly string[]): GnomeShortcutActionStatus[] {
+    private bindActions(tokens: readonly string[], fromConflictRetry = false): GnomeShortcutActionStatus[] {
+        // A newer rebind supersedes any pending conflict retry
+        // timer. Capture tokens still refused-conflict that this
+        // pass does not rebound (a partial pass rebounding one
+        // changed key must not drop another token's pending
+        // retry); they ride into the new chain below. Tokens in
+        // this pass are re-probed authoritatively.
+        const rebound = new Set(tokens);
+        const carriedConflictTokens = [...this.lastStatus.values()]
+            .filter((status) => status.status === "refused-conflict" && !rebound.has(status.token))
+            .map((status) => status.token);
+        if (!fromConflictRetry) {
+            this.cancelConflictRetry();
+        }
         this.retryUnknownProbes();
         const retainedProbes: Array<{ readonly id: number; readonly accelerator: string }> = [];
         const statuses: GnomeShortcutActionStatus[] = [];
@@ -1116,7 +1155,63 @@ export class GnomeShortcutBinder {
         } catch (error) {
             void error;
         }
+        this.scheduleConflictRetry(statuses, carriedConflictTokens);
         return statuses;
+    }
+
+    private cancelConflictRetry(): void {
+        this.conflictRetryGeneration += 1;
+        this.conflictRetryAttempts = 0;
+        if (this.conflictRetryCancel !== null) {
+            try {
+                this.conflictRetryCancel();
+            } catch (error) {
+                void error;
+            }
+            this.conflictRetryCancel = null;
+        }
+    }
+
+    // Re-probe this pass's refused-conflict tokens plus any
+    // carried still-outstanding ones after the port's delay,
+    // bounded per chain. A pass with no outstanding conflicts
+    // resets the budget; only refused-conflict heals by waiting,
+    // so other refusals never schedule.
+    private scheduleConflictRetry(
+        statuses: readonly GnomeShortcutActionStatus[],
+        carriedTokens: readonly string[] = [],
+    ): void {
+        if (this.disposed || this.paused || this.scheduleConflictRetryPort === undefined) {
+            return;
+        }
+        const freshTokens = statuses
+            .filter((status) => status.status === "refused-conflict")
+            .map((status) => status.token);
+        const tokens = [...new Set([...carriedTokens, ...freshTokens])];
+        if (tokens.length === 0) {
+            this.conflictRetryAttempts = 0;
+            return;
+        }
+        if (this.conflictRetryAttempts >= CONFLICT_RETRY_MAX_ATTEMPTS) {
+            return;
+        }
+        this.conflictRetryAttempts += 1;
+        const generation = this.conflictRetryGeneration;
+        try {
+            this.conflictRetryCancel = this.scheduleConflictRetryPort((): void => {
+                if (generation !== this.conflictRetryGeneration) {
+                    return;
+                }
+                this.conflictRetryCancel = null;
+                if (this.disposed || this.paused) {
+                    return;
+                }
+                this.bindActions(tokens, true);
+            });
+        } catch (error) {
+            void error;
+            this.conflictRetryCancel = null;
+        }
     }
 
     // One bounded release pass over exactly these probe ids.

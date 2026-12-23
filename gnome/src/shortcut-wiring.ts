@@ -15,6 +15,8 @@ import { GnomeShortcutBinder, type GnomeShortcutBinderOptions, type GnomeShortcu
 import { resolveToggleWorkspaceTilingTarget, submitInlineCommand } from "./capture-loop";
 import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, readLiveFocusStamp, readLiveResizeSignature, type RuntimeState } from "./runtime-state";
 
+const CONFLICT_RETRY_DELAY_MS = 250;
+
 declare const global: {
     display: DisplayLike;
     backend: BackendLike;
@@ -125,6 +127,40 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
                     callback();
                     return false;
                 });
+                if (typeof scheduled === "number" && Number.isSafeInteger(scheduled)) {
+                    id = scheduled;
+                }
+            } catch (error) {
+                void error;
+            }
+            if (id === null) {
+                callback();
+                return (): void => undefined;
+            }
+            const scheduledId = id;
+            return (): void => {
+                try {
+                    GLib.source_remove(scheduledId);
+                } catch (error) {
+                    void error;
+                }
+            };
+        },
+        // Bounded conflict retries wait long enough for a
+        // foreign daemon grab to release asynchronously; the
+        // binder bounds the chain and cancels on disable.
+        scheduleConflictRetry: (callback: () => void): (() => void) => {
+            let id: number | null = null;
+            try {
+                const scheduled = GLib.timeout_add(
+                    constNumber(GLib.PRIORITY_DEFAULT, 0),
+                    CONFLICT_RETRY_DELAY_MS,
+                    (): boolean => {
+                        id = null;
+                        callback();
+                        return false;
+                    },
+                );
                 if (typeof scheduled === "number" && Number.isSafeInteger(scheduled)) {
                     id = scheduled;
                 }

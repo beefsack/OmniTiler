@@ -67,10 +67,16 @@ pub const MENU_ID_SETTINGS: u32 = 1003;
 pub const MENU_ID_STOP: u32 = 1004;
 /// Menu command: toggle tiling for the current workspace (session-only).
 pub const MENU_ID_WORKSPACE_TOGGLE: u32 = 1005;
-/// Menu command: new workspaces start tiled (persisted default).
+/// Menu command: new workspaces start tiled (persisted default);
+/// child of the `MENU_ID_DEFAULT` submenu.
 pub const MENU_ID_DEFAULT_TILED: u32 = 1006;
-/// Menu command: new workspaces start floating (persisted default).
+/// Menu command: new workspaces start floating (persisted default);
+/// child of the `MENU_ID_DEFAULT` submenu.
 pub const MENU_ID_DEFAULT_FLOATING: u32 = 1007;
+/// Submenu parent: the new-workspaces default choice. Never a
+/// tracking return itself (its children carry the commands);
+/// it only opens the submenu.
+pub const MENU_ID_DEFAULT: u32 = 1008;
 
 /// Top conflict row label, the one platform-named label the shared menu
 /// allows (KDE names its `[Windows]` edge keys here; Windows names OS
@@ -591,6 +597,14 @@ pub enum MenuItem {
     Heading {
         label: String,
     },
+    /// Submenu parent with command children (the new-workspaces
+    /// default choices). The parent itself is never a tracking
+    /// return; a pick returns a child command id.
+    Submenu {
+        label: String,
+        enabled: bool,
+        children: Vec<MenuItem>,
+    },
     Separator,
 }
 
@@ -730,9 +744,11 @@ pub fn verify_toggle_scope(rendered: Option<(&str, &str)>, live: Option<(&str, &
 /// (`tiler_core::app_menu::app_menu_rows`): conflict row (top, only when
 /// `conflict_visible`; enabled exactly when `settings_available`, its
 /// link target), the disabled live-status row, the current-workspace
-/// checkbox (disabled without a readable scope), the new-workspace
-/// Tiled/Floating choices (exactly one checked; the persisted Windows
-/// default is always known), the shown output groups' workspace rows
+/// checkbox (disabled without a readable scope), the single
+/// new-workspaces submenu (`New workspaces: Tiled` or
+/// `New workspaces: Floating` showing the current value; its
+/// `Tiled`/`Floating` children carry exactly one checked - the
+/// persisted Windows default is always known), the shown output groups' workspace rows
 /// (core mints the `Display N` heading only when two or more groups
 /// are shown, so the single focused-output group renders headingless),
 /// Settings, then `Quit` (still `MENU_ID_STOP` internally, same
@@ -765,8 +781,7 @@ pub fn menu_items(
         AppMenuRowKind::Conflict => MENU_ID_CONFLICT,
         AppMenuRowKind::Status => MENU_ID_STATUS,
         AppMenuRowKind::Current => MENU_ID_WORKSPACE_TOGGLE,
-        AppMenuRowKind::DefaultTiled => MENU_ID_DEFAULT_TILED,
-        AppMenuRowKind::DefaultFloating => MENU_ID_DEFAULT_FLOATING,
+        AppMenuRowKind::Default => MENU_ID_DEFAULT,
         AppMenuRowKind::Settings => MENU_ID_SETTINGS,
         AppMenuRowKind::Quit => MENU_ID_STOP,
         AppMenuRowKind::Output | AppMenuRowKind::Workspace => {
@@ -792,6 +807,34 @@ pub fn menu_items(
                     enabled: row.enabled,
                     checked: row.checked,
                     workspace_index: row.workspace_index,
+                });
+            }
+            AppMenuRowKind::Default => {
+                let children = row
+                    .children
+                    .iter()
+                    .map(|child| {
+                        let id = match child.choice {
+                            tiler_core::app_menu::AppMenuDefaultChoice::Tiled => {
+                                MENU_ID_DEFAULT_TILED
+                            }
+                            tiler_core::app_menu::AppMenuDefaultChoice::Floating => {
+                                MENU_ID_DEFAULT_FLOATING
+                            }
+                        };
+                        MenuItem::Command {
+                            id,
+                            label: child.label.to_owned(),
+                            enabled: row.enabled,
+                            checked: child.checked,
+                            workspace_index: None,
+                        }
+                    })
+                    .collect();
+                items.push(MenuItem::Submenu {
+                    label: row.label.into_owned(),
+                    enabled: row.enabled,
+                    children,
                 });
             }
             kind => items.push(MenuItem::Command {
@@ -1777,7 +1820,7 @@ mod tests {
         );
         let without = menu_items(false, "Status: Enabled (saved:1)", tiled, &[], true);
         // No conflict row at all without conflicts; the shared order is
-        // status, current, both defaults, Settings, Quit.
+        // status, current, the default submenu, Settings, Quit.
         assert!(!without.iter().any(|item| matches!(
             item,
             MenuItem::Command { id, .. } if *id == MENU_ID_CONFLICT
@@ -1785,9 +1828,16 @@ mod tests {
         let mut ids = Vec::new();
         let mut labels = Vec::new();
         for item in &without {
-            if let MenuItem::Command { id, label, .. } = item {
-                ids.push(*id);
-                labels.push(label.clone());
+            match item {
+                MenuItem::Command { id, label, .. } => {
+                    ids.push(*id);
+                    labels.push(label.clone());
+                }
+                MenuItem::Submenu { label, .. } => {
+                    ids.push(MENU_ID_DEFAULT);
+                    labels.push(label.clone());
+                }
+                _ => {}
             }
         }
         assert_eq!(
@@ -1795,17 +1845,42 @@ mod tests {
             vec![
                 MENU_ID_STATUS,
                 MENU_ID_WORKSPACE_TOGGLE,
-                MENU_ID_DEFAULT_TILED,
-                MENU_ID_DEFAULT_FLOATING,
+                MENU_ID_DEFAULT,
                 MENU_ID_SETTINGS,
                 MENU_ID_STOP
             ]
         );
         // Exact shared labels: core mints the toggle and Quit rows.
         assert_eq!(labels[1], "Tile current workspace");
-        assert_eq!(labels[3], "New workspaces: Floating");
-        assert_eq!(labels[4], "Settings...");
-        assert_eq!(labels[5], "Quit");
+        assert_eq!(labels[2], "New workspaces: Tiled");
+        assert_eq!(labels[3], "Settings...");
+        assert_eq!(labels[4], "Quit");
+        // The submenu children carry the two default choices, exactly
+        // one checked, with the plain choice labels.
+        let submenu = without.iter().find_map(|item| match item {
+            MenuItem::Submenu { children, .. } => Some(children),
+            _ => None,
+        });
+        let children = submenu.expect("default submenu present");
+        assert_eq!(
+            children,
+            &vec![
+                MenuItem::Command {
+                    id: MENU_ID_DEFAULT_TILED,
+                    label: "Tiled".to_owned(),
+                    enabled: true,
+                    checked: true,
+                    workspace_index: None,
+                },
+                MenuItem::Command {
+                    id: MENU_ID_DEFAULT_FLOATING,
+                    label: "Floating".to_owned(),
+                    enabled: true,
+                    checked: false,
+                    workspace_index: None,
+                },
+            ]
+        );
         // Status row is present but disabled.
         let status_enabled = without.iter().find_map(|item| match item {
             MenuItem::Command { id, enabled, .. } if *id == MENU_ID_STATUS => Some(*enabled),
@@ -1894,8 +1969,40 @@ mod tests {
         assert_eq!(row(MENU_ID_CONFLICT), Some((false, false)));
         assert_eq!(row(MENU_ID_SETTINGS), Some((false, false)));
         assert_eq!(row(MENU_ID_WORKSPACE_TOGGLE), Some((true, false)));
-        assert_eq!(row(MENU_ID_DEFAULT_FLOATING), Some((true, true)));
         assert_eq!(row(MENU_ID_STOP), Some((true, false)));
+        // The default choice now lives in the submenu: Floating is
+        // checked there, unaffected by Settings availability.
+        assert_eq!(row(MENU_ID_DEFAULT_FLOATING), None);
+        let submenu = items.iter().find_map(|item| match item {
+            MenuItem::Submenu {
+                label,
+                enabled,
+                children,
+            } => Some((label.clone(), *enabled, children.clone())),
+            _ => None,
+        });
+        let (label, enabled, children) = submenu.expect("default submenu present");
+        assert_eq!(label, "New workspaces: Floating");
+        assert!(enabled);
+        assert_eq!(
+            children,
+            vec![
+                MenuItem::Command {
+                    id: MENU_ID_DEFAULT_TILED,
+                    label: "Tiled".to_owned(),
+                    enabled: true,
+                    checked: false,
+                    workspace_index: None,
+                },
+                MenuItem::Command {
+                    id: MENU_ID_DEFAULT_FLOATING,
+                    label: "Floating".to_owned(),
+                    enabled: true,
+                    checked: true,
+                    workspace_index: None,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1911,6 +2018,29 @@ mod tests {
                 _ => None,
             })
         };
+        // The default choice lives in the submenu children.
+        let default_child = |items: &Vec<MenuItem>, id: u32| {
+            items.iter().find_map(|item| match item {
+                MenuItem::Submenu { children, .. } => {
+                    children.iter().find_map(|child| match child {
+                        MenuItem::Command {
+                            id: found,
+                            enabled,
+                            checked,
+                            ..
+                        } if *found == id => Some((*enabled, *checked)),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+        };
+        let default_label = |items: &Vec<MenuItem>| {
+            items.iter().find_map(|item| match item {
+                MenuItem::Submenu { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+        };
         // Tiled scope: checkbox enabled and checked; Tiled default checked.
         let tiled = menu_items(
             false,
@@ -1920,8 +2050,18 @@ mod tests {
             true,
         );
         assert_eq!(entry(&tiled, MENU_ID_WORKSPACE_TOGGLE), Some((true, true)));
-        assert_eq!(entry(&tiled, MENU_ID_DEFAULT_TILED), Some((true, true)));
-        assert_eq!(entry(&tiled, MENU_ID_DEFAULT_FLOATING), Some((true, false)));
+        assert_eq!(
+            default_label(&tiled).as_deref(),
+            Some("New workspaces: Tiled")
+        );
+        assert_eq!(
+            default_child(&tiled, MENU_ID_DEFAULT_TILED),
+            Some((true, true))
+        );
+        assert_eq!(
+            default_child(&tiled, MENU_ID_DEFAULT_FLOATING),
+            Some((true, false))
+        );
         // Floating scope with a floating default: checkbox enabled,
         // unchecked; Floating default checked.
         let floating = menu_items(
@@ -1935,9 +2075,16 @@ mod tests {
             entry(&floating, MENU_ID_WORKSPACE_TOGGLE),
             Some((true, false))
         );
-        assert_eq!(entry(&floating, MENU_ID_DEFAULT_TILED), Some((true, false)));
         assert_eq!(
-            entry(&floating, MENU_ID_DEFAULT_FLOATING),
+            default_label(&floating).as_deref(),
+            Some("New workspaces: Floating")
+        );
+        assert_eq!(
+            default_child(&floating, MENU_ID_DEFAULT_TILED),
+            Some((true, false))
+        );
+        assert_eq!(
+            default_child(&floating, MENU_ID_DEFAULT_FLOATING),
             Some((true, true))
         );
         // Missing scope (unknown current state) disables only the
@@ -1954,9 +2101,12 @@ mod tests {
             entry(&missing, MENU_ID_WORKSPACE_TOGGLE),
             Some((false, false))
         );
-        assert_eq!(entry(&missing, MENU_ID_DEFAULT_TILED), Some((true, true)));
         assert_eq!(
-            entry(&missing, MENU_ID_DEFAULT_FLOATING),
+            default_child(&missing, MENU_ID_DEFAULT_TILED),
+            Some((true, true))
+        );
+        assert_eq!(
+            default_child(&missing, MENU_ID_DEFAULT_FLOATING),
             Some((true, false))
         );
     }
@@ -2369,6 +2519,7 @@ mod tests {
         for item in &items {
             match item {
                 MenuItem::Heading { label } => headings.push(label.clone()),
+                MenuItem::Submenu { .. } => order.push(MENU_ID_DEFAULT),
                 MenuItem::Command {
                     id,
                     label,
@@ -2396,8 +2547,7 @@ mod tests {
             vec![
                 MENU_ID_STATUS,
                 MENU_ID_WORKSPACE_TOGGLE,
-                MENU_ID_DEFAULT_TILED,
-                MENU_ID_DEFAULT_FLOATING,
+                MENU_ID_DEFAULT,
                 first,
                 first + 1,
                 first + 2,

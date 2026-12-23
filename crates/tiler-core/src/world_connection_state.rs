@@ -23,7 +23,7 @@ pub(crate) struct WorldConnectionState {
 
 impl WorldConnectionState {
     #[must_use]
-    pub(crate) fn new(core_generation: &str) -> Self {
+    pub(crate) fn new_with_settings(core_generation: &str, settings: SettingsState) -> Self {
         Self {
             core_generation_str: core_generation.to_owned(),
             generation_seed: core_generation.to_owned(),
@@ -32,7 +32,7 @@ impl WorldConnectionState {
             connection_owner: None,
             application_identity: None,
             capabilities: None,
-            settings: SettingsState::default(),
+            settings,
             initial_settings_accepted: false,
         }
     }

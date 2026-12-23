@@ -1196,6 +1196,7 @@ describe("extension enable/disable sequencing", () => {
                 params?: Record<string, unknown>;
                 ornament?: number;
                 __fireActivate?: () => void;
+                menu?: { items: MenuItemLike[] };
             };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
                 menu: { items: MenuItemLike[] };
@@ -1204,6 +1205,12 @@ describe("extension enable/disable sequencing", () => {
             const findItem = (label: string): MenuItemLike => {
                 const item = entry.menu.items.find((candidate) => candidate.label?.text === label);
                 assert.ok(item !== undefined, `menu row "${label}" missing from ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
+                return item;
+            };
+            const findChild = (parentLabel: string, label: string): MenuItemLike => {
+                const parent = findItem(parentLabel);
+                const item = parent.menu?.items.find((candidate) => candidate.label?.text === label);
+                assert.ok(item !== undefined, `submenu child "${label}" missing`);
                 return item;
             };
             const pendingDescribe = (): Record<string, unknown> | undefined => {
@@ -1230,12 +1237,12 @@ describe("extension enable/disable sequencing", () => {
                 assert.fail(`no bound non-current workspace row: ${JSON.stringify(reply["presentation"])}`);
             };
 
-            // Boot menu: running status, tiled default checked,
-            // workspace row live.
+            // Boot menu: running status, tiled default checked in
+            // its submenu, workspace row live.
             assert.ok(findItem("Status: Running") !== undefined);
-            assert.equal(findItem("New workspaces: Tiled").ornament, 1);
-            assert.equal(findItem("New workspaces: Floating").ornament, 0);
-            assert.equal(findItem("New workspaces: Floating").params?.["reactive"], true);
+            assert.equal(findChild("New workspaces: Tiled", "Tiled").ornament, 1);
+            assert.equal(findChild("New workspaces: Tiled", "Floating").ornament, 0);
+            assert.equal(findChild("New workspaces: Tiled", "Floating").params?.["reactive"], true);
             const beforeRadio = boundNonCurrent();
             const preRadioItem = findItem(beforeRadio.label);
             assert.equal(preRadioItem.params?.["reactive"], true);
@@ -1254,7 +1261,7 @@ describe("extension enable/disable sequencing", () => {
             // fingerprint flips on defaultTiled, and the rebuild
             // retires the old stamps by menu-generation fence.
             const repliesBeforeRadio = replies.length;
-            findItem("New workspaces: Floating").__fireActivate?.();
+            findChild("New workspaces: Tiled", "Floating").__fireActivate?.();
             assert.equal(gjsFake.settings?.get_boolean("workspace-default-tiled"), false);
             await flushMicrotasks();
             await drainPlannerToBroker(transport, replies);
@@ -1277,8 +1284,9 @@ describe("extension enable/disable sequencing", () => {
                 publishedValues.some((values) => values["defaultTiled"] === false),
                 `no settings publication carried defaultTiled=false: ${JSON.stringify(publishedValues)}`,
             );
-            assert.equal(findItem("New workspaces: Floating").ornament, 1);
-            assert.equal(findItem("New workspaces: Tiled").ornament, 0);
+            assert.equal(findItem("New workspaces: Floating").label?.text, "New workspaces: Floating");
+            assert.equal(findChild("New workspaces: Floating", "Floating").ornament, 1);
+            assert.equal(findChild("New workspaces: Floating", "Tiled").ornament, 0);
             // The pre-radio row retired by the actual mechanism:
             // the capture reply rebuilt the menu under a new
             // menu generation, so firing the captured instance
@@ -2199,7 +2207,7 @@ describe("extension enable/disable sequencing", () => {
         const doubleValues: Record<string, number> = {
             "border-width": 3,
             "border-gap": 0,
-            "border-radius": 6,
+            "border-radius": 10,
             "underlay-extension": -1,
         };
         const stringValues: Record<string, string> = {
@@ -3163,7 +3171,7 @@ describe("extension enable/disable sequencing", () => {
         const intValues = new Map<string, number>([["gaps-inner", 8], ["gaps-outer", 8]]);
         const doubleValues = new Map<string, number>([
             ["border-gap", 0],
-            ["border-radius", 6],
+            ["border-radius", 10],
             ["underlay-extension", -1],
         ]);
         const stringValues = new Map<string, string>([

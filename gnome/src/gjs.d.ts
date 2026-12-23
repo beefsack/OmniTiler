@@ -876,6 +876,7 @@ declare module "gi://St" {
         translate(x: number, y: number): void;
         setSourceRGBA(red: number, green: number, blue: number, alpha: number): void;
         rectangle(x: number, y: number, width: number, height: number): void;
+        arc(x: number, y: number, radius: number, startAngle: number, endAngle: number): void;
         fill(): void;
         setLineWidth(width: number): void;
         newPath(): void;
@@ -946,8 +947,17 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
         destroy(): void;
     }
 
+    export interface PopupSubMenuMenuItemLike {
+        label: StLabelLike | null;
+        menu: PopupMenuLike;
+        setOrnament(ornament: number): void;
+        connect(signal: string, callback: (...args: never[]) => void): number;
+        disconnect(id: number): void;
+        destroy(): void;
+    }
+
     export interface PopupMenuLike {
-        addMenuItem(item: PopupMenuItemLike | PopupSeparatorMenuItemLike, position?: number): void;
+        addMenuItem(item: PopupMenuItemLike | PopupSeparatorMenuItemLike | PopupSubMenuMenuItemLike, position?: number): void;
         removeAll(): void;
         destroy(): void;
     }
@@ -957,6 +967,9 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
     };
     export const PopupSeparatorMenuItem: {
         new (text?: string): PopupSeparatorMenuItemLike;
+    };
+    export const PopupSubMenuMenuItem: {
+        new (text: string, params?: Record<string, unknown>): PopupSubMenuMenuItemLike;
     };
     // popupMenu.js Ornament values (NONE=0, DOT=1, CHECK=2, HIDDEN=3, NO_DOT=4).
     export const Ornament: {
@@ -976,6 +989,10 @@ declare module "resource:///org/gnome/shell/ui/panelMenu.js" {
 
     export interface PanelButtonLike {
         menu: PopupMenuLike | null;
+        // St.Widget hover tracking (Shell's Button constructor
+        // enables it): while true, pointer entry adds the CSS
+        // `:hover` pseudo-class the shell theme paints.
+        track_hover: boolean;
         // ButtonBox container (St.Bin holding this button): the
         // actor Shell adds to the panel box, padding included.
         container: MainPanelContainerLike;

@@ -9391,7 +9391,8 @@ mod macos {
                         Option<objc2::runtime::Sel>,
                         Option<&AnyObject>,
                     ) = match row.binding {
-                        Binding::Inert {
+                        Binding::Inert => (0, None, None),
+                        Binding::Default {
                             notice_after: notice,
                         } => {
                             notice_after = notice;
@@ -9476,6 +9477,40 @@ mod macos {
                         objc2_app_kit::NSControlStateValueOff
                     });
                     item.setEnabled(enabled);
+                    // The new-workspaces parent opens its submenu when
+                    // it carries children (known state); the unknown
+                    // childless parent stays a plain disabled item.
+                    // Children are display-only marked choices: no
+                    // target or action ever (macOS has no default-write
+                    // route), so they stay disabled with the core check
+                    // shown - enabling them would look clickable yet do
+                    // nothing; `setAutoenablesItems(false)` on the
+                    // submenu keeps AppKit from re-enabling them.
+                    if !row.children.is_empty() {
+                        let submenu: objc2::rc::Retained<objc2_app_kit::NSMenu> =
+                            objc2_app_kit::NSMenu::initWithTitle(
+                                self.mtm.alloc::<objc2_app_kit::NSMenu>(),
+                                &NSString::from_str(row.label.as_ref()),
+                            );
+                        submenu.setAutoenablesItems(false);
+                        for child in &row.children {
+                            let child_item: objc2::rc::Retained<objc2_app_kit::NSMenuItem> =
+                                objc2_app_kit::NSMenuItem::initWithTitle_action_keyEquivalent(
+                                    self.mtm.alloc::<objc2_app_kit::NSMenuItem>(),
+                                    &NSString::from_str(child.label),
+                                    None,
+                                    &empty,
+                                );
+                            child_item.setState(if child.checked {
+                                objc2_app_kit::NSControlStateValueOn
+                            } else {
+                                objc2_app_kit::NSControlStateValueOff
+                            });
+                            child_item.setEnabled(false);
+                            submenu.addItem(&child_item);
+                        }
+                        item.setSubmenu(Some(&submenu));
+                    }
                     if let Some(image) = segment.and_then(|seg| seg.icon.as_ref()) {
                         item.setImage(Some(image.as_ref()));
                     }
@@ -9506,9 +9541,9 @@ mod macos {
                         item.setToolTip(Some(&NSString::from_str(&tip)));
                     }
                     self.menu.addItem(&item);
-                    // The capability notice follows the defaults row
-                    // (the shared rows always emit both): a separate
-                    // disabled item, never a conflict row.
+                    // The capability notice follows the default
+                    // submenu parent: a separate disabled item, never
+                    // a conflict row.
                     if notice_after && let Some((_, notice)) = &self.native_capability_notice {
                         self.menu.addItem(notice);
                     }

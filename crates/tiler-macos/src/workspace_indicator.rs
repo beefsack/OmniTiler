@@ -2191,28 +2191,42 @@ impl IndicatorMenuState {
     }
 }
 
-/// Typed pick binding of one flattened mirror-menu row, decided here in
+/// Typed pick binding of one mirror-menu row, decided here in
 /// the portable layer so the native renderer never re-matches core row
 /// kinds: the current row is generation-bound to the toggle route, a
 /// workspace row names its segment position (the renderer pairs it with
 /// that segment's target; `enabled` carries selectability, so an
 /// unselectable row renders disabled and its drain still refuses),
-/// Quit routes to the stop latch, and every other row (status,
-/// defaults, output headings, Settings, any conflict) is inert with no
-/// selectable action. `notice_after` marks the second default row,
-/// after which the renderer inserts the native capability notice.
+/// Quit routes to the stop latch, the new-workspaces parent opens a
+/// submenu (`notice_after` keeps the native capability notice after
+/// it - the notice follows the default row, now the submenu parent),
+/// and every other row (status, output headings, Settings, any
+/// conflict) is inert with no selectable action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorMenuBinding {
     Current { ui_generation: u64 },
     Workspace { position: usize },
     Quit,
-    Inert { notice_after: bool },
+    Default { notice_after: bool },
+    Inert,
 }
 
-/// One flattened mirror-menu row carrying the shared verdict (label,
+/// One submenu child of the new-workspaces parent: the core choice
+/// label and its checked mark. Children are display-only on macOS
+/// (no default-write route exists here): the renderer keeps them
+/// disabled with the check shown, exactly as the flat default rows
+/// were before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndicatorMenuChild {
+    pub label: &'static str,
+    pub checked: bool,
+}
+
+/// One mirror-menu row carrying the shared verdict (label,
 /// enabled, checked, separator) from
 /// [`tiler_core::app_menu::app_menu_rows`] plus its typed
-/// [`IndicatorMenuBinding`]. The native renderer inserts a
+/// [`IndicatorMenuBinding`] and submenu `children` (non-empty only
+/// on the new-workspaces parent). The native renderer inserts a
 /// separator item before each row whose `separator_before` verdict
 /// is set (never as the first item). The label borrows a host-supplied label
 /// or owns a core-minted one, so this row is `Clone` but not `Copy`.
@@ -2228,6 +2242,7 @@ pub struct IndicatorMenuRow<'a> {
     pub checked: bool,
     pub separator_before: bool,
     pub binding: IndicatorMenuBinding,
+    pub children: Vec<IndicatorMenuChild>,
 }
 
 /// Build the shared-menu inputs from one projection: no conflict row
@@ -2390,32 +2405,29 @@ pub fn indicator_menu_rows<'a>(
                 Kind::Current => (IndicatorMenuBinding::Current { ui_generation }, true),
                 Kind::Workspace => match position_at(row.workspace_index) {
                     Some(position) => (IndicatorMenuBinding::Workspace { position }, true),
-                    None => (
-                        IndicatorMenuBinding::Inert {
-                            notice_after: false,
-                        },
-                        false,
-                    ),
+                    None => (IndicatorMenuBinding::Inert, false),
                 },
                 Kind::Quit => (IndicatorMenuBinding::Quit, true),
-                Kind::DefaultFloating => (IndicatorMenuBinding::Inert { notice_after: true }, true),
-                Kind::Conflict
-                | Kind::Status
-                | Kind::DefaultTiled
-                | Kind::Output
-                | Kind::Settings => (
-                    IndicatorMenuBinding::Inert {
-                        notice_after: false,
-                    },
-                    true,
-                ),
+                Kind::Default => (IndicatorMenuBinding::Default { notice_after: true }, true),
+                Kind::Conflict | Kind::Status | Kind::Output | Kind::Settings => {
+                    (IndicatorMenuBinding::Inert, true)
+                }
             };
+            let children = row
+                .children
+                .iter()
+                .map(|child| IndicatorMenuChild {
+                    label: child.label,
+                    checked: child.checked && routed,
+                })
+                .collect();
             IndicatorMenuRow {
                 label: row.label,
                 enabled: row.enabled && routed,
                 checked: row.checked && routed,
                 separator_before: row.separator_before,
                 binding,
+                children,
             }
         })
         .collect()
@@ -5089,16 +5101,14 @@ mod tests {
             .collect()
     }
 
-    const INERT: IndicatorMenuBinding = IndicatorMenuBinding::Inert {
-        notice_after: false,
-    };
-    const INERT_NOTICE: IndicatorMenuBinding = IndicatorMenuBinding::Inert { notice_after: true };
+    const INERT: IndicatorMenuBinding = IndicatorMenuBinding::Inert;
+    const DEFAULT_NOTICE: IndicatorMenuBinding =
+        IndicatorMenuBinding::Default { notice_after: true };
 
     #[test]
     fn menu_rows_production_unknown_state_disables_current_and_defaults() {
         use tiler_core::app_menu::{
-            CURRENT_LABEL, DEFAULT_FLOATING_LABEL, DEFAULT_TILED_LABEL, QUIT_LABEL, SETTINGS_LABEL,
-            STATUS_UNAVAILABLE_LABEL,
+            CURRENT_LABEL, DEFAULT_LABEL, QUIT_LABEL, SETTINGS_LABEL, STATUS_UNAVAILABLE_LABEL,
         };
         let rows = vec![
             menu_row(
@@ -5140,13 +5150,7 @@ mod tests {
                     false,
                     IndicatorMenuBinding::Current { ui_generation: 7 }
                 ),
-                (DEFAULT_TILED_LABEL.to_owned(), false, false, INERT),
-                (
-                    DEFAULT_FLOATING_LABEL.to_owned(),
-                    false,
-                    false,
-                    INERT_NOTICE
-                ),
+                (DEFAULT_LABEL.to_owned(), false, false, DEFAULT_NOTICE),
                 // One shown group carries no heading; its first
                 // workspace row carries the group separator (asserted
                 // below with the single-group flags).
@@ -5173,13 +5177,19 @@ mod tests {
             "no conflict row, unavailable status, disabled state rows, one group; \
              Quit is the only routed fixed row besides workspace/current bindings"
         );
+        // Unknown default: the submenu parent is childless.
+        let default_row = menu
+            .iter()
+            .find(|row| row.binding == DEFAULT_NOTICE)
+            .expect("default parent row");
+        assert!(default_row.children.is_empty());
         // Separator flags (single group): current row, first
         // workspace of the shown group, and Settings only.
         assert_eq!(
             menu.iter()
                 .map(|row| row.separator_before)
                 .collect::<Vec<_>>(),
-            vec![false, true, false, false, true, false, true, false]
+            vec![false, true, false, true, false, true, false]
         );
         assert_eq!(input.outputs.len(), 1);
         assert_eq!(input.outputs[0].key, "out-a");
@@ -5202,50 +5212,92 @@ mod tests {
             Some("out-a"),
             None,
         )];
-        let by_label = |state: &IndicatorMenuState| {
-            let input = app_menu_input(&rows, None, state, &[]);
-            let menu = indicator_menu_rows(&input, &rows, None, 7);
-            menu_expected(&menu)
-        };
-        // Known tiled current + tiled default: both checked and enabled,
-        // and the current row stays generation-bound to the toggle route.
-        let tiled = by_label(&IndicatorMenuState {
-            current_tiled: Some(true),
-            default_tiled: Some(true),
-            settings_available: false,
-        });
+        // Known tiled current + tiled default: the submenu parent shows
+        // the value, its Tiled child is checked, and the current row
+        // stays generation-bound to the toggle route.
+        let tiled_input = app_menu_input(
+            &rows,
+            None,
+            &IndicatorMenuState {
+                current_tiled: Some(true),
+                default_tiled: Some(true),
+                settings_available: false,
+            },
+            &[],
+        );
+        let tiled_menu = indicator_menu_rows(&tiled_input, &rows, None, 7);
+        let tiled = menu_expected(&tiled_menu);
         assert!(tiled.contains(&(
             "Tile current workspace".to_owned(),
             true,
             true,
             IndicatorMenuBinding::Current { ui_generation: 7 }
         )));
-        assert!(tiled.contains(&("New workspaces: Tiled".to_owned(), true, true, INERT)));
         assert!(tiled.contains(&(
-            "New workspaces: Floating".to_owned(),
+            "New workspaces: Tiled".to_owned(),
             true,
             false,
-            INERT_NOTICE
+            DEFAULT_NOTICE
         )));
+        let tiled_default = tiled_menu
+            .iter()
+            .find(|row| row.binding == DEFAULT_NOTICE)
+            .expect("default parent row");
+        assert_eq!(
+            tiled_default.children,
+            vec![
+                IndicatorMenuChild {
+                    label: "Tiled",
+                    checked: true
+                },
+                IndicatorMenuChild {
+                    label: "Floating",
+                    checked: false
+                },
+            ]
+        );
         // Known floating current + floating default: checks follow.
-        let floating = by_label(&IndicatorMenuState {
-            current_tiled: Some(false),
-            default_tiled: Some(false),
-            settings_available: false,
-        });
+        let floating_input = app_menu_input(
+            &rows,
+            None,
+            &IndicatorMenuState {
+                current_tiled: Some(false),
+                default_tiled: Some(false),
+                settings_available: false,
+            },
+            &[],
+        );
+        let floating_menu = indicator_menu_rows(&floating_input, &rows, None, 7);
+        let floating = menu_expected(&floating_menu);
         assert!(floating.contains(&(
             "Tile current workspace".to_owned(),
             true,
             false,
             IndicatorMenuBinding::Current { ui_generation: 7 }
         )));
-        assert!(floating.contains(&("New workspaces: Tiled".to_owned(), true, false, INERT)));
         assert!(floating.contains(&(
             "New workspaces: Floating".to_owned(),
             true,
-            true,
-            INERT_NOTICE
+            false,
+            DEFAULT_NOTICE
         )));
+        let floating_default = floating_menu
+            .iter()
+            .find(|row| row.binding == DEFAULT_NOTICE)
+            .expect("default parent row");
+        assert_eq!(
+            floating_default.children,
+            vec![
+                IndicatorMenuChild {
+                    label: "Tiled",
+                    checked: false
+                },
+                IndicatorMenuChild {
+                    label: "Floating",
+                    checked: true
+                },
+            ]
+        );
         // Production state maps the proven mode and nothing else.
         assert_eq!(
             IndicatorMenuState::production(Some(tiler_core::world_report::TilingMode::Tiled))
@@ -5318,13 +5370,7 @@ mod tests {
                     false,
                     IndicatorMenuBinding::Current { ui_generation: 7 }
                 ),
-                ("New workspaces: Tiled".to_owned(), false, false, INERT),
-                (
-                    "New workspaces: Floating".to_owned(),
-                    false,
-                    false,
-                    INERT_NOTICE
-                ),
+                ("New workspaces".to_owned(), false, false, DEFAULT_NOTICE),
                 // Two shown groups carry neutral Display headings in
                 // core order (unknown origins sort by key: out-a, out-b).
                 ("Display 1".to_owned(), false, false, INERT),
@@ -5381,8 +5427,8 @@ mod tests {
                 .map(|row| row.separator_before)
                 .collect::<Vec<_>>(),
             vec![
-                false, true, false, false, true, false, false, false, true, false, false, false,
-                true, false
+                false, true, false, true, false, false, false, true, false, false, false, true,
+                false
             ]
         );
         // An unknown-occupancy trailing slot renders disabled, never falsely armed.

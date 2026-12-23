@@ -61,6 +61,9 @@ export function gnomeTopBarPagerReady(): boolean {
         if (typeof PopupMenu.PopupSeparatorMenuItem !== "function") {
             return false;
         }
+        if (typeof PopupMenu.PopupSubMenuMenuItem !== "function") {
+            return false;
+        }
         if (typeof St.Icon !== "function" || typeof St.BoxLayout !== "function" || typeof St.Label !== "function") {
             return false;
         }
@@ -363,6 +366,10 @@ export class GnomeTopBarPager {
                 label: row.label,
                 enabled: row.enabled,
                 checked: row.checked,
+                children: row.children.map((child) => ({
+                    label: child.label,
+                    checked: child.checked,
+                })),
                 separatorBefore: row.separatorBefore,
                 identity,
             };
@@ -400,6 +407,62 @@ export class GnomeTopBarPager {
                 if (row.separatorBefore && renderedAny) {
                     menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 }
+                // The new-workspaces default renders as one submenu
+                // parent naming the current value, opening Tiled /
+                // Floating choices with the current one dotted. The
+                // unknown childless parent stays a plain inert item.
+                // Children arm through pendingActions under the same
+                // menu fence as every other action.
+                if (row.kind === "default") {
+                    const wired = row.enabled && row.children.length > 0 && this.onSetDefaultTiled !== undefined;
+                    if (row.children.length > 0) {
+                        const submenu = new PopupMenu.PopupSubMenuMenuItem(row.label, {
+                            reactive: wired,
+                            can_focus: wired,
+                        });
+                        // The shared definition mints exactly
+                        // [Tiled, Floating], so position is the choice.
+                        for (const [childIndex, child] of row.children.entries()) {
+                            const tiled = childIndex === 0;
+                            const childItem = new PopupMenu.PopupMenuItem(child.label, {
+                                reactive: wired,
+                                can_focus: wired,
+                            });
+                            if (child.checked) {
+                                try {
+                                    childItem.setOrnament(PopupMenu.Ornament.DOT);
+                                } catch (error) {
+                                    void error;
+                                }
+                            }
+                            if (wired) {
+                                pendingActions.push({
+                                    item: childItem,
+                                    fire: (): void => {
+                                        let accepted = false;
+                                        try {
+                                            accepted = this.onSetDefaultTiled?.(tiled) === true;
+                                        } catch (error) {
+                                            void error;
+                                        }
+                                        if (!accepted) {
+                                            this.logger.warn("event=pager-default-tiled-refused");
+                                        }
+                                    },
+                                });
+                            }
+                            submenu.menu.addMenuItem(childItem);
+                        }
+                        menu.addMenuItem(submenu);
+                    } else {
+                        menu.addMenuItem(new PopupMenu.PopupMenuItem(row.label, {
+                            reactive: false,
+                            can_focus: false,
+                        }));
+                    }
+                    renderedAny = true;
+                    continue;
+                }
                 // One construction path for every actionable row
                 // kind: reactivity comes from the shared row's
                 // enabled verdict plus this host's sink wiring
@@ -433,19 +496,6 @@ export class GnomeTopBarPager {
                             this.logger.warn("event=pager-toggle-refused");
                         }
                     };
-                } else if ((row.kind === "default-tiled" || row.kind === "default-floating") && this.onSetDefaultTiled !== undefined) {
-                    const tiled = row.kind === "default-tiled";
-                    fire = (): void => {
-                        let accepted = false;
-                        try {
-                            accepted = this.onSetDefaultTiled?.(tiled) === true;
-                        } catch (error) {
-                            void error;
-                        }
-                        if (!accepted) {
-                            this.logger.warn("event=pager-default-tiled-refused");
-                        }
-                    };
                 }
                 // Quit has no host sink on GNOME (generic hosts
                 // keep their own); the shared row still renders.
@@ -457,9 +507,7 @@ export class GnomeTopBarPager {
                     reactive: wired,
                     can_focus: wired,
                 });
-                const ornament = row.checked
-                    ? (row.kind === "default-tiled" || row.kind === "default-floating" ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.CHECK)
-                    : PopupMenu.Ornament.NONE;
+                const ornament = row.checked ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE;
                 if (ornament !== PopupMenu.Ornament.NONE) {
                     try {
                         item.setOrnament(ornament);
