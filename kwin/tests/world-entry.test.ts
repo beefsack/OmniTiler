@@ -7122,3 +7122,81 @@ describe("world entry inline recovery regressions", () => {
         });
     }
 });
+
+describe("world entry output scale/geometry listener", () => {
+    it("invalidates on per-screen scale/geometry signals, resubscribes on screensChanged, detaches on stop", () => {
+        const h = makeHarness();
+        try {
+            discover(h);
+            const screenSignals = (): { scale: FakeSignal; geom: FakeSignal } => {
+                const scale = fakeSignal();
+                const geom = fakeSignal();
+                return { scale, geom };
+            };
+            const attachSignals = (screen: unknown, sig: { scale: FakeSignal; geom: FakeSignal }): void => {
+                const rec = screen as Record<string, unknown>;
+                rec["scaleChanged"] = sig.scale.signal;
+                rec["geometryChanged"] = sig.geom.signal;
+            };
+            const fireWorkspaceScreens = (): void => {
+                for (const handler of [...(h.signals.screensChanged as FakeSignal).handlers]) {
+                    handler();
+                }
+            };
+            const fireScreen = (sig: FakeSignal): void => {
+                for (const handler of [...sig.handlers]) {
+                    handler();
+                }
+            };
+            let settleRev = 0;
+            const answerPendingFlight = (): void => {
+                const call = h.lastCall("DescribeWorld");
+                const body = JSON.parse(call.payload) as Record<string, unknown>;
+                settleRev += 1;
+                call.callback(acceptedReply("gen-1", body["source"] as string, body["nativeInvalid"] as string, String(settleRev)));
+            };
+            const runAndSettle = (): void => {
+                const before = h.calls.length;
+                h.runTimers();
+                if (h.calls.length > before) {
+                    answerPendingFlight();
+                }
+            };
+            const first = screenSignals();
+            attachSignals(h.world.screens[0], first);
+            fireWorkspaceScreens();
+            assert.equal(first.scale.handlers.length, 1, "scaleChanged subscribed after screensChanged");
+            assert.equal(first.geom.handlers.length, 1, "geometryChanged subscribed after screensChanged");
+            fireWorkspaceScreens();
+            assert.equal(first.scale.handlers.length, 1, "resubscribe never double-attaches");
+            assert.equal(first.geom.handlers.length, 1, "resubscribe never double-attaches");
+            runAndSettle();
+            const beforeScale = h.calls.length;
+            fireScreen(first.scale);
+            h.runTimers();
+            assert.ok(h.calls.length > beforeScale, "scaleChanged invalidates into a fresh capture");
+            answerPendingFlight();
+            const beforeGeom = h.calls.length;
+            fireScreen(first.geom);
+            h.runTimers();
+            assert.ok(h.calls.length > beforeGeom, "geometryChanged invalidates into a fresh capture");
+            answerPendingFlight();
+            // Hot-plug: replace the screen object; the workspace signal
+            // retargets the subscription and detaches the removed screen.
+            const second = screenSignals();
+            const replacement = { name: "out", geometry: { x: 0, y: 0, width: 1920, height: 1080 } };
+            attachSignals(replacement, second);
+            h.world.screens.splice(0, 1, replacement as never);
+            fireWorkspaceScreens();
+            assert.equal(first.scale.handlers.length, 0, "removed screen scale subscription detached");
+            assert.equal(first.geom.handlers.length, 0, "removed screen geometry subscription detached");
+            assert.equal(second.scale.handlers.length, 1, "replacement screen subscribed");
+            assert.equal(second.geom.handlers.length, 1, "replacement screen subscribed");
+            h.handle?.stop();
+            assert.equal(second.scale.handlers.length, 0, "stop detaches the scale subscription");
+            assert.equal(second.geom.handlers.length, 0, "stop detaches the geometry subscription");
+        } finally {
+            h.handle?.stop();
+        }
+    });
+});

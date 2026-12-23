@@ -88,6 +88,7 @@ interface FakeWorld {
     frames: Map<string, { x: number; y: number; w: number; h: number }>;
     sets: string[];
     gesture: boolean;
+    stickyA?: boolean;
 }
 
 function makeObservation(world: FakeWorld): WorldObservation {
@@ -97,7 +98,7 @@ function makeObservation(world: FakeWorld): WorldObservation {
             win: id, ref: { id }, out: "out", ws: "ws",
             rect: { ...rect },
             floating: false, fitExcluded: false, fullscreen: false,
-            maximized: false, sticky: false, fixedAuto: false, fixedSuppress: false, nativeWs: null,
+            maximized: false, sticky: id === "win-a" && world.stickyA === true, fixedAuto: false, fixedSuppress: false, nativeWs: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             minimized: false,
         };
@@ -640,6 +641,73 @@ describe("world float placement", () => {
         assert.deepEqual(world.sets.filter((c) => c.startsWith("win-a@")), ["win-a@162,122,475,355"]);
         assert.equal(heldAmbiguous(state, OP), true, "dispatch recorded once after the barrier lifts; core owns settlement");
         void placed;
+    });
+
+    it("places the sticky-on retained placement when the sticky fact lands first, exactly once", () => {
+        // E10 retry leg: the sticky state write landed in an earlier pass
+        // whose geometry placement was held before dispatch, so the first
+        // observation carrying the placement already reads sticky=true.
+        // Core keeps the one-shot frame_op published until a frame attempt
+        // settles it (and withdraws it on a provable external move), so
+        // the placement must still land exactly once here.
+        const reply = loadReply();
+        const world: FakeWorld = {
+            frames: new Map([
+                ["win-a", { x: 10, y: 10, w: 100, h: 100 }],
+                ["win-b", { x: 0, y: 0, w: 800, h: 600 }],
+            ]),
+            sets: [],
+            gesture: false,
+            stickyA: true,
+        };
+        reply.windows.find((w) => w.win === "win-b")!.frame = [0, 0, 800, 600];
+        reply.windows.find((w) => w.win === "win-b")!.alloc = [0, 0, 800, 600];
+        const state = freshState(reply);
+        const applied = applyWorldReply({ dispatchWatermark: state.currentInvalid, takeResult: null,
+            ...makeEnv(state, world),
+            observation: makeObservation(world),
+            reply,
+        });
+        assert.ok(applied.geometryWrites >= 1, "sticky-observed placement writes");
+        assert.deepEqual(world.sets.filter((c) => c.startsWith("win-a@")), ["win-a@162,122,475,355"]);
+        assert.deepEqual(world.frames.get("win-a"), TARGET);
+        assert.equal(heldAmbiguous(state, OP), true, "dispatch recorded once on the retry");
+        // A later manual move of the sticky window is never overwritten:
+        // the spent dispatch record blocks any re-place on duplicates.
+        world.frames.set("win-a", { x: 50, y: 60, w: 300, h: 200 });
+        const again = applyWorldReply({ dispatchWatermark: state.currentInvalid, takeResult: null,
+            ...makeEnv(state, world),
+            observation: makeObservation(world),
+            reply,
+        });
+        assert.equal(again.geometryWrites, 0);
+        assert.deepEqual(world.sets.filter((c) => c.startsWith("win-a@")), ["win-a@162,122,475,355"]);
+        assert.deepEqual(world.frames.get("win-a"), { x: 50, y: 60, w: 300, h: 200 }, "manual sticky frame stands");
+        // A manual move between the retry capture and the apply is held
+        // by the manual-change race gate: nothing writes, nothing spends.
+        const raceWorld: FakeWorld = {
+            frames: new Map([
+                ["win-a", { x: 10, y: 10, w: 100, h: 100 }],
+                ["win-b", { x: 0, y: 0, w: 800, h: 600 }],
+            ]),
+            sets: [],
+            gesture: false,
+            stickyA: true,
+        };
+        reply.windows.find((w) => w.win === "win-b")!.frame = [0, 0, 800, 600];
+        reply.windows.find((w) => w.win === "win-b")!.alloc = [0, 0, 800, 600];
+        const raceState = freshState(reply);
+        const raceObs = makeObservation(raceWorld);
+        raceWorld.frames.set("win-a", { x: 70, y: 80, w: 320, h: 210 });
+        const raced = applyWorldReply({ dispatchWatermark: raceState.currentInvalid, takeResult: null,
+            ...makeEnv(raceState, raceWorld),
+            observation: raceObs,
+            reply,
+        });
+        assert.equal(raced.geometryWrites, 0, "manual move after capture holds the placement");
+        assert.deepEqual(raceWorld.sets, [], "race hold runs no native setter");
+        assert.equal(raceState.isDispatched(OP), false, "race hold spends no dispatch");
+        assert.deepEqual(raceWorld.frames.get("win-a"), { x: 70, y: 80, w: 320, h: 210 }, "manual frame stands");
     });
 
     it("a never-converging tiled row never suppresses the explicit float target", () => {

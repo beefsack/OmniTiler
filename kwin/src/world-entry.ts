@@ -6613,6 +6613,83 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         state.focusChanges.interrupt();
         subjectGuard += 1;
     };
+    // Per-output scale/geometry signals (N1): when the native effect is
+    // absent, a screen's scale or geometry change otherwise reaches the
+    // adapter only when something else invalidates. Signals only: nothing
+    // polls, and the handler costs the same guard bump plus invalidation
+    // as every workspace signal. Subscription is best-effort per screen:
+    // a screen without these signal properties simply never fires (the
+    // workspace screensChanged signal still invalidates), so a missing
+    // signal never touches subjectSignalsCovered. Identities are the
+    // screen objects themselves: a hot-plugged replacement resubscribes,
+    // a removed screen detaches, and a repeated sync never double-attaches.
+    const screenSignalDetaches = new Map<object, Record<string, () => void>>();
+    const onScreenSignal = (): void => {
+        if (stopped) {
+            return;
+        }
+        subjectGuard += 1;
+        onNativeInvalidation();
+    };
+    const syncScreenSignals = (): void => {
+        let screens: readonly unknown[] = [];
+        try {
+            screens = decodeList(readProp(surface, "screens"), 64) ?? [];
+        } catch (error) {
+            void error;
+            screens = [];
+        }
+        const current = new Set<object>();
+        for (const screen of screens) {
+            if (typeof screen === "object" && screen !== null) {
+                current.add(screen);
+            }
+        }
+        for (const [screen, detachesForScreen] of [...screenSignalDetaches]) {
+            if (!current.has(screen)) {
+                for (const detach of Object.values(detachesForScreen)) {
+                    try {
+                        detach();
+                    } catch (error) {
+                        void error;
+                    }
+                }
+                screenSignalDetaches.delete(screen);
+            }
+        }
+        for (const screen of current) {
+            // Retry still-missing names on every sync: a screen object
+            // first seen without signal properties may gain them (or the
+            // properties may only become readable) by a later sync.
+            const detachesForScreen = screenSignalDetaches.get(screen) ?? {};
+            for (const name of ["scaleChanged", "geometryChanged"] as const) {
+                if (detachesForScreen[name] !== undefined) {
+                    continue;
+                }
+                try {
+                    const detach = connectSignal(readSignal(screen, name), onScreenSignal);
+                    if (detach !== null) {
+                        detachesForScreen[name] = detach;
+                    }
+                } catch (error) {
+                    void error;
+                }
+            }
+            screenSignalDetaches.set(screen, detachesForScreen);
+        }
+    };
+    detaches.push(() => {
+        for (const detachesForScreen of screenSignalDetaches.values()) {
+            for (const detach of Object.values(detachesForScreen)) {
+                try {
+                    detach();
+                } catch (error) {
+                    void error;
+                }
+            }
+        }
+        screenSignalDetaches.clear();
+    });
     const onCurrentDesktopChanged = (...args: Array<unknown>): void => {
         if (stopped) {
             return;
@@ -6706,6 +6783,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 }
                 subjectGuard += 1;
                 if (name === "desktopsChanged") effectFacts.requestPresentationProof();
+                if (name === "screensChanged") syncScreenSignals();
                 onNativeInvalidation();
             });
         }
@@ -6765,6 +6843,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         subjectSignalsCovered = false;
     }
     reconcileWindowHomingAttach();
+    syncScreenSignals();
     try {
         const detachPerOutput = connectPerOutputDesktopNotify(surface, optionsSource, () => {
             if (stopped || offeredNativePerOutput === null) return;

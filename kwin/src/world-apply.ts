@@ -1231,13 +1231,24 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
         }
         const rect: [number, number, number, number] = row.frame;
         const target = { x: rect[0], y: rect[1], w: rect[2], h: rect[3] };
-        if (observed.minimized || observed.fullscreen || observed.sticky || observed.maximized) {
-            // Overlay guard: minimized, fullscreen, sticky, and maximized
-            // lifetimes never take an explicit float frame write. Bare
-            // floating never blocks: the observer couples floating into
-            // fitExcluded, so testing fitExcluded here would refuse every
-            // converged intentional float its core-directed placement and
-            // hold the retained operation forever. Fixed-size windows ride
+        if (observed.minimized || observed.fullscreen || observed.maximized ||
+            (observed.sticky && row.floating !== true)) {
+            // Overlay guard: minimized, fullscreen, and maximized lifetimes
+            // never take an explicit float frame write, and neither does a
+            // sticky lifetime on a non-floating row. Sticky alone does not
+            // hold a floating placement row: core tokens the sticky-on
+            // placement on that row and keeps it published until a frame
+            // attempt settles it, and the sticky receipt can land in an
+            // earlier pass whose placement was held before dispatch - every
+            // retry then observes sticky=true, so a blanket sticky hold
+            // wedges the operation forever (E10). The one-shot spend and
+            // the manual-change race gate below still protect a later user
+            // move: the dispatch is recorded before the setter, duplicates
+            // never re-place, and a live frame that drifted since capture
+            // holds. Bare floating never blocks for the same reason:
+            // the observer couples floating into fitExcluded, so testing
+            // fitExcluded here would refuse every converged intentional
+            // float its core-directed placement. Fixed-size windows ride
             // the setter truthfully (an explicit refusal records refused
             // evidence and the core settles it) instead of holding blind.
             result.held += 1;
