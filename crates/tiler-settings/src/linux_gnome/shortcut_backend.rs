@@ -12,9 +12,11 @@
 //! * **Conservative stripping.** A foreign entry is stripped only when
 //!   [`parse_physical_accelerator`] recognises it as a physical chord
 //!   that a resolved OmniTiler binding also claims, and never for
-//!   `<Super>l`. Unknown, ambiguous (digit/uppercase keysyms) and
-//!   padded entries stay verbatim — the TS binder's grab probe reports
-//!   the real conflict at bind time instead.
+//!   `<Super>l`. Unknown, ambiguous (uppercase keysyms) and padded
+//!   entries stay verbatim - the TS binder's grab probe reports the
+//!   real conflict at bind time instead. Digit keysyms count as the
+//!   physical digit row (see the `gnome_shortcuts` module docs for
+//!   the layout caveat).
 //! * **Modes.** Resolution is the shared `HostPlatform::Gnome`
 //!   resolver fed with live conflicts built from the inventory.
 //!   `KeepOs` drops conflicting defaults in the resolver and never

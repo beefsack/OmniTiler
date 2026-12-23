@@ -41,7 +41,7 @@ impl FakeRunner {
             SHELL.to_owned(),
             TILING.to_owned(),
         ];
-        fake.plant(WM, "minimize", &["<Super>h", "mystery-entry", "<Super>2"]);
+        fake.plant(WM, "minimize", &["<Super>h", "mystery-entry", "<Super>H"]);
         fake.plant(MUTTER, "switch-windows", &["<Alt>Tab", "<Super>j"]);
         fake.plant(SHELL, "message-tray", &["<Super>v"]);
         fake.plant(TILING, "foo", &["<Super>h"]);
@@ -422,7 +422,7 @@ fn preview_is_read_only_and_strips_minimally() {
     });
     assert_eq!(
         clear,
-        Some((words(&["<Super>h"]), words(&["mystery-entry", "<Super>2"])))
+        Some((words(&["<Super>h"]), words(&["mystery-entry", "<Super>H"])))
     );
     assert!(
         fixture
@@ -444,7 +444,7 @@ fn execute_strips_unknowns_preserved_and_records_preimage() {
     assert!(outcome.host_writes > 0);
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
     assert_eq!(
         fixture.fake.value(MUTTER, "switch-windows"),
@@ -457,11 +457,11 @@ fn execute_strips_unknowns_preserved_and_records_preimage() {
     let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("ledger entry");
     assert_eq!(
         entry.original(),
-        &words(&["<Super>h", "mystery-entry", "<Super>2"])
+        &words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert_eq!(
         entry.applied(),
-        Some(&words(&["mystery-entry", "<Super>2"]))
+        Some(&words(&["mystery-entry", "<Super>H"]))
     );
     assert_eq!(fixture.backend.load_current().expect("load"), intent);
     assert!(
@@ -517,6 +517,211 @@ fn stale_preview_and_tampered_target_refuse_without_writes() {
 }
 
 #[test]
+fn digit_keysym_holders_are_detected_approved_applied_and_restored() {
+    let fixture = fixture();
+    // Stock holders: one chord with two holders, plus the shifted
+    // send chord.
+    fixture
+        .fake
+        .plant(SHELL, "switch-to-application-2", &["<Super>2"]);
+    fixture
+        .fake
+        .plant(WM, "switch-to-workspace-2", &["<Super>2"]);
+    fixture
+        .fake
+        .plant(WM, "move-to-workspace-2", &["<Shift><Super>2"]);
+
+    let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
+    assert!(plan.blockers.is_empty(), "blockers: {:?}", plan.blockers);
+    assert!(plan.requires_confirmation, "digit strips need approval");
+
+    let report = fixture
+        .backend
+        .probe_conflicts(&plan.target)
+        .expect("probe");
+    for label in [
+        "switch to application 2",
+        "switch to workspace 2",
+        "move to workspace 2",
+    ] {
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .any(|c| c.holder_label.contains(label)),
+            "missing conflict for {label}: {:?}",
+            report.conflicts
+        );
+    }
+
+    let clear_for = |suffix: &str| {
+        plan.host_mutations.iter().find_map(|m| match m {
+            HostMutationKind::ClearForeign {
+                holder_id,
+                removed_chords,
+                remaining_chords,
+                ..
+            } if holder_id.ends_with(suffix) => {
+                Some((removed_chords.clone(), remaining_chords.clone()))
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(
+        clear_for("/switch-to-application-2"),
+        Some((words(&["<Super>2"]), words(&[])))
+    );
+    assert_eq!(
+        clear_for("/switch-to-workspace-2"),
+        Some((words(&["<Super>2"]), words(&[])))
+    );
+    assert_eq!(
+        clear_for("/move-to-workspace-2"),
+        Some((words(&["<Shift><Super>2"]), words(&[])))
+    );
+    // Preview is read-only.
+    assert_eq!(
+        fixture.fake.value(SHELL, "switch-to-application-2"),
+        words(&["<Super>2"])
+    );
+
+    fixture.backend.execute_apply(&plan).expect("execute");
+    assert_eq!(
+        fixture.fake.value(SHELL, "switch-to-application-2"),
+        words(&[])
+    );
+    assert_eq!(fixture.fake.value(WM, "switch-to-workspace-2"), words(&[]));
+    assert_eq!(fixture.fake.value(WM, "move-to-workspace-2"), words(&[]));
+    for (schema, key) in [
+        (SHELL, "switch-to-application-2"),
+        (WM, "switch-to-workspace-2"),
+    ] {
+        let entry = ledger_entry(&fixture, &format!("{schema}/{key}")).expect("ledger entry");
+        assert_eq!(entry.original(), &words(&["<Super>2"]));
+        assert_eq!(entry.applied(), Some(&words(&[])));
+    }
+    let payload = fixture.fake.payload_scalar();
+    assert!(
+        payload.contains(&format!("\"holder\":\"{SHELL}/switch-to-application-2\"")),
+        "{payload}"
+    );
+    assert!(
+        payload.contains(&format!("\"holder\":\"{WM}/switch-to-workspace-2\"")),
+        "{payload}"
+    );
+    assert!(payload.contains("\"removed\":[\"<Super>2\"]"), "{payload}");
+
+    let restore_plan = fixture.backend.plan_restore().expect("restore plan");
+    fixture
+        .backend
+        .execute_restore(&restore_plan)
+        .expect("restore");
+    assert_eq!(
+        fixture.fake.value(SHELL, "switch-to-application-2"),
+        words(&["<Super>2"])
+    );
+    assert_eq!(
+        fixture.fake.value(WM, "switch-to-workspace-2"),
+        words(&["<Super>2"])
+    );
+    assert_eq!(
+        fixture.fake.value(WM, "move-to-workspace-2"),
+        words(&["<Shift><Super>2"])
+    );
+    assert!(fixture.fake.payload_scalar().contains("\"approvals\":[]"));
+}
+
+#[test]
+fn digit_keysym_conflict_is_kept_not_stripped_under_keep_os() {
+    let fixture = fixture();
+    // No static rule covers Super+Shift+Digit2, so dropping the
+    // default under KeepOs proves live digit detection.
+    fixture
+        .fake
+        .plant(WM, "move-to-workspace-2", &["<Shift><Super>2"]);
+    let keep = ShortcutSettings {
+        conflict_mode: ConflictMode::KeepOs,
+        ..default_intent()
+    };
+    let plan = fixture.backend.plan_apply(&keep).expect("plan");
+    assert!(plan.target.chords(ActionId::WorkspaceSend2).is_empty());
+    assert!(
+        !plan.host_mutations.iter().any(|m| matches!(
+            m,
+            HostMutationKind::ClearForeign { holder_id, .. }
+                if holder_id.ends_with("/move-to-workspace-2")
+        )),
+        "KeepOs must never strip: {:?}",
+        plan.host_mutations
+    );
+}
+
+#[test]
+fn already_applied_holder_gains_digit_conflict_on_next_apply() {
+    let fixture = fixture();
+    fixture
+        .fake
+        .plant(WM, "minimize", &["<Super>h", "<Super>2", "mystery-entry"]);
+
+    // First Apply with WorkspaceSelect2 unbound: only <Super>h is
+    // stripped, the digit entry stays live on the owned holder.
+    let mut first = default_intent();
+    first
+        .overrides
+        .insert(ActionId::WorkspaceSelect2, Vec::new());
+    let plan1 = fixture.backend.plan_apply(&first).expect("plan1");
+    fixture.backend.execute_apply(&plan1).expect("execute1");
+    assert_eq!(
+        fixture.fake.value(WM, "minimize"),
+        words(&["<Super>2", "mystery-entry"])
+    );
+
+    // Next Apply binds the digit again: the still-live entry is a
+    // new conflict to strip, not a restore-first release.
+    let plan2 = fixture
+        .backend
+        .plan_apply(&default_intent())
+        .expect("plan2");
+    assert!(plan2.blockers.is_empty(), "blockers: {:?}", plan2.blockers);
+    let clear = plan2.host_mutations.iter().find_map(|m| match m {
+        HostMutationKind::ClearForeign {
+            holder_id,
+            removed_chords,
+            remaining_chords,
+            ..
+        } if holder_id.ends_with("/minimize") => {
+            Some((removed_chords.clone(), remaining_chords.clone()))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        clear,
+        Some((words(&["<Super>2"]), words(&["mystery-entry"])))
+    );
+    fixture.backend.execute_apply(&plan2).expect("execute2");
+    assert_eq!(
+        fixture.fake.value(WM, "minimize"),
+        words(&["mystery-entry"])
+    );
+    let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("entry");
+    assert_eq!(
+        entry.original(),
+        &words(&["<Super>h", "<Super>2", "mystery-entry"])
+    );
+    assert_eq!(entry.applied(), Some(&words(&["mystery-entry"])));
+
+    let restore_plan = fixture.backend.plan_restore().expect("restore plan");
+    fixture
+        .backend
+        .execute_restore(&restore_plan)
+        .expect("restore");
+    assert_eq!(
+        fixture.fake.value(WM, "minimize"),
+        words(&["<Super>h", "<Super>2", "mystery-entry"])
+    );
+}
+
+#[test]
 fn escalating_strip_is_allowed_and_first_touch_original_survives() {
     let fixture = fixture();
     let mut first = default_intent();
@@ -541,7 +746,7 @@ fn escalating_strip_is_allowed_and_first_touch_original_survives() {
     );
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
     let entry = ledger_entry(&fixture, &format!("{MUTTER}/switch-windows")).expect("entry");
     assert_eq!(entry.original(), &words(&["<Alt>Tab", "<Super>j"]));
@@ -593,7 +798,7 @@ fn releasing_owned_strip_blocks_until_explicit_restore() {
         .expect("restore");
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert!(fixture.fake.payload_scalar().contains("\"approvals\":[]"));
 
@@ -602,7 +807,7 @@ fn releasing_owned_strip_blocks_until_explicit_restore() {
     fixture.backend.execute_apply(&plan3).expect("execute3");
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
 }
 
@@ -622,7 +827,7 @@ fn keep_os_never_strips_and_blocks_conflicting_explicit_override() {
     fixture.backend.execute_apply(&plan).expect("execute");
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert_eq!(
         fixture.backend.load_current().expect("load").conflict_mode,
@@ -828,7 +1033,7 @@ fn disable_then_reapply_restores_exact_strips_and_respects_gate_and_drift() {
     auto_restore(&fixture);
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert!(
         fixture
@@ -847,7 +1052,7 @@ fn disable_then_reapply_restores_exact_strips_and_respects_gate_and_drift() {
     assert!(matches!(gated, Err(ShortcutLedgerError::OwnershipRefused)));
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
 
     let outcome = reapply_with(
@@ -864,12 +1069,12 @@ fn disable_then_reapply_restores_exact_strips_and_respects_gate_and_drift() {
     );
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
     let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("entry");
     assert_eq!(
         entry.original(),
-        &words(&["<Super>h", "mystery-entry", "<Super>2"])
+        &words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
 
     // Second reapply is already-applied, not a no-op adoption.
@@ -1004,7 +1209,7 @@ fn reapply_loses_to_revoke_that_lands_while_waiting_on_lock() {
     auto_restore(&fixture);
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     let fake = fixture.fake.clone();
     let outcome = reapply_inner(
@@ -1030,7 +1235,7 @@ fn reapply_loses_to_revoke_that_lands_while_waiting_on_lock() {
     assert_eq!(outcome, ReapplyOutcome::default());
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert!(ledger_entry(&fixture, &format!("{WM}/minimize")).is_none());
 }
@@ -1043,7 +1248,7 @@ fn reapply_stale_gate_performs_no_io_or_ledger_open() {
     auto_restore(&fixture);
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     fixture.fake.clear_calls();
     let gated = reapply_with(
@@ -1061,7 +1266,7 @@ fn reapply_stale_gate_performs_no_io_or_ledger_open() {
     );
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert!(ledger_entry(&fixture, &format!("{WM}/minimize")).is_none());
 }
@@ -1144,7 +1349,7 @@ fn reapply_gate_loss_between_steps_stops_before_next_holder() {
     );
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
     assert_eq!(
         fixture.fake.value(MUTTER, "switch-windows"),
@@ -1168,14 +1373,14 @@ fn reapply_gate_loss_before_settle_leaves_entry_pending() {
         ledger
             .prepare(
                 format!("{WM}/minimize"),
-                words(&["<Super>h", "mystery-entry", "<Super>2"]),
-                words(&["mystery-entry", "<Super>2"]),
+                words(&["<Super>h", "mystery-entry", "<Super>H"]),
+                words(&["mystery-entry", "<Super>H"]),
             )
             .expect("seed pending");
     }
     fixture
         .fake
-        .plant(WM, "minimize", &["mystery-entry", "<Super>2"]);
+        .plant(WM, "minimize", &["mystery-entry", "<Super>H"]);
     fixture.fake.clear_calls();
     // Cancellation is keyed to a fake event, not a check count:
     // the gate holds through the outer boundaries and the
@@ -1203,12 +1408,12 @@ fn reapply_gate_loss_before_settle_leaves_entry_pending() {
     assert!(fixture.fake.set_calls().is_empty());
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
     let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("entry");
     assert_eq!(
         entry.pending_intended().cloned(),
-        Some(words(&["mystery-entry", "<Super>2"]))
+        Some(words(&["mystery-entry", "<Super>H"]))
     );
     assert_eq!(entry.applied(), None);
 }
@@ -1226,7 +1431,7 @@ fn reapply_preserves_owned_side_value_that_is_neither_before_nor_after() {
         )
         .expect("seed open");
         let key = format!("{WM}/minimize");
-        let after = words(&["mystery-entry", "<Super>2"]);
+        let after = words(&["mystery-entry", "<Super>H"]);
         ledger
             .prepare(key.clone(), after, words(&["owned-other"]))
             .expect("seed prepare");
@@ -1269,8 +1474,8 @@ fn reapply_applies_from_pending_before_under_saved_before_proof() {
         ledger
             .prepare(
                 format!("{WM}/minimize"),
-                words(&["<Super>h", "mystery-entry", "<Super>2"]),
-                words(&["mystery-entry", "<Super>2"]),
+                words(&["<Super>h", "mystery-entry", "<Super>H"]),
+                words(&["mystery-entry", "<Super>H"]),
             )
             .expect("seed pending");
     }
@@ -1293,7 +1498,7 @@ fn reapply_applies_from_pending_before_under_saved_before_proof() {
         ledger_entry(&fixture, &format!("{WM}/minimize"))
             .expect("entry")
             .applied(),
-        Some(&words(&["mystery-entry", "<Super>2"]))
+        Some(&words(&["mystery-entry", "<Super>H"]))
     );
 }
 
@@ -1308,7 +1513,7 @@ fn disable_blocks_release_apply_until_approval_only_restore() {
     auto_restore(&fixture);
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert!(ledger_entry(&fixture, &format!("{WM}/minimize")).is_none());
     assert!(
@@ -1380,7 +1585,7 @@ fn disable_blocks_release_apply_until_approval_only_restore() {
         .expect("execute after restore");
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
 }
 
@@ -1427,7 +1632,7 @@ fn uninstall_restores_nonempty_ledger_and_reports_approval_revocation() {
     assert!(fixture.fake.payload_scalar().contains("\"approvals\":[]"));
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     assert_eq!(
         fixture.fake.value(MUTTER, "switch-windows"),
@@ -1459,7 +1664,7 @@ fn uninstall_restores_ledger_despite_corrupt_or_missing_own_state() {
         );
         assert_eq!(
             fixture.fake.value(WM, "minimize"),
-            words(&["<Super>h", "mystery-entry", "<Super>2"])
+            words(&["<Super>h", "mystery-entry", "<Super>H"])
         );
         assert_eq!(
             fixture.fake.value(MUTTER, "switch-windows"),
@@ -1486,7 +1691,7 @@ fn uninstall_restores_ledger_despite_corrupt_or_missing_own_state() {
     );
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
 }
 
@@ -1543,7 +1748,7 @@ fn missing_schema_approval_blocks_release_until_restore() {
         .expect("restore");
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
     let released_plan = fixture
         .backend
@@ -1595,7 +1800,7 @@ fn missing_schema_approval_is_carried_over_when_strip_still_desired() {
     );
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
 }
 
@@ -1614,14 +1819,14 @@ fn pending_entry_settles_only_when_host_already_holds_intended() {
             ledger
                 .prepare(
                     format!("{WM}/minimize"),
-                    words(&["<Super>h", "mystery-entry", "<Super>2"]),
-                    words(&["mystery-entry", "<Super>2"]),
+                    words(&["<Super>h", "mystery-entry", "<Super>H"]),
+                    words(&["mystery-entry", "<Super>H"]),
                 )
                 .expect("seed pending");
         }
         fixture
             .fake
-            .plant(WM, "minimize", &["mystery-entry", "<Super>2"]);
+            .plant(WM, "minimize", &["mystery-entry", "<Super>H"]);
         let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
         assert!(plan.blockers.is_empty(), "blockers: {:?}", plan.blockers);
         fixture.fake.clear_calls();
@@ -1629,7 +1834,7 @@ fn pending_entry_settles_only_when_host_already_holds_intended() {
         let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("entry");
         assert_eq!(
             entry.applied().cloned(),
-            Some(words(&["mystery-entry", "<Super>2"]))
+            Some(words(&["mystery-entry", "<Super>H"]))
         );
         assert_eq!(entry.pending_intended(), None);
         assert_eq!(entry.pending_before(), None);
@@ -1655,8 +1860,8 @@ fn pending_entry_settles_only_when_host_already_holds_intended() {
         ledger
             .prepare(
                 format!("{WM}/minimize"),
-                words(&["<Super>h", "mystery-entry", "<Super>2"]),
-                words(&["mystery-entry", "<Super>2"]),
+                words(&["<Super>h", "mystery-entry", "<Super>H"]),
+                words(&["mystery-entry", "<Super>H"]),
             )
             .expect("seed pending");
     }
@@ -1668,7 +1873,7 @@ fn pending_entry_settles_only_when_host_already_holds_intended() {
     assert_eq!(entry.applied(), None);
     assert_eq!(
         entry.pending_intended().cloned(),
-        Some(words(&["mystery-entry", "<Super>2"]))
+        Some(words(&["mystery-entry", "<Super>H"]))
     );
 }
 
@@ -1688,14 +1893,14 @@ fn reapply_settles_pending_at_after_without_write() {
         ledger
             .prepare(
                 format!("{WM}/minimize"),
-                words(&["<Super>h", "mystery-entry", "<Super>2"]),
-                words(&["mystery-entry", "<Super>2"]),
+                words(&["<Super>h", "mystery-entry", "<Super>H"]),
+                words(&["mystery-entry", "<Super>H"]),
             )
             .expect("seed pending");
     }
     fixture
         .fake
-        .plant(WM, "minimize", &["mystery-entry", "<Super>2"]);
+        .plant(WM, "minimize", &["mystery-entry", "<Super>H"]);
     fixture.fake.clear_calls();
     let outcome = reapply_with(
         &fixture.ledger_path,
@@ -1715,7 +1920,7 @@ fn reapply_settles_pending_at_after_without_write() {
     let entry = ledger_entry(&fixture, &format!("{WM}/minimize")).expect("entry");
     assert_eq!(
         entry.applied().cloned(),
-        Some(words(&["mystery-entry", "<Super>2"]))
+        Some(words(&["mystery-entry", "<Super>H"]))
     );
     assert_eq!(entry.pending_intended(), None);
     assert!(
@@ -1852,7 +2057,7 @@ fn unreadable_holder_returning_after_digest_is_not_written() {
     // excluded from the sweep: never written, entry retained.
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["mystery-entry", "<Super>2"])
+        words(&["mystery-entry", "<Super>H"])
     );
     assert!(
         fixture
@@ -1884,7 +2089,7 @@ fn unreadable_holder_returning_after_digest_is_not_written() {
         .expect("retry restore");
     assert_eq!(
         fixture.fake.value(WM, "minimize"),
-        words(&["<Super>h", "mystery-entry", "<Super>2"])
+        words(&["<Super>h", "mystery-entry", "<Super>H"])
     );
 }
 
@@ -2146,7 +2351,7 @@ fn drift_blocker_guides_restore_before_apply() {
         .expect("ledger entry")
         .original()
         .clone();
-    assert_eq!(original, words(&["<Super>h", "mystery-entry", "<Super>2"]));
+    assert_eq!(original, words(&["<Super>h", "mystery-entry", "<Super>H"]));
     let mut drifted = original.clone();
     drifted.push("external-edit".to_owned());
     fixture.fake.plant(

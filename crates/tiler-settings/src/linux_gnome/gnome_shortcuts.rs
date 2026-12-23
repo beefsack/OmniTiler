@@ -22,16 +22,33 @@
 //! parsed by Mutter at all and are likewise left alone.
 //!
 //! Key equivalence is layout-independent only: raw `0xNN` keycodes
-//! (evdev+8), lower-case letter keysyms, and the named navigation
-//! keys below map to [`KeyCode`]s — but only with at least one
-//! verified modifier, matching how the backend consumes bindings
-//! (bare letters/F-keys are ordinary typing or unbound, never
-//! stripped). Digit and uppercase-letter keysyms (`<Super>2`,
-//! `<Super>H`) resolve through the active keymap in Mutter, so
-//! they are `None` here — the consequence is that a foreign
-//! `<Super>2` binding is never stripped as a conflict with
-//! physical Digit2 (it stays, and the TS binder's own grab probe
-//! reports the real conflict at bind time).
+//! (evdev+8), lower-case letter keysyms, digit keysyms, and the
+//! named navigation keys below map to [`KeyCode`]s - but only with
+//! at least one verified modifier, matching how the backend
+//! consumes bindings (bare letters/F-keys are ordinary typing or
+//! unbound, never stripped). Uppercase-letter keysyms (`<Super>H`)
+//! still resolve through the active keymap in Mutter, so they are
+//! `None` here.
+//!
+//! Digit keysyms (`<Super>2`, `<Shift><Super>2`) map to the
+//! physical Digit keys deliberately. Mutter resolves a keysym to
+//! keycodes through the active keymap
+//! (`add_keysym_keycodes_from_layout`, `src/core/keybindings.c`):
+//! it takes the first level at which the keysym appears and grabs
+//! those keycodes with the chord's mask, which is exactly the
+//! keycode our raw `0xNN` chords grab. In layouts where digits are
+//! shifted symbols (AZERTY, BE, Bepo), the digit keysym sits at
+//! level 1 on its own AE key, so the contested keycode is the same
+//! physical digit key. The known limitation is layouts that place
+//! a digit keysym elsewhere: Hungarian (`hu`) puts `0` on the TLDE
+//! key and has no `0` on AE10, and a few variants (one-handed
+//! Dvorak, Colemak-DH wide, Dvorak Programmer, some Lithuanian
+//! layouts) relocate digits. There a foreign `<Super>0` grabs a
+//! different keycode than physical Digit0, so treating it as a
+//! conflict clears a chord that was not blocking the grab. That
+//! only ever happens through the displayed, explicitly approved
+//! Apply strip and is exactly restored on Restore; no exception
+//! table is kept.
 
 use std::fmt;
 
@@ -324,9 +341,11 @@ pub(super) fn format_physical_accelerator(
 /// alias for a physical category (`Control`/`Ctrl`/`Ctl`/`Primary`,
 /// `Alt`/`Mod1`, `Shift`/`Shft`, `Super` - all case-insensitive per
 /// Mutter's parser) *and* the key maps layout-independently (raw
-/// `0xNN` keycodes, lowercase letters, named navigation keys, F1-F24).
+/// `0xNN` keycodes, lowercase letters, digit keysyms, named
+/// navigation keys, F1-F24; see the module docs for the digit
+/// keysym layout caveat).
 /// In particular `<Meta>`, `<Hyper>`, `<Mod2>`..`<Mod5>`, `<Win>`,
-/// `<Cmd>` spellings, digit/uppercase keysyms, padded or duplicate-
+/// `<Cmd>` spellings, uppercase keysyms, padded or duplicate-
 /// modifier text, disable markers (`""`, `"disabled"`) and anything
 /// else are `None`: preserve the entry verbatim, never strip it.
 pub(super) fn parse_physical_accelerator(text: &str) -> Option<PhysicalChord> {
@@ -370,8 +389,10 @@ fn verified_modifier(name: &str) -> Option<ModFlag> {
     }
 }
 
-/// Layout-independent key spellings only. Digit/uppercase keysyms
-/// intentionally absent: Mutter resolves them via the active keymap.
+/// Layout-independent key spellings only, plus digit keysyms
+/// (mapped to the physical digit row; see module docs for the
+/// layout caveat). Uppercase letter keysyms intentionally absent:
+/// Mutter resolves them via the active keymap.
 fn physical_key(spelling: &str) -> Option<KeyCode> {
     if let Some(code) = spelling.strip_prefix("0x")
         && code.len() == 2
@@ -393,6 +414,21 @@ fn physical_key(spelling: &str) -> Option<KeyCode> {
     }
     if spelling.len() == 1 {
         let byte = spelling.as_bytes()[0];
+        if byte.is_ascii_digit() {
+            return Some(match byte {
+                b'1' => KeyCode::Digit1,
+                b'2' => KeyCode::Digit2,
+                b'3' => KeyCode::Digit3,
+                b'4' => KeyCode::Digit4,
+                b'5' => KeyCode::Digit5,
+                b'6' => KeyCode::Digit6,
+                b'7' => KeyCode::Digit7,
+                b'8' => KeyCode::Digit8,
+                b'9' => KeyCode::Digit9,
+                b'0' => KeyCode::Digit0,
+                _ => return None,
+            });
+        }
         if byte.is_ascii_lowercase() {
             return Some(match byte {
                 b'a' => KeyCode::KeyA,
@@ -647,6 +683,30 @@ mod tests {
             parse_physical_accelerator("<Shift><Super>0x0a"),
             Some(phys(true, false, false, true, KeyCode::Digit1))
         );
+        // Digit keysyms map to the physical digit row (module docs
+        // carry the layout caveat, e.g. Hungarian TLDE `0`).
+        for (digit, key) in [
+            ('1', KeyCode::Digit1),
+            ('2', KeyCode::Digit2),
+            ('3', KeyCode::Digit3),
+            ('4', KeyCode::Digit4),
+            ('5', KeyCode::Digit5),
+            ('6', KeyCode::Digit6),
+            ('7', KeyCode::Digit7),
+            ('8', KeyCode::Digit8),
+            ('9', KeyCode::Digit9),
+            ('0', KeyCode::Digit0),
+        ] {
+            assert_eq!(
+                parse_physical_accelerator(&format!("<Super>{digit}")),
+                Some(phys(true, false, false, false, key)),
+                "<Super>{digit}"
+            );
+        }
+        assert_eq!(
+            parse_physical_accelerator("<Shift><Super>2"),
+            Some(phys(true, false, false, true, KeyCode::Digit2))
+        );
         // Verified Mutter aliases (case-insensitive, meta-accel-parse.c).
         for spelling in ["<Control>x", "<Ctrl>x", "<Ctl>x", "<Primary>x", "<CTRL>x"] {
             assert_eq!(
@@ -691,7 +751,6 @@ mod tests {
         }
         // Layout-dependent keysyms: consequences documented at module top.
         for spelling in [
-            "<Super>2",
             "<Super>H",
             "<Super>KP_1",
             "<Super>XF86AudioPlay",
