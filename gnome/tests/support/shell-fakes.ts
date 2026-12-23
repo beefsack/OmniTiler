@@ -998,7 +998,7 @@ export function applyHost(opts: {
 export function observedFact(win: string, rect: { x: number; y: number; w: number; h: number }, fullScreen = false): import("../../src/observe").ObservedWindowFact {
     return {
         win, out: "o0", rect, nativeWs: "w0",
-        minimized: false, hidden: false, fullScreen, maximized: false, maximizeFlags: 0,
+        minimized: false, hidden: false, fullScreen, fullScreenable: true, maximized: false, maximizeFlags: 0,
         alwaysOnAllWorkspaces: false, above: false, below: null,
         modal: false, transient: false, transientFor: null, resizable: null,
         hints: { minW: null, minH: null, maxW: null, maxH: null },

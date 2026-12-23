@@ -174,6 +174,12 @@ export interface ObservedWindowFact {
     // when these reads fail, so emitted facts are always boolean.
     readonly hidden: boolean;
     readonly fullScreen: boolean;
+    // Native fullscreen exitability: true only on a proved
+    // is_fullscreen() read of a managed row (Mutter's
+    // unfullscreen has no gate beyond override-redirect, and
+    // override-redirect rows never reach this fact). Null when
+    // the native read is absent or failed.
+    readonly fullScreenable: boolean | null;
     readonly maximized: boolean | null;
     readonly maximizeFlags: number;
     // Effective on-all-workspaces (see effectiveStickyOf): the
@@ -743,11 +749,13 @@ export function captureObservation(
         }
         let minimized: boolean;
         let fullScreen = false;
+        let fullScreenable: boolean | null = null;
         let alwaysOnAll: boolean | null = false;
         let above = false;
         try {
             minimized = win.minimized;
             fullScreen = win.is_fullscreen() === true;
+            fullScreenable = true;
             alwaysOnAll = nativeStickyOf(win, primaryOnly, monitorIndex === primaryMonitorIndex);
             above = win.is_above() === true;
         } catch (error) {
@@ -857,6 +865,7 @@ export function captureObservation(
             minimized: minimized === true,
             hidden,
             fullScreen,
+            fullScreenable,
             maximized,
             maximizeFlags,
             alwaysOnAllWorkspaces: alwaysOnAll,

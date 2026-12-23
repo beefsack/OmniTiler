@@ -1723,6 +1723,98 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("Super+F11 enters then exits fullscreen through the real broker", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 800, height: 600 }, workspace);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(win.fullscreen, false);
+
+            // Entry: the broker reply's fullscreen target actuates.
+            assert.equal(__pressWmAction("toggle-fullscreen"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(win.fullscreen, true, "first press enters fullscreen");
+
+            // Settle the entry attempt on a fresh capture, then exit:
+            // the readable fullscreen row must report exitable so the
+            // core exit gate passes instead of consuming state-unknown.
+            display.fire("notify::focus-window");
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(__pressWmAction("toggle-fullscreen"), true);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(win.fullscreen, false, "second press exits fullscreen");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("toggle-maximize clears native fullscreen through the real broker", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 800, height: 600 }, workspace);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+
+            assert.equal(__pressWmAction("toggle-fullscreen"), true);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(win.fullscreen, true, "entered fullscreen");
+            display.fire("notify::focus-window");
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+
+            // Maximize on a fullscreen window clears the fullscreen
+            // leg first; that clear needs the same exitable fact.
+            assert.equal(__pressWmAction("toggle-maximize"), true);
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(win.fullscreen, false, "maximize press leaves fullscreen");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
     it("a stale crossing reply spends no focus; the fresh retry still carries the hit", async () => {
         gjsFake.reset();
         __resetMain();

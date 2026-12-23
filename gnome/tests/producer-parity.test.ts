@@ -74,7 +74,14 @@ class FakeWindow implements WindowLike {
     get_sandboxed_app_id(): string | null { return "FakeApp"; }
     get_workspace(): WorkspaceLike | null { return this.workspace; }
     get_monitor(): number { return this.monitor; }
-    is_fullscreen(): boolean { return false; }
+    fullscreen = false;
+    fullscreenThrows = false;
+    is_fullscreen(): boolean {
+        if (this.fullscreenThrows) {
+            throw new Error("no fullscreen read");
+        }
+        return this.fullscreen;
+    }
     get_maximize_flags(): number { return 0; }
     get_maximized(): number { return 0; }
     is_maximized(): boolean { return false; }
@@ -310,6 +317,33 @@ describe("producer parity: every MetaWindowType encodes", () => {
             assert.equal(legal[row.type as string], true, `illegal wire type ${String(row.type)}`);
             assert.ok(typeof row.out === "string" && row.out.length > 0);
         }
+    });
+
+    it("reports fullscreen exitability from the readable native state", () => {
+        const manager = new FakeManager();
+        const win = new FakeWindow(300, 0, manager.workspace);
+        win.fullscreen = true;
+        const display = new FakeDisplay(manager, [win], 1, win);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+        assert.ok(snap !== null);
+        assert.equal(snap.windows.length, 1);
+        assert.equal(snap.windows[0]?.fullScreen, true);
+        // Mutter can unfullscreen every managed (non-override-redirect)
+        // window, so a readable fullscreen row reports exitable true:
+        // core's exit gate requires exactly this fact.
+        const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0]?.fullscreenExitable, true, JSON.stringify(rows[0]));
+
+        // Unreadable fullscreen state never reports exitable: the row
+        // holds out of the capture instead of proving an exit.
+        const blind = new FakeWindow(301, 0, manager.workspace);
+        blind.fullscreenThrows = true;
+        const blindDisplay = new FakeDisplay(manager, [blind], 0, null);
+        const blindSnap = captureObservation(makeHost(blindDisplay), [], readyConfig(["DP-1"]));
+        assert.ok(blindSnap !== null);
+        assert.equal(blindSnap.windows.length, 0);
+        assert.equal(blindSnap.complete, false);
     });
 
     it("maps legacy FrameType when get_window_type is absent", () => {
@@ -757,7 +791,7 @@ describe("primary-only producer (M2)", () => {
         const fact = {
             win: "641", out: "o-DP-1", rect: { x: 0, y: 0, w: 800, h: 600 }, nativeWs: "w1",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null, modal: false,
+            alwaysOnAllWorkspaces: false, above: false, below: null, modal: false, fullScreenable: true,
             transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,

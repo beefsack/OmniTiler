@@ -201,7 +201,7 @@ describe("apply fences", () => {
         const observed = new Map([["30", {
             win: "30", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null, fullScreenable: true,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -300,7 +300,7 @@ describe("apply fences", () => {
         const observed = new Map([["31", {
             win: "31", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null, fullScreenable: true,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -325,7 +325,7 @@ describe("apply fences", () => {
         const observed = new Map([["32", {
             win: "32", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null, fullScreenable: true,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -351,7 +351,7 @@ describe("apply fences", () => {
         const observed = new Map([["32", {
             win: "32", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null, fullScreenable: true,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -487,7 +487,7 @@ describe("apply fences", () => {
         const observed = new Map([["33", {
             win: "33", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null, fullScreenable: true,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,
@@ -753,7 +753,7 @@ describe("apply fences", () => {
         const observed = new Map([["34", {
             win: "34", out: "o0", rect: { x: 0, y: 0, w: 100, h: 100 }, nativeWs: "w0",
             minimized: false, hidden: false, fullScreen: false, maximized: false, maximizeFlags: 0,
-            alwaysOnAllWorkspaces: false, above: false, below: null,
+            alwaysOnAllWorkspaces: false, above: false, below: null, fullScreenable: true,
             modal: false, transient: false, transientFor: null, resizable: null,
             hints: { minW: null, minH: null, maxW: null, maxH: null },
             title: "t", appId: "App", windowType: "normal", wantsInput: true,

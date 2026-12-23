@@ -32,7 +32,7 @@ function windowFactOf(row: ObservedWindowFact): WorldWindowFact {
         resizable: row.resizable,
         above: row.above,
         below: row.below,
-        fullScreenable: null,
+        fullScreenable: row.fullScreenable,
         minimized: row.minimized,
         hidden: row.hidden,
         fullScreen: row.fullScreen,

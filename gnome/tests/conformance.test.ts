@@ -732,7 +732,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 ...observedFact("win-a", rect),
                 out: "out-a",
                 nativeWs: "native-a",
-                alwaysOnAllWorkspaces: sticky,
+                alwaysOnAllWorkspaces: sticky, fullScreenable: true,
             }]]);
 
             const bootInner = buildWorldReportV4InnerJson(reportFor(false, homeRect));
