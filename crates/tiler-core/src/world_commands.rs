@@ -238,16 +238,19 @@ impl WorldTransaction<'_> {
                 target_output,
                 target_workspace,
                 follow,
-            } => self.start_send(
-                issue,
-                command_seq,
-                window,
-                target_output,
-                &target_workspace.0,
-                *follow,
-                by_id,
-                held_scopes,
-            ),
+            } => {
+                let window = self.send_subject(window);
+                self.start_send(
+                    issue,
+                    command_seq,
+                    &window,
+                    target_output,
+                    &target_workspace.0,
+                    *follow,
+                    by_id,
+                    held_scopes,
+                )
+            }
             WorldCommand::SelectWorkspace { output, workspace } => {
                 // Global-unique visible-elsewhere swap: selecting a target
                 // visible on another output exchanges the two views instead
@@ -759,7 +762,8 @@ impl WorldTransaction<'_> {
                 delta,
                 follow,
             } => {
-                let Some(source_row) = by_id.get(window) else {
+                let window = self.send_subject(window);
+                let Some(source_row) = by_id.get(&window) else {
                     return CommandApplied::Rejected {
                         kind: KIND_SEND_WINDOW,
                         message: MSG_SEND_WINDOW,
@@ -796,7 +800,7 @@ impl WorldTransaction<'_> {
                 self.start_send(
                     issue,
                     command_seq,
-                    window,
+                    &window,
                     &source,
                     &target_workspace,
                     *follow,
@@ -810,6 +814,7 @@ impl WorldTransaction<'_> {
                 index,
                 follow,
             } => {
+                let window = self.send_subject(window);
                 // D5.2(e) clarification (User 2026-12-21): for 0.1, only
                 // implicit CurrentFocus/HomeThenAction numbered follow sends
                 // (1..=9) from a proved static secondary to an existing
@@ -819,12 +824,12 @@ impl WorldTransaction<'_> {
                     && matches!(source, SendSource::HomeThenAction)
                     && let Some(frozen) = frozen_send_source.as_ref()
                     && let Some((primary, target)) =
-                        self.implicit_primary_numbered_follow_target(window, frozen, *index, by_id)
+                        self.implicit_primary_numbered_follow_target(&window, frozen, *index, by_id)
                 {
                     return self.start_output_send(
                         issue,
                         command_seq,
-                        window,
+                        &window,
                         &primary,
                         &target,
                         *follow,
@@ -847,7 +852,7 @@ impl WorldTransaction<'_> {
                 self.start_numbered_send(
                     issue,
                     command_seq,
-                    window,
+                    &window,
                     &output,
                     *index,
                     *follow,
@@ -895,15 +900,18 @@ impl WorldTransaction<'_> {
                 window: WindowSubject::Window(window),
                 direction,
                 follow,
-            } => self.send_directional(
-                issue,
-                command_seq,
-                window,
-                *direction,
-                *follow,
-                by_id,
-                held_scopes,
-            ),
+            } => {
+                let window = self.send_subject(window);
+                self.send_directional(
+                    issue,
+                    command_seq,
+                    &window,
+                    *direction,
+                    *follow,
+                    by_id,
+                    held_scopes,
+                )
+            }
             WorldCommand::MigrateDirectional { direction } => {
                 // Direction-only commands resolve no output: the frozen
                 // pre-observation source (output plus its retained view)

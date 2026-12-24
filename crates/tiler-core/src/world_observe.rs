@@ -723,9 +723,9 @@ impl WorldTransaction<'_> {
         if derived.own_excluded || derived.excluded {
             return None;
         }
-        // Transient root homing (non-host-owned only, contract
-        // amendment 2026-12-24): a transient with a resolvable root
-        // owner logically homes at the root owner's home, whatever its
+        // Modal transient root homing (non-host-owned only, contract
+        // amendment 2026-12-24): a modal dialog with a resolvable root
+        // logically homes at the root's home, whatever its
         // own sticky value, so it moves and follows visibility with the
         // owner. In-flight transfers keep their shielded homing below;
         // a broken chain falls through to ordinary homing (never homed

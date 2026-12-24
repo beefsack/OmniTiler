@@ -55,7 +55,7 @@ Gaps (paths under `crates/tiler-core/src/` unless stated):
 |---|---|---|---|
 | G1 | Visibility targets exist only for a selection. A send without follow, a restored window or a new window on a hidden workspace is never hidden | `world_selection/command.rs` `apply_one_pending_selection`; `world_sends.rs` `settle_send`. Windows covers membership moves in its own crate: `move_membership` in `tiler-windows` (`world_native_ops.rs`) hides when the target workspace is not that output's current view, and reveals and writes the frame when it is | `levelTriggeredVisibility`: an eligible window is shown iff its home is its output's current view |
 | G2 | Maximised (GNOME declares `maximize`), fullscreen and minimised windows get no hide target. Settlement also requires not minimised and not host-hidden, so relaxing targets alone would leave a hide that can never confirm | `command.rs` `decorate_selection_visibility`, `selection_member_blocked`, `selection_route_eligible`; `terminal.rs` `switch_confirms_target`, `prove_selection_arrival`; `feedback.rs` `observed_member_confirms`; `world_commands.rs` `staged_hidden` | Capability `stateNeutralSuppression` ("suppression leaves window state untouched") relaxes the state facts in all of these, except that arrival proof for shows (`prove_selection_arrival`) stays strict: stage 4 must check that a minimised hidden window given focus is unminimised. The report stays truthful (`hostHidden`, `suppressionOwned` both true), so layout never writes to hidden windows |
-| G3 | A dialog is homed to the current view, not its parent's workspace | `world_members.rs` `reconcile_members`. GNOME reports the parent as `owner` (`observe.ts` `transientFor`); `WindowFact.parent` is unused | Where core assigns homes (`hostOwned:false`), a transient takes its root owner's home, moves with it, and follows it for visibility whatever its own sticky value. General behaviour, no capability |
+| G3 | A dialog is homed to the current view, not its parent's workspace | `world_members.rs` `reconcile_members`. GNOME reports the parent as `owner` (`observe.ts` `transientFor`); `WindowFact.parent` is unused | Where core assigns homes (`hostOwned:false`), a modal dialog takes the home of the window it blocks, moves with it, and follows it for visibility whatever its own sticky value. Sending the dialog sends that window, and both move together; if that window cannot be moved, the send is refused and neither moves. Any other window with a parent is an ordinary window with its own home, and is sent individually. General behaviour, no capability |
 | G4 | A fresh handshake puts every window on current views; nothing can seed a workspace | `world_members.rs` `reconcile_members` | Persist homes (§4) |
 | G5 | Lock resume refuses `host_owned:false`, and the whole proof is native-order based | `world_retention.rs` `capture_snapshot`, `physical_order`, `verify_proof`; the grant also drives GNOME's workspace seeding (`capture-loop.ts`) | **Deferred** (User 2026-12-24); required before default-on, tested on a real lock. Until then unlock makes a fresh handshake that restores stored homes and float/sticky choices; tile order, workspace history and which workspace each display was showing are not retained. Later fix: a second resume arm (same connector set, stable window ids, per-output workspaces rebound by ordinal, empty native roster, no seeding loop) |
 | G6 | `focus` on a hidden-workspace window is refused and does not switch | `world_commands.rs` `Focus` arm, `staged_hidden` | `focus{win}` on a window whose suppression we own selects its workspace first. General behaviour, no capability |
@@ -80,9 +80,10 @@ Gating, checked against what Windows and KDE send today:
   is). It stays opt-in in 0.1 under a second capability,
   `levelTriggeredVisibility`, true only for GNOME tiler-owned mode (settled
   User 2026-12-24); Windows adopts the rule after 0.1.
-- **G3** is general for `hostOwned:false`. Windows sends `owner` and `parent`
-  as null (`tiler-windows` `world_capture.rs` `window_fact`), so it does not
-  change. KDE and native GNOME are `hostOwned:true` and keep native homes.
+- **G3** is general for `hostOwned:false`. Windows sends `owner`, `parent` and
+  `modal` as null (`tiler-windows` `world_capture.rs` `window_fact`), so it
+  does not change. KDE and native GNOME are `hostOwned:true` and keep native
+  homes.
 - **G6** is general. No production Windows code builds `WorldCommand::Focus`
   (only tests do), and KDE owns no suppression, so neither changes.
 
@@ -220,10 +221,11 @@ store.
 
 ## 5. Focus and ordering
 
-A **family** is a window plus all its transients, followed transitively. It
-hides and shows as one, decided by its root's home (output and workspace),
-whichever display each member is on. The walk follows `get_transient_for()`
-over every `Meta.Window`, not only those OmniTiler manages. It is all or
+A **family** is a window plus its chain of modal dialogs, followed
+transitively over modal owners. It hides and shows as one, decided by its
+root's home (output and workspace), whichever display each member is on. The
+walk follows modal owners (`get_modal_transient`) over every `Meta.Window`,
+not only those OmniTiler manages. It is all or
 nothing: if any ancestor or member cannot be hidden (excluded, unmanaged by
 OmniTiler, held, unreadable, or the root is user-sticky), the whole family
 stays shown. The one exception is a leaf override-redirect or popup window,
@@ -231,9 +233,11 @@ such as an open menu: it has no transients and cannot be a modal dialog's
 ancestor, so it is ignored rather than blocking the family. A native pin is
 judged on the root only (§8). Inhibiting only a parent leaves its attached
 modal dialog visible and focused `[live]`.
-Core side: a transient whose root owner is unreadable
-or unmanaged is not homed from that root, core publishes no controlled hide
-for it, and the family stays shown ([Resilience](../principles.md#resilience)).
+Core side: a modal dialog takes its root's home and moves with it; sending
+the dialog sends its root, and a refused root refuses the send with neither
+moving. A modal dialog whose root owner is unreadable or unmanaged is not
+homed from that root, core publishes no controlled hide for it, and the
+family stays shown ([Resilience](../principles.md#resilience)).
 
 Switch sequence, extending the contract's
 [apply rule](../porting/world-contract.md#normative-apply-rule). Today
@@ -504,8 +508,8 @@ Tiler-owned mode has no resume in this version; unlock makes a fresh handshake.
 
 ## 8. Window kinds
 
-- **Sticky:** a family whose root is sticky is never hidden. A pin on a dialog
-  alone is ignored and it hides with its parent. Observed `[live]`: a user's `stick()` sets
+- **Sticky:** a family whose root is sticky is never hidden. A pin on a modal
+  dialog alone is ignored and it hides with its parent. Observed `[live]`: a user's `stick()` sets
   `is_on_all_workspaces()`, not `is_always_on_all_workspaces()`, so the test is
   the existing `gnome/src/observe.ts` `nativeStickyOf` (which ignores the forced
   value on secondaries under primary-only). Dialogs of a secondary-display
@@ -663,6 +667,9 @@ live.
     hiding it); record whether any request interrupts play.
 11. **[lock setup]** Before the mode is on by default: lock resume (G5, deferred,
     User 2026-12-24) is built and tested on a real lock.
+12. Before the mode ships: a repeated live test with a non-modal dialog and
+    its app on different workspaces, in both focus states - sending either
+    moves only that window, with no Shell crash and no repeated writes.
 
 ## Wording landed
 

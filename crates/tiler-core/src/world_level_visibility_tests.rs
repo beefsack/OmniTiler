@@ -82,6 +82,13 @@ fn sfact(window: &str, output: &str, x: i32) -> WindowFact {
 
 fn transient(fact: &mut WindowFact, owner: &str) {
     fact.transient = Some(true);
+    fact.modal = Some(true);
+    fact.owner = Some(WindowId(owner.to_owned()));
+}
+
+fn nonmodal_dialog(fact: &mut WindowFact, owner: &str) {
+    fact.transient = Some(true);
+    fact.modal = Some(false);
     fact.owner = Some(WindowId(owner.to_owned()));
 }
 
@@ -1428,4 +1435,814 @@ fn sticky_null_on_proved_static_secondary_admits_only_for_native_sticky_non_host
         derived_hold(&held, "w2"),
         "sticky null without a proved primary must hold"
     );
+}
+
+/// Settle a send with the adapter's proving attempt, then two plain
+/// repeats. Returns the last two replies so callers can pin stable
+/// visibility revisions (no repeated writes) across further reports.
+fn proven_settle(
+    engine: &mut WorldEngine,
+    seq: u64,
+    facts: Vec<WindowFact>,
+    focused: &str,
+    attempts: Vec<MemberAttempt>,
+    second_screen: bool,
+) -> (
+    crate::world_report::WorldReplyV4,
+    crate::world_report::WorldReplyV4,
+) {
+    let mut attempt_report = report(seq, facts.clone(), None, None, focused);
+    attempt_report.member_attempts = attempts;
+    if second_screen {
+        attempt_report.screens.push(screen("out-b", 800));
+    }
+    let _ = accepted(engine, &attempt_report);
+    let mut first_repeat = report(seq + 1, facts.clone(), None, None, focused);
+    if second_screen {
+        first_repeat.screens.push(screen("out-b", 800));
+    }
+    let first = accepted(engine, &first_repeat);
+    let mut second_repeat = report(seq + 2, facts, None, None, focused);
+    if second_screen {
+        second_repeat.screens.push(screen("out-b", 800));
+    }
+    let second = accepted(engine, &second_repeat);
+    (first, second)
+}
+
+fn assert_settled(engine: &WorldEngine, label: &str) {
+    assert!(
+        engine.world.settlement.retained.is_empty(),
+        "{label}: no retained transfer after settling, got {:?}",
+        engine.world.settlement.retained
+    );
+}
+
+fn revs_stable(
+    first: &crate::world_report::WorldReplyV4,
+    second: &crate::world_report::WorldReplyV4,
+    windows: &[&str],
+) {
+    for window in windows {
+        assert_eq!(
+            row(second, window).visibility.map(|target| target.revision),
+            row(first, window).visibility.map(|target| target.revision),
+            "{window} keeps a stable visibility revision (no write loop)"
+        );
+    }
+}
+
+fn modal_facts() -> Vec<WindowFact> {
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    vec![sfact("w1", "out-a", 0), w2]
+}
+
+#[test]
+fn nonmodal_dialog_send_to_workspace_moves_only_the_dialog() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let mut w2 = sfact("w2", "out-a", 100);
+    nonmodal_dialog(&mut w2, "w1");
+    let facts = vec![sfact("w1", "out-a", 0), w2];
+    let introduced = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    assert_eq!(
+        row(&introduced, "w2").workspace,
+        home,
+        "non-modal dialog starts on its own current-view home"
+    );
+    // Focused dialog send: the dialog alone moves (pre-change it was
+    // homed from its owner and pulled back; a focused send executed).
+    let sent = send(&mut engine, 3, "w2", &away, facts.clone());
+    assert_eq!(row(&sent, "w2").workspace, away, "dialog sent away");
+    assert_eq!(row(&sent, "w1").workspace, home, "app stays home");
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts,
+        "",
+        vec![proving_attempt("op-3", "w2", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w2").workspace, away, "dialog stays away");
+    assert_eq!(row(&second, "w1").workspace, home, "app never moved");
+    revs_stable(&first, &second, &["w1", "w2"]);
+    assert_settled(&engine, "non-modal workspace send");
+}
+
+#[test]
+fn nonmodal_dialog_send_to_another_output_moves_only_the_dialog() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut boot_report = report(
+        1,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+        None,
+        None,
+        "",
+    );
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let ring_b = ring_ids(&boot, "out-b");
+    let away_b = ring_b[0].clone();
+    let mut w2 = sfact("w2", "out-a", 100);
+    nonmodal_dialog(&mut w2, "w1");
+    let mut intro = report(
+        2,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800), w2],
+        None,
+        None,
+        "",
+    );
+    intro.screens.push(screen("out-b", 800));
+    let _ = accepted(&mut engine, &intro);
+    let mut w2_b = sfact("w2", "out-b", 900);
+    nonmodal_dialog(&mut w2_b, "w1");
+    let arrival = vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800), w2_b];
+    let mut send_report = report(
+        3,
+        arrival.clone(),
+        Some(3),
+        Some(WorldCommand::SendDirectional {
+            window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            direction: crate::directional::Direction::Right,
+            follow: false,
+        }),
+        "w2",
+    );
+    send_report.screens.push(screen("out-b", 800));
+    let sent = accepted(&mut engine, &send_report);
+    assert_eq!(row(&sent, "w2").output.0, "out-b", "dialog crossed");
+    assert_eq!(row(&sent, "w2").workspace, away_b);
+    assert_eq!(row(&sent, "w1").output.0, "out-a", "app stays behind");
+    let attempt = MemberAttempt {
+        operation_id: "op-3".to_owned(),
+        window: WindowId("w2".to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: away_b.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(ring_ids(&sent, "out-a")[0].clone()),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(away_b.clone()),
+        }),
+        attempt_ms: 7,
+    };
+    let (first, second) = proven_settle(&mut engine, 4, arrival, "", vec![attempt], true);
+    assert_eq!(row(&second, "w2").output.0, "out-b");
+    assert_eq!(row(&second, "w1").output.0, "out-a", "app never crossed");
+    assert_eq!(
+        row(&second, "w3").output.0,
+        "out-b",
+        "destination tenant stays"
+    );
+    revs_stable(&first, &second, &["w1", "w2", "w3"]);
+    assert_settled(&engine, "non-modal cross-output send");
+}
+
+#[test]
+fn app_send_leaves_its_nonmodal_dialog_behind() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let mut w2 = sfact("w2", "out-a", 100);
+    nonmodal_dialog(&mut w2, "w1");
+    let facts = vec![sfact("w1", "out-a", 0), w2];
+    let _ = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    let _sent = send(&mut engine, 3, "w1", &away, facts.clone());
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts,
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w1").workspace, away, "app moved");
+    assert_eq!(
+        row(&second, "w2").workspace,
+        home,
+        "non-modal dialog keeps its own home behind the app"
+    );
+    assert!(
+        row(&second, "w2")
+            .visibility
+            .is_some_and(|target| target.shown),
+        "dialog stays shown on its own current home"
+    );
+    revs_stable(&first, &second, &["w1", "w2"]);
+    assert_settled(&engine, "app send with non-modal dialog");
+}
+
+#[test]
+fn modal_dialog_relative_send_moves_root_and_dialog() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let facts = modal_facts();
+    let _ = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    // SendRelative on the focused modal dialog swaps to its root.
+    let sent = accepted(
+        &mut engine,
+        &report(
+            3,
+            facts.clone(),
+            Some(3),
+            Some(WorldCommand::SendRelative {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+                source: crate::world_report::SendSource::Explicit(OutputId("out-a".to_owned())),
+                delta: 1,
+                follow: false,
+            }),
+            "w2",
+        ),
+    );
+    assert_eq!(row(&sent, "w1").workspace, away, "root sent away");
+    // The dialog's derived home lands on the next report's homing pass.
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts,
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    for window in ["w1", "w2"] {
+        assert_eq!(
+            row(&second, window).workspace,
+            away,
+            "{window} moved together"
+        );
+        assert!(
+            !row(&second, window)
+                .visibility
+                .expect("level hide on away home")
+                .shown
+        );
+    }
+    assert!(
+        row(&second, "w1").allocation.is_some(),
+        "tiled root joins the destination layout as a leaf"
+    );
+    revs_stable(&first, &second, &["w1", "w2"]);
+    assert_settled(&engine, "modal relative send");
+}
+
+#[test]
+fn modal_dialog_send_with_follow_moves_root_and_dialog() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let facts = modal_facts();
+    let _ = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    let sent = accepted(
+        &mut engine,
+        &report(
+            3,
+            facts.clone(),
+            Some(3),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(away.clone()),
+                follow: true,
+            }),
+            "w2",
+        ),
+    );
+    assert_eq!(
+        row(&sent, "w1").workspace,
+        away,
+        "root sent away with follow"
+    );
+    // Focus may land on the root; GNOME redirects it to the modal.
+    let effect = sent
+        .focus_request
+        .as_ref()
+        .expect("follow grants a focus effect");
+    assert_eq!(effect.target.0, "w1", "follow focus lands on the root");
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts,
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    for window in ["w1", "w2"] {
+        assert_eq!(
+            row(&second, window).workspace,
+            away,
+            "{window} settled away"
+        );
+        assert!(
+            row(&second, window)
+                .visibility
+                .expect("shown on followed view")
+                .shown,
+            "{window} shown on the followed destination"
+        );
+    }
+    revs_stable(&first, &second, &["w1", "w2"]);
+    assert_settled(&engine, "modal follow send");
+}
+
+#[test]
+fn modal_dialog_send_to_another_output_moves_root_and_dialog() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut boot_report = report(
+        1,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+        None,
+        None,
+        "",
+    );
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let ring_a = ring_ids(&boot, "out-a");
+    let home_a = ring_a[0].clone();
+    let away_b = ring_ids(&boot, "out-b")[0].clone();
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let mut intro = report(
+        2,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800), w2],
+        None,
+        None,
+        "",
+    );
+    intro.screens.push(screen("out-b", 800));
+    let _ = accepted(&mut engine, &intro);
+    let mut send_report = report(
+        3,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800), {
+            let mut d = sfact("w2", "out-a", 100);
+            transient(&mut d, "w1");
+            d
+        }],
+        Some(3),
+        Some(WorldCommand::SendDirectional {
+            window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            direction: crate::directional::Direction::Right,
+            follow: false,
+        }),
+        "w2",
+    );
+    send_report.screens.push(screen("out-b", 800));
+    let sent = accepted(&mut engine, &send_report);
+    assert_eq!(
+        row(&sent, "w1").output.0,
+        "out-b",
+        "root crossed with dialog"
+    );
+    assert_eq!(row(&sent, "w1").workspace, away_b);
+    let mut w2_b = sfact("w2", "out-b", 900);
+    transient(&mut w2_b, "w1");
+    let arrival = vec![sfact("w1", "out-b", 800), sfact("w3", "out-b", 1000), w2_b];
+    let attempt = MemberAttempt {
+        operation_id: "op-3".to_owned(),
+        window: WindowId("w1".to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: away_b.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(home_a),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(away_b.clone()),
+        }),
+        attempt_ms: 7,
+    };
+    let (first, second) = proven_settle(&mut engine, 4, arrival, "", vec![attempt], true);
+    for window in ["w1", "w2", "w3"] {
+        assert_eq!(
+            row(&second, window).workspace,
+            away_b,
+            "{window} at destination"
+        );
+    }
+    let root_alloc = row(&second, "w1")
+        .allocation
+        .expect("root tiled at destination");
+    let tenant_alloc = row(&second, "w3")
+        .allocation
+        .expect("destination tenant stays tiled");
+    assert_ne!(
+        root_alloc, tenant_alloc,
+        "tiled root joins the destination layout beside its tenant"
+    );
+    assert!(
+        row(&second, "w2")
+            .visibility
+            .expect("dialog shown at destination home")
+            .shown
+    );
+    revs_stable(&first, &second, &["w1", "w2", "w3"]);
+    assert_settled(&engine, "modal cross-output send");
+}
+
+#[test]
+fn modal_on_modal_on_app_numbered_send_moves_all_three() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let chain = |w2_out: &str, w3_out: &str| {
+        let mut w2 = sfact("w2", w2_out, 100);
+        transient(&mut w2, "w1");
+        let mut w3 = sfact("w3", w3_out, 200);
+        transient(&mut w3, "w2");
+        vec![sfact("w1", "out-a", 0), w2, w3]
+    };
+    let facts = chain("out-a", "out-a");
+    let introduced = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    for window in ["w2", "w3"] {
+        assert_eq!(
+            row(&introduced, window).workspace,
+            home,
+            "{window} homed at root"
+        );
+    }
+    // Numbered send from the deepest dialog swaps to the app root.
+    let sent = accepted(
+        &mut engine,
+        &report(
+            3,
+            facts.clone(),
+            Some(3),
+            Some(WorldCommand::SendNumbered {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+                source: crate::world_report::SendSource::Explicit(OutputId("out-a".to_owned())),
+                index: 2,
+                follow: false,
+            }),
+            "w3",
+        ),
+    );
+    assert_eq!(row(&sent, "w1").workspace, away, "root sent away");
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts,
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    for window in ["w1", "w2", "w3"] {
+        assert_eq!(
+            row(&second, window).workspace,
+            away,
+            "{window} settled away"
+        );
+    }
+    revs_stable(&first, &second, &["w1", "w2", "w3"]);
+    assert_settled(&engine, "modal-on-modal numbered send");
+}
+
+#[test]
+fn modal_on_nonmodal_dialog_on_app_send_moves_only_the_pair() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let mut w2 = sfact("w2", "out-a", 100);
+    nonmodal_dialog(&mut w2, "w1");
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), w2, w3];
+    let introduced = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    assert_eq!(row(&introduced, "w1").workspace, home);
+    assert_eq!(
+        row(&introduced, "w3").workspace,
+        home,
+        "modal dialog takes the non-modal dialog's home (walk stops there)"
+    );
+    let sent = send(&mut engine, 3, "w3", &away, facts.clone());
+    assert_eq!(row(&sent, "w2").workspace, away, "pair root sent away");
+    assert_eq!(row(&sent, "w1").workspace, home, "app stays home");
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts,
+        "",
+        vec![proving_attempt("op-3", "w2", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w1").workspace, home, "app never moved");
+    for window in ["w2", "w3"] {
+        assert_eq!(
+            row(&second, window).workspace,
+            away,
+            "{window} settled away"
+        );
+    }
+    revs_stable(&first, &second, &["w1", "w2", "w3"]);
+    assert_settled(&engine, "modal-on-nonmodal send");
+}
+
+#[test]
+fn modal_send_with_refused_root_moves_nothing_and_mints_nothing() {
+    let (mut engine, home, away, _boot) = two_window_boot(caps_level());
+    // Occupy the trailing spare so a numbered send takes the create
+    // path; a refused root must roll that creation back.
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w1");
+    let facts_modal = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let _ = accepted(&mut engine, &report(3, facts_modal.clone(), None, None, ""));
+    let _ = proven_settle(
+        &mut engine,
+        4,
+        facts_modal.clone(),
+        "",
+        vec![proving_attempt("op-2", "w2", &home, &away)],
+        false,
+    );
+    // Make the root sticky: it can no longer be sent.
+    let mut sticky_root = sfact("w1", "out-a", 0);
+    sticky_root.sticky = Some(true);
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w1");
+    let facts = vec![sticky_root, sfact("w2", "out-a", 100), w3];
+    let _ = plain(&mut engine, 7, facts.clone(), "");
+    let ring_before = ring_ids(&plain(&mut engine, 8, facts.clone(), ""), "out-a");
+    let counter_before = engine.world.workspace.creation_counter;
+    let refused_report = report(
+        9,
+        facts.clone(),
+        Some(9),
+        Some(WorldCommand::SendNumbered {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            source: crate::world_report::SendSource::Explicit(OutputId("out-a".to_owned())),
+            index: 0,
+            follow: false,
+        }),
+        "w3",
+    );
+    let (outcome, dispositions) = engine.handle_report(&refused_report, &[]);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply with refused command, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Refused(_))
+        ),
+        "sticky root send refuses, got {dispositions:?}"
+    );
+    assert_eq!(
+        ring_ids(&reply, "out-a"),
+        ring_before,
+        "no leftover workspace from the refused numbered send"
+    );
+    assert_eq!(
+        engine.world.workspace.creation_counter, counter_before,
+        "trailing creation rolled back"
+    );
+    assert_eq!(row(&reply, "w3").workspace, home, "dialog never moved");
+    assert_eq!(
+        row(&reply, "w2").workspace,
+        away,
+        "spare occupant never moved"
+    );
+    assert_settled(&engine, "refused root numbered send");
+    let later = plain(&mut engine, 10, facts, "");
+    assert_eq!(ring_ids(&later, "out-a"), ring_before);
+    assert_eq!(row(&later, "w3").workspace, home, "dialog stays home");
+    assert_settled(&engine, "refused root after repeat");
+}
+
+#[test]
+fn dialog_modal_flip_settles_with_stable_revisions() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let modal = modal_facts();
+    let mut nonmodal_w2 = sfact("w2", "out-a", 100);
+    nonmodal_dialog(&mut nonmodal_w2, "w1");
+    let nonmodal = vec![sfact("w1", "out-a", 0), nonmodal_w2];
+    // Both on away: send the root, prove it.
+    let _ = accepted(&mut engine, &report(2, modal.clone(), None, None, ""));
+    let _sent = send(&mut engine, 3, "w1", &away, modal.clone());
+    let _ = proven_settle(
+        &mut engine,
+        4,
+        modal.clone(),
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    // Flip to non-modal while on away: dialog keeps its away home.
+    let flipped = plain(&mut engine, 7, nonmodal.clone(), "");
+    let hide_rev = row(&flipped, "w2")
+        .visibility
+        .expect("non-modal dialog hides on its own away home")
+        .revision;
+    assert_eq!(row(&flipped, "w2").workspace, away);
+    let repeated = plain(&mut engine, 8, nonmodal.clone(), "");
+    assert_eq!(
+        row(&repeated, "w2").visibility.map(|t| t.revision),
+        Some(hide_rev),
+        "non-modal flip settles with a stable revision"
+    );
+    // Send the root back home: the now-ordinary dialog stays away.
+    let _back = send(&mut engine, 9, "w1", &home, nonmodal.clone());
+    let (first, second) = proven_settle(
+        &mut engine,
+        10,
+        nonmodal.clone(),
+        "",
+        vec![proving_attempt("op-9", "w1", &away, &home)],
+        false,
+    );
+    assert_eq!(row(&second, "w1").workspace, home, "root returned");
+    assert_eq!(
+        row(&second, "w2").workspace,
+        away,
+        "ordinary dialog stays on away"
+    );
+    revs_stable(&first, &second, &["w1", "w2"]);
+    // Flip back to modal: dialog takes its root's home again.
+    let reflipped = plain(&mut engine, 13, modal.clone(), "");
+    assert_eq!(
+        row(&reflipped, "w2").workspace,
+        home,
+        "modal again: dialog follows its root home"
+    );
+    let shown_rev = row(&reflipped, "w2")
+        .visibility
+        .expect("modal dialog shown on root home")
+        .revision;
+    assert!(row(&reflipped, "w2").visibility.is_some_and(|t| t.shown));
+    let repeated = plain(&mut engine, 14, modal, "");
+    assert_eq!(
+        row(&repeated, "w2").visibility.map(|t| t.revision),
+        Some(shown_rev),
+        "modal flip settles with a stable revision"
+    );
+    assert_settled(&engine, "modal flip");
+}
+
+#[test]
+fn broken_modal_chain_send_moves_only_the_sent_window() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut w1 = sfact("w1", "out-a", 0);
+    transient(&mut w1, "w2");
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![w1.clone(), w2.clone()], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    for window in ["w1", "w2"] {
+        assert!(
+            row(&boot, window).visibility.is_none(),
+            "{window} broken chain publishes no hide"
+        );
+    }
+    // Sending one side of the cycle moves only that window.
+    let sent = send(&mut engine, 2, "w1", &away, vec![w1.clone(), w2.clone()]);
+    assert_eq!(row(&sent, "w1").workspace, away, "sent window moves");
+    assert_eq!(row(&sent, "w2").workspace, home, "cycle partner stays");
+    let (first, second) = proven_settle(
+        &mut engine,
+        3,
+        vec![w1, w2],
+        "",
+        vec![proving_attempt("op-2", "w1", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w1").workspace, away);
+    assert_eq!(row(&second, "w2").workspace, home);
+    assert!(
+        row(&second, "w2").visibility.is_none(),
+        "broken chain stays shown after settling"
+    );
+    revs_stable(&first, &second, &["w1", "w2"]);
+    assert_settled(&engine, "broken modal chain send");
+}
+
+#[test]
+fn host_owned_modal_dialog_is_not_swapped_to_its_root() {
+    let facts = modal_facts();
+    let mut host_engine =
+        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("host-owned generation");
+    let _ = accepted(&mut host_engine, &report(1, facts.clone(), None, None, ""));
+    let tx = crate::world_transaction::WorldTransaction::new(
+        &host_engine.connection,
+        &[],
+        &mut host_engine.world,
+    );
+    assert_eq!(
+        tx.send_subject(&WindowId("w2".to_owned())),
+        WindowId("w2".to_owned()),
+        "hostOwned:true keeps the sent window itself"
+    );
+    assert_eq!(
+        tx.transient_root(&WindowId("w2".to_owned())),
+        crate::world_members::TransientRoot::Root(WindowId("w1".to_owned())),
+        "root resolution itself is ungated; only the swap helper gates"
+    );
+    drop(tx);
+    let mut engine = engine_with_caps(caps_level());
+    let _ = accepted(&mut engine, &report(1, facts, None, None, ""));
+    let tx =
+        crate::world_transaction::WorldTransaction::new(&engine.connection, &[], &mut engine.world);
+    assert_eq!(
+        tx.send_subject(&WindowId("w2".to_owned())),
+        WindowId("w1".to_owned()),
+        "hostOwned:false swaps a modal dialog send to its root"
+    );
+}
+
+#[test]
+fn modal_none_dialog_is_an_ordinary_window() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.transient = Some(true);
+    w2.modal = None;
+    w2.owner = Some(WindowId("w1".to_owned()));
+    let facts = vec![sfact("w1", "out-a", 0), w2];
+    let introduced = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    assert_eq!(
+        row(&introduced, "w2").workspace,
+        home,
+        "own current-view home"
+    );
+    // Root leaves: a modal-unknown dialog does not follow.
+    let _sent = send(&mut engine, 3, "w1", &away, facts.clone());
+    let (first, second) = proven_settle(
+        &mut engine,
+        4,
+        facts.clone(),
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w1").workspace, away, "root moved");
+    assert_eq!(
+        row(&second, "w2").workspace,
+        home,
+        "modal:None dialog keeps its own home"
+    );
+    revs_stable(&first, &second, &["w1", "w2"]);
+    // Sending it itself moves only it, back to away beside its root.
+    let sent = send(&mut engine, 7, "w2", &away, facts.clone());
+    assert_eq!(row(&sent, "w2").workspace, away, "dialog itself sent");
+    let (first, second) = proven_settle(
+        &mut engine,
+        8,
+        facts,
+        "",
+        vec![proving_attempt("op-7", "w2", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w2").workspace, away, "dialog settled away");
+    assert_eq!(
+        row(&second, "w1").workspace,
+        away,
+        "root already away, unmoved by this send"
+    );
+    revs_stable(&first, &second, &["w1", "w2"]);
+    assert_settled(&engine, "modal None dialog");
 }

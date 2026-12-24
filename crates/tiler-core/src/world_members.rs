@@ -19,13 +19,15 @@ use crate::workspace_scope::DisplacedEntry;
 use crate::world_engine::WorldEngine;
 use crate::world_report::TransferKind;
 
-/// Root-owner resolution for one staged window's transient chain
+/// Root-owner resolution for one staged window's modal transient chain
 /// (contract amendment 2026-12-24): the `owner` link (`transientFor`)
-/// walks to the root owner whose own link is absent. A chain that
+/// is followed only from a window whose `modal` fact is `Some(true)`,
+/// ending at the first window that is not modal. A modal chain that
 /// cycles, leaves the staged facts, or reaches a held or excluded
-/// (unmanaged) owner is [`Self::Broken`]: the transient is not homed
-/// from that root and its family stays shown. A window with no owner
-/// link is [`Self::NotTransient`] (its own root).
+/// (unmanaged) owner is [`Self::Broken`]: the dialog is not homed
+/// from that root and its family stays shown. A window not known
+/// modal is [`Self::NotTransient`] (its own root), whatever its
+/// owner link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TransientRoot {
     NotTransient,
@@ -186,16 +188,16 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// Resolve one staged window's transient root through `owner` links
-    /// over the staged facts (see [`TransientRoot`]). Pure read: cycles
-    /// terminate as [`TransientRoot::Broken`] via the visited set.
+    /// Resolve one staged window's modal transient root through `owner`
+    /// links over the staged facts (see [`TransientRoot`]). Pure read:
+    /// cycles terminate as [`TransientRoot::Broken`] via the visited set.
     pub(crate) fn transient_root(&self, window: &WindowId) -> TransientRoot {
         if !self
             .world
             .staged
             .facts
             .get(window)
-            .is_some_and(|fact| fact.owner.is_some())
+            .is_some_and(|fact| fact.modal == Some(true))
         {
             return TransientRoot::NotTransient;
         }
@@ -206,6 +208,9 @@ impl WorldTransaction<'_> {
             let Some(fact) = self.world.staged.facts.get(&current) else {
                 return TransientRoot::Broken;
             };
+            if fact.modal != Some(true) {
+                return TransientRoot::Root(current);
+            }
             let Some(owner) = fact.owner.clone() else {
                 return TransientRoot::Root(current);
             };
@@ -395,9 +400,9 @@ impl WorldTransaction<'_> {
                 }
             }
         }
-        // Transient root homing (non-host-owned only, contract
-        // amendment 2026-12-24): a transient with a resolvable root
-        // owner takes the root's retained home whatever its own sticky
+        // Modal transient root homing (non-host-owned only, contract
+        // amendment 2026-12-24): a modal dialog with a resolvable root
+        // takes the root's retained home whatever its own sticky
         // value, so it moves with the owner. In-flight transfers keep
         // their shielded homing; a broken chain keeps the home the main
         // pass assigned (never homed from that root).

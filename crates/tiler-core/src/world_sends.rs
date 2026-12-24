@@ -216,6 +216,22 @@ impl WorldTransaction<'_> {
         self.world.focus.logical_focus_cursor = Some(window.clone());
         true
     }
+    /// Send subject for the four window-send commands (contract
+    /// amendment 2026-12-24): on a non-host-owned host, a modal dialog
+    /// whose chain resolves to a root sends that root instead; broken
+    /// chains and every other window send themselves. Host-owned
+    /// hosts never swap.
+    pub(crate) fn send_subject(&self, window: &WindowId) -> WindowId {
+        if self.connection.host_owned_workspace_domains() {
+            return window.clone();
+        }
+        match self.transient_root(window) {
+            crate::world_members::TransientRoot::Root(root) => root,
+            crate::world_members::TransientRoot::NotTransient
+            | crate::world_members::TransientRoot::Broken => window.clone(),
+        }
+    }
+
     /// Shared window-send path for [`WorldCommand::Send`],
     /// [`WorldCommand::SendRelative`], [`WorldCommand::SendNumbered`], and
     /// send operations. Consumes one command sequence on success.
@@ -972,6 +988,22 @@ impl WorldTransaction<'_> {
         if observed_focus.0.is_empty() {
             return Err(("absent-focus", "no focused window is observed"));
         }
+        // Modal-dialog focus exception (contract amendment
+        // 2026-12-24): sending a modal dialog swaps the subject to
+        // its root at dispatch, so the focused dialog is the only
+        // focus mismatch allowed here - and only when its chain
+        // resolves to exactly the window being sent. The pair
+        // operation then sees the root as its observed focus.
+        let observed_focus = if !self.connection.host_owned_workspace_domains()
+            && observed_focus != *window
+            && matches!(
+                self.transient_root(&observed_focus),
+                crate::world_members::TransientRoot::Root(root) if root == *window
+            ) {
+            window.clone()
+        } else {
+            observed_focus
+        };
         if window != &observed_focus {
             return Err((
                 RefusalKind::FocusMismatch.as_str(),

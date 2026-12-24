@@ -259,7 +259,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `nativeSelectorScope` | `per-output/all-outputs/primary-only` | no | Effective native view selector coupling, not just API availability; ignored when hostOwned=false. Other values are invalid. |
 | | `windowSuppression` | bool | no | Independent recoverable per-window hide mechanism. |
 | | `stateNeutralSuppression` | bool | no | hiding changes no window state. Requires `hostOwned:false` and `windowSuppression:true`. Maximised, fullscreen and minimised windows are then eligible to hide, a hide is confirmed by `hostHidden` with owned suppression, and the apply rule's focus clear applies. In the selection-route and selection-decorate gates only, the derived hidden, overlay-fullscreen and overlay-maximised flags do not withhold a target either; classification and all other overlay uses are unchanged. Amendment (User 2026-12-24). |
-| | `levelTriggeredVisibility` | bool | no | core publishes visibility for every eligible window on every publication, from its home, not only for a selection: shown iff its home is its output's current view. Requires `hostOwned:false` and `windowSuppression:true`, and in 0.1 is true only for GNOME tiler-owned mode. Eligible means homed, not held, excluded or own-excluded, not user-sticky (a transient is judged by its root owner's home and sticky value), not native-owned where ownership is supplied, with readable suppression and visibility facts and a readable home domain. No controlled target is published while the home output's current view is unknown. With `stateNeutralSuppression`, maximised, fullscreen, minimised and host-hidden facts do not block a hide or a show; without it, they block as today. Windows adopts this rule after 0.1. Both capabilities are false for KDE and macOS, and for Windows in 0.1. Amendment (User 2026-12-24). |
+| | `levelTriggeredVisibility` | bool | no | core publishes visibility for every eligible window on every publication, from its home, not only for a selection: shown iff its home is its output's current view. Requires `hostOwned:false` and `windowSuppression:true`, and in 0.1 is true only for GNOME tiler-owned mode. Eligible means homed, not held, excluded or own-excluded, not user-sticky (a modal dialog is judged by its root's home and sticky value), not native-owned where ownership is supplied, with readable suppression and visibility facts and a readable home domain. No controlled target is published while the home output's current view is unknown. With `stateNeutralSuppression`, maximised, fullscreen, minimised and host-hidden facts do not block a hide or a show; without it, they block as today. Windows adopts this rule after 0.1. Both capabilities are false for KDE and macOS, and for Windows in 0.1. Amendment (User 2026-12-24). |
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=22 entries. |
@@ -812,10 +812,13 @@ continuity and the handling of unresolved native writes.
   heuristic. User-invoked Window-menu Zoom has no readable maximize state and
   is ordinary frame drift, not a native maximize/restore command for this route.
   [M4 amendment](../decisions/contract.md#window-state-commands-r14).
-- Amendment (User 2026-12-24): With `hostOwned:false`, a transient takes its
-  root owner's home, moves with it, and follows it for visibility whatever its
-  own sticky value; `focus` on a window with owned suppression selects its
-  workspace. A transient whose root owner is unreadable or unmanaged is not
+- Amendment (User 2026-12-24): In GNOME tiler-owned mode, a modal dialog takes
+  the home of the window it blocks, moves with it, and follows it for
+  visibility. Sending the dialog sends that window, and both move together.
+  If that window cannot be moved, the send is refused and neither moves. Any
+  other window with a parent is an ordinary window with its own home, and is
+  sent individually. `focus` on a window with owned suppression selects its
+  workspace. A modal dialog whose root owner is unreadable or unmanaged is not
   homed from that root, core publishes no controlled hide for it, and its
   family stays shown.
 
