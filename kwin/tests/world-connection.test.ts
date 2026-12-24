@@ -112,10 +112,13 @@ describe("v4 connection codecs (handshake + settings)", () => {
             "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "nativeSelectorScope", "windowSuppression",
             "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer", "unavailableFacts",
             "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
+            "stateNeutralSuppression", "levelTriggeredVisibility",
         ]);
         assert.equal(caps["detachedFullscreenView"], false, "KDE declares no detached fullscreen view");
         assert.equal(caps["nonOverlayPager"], true, "the KDE tray workspace list stays listed under fullscreen");
         assert.equal(caps["nativeDynamicRoster"], false, "KDE declares no host-owned native dynamic roster");
+        assert.equal(caps["stateNeutralSuppression"], false, "KDE declares no state-neutral suppression");
+        assert.equal(caps["levelTriggeredVisibility"], false, "KDE declares no level-triggered visibility");
         // A request never parses as a reply (exact type tag).
         assert.equal(parseHandshakeReply(text as string), null);
         const acceptText = handshakeAccept("adapter-a", "req-1", GEN);

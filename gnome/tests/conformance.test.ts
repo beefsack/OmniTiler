@@ -190,6 +190,8 @@ function capabilities(overrides: Partial<HostCapabilities> = {}): HostCapabiliti
         birthClear: true,
         nativeSelectorScope: "all-outputs",
         windowSuppression: false,
+        stateNeutralSuppression: false,
+        levelTriggeredVisibility: false,
         maximize: true,
         fullscreen: true,
         nativeSticky: true,

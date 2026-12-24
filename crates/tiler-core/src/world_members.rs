@@ -19,6 +19,20 @@ use crate::workspace_scope::DisplacedEntry;
 use crate::world_engine::WorldEngine;
 use crate::world_report::TransferKind;
 
+/// Root-owner resolution for one staged window's transient chain
+/// (contract amendment 2026-12-24): the `owner` link (`transientFor`)
+/// walks to the root owner whose own link is absent. A chain that
+/// cycles, leaves the staged facts, or reaches a held or excluded
+/// (unmanaged) owner is [`Self::Broken`]: the transient is not homed
+/// from that root and its family stays shown. A window with no owner
+/// link is [`Self::NotTransient`] (its own root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TransientRoot {
+    NotTransient,
+    Root(WindowId),
+    Broken,
+}
+
 /// Core-owned per-lifetime logical state: the homed logical workspace plus
 /// the exact-lifetime float/minimized marks that survive session release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +183,46 @@ impl WorldTransaction<'_> {
         }
         if let Some(source) = stale_slot {
             self.world.layout.forget_minimized_slot(&source, window);
+        }
+    }
+
+    /// Resolve one staged window's transient root through `owner` links
+    /// over the staged facts (see [`TransientRoot`]). Pure read: cycles
+    /// terminate as [`TransientRoot::Broken`] via the visited set.
+    pub(crate) fn transient_root(&self, window: &WindowId) -> TransientRoot {
+        if !self
+            .world
+            .staged
+            .facts
+            .get(window)
+            .is_some_and(|fact| fact.owner.is_some())
+        {
+            return TransientRoot::NotTransient;
+        }
+        let mut visited: BTreeSet<WindowId> = BTreeSet::new();
+        visited.insert(window.clone());
+        let mut current = window.clone();
+        loop {
+            let Some(fact) = self.world.staged.facts.get(&current) else {
+                return TransientRoot::Broken;
+            };
+            let Some(owner) = fact.owner.clone() else {
+                return TransientRoot::Root(current);
+            };
+            if !visited.insert(owner.clone()) {
+                return TransientRoot::Broken;
+            }
+            if self.is_held_window(&owner) || self.is_excluded_window(&owner) {
+                return TransientRoot::Broken;
+            }
+            let owner_derived = self.derived_for(&owner);
+            if owner_derived.excluded || owner_derived.own_excluded {
+                return TransientRoot::Broken;
+            }
+            if !self.world.staged.facts.contains_key(&owner) {
+                return TransientRoot::Broken;
+            }
+            current = owner;
         }
     }
 
@@ -338,6 +392,42 @@ impl WorldTransaction<'_> {
                             geometry: fact.rect,
                         },
                     );
+                }
+            }
+        }
+        // Transient root homing (non-host-owned only, contract
+        // amendment 2026-12-24): a transient with a resolvable root
+        // owner takes the root's retained home whatever its own sticky
+        // value, so it moves with the owner. In-flight transfers keep
+        // their shielded homing; a broken chain keeps the home the main
+        // pass assigned (never homed from that root).
+        if !self.connection.host_owned_workspace_domains() {
+            let ids: Vec<WindowId> = self.world.staged.facts.keys().cloned().collect();
+            for window in ids {
+                let TransientRoot::Root(root) = self.transient_root(&window) else {
+                    continue;
+                };
+                if root == window {
+                    continue;
+                }
+                let flight_held =
+                    self.world
+                        .settlement
+                        .retained
+                        .iter()
+                        .any(|r| match &r.target.kind {
+                            TransferKind::Window(w) => w == &window,
+                            TransferKind::Migration => r.members.iter().any(|m| m == &window),
+                            TransferKind::View => false,
+                        });
+                if flight_held {
+                    continue;
+                }
+                let Some(root_home) = self.core_homing(&root) else {
+                    continue;
+                };
+                if let Some(state) = self.world.workspace.members.get_mut(&window) {
+                    state.home = root_home;
                 }
             }
         }

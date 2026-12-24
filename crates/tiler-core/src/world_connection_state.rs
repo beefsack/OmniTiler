@@ -67,6 +67,20 @@ impl WorldConnectionState {
     }
 
     #[must_use]
+    pub(crate) fn state_neutral_suppression(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.state_neutral_suppression)
+    }
+
+    #[must_use]
+    pub(crate) fn level_triggered_visibility(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.level_triggered_visibility)
+    }
+
+    #[must_use]
     pub(crate) fn native_dynamic_roster(&self) -> bool {
         self.capabilities
             .as_ref()

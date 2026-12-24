@@ -8,7 +8,7 @@ fn lcgn_caps(above: bool) -> String {
         "{{\"hostOwned\":true,\"equalCount\":true,\"sharedNativeRoster\":false,\"birthClear\":true,\
           \"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":true,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":{above},\
-          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}"
+          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}"
     )
 }
 

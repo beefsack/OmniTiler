@@ -78,6 +78,10 @@ export interface HostCapabilities {
     readonly birthClear: boolean;
     readonly nativeSelectorScope: "per-output" | "all-outputs" | "primary-only";
     readonly windowSuppression: boolean;
+    // Required: true requires hostOwned:false with windowSuppression:true,
+    // mirroring the Rust capability invariants.
+    readonly stateNeutralSuppression: boolean;
+    readonly levelTriggeredVisibility: boolean;
     readonly maximize: boolean;
     readonly fullscreen: boolean;
     readonly nativeSticky: boolean;
@@ -303,6 +307,8 @@ function handshakeDeclarations(
             capabilities.nativeSelectorScope !== "all-outputs" &&
             capabilities.nativeSelectorScope !== "primary-only") ||
         typeof capabilities.windowSuppression !== "boolean" ||
+        typeof capabilities.stateNeutralSuppression !== "boolean" ||
+        typeof capabilities.levelTriggeredVisibility !== "boolean" ||
         typeof capabilities.maximize !== "boolean" ||
         typeof capabilities.fullscreen !== "boolean" ||
         typeof capabilities.nativeSticky !== "boolean" ||
@@ -331,6 +337,12 @@ function handshakeDeclarations(
     ) {
         return null;
     }
+    if (
+        (capabilities.stateNeutralSuppression || capabilities.levelTriggeredVisibility) &&
+        (capabilities.hostOwned || !capabilities.windowSuppression)
+    ) {
+        return null;
+    }
     const id = (v: string | null): string => (v === null ? "null" : esc(v));
     const facts = capabilities.unavailableFacts.map(esc).join(",");
     return (
@@ -341,7 +353,7 @@ function handshakeDeclarations(
         `"fullscreen":${capabilities.fullscreen},"nativeSticky":${capabilities.nativeSticky},` +
         `"above":${capabilities.above},"warp":${capabilities.warp},` +
         `"tiledFloatTransfer":${capabilities.tiledFloatTransfer},"unavailableFacts":[${facts}],` +
-        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster}}`
+        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster},"stateNeutralSuppression":${capabilities.stateNeutralSuppression},"levelTriggeredVisibility":${capabilities.levelTriggeredVisibility}}`
     );
 }
 
@@ -1047,7 +1059,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
             "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "nativeSelectorScope",
             "windowSuppression", "maximize", "fullscreen", "nativeSticky", "above", "warp",
             "tiledFloatTransfer", "unavailableFacts", "detachedFullscreenView", "nonOverlayPager",
-            "nativeDynamicRoster",
+            "nativeDynamicRoster", "stateNeutralSuppression", "levelTriggeredVisibility",
         ])
     ) {
         return null;
@@ -1056,6 +1068,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "windowSuppression",
         "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer",
         "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
+        "stateNeutralSuppression", "levelTriggeredVisibility",
     ] as const;
     for (const key of booleanKeys) {
         if (typeof cm[key] !== "boolean") {
@@ -1093,6 +1106,14 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
     ) {
         return null;
     }
+    const stateNeutralSuppression = cm["stateNeutralSuppression"] as boolean;
+    const levelTriggeredVisibility = cm["levelTriggeredVisibility"] as boolean;
+    if (
+        (stateNeutralSuppression || levelTriggeredVisibility) &&
+        (hostOwned || !(cm["windowSuppression"] as boolean))
+    ) {
+        return null;
+    }
     const capabilities: HostCapabilities = {
         hostOwned,
         equalCount: cm["equalCount"] as boolean,
@@ -1109,6 +1130,8 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         detachedFullscreenView,
         nonOverlayPager: cm["nonOverlayPager"] as boolean,
         nativeDynamicRoster,
+        stateNeutralSuppression,
+        levelTriggeredVisibility,
         unavailableFacts: cm["unavailableFacts"] as ReadonlyArray<string>,
     };
     const workspaceCount = r["workspaceCount"];

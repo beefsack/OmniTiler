@@ -929,7 +929,7 @@ fn late_oversize_rolls_back_and_reparks_batch_in_order() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1052,7 +1052,7 @@ fn defensive_duplicate_reparks_without_installing_broker_state() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1203,7 +1203,7 @@ fn unit_p_bound_and_projection_error_classification_vs_oversize() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1615,7 +1615,7 @@ fn tray_global_broker() -> (WorldBroker, &'static str, String) {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     );
     let _ = broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1834,7 +1834,7 @@ fn tray_roster_broker() -> (WorldBroker, &'static str, String) {
           \"capabilities\":{{\"hostOwned\":true,\"equalCount\":true,\"sharedNativeRoster\":true,\"birthClear\":true,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":true,\
-          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     );
     let _ = broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();

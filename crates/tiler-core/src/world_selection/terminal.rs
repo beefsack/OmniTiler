@@ -189,6 +189,7 @@ pub(super) fn switch_confirms_target(
     evidence: &VisibilityAttemptEvidence,
     issuing_obs: u64,
     receipt_obs: u64,
+    state_neutral: bool,
 ) -> bool {
     let Some(post) = evidence.post else {
         return false;
@@ -202,7 +203,12 @@ pub(super) fn switch_confirms_target(
     if post.visibility.visible != Some(member.shown) {
         return false;
     }
-    if post.minimized != Some(false) || post.host_hidden != Some(false) {
+    // State-neutral hide confirmation (contract amendment 2026-12-24):
+    // a hide confirms on the owned hidden post whatever its minimised
+    // or host-hidden state on that owned hide.
+    if !(state_neutral && !member.shown)
+        && (post.minimized != Some(false) || post.host_hidden != Some(false))
+    {
         return false;
     }
     true

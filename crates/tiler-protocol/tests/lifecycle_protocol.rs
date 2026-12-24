@@ -50,6 +50,8 @@ fn resume_capabilities() -> HostCapabilities {
         birth_clear: true,
         native_selector_scope: NativeSelectorScope::AllOutputs,
         window_suppression: true,
+        state_neutral_suppression: false,
+        level_triggered_visibility: false,
         maximize: true,
         fullscreen: true,
         native_sticky: true,

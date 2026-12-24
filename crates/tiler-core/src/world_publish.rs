@@ -1287,8 +1287,19 @@ impl WorldTransaction<'_> {
         self.reconcile_selection_scopes(held_scopes);
         self.apply_pending_selection();
         self.admit_selection_late_members();
+        // Level revision unification (capability-gated, no-op
+        // otherwise): retained selection entries stamp through the
+        // unified level ledger before decoration and the freeze, so
+        // frozen member revisions agree with published revisions.
+        self.stamp_selection_targets();
         self.decorate_selection_visibility(held_scopes, &mut windows);
         self.freeze_selection_arrival(effects, &windows);
+        // Level-triggered visibility (capability-gated): after the
+        // arrival freeze so level targets never join a frozen switch.
+        // Eligible rows are (re)published from current home/view
+        // through the unified stamp; ineligible rows keep any
+        // selection/sticky target already decorated above.
+        self.decorate_level_visibility(held_scopes, &mut windows);
         // Native sticky state: central decoration over the assembled rows
         // beside the composed call. Touches state lanes only.
         self.decorate_native_sticky_state(held_scopes, &mut windows);

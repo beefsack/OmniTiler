@@ -51,6 +51,8 @@ const HOST_CAPABILITIES: SharedWorldClient.HostCapabilities = {
     birthClear: true,
     nativeSelectorScope: "primary-only",
     windowSuppression: false,
+    stateNeutralSuppression: false,
+    levelTriggeredVisibility: false,
     maximize: false,
     fullscreen: false,
     nativeSticky: false,

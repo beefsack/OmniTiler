@@ -723,6 +723,30 @@ impl WorldTransaction<'_> {
         if derived.own_excluded || derived.excluded {
             return None;
         }
+        // Transient root homing (non-host-owned only, contract
+        // amendment 2026-12-24): a transient with a resolvable root
+        // owner logically homes at the root owner's home, whatever its
+        // own sticky value, so it moves and follows visibility with the
+        // owner. In-flight transfers keep their shielded homing below;
+        // a broken chain falls through to ordinary homing (never homed
+        // from that root) and takes no controlled hide downstream.
+        if !self.connection.host_owned_workspace_domains()
+            && !self
+                .world
+                .settlement
+                .retained
+                .iter()
+                .any(|r| match &r.target.kind {
+                    TransferKind::Window(w) => w == window,
+                    TransferKind::Migration => r.members.iter().any(|m| m == window),
+                    TransferKind::View => false,
+                })
+            && let crate::world_members::TransientRoot::Root(root) = self.transient_root(window)
+            && root != *window
+            && let Some(root_home) = self.logical_homing(&root)
+        {
+            return Some(root_home);
+        }
         // Effective logical receipt: native-derived under the capability,
         // else `None` (native-free has no logical receipt vocabulary).
         // Unknown/unmapped holds, never collapses into the view.

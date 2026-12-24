@@ -68,6 +68,8 @@ export function defaultKwinCapabilities(nativePerOutput: boolean = false): HostC
         birthClear: true,
         nativeSelectorScope: nativePerOutput === true ? "per-output" : "all-outputs",
         windowSuppression: false,
+        stateNeutralSuppression: false,
+        levelTriggeredVisibility: false,
         maximize: true,
         fullscreen: true,
         nativeSticky: true,

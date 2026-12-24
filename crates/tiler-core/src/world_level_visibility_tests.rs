@@ -1,0 +1,1431 @@
+//! Stage-1 GNOME tiler-owned core rules: capability invariants for
+//! `stateNeutralSuppression` / `levelTriggeredVisibility`, level-triggered
+//! visibility publication from home, state-neutral selection gates,
+//! transient root homing, the general focus-on-owned-suppressed rule, and
+//! proved-static-secondary sticky-null admission for non-host-owned hosts.
+
+use std::collections::BTreeSet;
+
+use crate::connection::{ApplicationIdentity, HandshakeRequest, HostCapabilities, ProtocolKind};
+use crate::directional::{OutputId, WindowId, WorkspaceId};
+use crate::geometry::Rect;
+use crate::size_hints::WindowSizeHints;
+use crate::world_engine::{WorldEngine, WorldOutcome};
+use crate::world_report::{
+    ArrivalBracket, ArrivalLocation, FocusDisposition, FocusFeedback, FrameSetter, LastWritePath,
+    MemberAttempt, NativeWorkspaceFact, PresentationRowV4, ScopeAuthority, ScreenReport,
+    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample, WORLD_CONTRACT_VERSION,
+    WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
+};
+use crate::world_v4_support_tests::empty_ingress;
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+fn screen(output: &str, x: i32) -> ScreenReport {
+    ScreenReport {
+        output: OutputId(output.to_owned()),
+        full_rect: Some(rect(x, 0, 800, 600)),
+        work_area: Some(rect(x, 0, 800, 600)),
+        complete: true,
+        scale: 1.0,
+        identity: crate::world_report::OutputIdentity::unknown(),
+    }
+}
+
+fn sfact(window: &str, output: &str, x: i32) -> WindowFact {
+    WindowFact {
+        window: WindowId(window.to_owned()),
+        output: Some(OutputId(output.to_owned())),
+        rect: Some(rect(x, 0, 40, 90)),
+        fullscreen: Some(false),
+        maximized: Some(false),
+        sticky: None,
+        hints: Some(WindowSizeHints::none()),
+        minimized: Some(false),
+        native_workspace: NativeWorkspaceFact::Omitted,
+        host_hidden: Some(false),
+        privileged: Some(false),
+        managed: Some(true),
+        accepts_input: Some(true),
+        activation_inhibited: Some(false),
+        tool_window: Some(false),
+        owned: Some(false),
+        transient: Some(false),
+        modal: Some(false),
+        resizable: Some(true),
+        above: Some(false),
+        below: Some(false),
+        owner: None,
+        parent: None,
+        role: None,
+        app_id: None,
+        executable: Some("synthetic.exe".to_owned()),
+        process_id: Some("foreign-pid".to_owned()),
+        class: Some("Synthetic".to_owned()),
+        title: None,
+        window_type: Some(crate::world_report::WindowType::Normal),
+        activation_policy: Some(crate::world_report::ActivationPolicy::Regular),
+        layer: Some(0),
+        shell_surface: Some(false),
+        fullscreen_owner: None,
+        fullscreen_exitable: None,
+        suppression_available: Some(true),
+        visibility: VisibilityFact {
+            visible: Some(true),
+            suppression_owned: Some(false),
+        },
+        detached_surface: None,
+    }
+}
+
+fn transient(fact: &mut WindowFact, owner: &str) {
+    fact.transient = Some(true);
+    fact.owner = Some(WindowId(owner.to_owned()));
+}
+
+fn caps_plain() -> HostCapabilities {
+    HostCapabilities {
+        window_suppression: true,
+        maximize: true,
+        ..Default::default()
+    }
+}
+
+fn caps_level() -> HostCapabilities {
+    HostCapabilities {
+        window_suppression: true,
+        level_triggered_visibility: true,
+        maximize: true,
+        ..Default::default()
+    }
+}
+
+fn caps_neutral() -> HostCapabilities {
+    HostCapabilities {
+        window_suppression: true,
+        state_neutral_suppression: true,
+        maximize: true,
+        ..Default::default()
+    }
+}
+
+fn caps_both() -> HostCapabilities {
+    HostCapabilities {
+        window_suppression: true,
+        state_neutral_suppression: true,
+        level_triggered_visibility: true,
+        maximize: true,
+        ..Default::default()
+    }
+}
+
+fn engine_with_caps(caps: HostCapabilities) -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities("gen-1", "adapter-1", caps).expect("generation")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    focused: &str,
+) -> WorldReportV4 {
+    WorldReportV4 {
+        contract_version: WORLD_CONTRACT_VERSION,
+        adapter_incarnation: "adapter-1".to_owned(),
+        core_generation: "gen-1".to_owned(),
+        observation_seq: seq,
+        request_seq: seq,
+        request_id: format!("req-{seq}"),
+        command_seq,
+        command,
+        screens: vec![screen("out-a", 0)],
+        windows,
+        held_windows: Vec::new(),
+        closed: Vec::new(),
+        native: Vec::new(),
+        held_native: Vec::new(),
+        cursor: None,
+        cursor_hit: None,
+        focused_global: focused.to_owned(),
+        foreground_known: !focused.is_empty(),
+        action_foreground: None,
+        action_cached: None,
+        action_outputs: Vec::new(),
+        primary_output: None,
+        held_screens: Vec::new(),
+        inventory_complete: true,
+        gesture_barrier: false,
+        gesture: None,
+        monotonic_ms: 0,
+        frames: Vec::new(),
+        member_attempts: Vec::new(),
+        view_attempts: Vec::new(),
+        creation_attempts: Vec::new(),
+        held_attempts: Vec::new(),
+        state_attempts: Vec::new(),
+        visibility_attempts: Vec::new(),
+        focus_changes: None,
+        focus_feedback: Vec::new(),
+        presentation: PresentationRowV4::Valid(empty_ingress()),
+        intent_records: Vec::new(),
+        renderer_input: None,
+        pointer_activity: None,
+        warp_spent: None,
+    }
+}
+
+fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> crate::world_report::WorldReplyV4 {
+    match engine.handle_report(report, &[]) {
+        (WorldOutcome::Accepted(reply), _) => reply,
+        (other, _) => panic!("expected accepted, got {other:?}"),
+    }
+}
+
+fn ring_ids(reply: &crate::world_report::WorldReplyV4, output: &str) -> Vec<String> {
+    reply
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == output)
+        .map(|row| row.id.clone())
+        .collect()
+}
+
+fn row<'a>(
+    reply: &'a crate::world_report::WorldReplyV4,
+    window: &str,
+) -> &'a crate::world_report::WindowDesire {
+    reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .unwrap_or_else(|| panic!("missing window row {window}"))
+}
+
+fn send(
+    engine: &mut WorldEngine,
+    seq: u64,
+    window: &str,
+    away: &str,
+    facts: Vec<WindowFact>,
+) -> crate::world_report::WorldReplyV4 {
+    accepted(
+        engine,
+        &report(
+            seq,
+            facts,
+            Some(seq),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(away.to_owned()),
+                follow: false,
+            }),
+            window,
+        ),
+    )
+}
+
+fn two_window_boot(
+    caps: HostCapabilities,
+) -> (
+    WorldEngine,
+    String,
+    String,
+    crate::world_report::WorldReplyV4,
+) {
+    let mut engine = engine_with_caps(caps);
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    (engine, ring[0].clone(), ring[1].clone(), boot)
+}
+
+#[test]
+fn capability_flags_refuse_unless_non_host_owned_suppression_capable() {
+    let identity = ApplicationIdentity {
+        app_id: None,
+        executable: Some("example".into()),
+        process_id: Some("pid-1".into()),
+    };
+    let handshake = |caps: HostCapabilities| HandshakeRequest {
+        adapter: "adapter-1".into(),
+        request: "handshake-1".into(),
+        application_identity: identity.clone(),
+        capabilities: caps,
+    };
+    let refused = [
+        HostCapabilities {
+            host_owned: true,
+            window_suppression: true,
+            state_neutral_suppression: true,
+            ..Default::default()
+        },
+        HostCapabilities {
+            host_owned: false,
+            window_suppression: false,
+            state_neutral_suppression: true,
+            ..Default::default()
+        },
+        HostCapabilities {
+            host_owned: true,
+            window_suppression: true,
+            level_triggered_visibility: true,
+            ..Default::default()
+        },
+        HostCapabilities {
+            host_owned: false,
+            window_suppression: false,
+            level_triggered_visibility: true,
+            ..Default::default()
+        },
+    ];
+    for caps in refused {
+        let mut engine = WorldEngine::new("gen-1").unwrap();
+        let reply = engine.handshake(&handshake(caps));
+        assert_eq!(reply.kind, Some(ProtocolKind::Malformed));
+        assert!(reply.generation.is_none(), "no generation on refusal");
+        assert_eq!(engine.capabilities(), None, "no state on refusal");
+    }
+    // The sanctioned combination binds.
+    let mut engine = WorldEngine::new("gen-1").unwrap();
+    let reply = engine.handshake(&handshake(HostCapabilities {
+        host_owned: false,
+        window_suppression: true,
+        state_neutral_suppression: true,
+        level_triggered_visibility: true,
+        ..Default::default()
+    }));
+    assert_eq!(reply.kind, None);
+    assert!(reply.generation.is_some());
+}
+
+#[test]
+fn level_visibility_publishes_hide_after_send_without_follow() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_level());
+    // Send w2 away without following: the very publication resolving the
+    // send already carries w2's level hide (home away, view still home),
+    // with no selection command anywhere.
+    let sent = send(
+        &mut engine,
+        2,
+        "w2",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+    );
+    let target = row(&sent, "w2")
+        .visibility
+        .expect("level hide on the send publication");
+    assert!(!target.shown, "away home under home view hides");
+    assert_eq!(
+        row(&sent, "w2").visibility_authority,
+        ScopeAuthority::Controlled
+    );
+    let rev = target.revision;
+    // A later plain publication repeats the same revision: level-triggered
+    // re-expression is not a new write.
+    let later = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            None,
+            None,
+            "w1",
+        ),
+    );
+    let repeated = row(&later, "w2").visibility.expect("level hide repeats");
+    assert!(!repeated.shown);
+    assert_eq!(
+        repeated.revision, rev,
+        "same lifetime/target keeps revision"
+    );
+    // The viewed-home member carries a level shown target too.
+    let shown = row(&later, "w1")
+        .visibility
+        .expect("level shown at home view");
+    assert!(shown.shown);
+}
+
+#[test]
+fn level_visibility_hides_new_window_on_hidden_workspace() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let away = ring[1].clone();
+    // A window first observed in the very report whose transfer homes it
+    // on the hidden workspace gets its hide in that same publication.
+    let introduced = send(
+        &mut engine,
+        2,
+        "w3",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-a", 200)],
+    );
+    let w3 = row(&introduced, "w3");
+    assert_eq!(w3.workspace, away);
+    let target = w3.visibility.expect("new hidden-workspace window hides");
+    assert!(!target.shown);
+    assert_eq!(w3.visibility_authority, ScopeAuthority::Controlled);
+}
+
+#[test]
+fn level_members_maximized_fullscreen_minimized_controlled_only_when_state_neutral() {
+    for (caps, neutral) in [(caps_both(), true), (caps_level(), false)] {
+        let mut engine = engine_with_caps(caps);
+        let boot = accepted(
+            &mut engine,
+            &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+        );
+        let ring = ring_ids(&boot, "out-a");
+        assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+        let away = ring[1].clone();
+        // Home w2/w3/w4 on the hidden workspace first (facts still
+        // neutral), then flip their state facts in a plain publication.
+        let _ = send(
+            &mut engine,
+            2,
+            "w2",
+            &away,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        );
+        let _ = send(
+            &mut engine,
+            3,
+            "w3",
+            &away,
+            vec![
+                sfact("w1", "out-a", 0),
+                sfact("w2", "out-a", 100),
+                sfact("w3", "out-a", 200),
+            ],
+        );
+        let _ = send(
+            &mut engine,
+            4,
+            "w4",
+            &away,
+            vec![
+                sfact("w1", "out-a", 0),
+                sfact("w2", "out-a", 100),
+                sfact("w3", "out-a", 200),
+                sfact("w4", "out-a", 300),
+            ],
+        );
+        let mut maximized = sfact("w2", "out-a", 100);
+        maximized.maximized = Some(true);
+        let mut fullscreen = sfact("w3", "out-a", 200);
+        fullscreen.fullscreen = Some(true);
+        let mut minimized = sfact("w4", "out-a", 300);
+        minimized.minimized = Some(true);
+        minimized.visibility.visible = Some(false);
+        let reply = accepted(
+            &mut engine,
+            &report(
+                5,
+                vec![sfact("w1", "out-a", 0), maximized, fullscreen, minimized],
+                None,
+                None,
+                "w1",
+            ),
+        );
+        for window in ["w2", "w3", "w4"] {
+            let member = row(&reply, window);
+            let target = member
+                .visibility
+                .unwrap_or_else(|| panic!("{window} carries a level target"));
+            assert!(!target.shown, "{window} hides from its hidden home");
+            if neutral {
+                assert_eq!(
+                    member.visibility_authority,
+                    ScopeAuthority::Controlled,
+                    "{window} is controlled under state-neutral suppression"
+                );
+            } else {
+                assert!(
+                    matches!(member.visibility_authority, ScopeAuthority::Hold(_)),
+                    "{window} stays held without state-neutral suppression, got {:?}",
+                    member.visibility_authority
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn level_visibility_stays_silent_when_current_view_unknown() {
+    let (mut engine, _home, _away, boot) = two_window_boot(caps_level());
+    let mut desires = boot.windows.clone();
+    for desire in &mut desires {
+        desire.visibility = None;
+    }
+    // Forget the output's ring (hence its current view), then decorate:
+    // no controlled target may be minted for any home on that output.
+    engine.world.workspace.mapping.remove("out-a");
+    {
+        let mut tx = crate::world_transaction::WorldTransaction::new(
+            &engine.connection,
+            &[],
+            &mut engine.world,
+        );
+        tx.decorate_level_visibility(&BTreeSet::new(), &mut desires);
+    }
+    for desire in &desires {
+        assert!(
+            desire.visibility.is_none(),
+            "{} must carry no level target while the view is unknown",
+            desire.lifetime.0
+        );
+    }
+}
+
+#[test]
+fn transient_follows_root_home_and_moves_with_root() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let introduced = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![sfact("w1", "out-a", 0), w2.clone(), w3.clone()],
+            None,
+            None,
+            "",
+        ),
+    );
+    assert_eq!(
+        row(&introduced, "w2").workspace,
+        home,
+        "transient takes root home"
+    );
+    assert_eq!(
+        row(&introduced, "w3").workspace,
+        home,
+        "chain takes root home"
+    );
+    let _sent = send(
+        &mut engine,
+        3,
+        "w1",
+        &away,
+        vec![sfact("w1", "out-a", 0), w2.clone(), w3.clone()],
+    );
+    let later = accepted(
+        &mut engine,
+        &report(4, vec![sfact("w1", "out-a", 0), w2, w3], None, None, ""),
+    );
+    for window in ["w2", "w3"] {
+        let member = row(&later, window);
+        assert_eq!(member.workspace, away, "{window} moved with its root");
+        let target = member
+            .visibility
+            .expect("transient hides on hidden root home");
+        assert!(!target.shown, "{window} follows root visibility");
+    }
+}
+
+#[test]
+fn transient_owner_cycle_never_homes_from_the_cycle() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut w1 = sfact("w1", "out-a", 0);
+    transient(&mut w1, "w2");
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let boot = accepted(&mut engine, &report(1, vec![w1, w2], None, None, ""));
+    let ring = ring_ids(&boot, "out-a");
+    let home = &ring[0];
+    for window in ["w1", "w2"] {
+        let member = row(&boot, window);
+        assert_eq!(&member.workspace, home, "{window} keeps its own home");
+        assert!(
+            member.visibility.is_none(),
+            "{window} gets no controlled hide from a cyclic root"
+        );
+    }
+}
+
+#[test]
+fn transient_unreadable_root_is_not_homed_from_it_and_stays_shown() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "ghost-owner");
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0), w2], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let member = row(&boot, "w2");
+    assert_eq!(
+        member.workspace, ring[0],
+        "own home, never the absent root's"
+    );
+    assert!(
+        member.visibility.is_none(),
+        "no controlled hide without a readable root"
+    );
+    assert!(
+        row(&boot, "w1").visibility.is_some(),
+        "the readable root family still publishes level visibility"
+    );
+}
+
+fn selection_reply(
+    caps: HostCapabilities,
+    mutate: fn(&mut WindowFact),
+) -> (crate::world_report::WorldReplyV4, String) {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps);
+    let _sent = send(
+        &mut engine,
+        2,
+        "w2",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+    );
+    let mut w2 = sfact("w2", "out-a", 100);
+    mutate(&mut w2);
+    let reply = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(3),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(away.clone()),
+            }),
+            "",
+        ),
+    );
+    (reply, away)
+}
+
+fn as_minimized(fact: &mut WindowFact) {
+    fact.minimized = Some(true);
+    fact.visibility.visible = Some(false);
+}
+
+fn as_fullscreen(fact: &mut WindowFact) {
+    fact.fullscreen = Some(true);
+}
+
+fn as_maximized(fact: &mut WindowFact) {
+    fact.maximized = Some(true);
+}
+
+#[test]
+fn state_neutral_selection_relaxes_minimized_fullscreen_maximized_gates() {
+    let cases = [
+        ("minimized", as_minimized as fn(&mut WindowFact)),
+        ("fullscreen", as_fullscreen),
+        ("maximized", as_maximized),
+    ];
+    for (name, mutate) in cases {
+        let (neutral_reply, _away) = selection_reply(caps_neutral(), mutate);
+        let shown = row(&neutral_reply, "w2")
+            .visibility
+            .unwrap_or_else(|| panic!("{name} member shows under state-neutral selection"));
+        assert!(shown.shown, "{name} member is shown on selection");
+        assert_eq!(
+            row(&neutral_reply, "w2").visibility_authority,
+            ScopeAuthority::Controlled,
+            "{name} member is controlled under state-neutral selection"
+        );
+        // Both flags false keeps the fact gates: any target the lane
+        // records is held, never controlled, and no focus is granted
+        // for the fact-blocked member.
+        let (plain_reply, _away) = selection_reply(caps_plain(), mutate);
+        let plain_member = row(&plain_reply, "w2");
+        assert!(
+            plain_member.visibility.is_none()
+                || plain_member.visibility_authority != ScopeAuthority::Controlled,
+            "{name} member stays uncontrolled with both flags false"
+        );
+        // Plain mode may still name a focus target, but it never awaits
+        // shown arrival for a fact-blocked member.
+        assert!(
+            plain_reply
+                .focus_request
+                .as_ref()
+                .is_none_or(|effect| effect.after_shown.is_none()),
+            "{name} member earns no await-shown focus with both flags false"
+        );
+    }
+}
+
+#[test]
+fn focus_on_suppression_owned_hidden_window_selects_its_workspace_first() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
+    let _sent = send(
+        &mut engine,
+        2,
+        "w2",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+    );
+    // w1 is focused and fullscreen on the viewed workspace; w2 is the
+    // suppression-owned hidden window on the away workspace. Focusing w2
+    // selects away first, then grants focus.
+    let mut w1 = sfact("w1", "out-a", 0);
+    w1.fullscreen = Some(true);
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.visibility.visible = Some(false);
+    w2.visibility.suppression_owned = Some(true);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![w1.clone(), w2],
+            Some(3),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("focus on the hidden window is granted");
+    assert_eq!(effect.target.0, "w2");
+    assert!(effect.after_shown.is_some(), "focus awaits its show");
+    let shown = row(&focused, "w2")
+        .visibility
+        .expect("selected home shows the focused window");
+    assert!(shown.shown);
+    // The view really moved: the next plain publication level-hides the
+    // fullscreen window left behind on the now-hidden home workspace.
+    let later = accepted(
+        &mut engine,
+        &report(4, vec![w1, sfact("w2", "out-a", 100)], None, None, ""),
+    );
+    let hide = row(&later, "w1")
+        .visibility
+        .expect("departed fullscreen member level-hides");
+    assert!(!hide.shown);
+    assert_eq!(
+        row(&later, "w1").visibility_authority,
+        ScopeAuthority::Controlled,
+        "state-neutral suppression controls the fullscreen hide"
+    );
+}
+
+#[test]
+fn stale_reports_refuse_and_repeats_keep_the_level_revision() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_level());
+    let sent = send(
+        &mut engine,
+        2,
+        "w2",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+    );
+    let rev = row(&sent, "w2")
+        .visibility
+        .expect("level hide after send")
+        .revision;
+    // An older observation sequence refuses outright.
+    let stale = report(
+        1,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        None,
+        None,
+        "",
+    );
+    let (outcome, _) = engine.handle_report(&stale, &[]);
+    assert!(
+        !matches!(outcome, WorldOutcome::Accepted(_)),
+        "stale observation must not publish, got {outcome:?}"
+    );
+    // A fresh repeat of the same facts re-expresses the same write
+    // revision: no write loop.
+    let repeated = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            None,
+            None,
+            "w1",
+        ),
+    );
+    assert_eq!(
+        row(&repeated, "w2")
+            .visibility
+            .expect("level hide repeats")
+            .revision,
+        rev
+    );
+}
+
+fn proving_attempt(operation_id: &str, window: &str, pre: &str, post: &str) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: operation_id.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: post.to_owned(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(pre.to_owned()),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(post.to_owned()),
+        }),
+        attempt_ms: 7,
+    }
+}
+
+fn select_ws(
+    engine: &mut WorldEngine,
+    seq: u64,
+    workspace: &str,
+    proving: Vec<MemberAttempt>,
+) -> crate::world_report::WorldReplyV4 {
+    let mut report = report(
+        seq,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        Some(seq),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(workspace.to_owned()),
+        }),
+        "",
+    );
+    report.member_attempts = proving;
+    accepted(engine, &report)
+}
+
+fn confirm_sample(obs: u64, shown: bool) -> VisibilitySample {
+    VisibilitySample {
+        obs,
+        lifetime_matched: Some(true),
+        visibility: VisibilityFact {
+            visible: Some(shown),
+            suppression_owned: Some(false),
+        },
+        minimized: Some(false),
+        host_hidden: Some(false),
+    }
+}
+
+fn vis_confirmed(window: &str, target: bool, rev: u64, post_obs: u64) -> VisibilityAttempt {
+    VisibilityAttempt {
+        window: WindowId(window.to_owned()),
+        target,
+        revision: rev,
+        path: LastWritePath::Staged,
+        disposition: crate::world_report::VisibilityDisposition::Called {
+            setter: FrameSetter::Accepted,
+            reason: VisibilityReason::Empty,
+        },
+        pre: None,
+        post: Some(confirm_sample(post_obs, target)),
+    }
+}
+
+fn shown_bracket(window: &str, obs: u64, frame: Option<Rect>) -> ArrivalBracket {
+    ArrivalBracket {
+        window: WindowId(window.to_owned()),
+        obs,
+        before: confirm_sample(obs, true),
+        location: ArrivalLocation::Output {
+            out: Some(OutputId("out-a".to_owned())),
+        },
+        frame,
+        after: confirm_sample(obs, true),
+    }
+}
+
+fn proven_feedback(
+    id: &str,
+    target: &str,
+    revision: u64,
+    obs: u64,
+    frame: Option<Rect>,
+) -> FocusFeedback {
+    FocusFeedback {
+        id: id.to_owned(),
+        target: WindowId(target.to_owned()),
+        revision,
+        disposition: FocusDisposition::Called {
+            setter: FrameSetter::Accepted,
+            reason: VisibilityReason::Empty,
+        },
+        pre: None,
+        post: Some(WindowId(target.to_owned())),
+        foreground_proven: true,
+        arrival: vec![shown_bracket(target, obs, frame)],
+        attempt_ms: 7,
+    }
+}
+
+fn plain(
+    engine: &mut WorldEngine,
+    seq: u64,
+    windows: Vec<WindowFact>,
+    focused: &str,
+) -> crate::world_report::WorldReplyV4 {
+    accepted(engine, &report(seq, windows, None, None, focused))
+}
+
+fn both_facts() -> Vec<WindowFact> {
+    vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)]
+}
+
+#[test]
+fn level_revision_monotonic_across_send_select_flip_and_repeat() {
+    let (mut engine, home, away, _boot) = two_window_boot(caps_level());
+    // Send away without follow: level hide rev N.
+    let sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let n = row(&sent, "w2")
+        .visibility
+        .expect("hide after send")
+        .revision;
+    assert!(!row(&sent, "w2").visibility.unwrap().shown);
+    // Flip to shown by selecting away (proving the send transfer inside
+    // the select report so later sends are not flight-blocked), then
+    // back to hide by selecting home.
+    let shown = select_ws(
+        &mut engine,
+        3,
+        &away,
+        vec![proving_attempt("op-2", "w2", &home, &away)],
+    );
+    let shown_target = row(&shown, "w2")
+        .visibility
+        .expect("shown after select away");
+    assert!(shown_target.shown);
+    assert!(shown_target.revision > n, "flip mints a newer revision");
+    let hidden = select_ws(&mut engine, 4, &home, vec![]);
+    let hidden_target = row(&hidden, "w2")
+        .visibility
+        .expect("hide after select home");
+    assert!(!hidden_target.shown);
+    assert!(hidden_target.revision > shown_target.revision);
+    // Settle the select-home switch: visibility verdicts for both
+    // members plus the proven focus feedback retire the binding and
+    // its selection entries. The next publication is level-only.
+    let r2 = hidden_target.revision;
+    let mut settling = report(5, both_facts(), None, None, "");
+    settling.visibility_attempts = vec![
+        vis_confirmed("w1", true, r2, 5),
+        vis_confirmed("w2", false, r2, 5),
+    ];
+    let grant = hidden
+        .focus_request
+        .clone()
+        .expect("select-home focus grant");
+    let grant_frame = row(&hidden, "w1").effective_frame;
+    settling.focus_feedback = vec![proven_feedback(
+        &grant.id,
+        "w1",
+        grant.issued_revision,
+        5,
+        grant_frame,
+    )];
+    let settled = accepted(&mut engine, &settling);
+    assert_eq!(
+        settled.switch_settled.len(),
+        1,
+        "switch settles: {settled:?}"
+    );
+    // Level-only publication must keep the latest revision for the
+    // unchanged pair: never resurrect the spent send rev N.
+    let repeated = plain(&mut engine, 6, both_facts(), "w1");
+    let repeated_target = row(&repeated, "w2").visibility.expect("hide repeats");
+    assert!(!repeated_target.shown);
+    assert_eq!(
+        repeated_target.revision, r2,
+        "level-only hide keeps selection hide rev {} (send rev was {})",
+        r2, n
+    );
+    // Send away again (already homed there): the unchanged pair still
+    // keeps its revision under the level lane.
+    let awayward = send(&mut engine, 7, "w2", &away, both_facts());
+    let awayward_target = row(&awayward, "w2").visibility.expect("hide away again");
+    assert!(!awayward_target.shown);
+    assert_eq!(awayward_target.revision, r2);
+}
+
+#[test]
+fn retained_selection_entry_never_republishes_spent_revision() {
+    let (mut engine, home, away, _boot) = two_window_boot(caps_level());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    // Select away: retained entry (home=away, shown, rev R1). The
+    // proving attempt settles the setup transfer so the sends below
+    // are not flight-blocked.
+    let selected = select_ws(
+        &mut engine,
+        3,
+        &away,
+        vec![proving_attempt("op-2", "w2", &home, &away)],
+    );
+    let r1 = row(&selected, "w2")
+        .visibility
+        .expect("shown on select")
+        .revision;
+    assert!(row(&selected, "w2").visibility.unwrap().shown);
+    // Send back home: level hide at a newer revision R2.
+    let homed = send(&mut engine, 4, "w2", &home, both_facts());
+    let hide = row(&homed, "w2").visibility.expect("hide back home");
+    assert!(!hide.shown);
+    assert!(hide.revision > r1, "hide supersedes the selection show");
+    // Prove the homeward transfer, then send away again: the matching
+    // retained entry must not republish the spent R1; the show follows
+    // current home/view at a newer rev.
+    let mut proving = report(5, both_facts(), None, None, "");
+    proving.member_attempts = vec![proving_attempt("op-4", "w2", &away, &home)];
+    let _proved = accepted(&mut engine, &proving);
+    let returned = send(&mut engine, 6, "w2", &away, both_facts());
+    let show = row(&returned, "w2").visibility.expect("shown back away");
+    assert!(show.shown);
+    assert!(
+        show.revision > hide.revision,
+        "republished show rev {} must exceed intervening hide rev {}",
+        show.revision,
+        hide.revision
+    );
+}
+
+#[test]
+fn stale_entry_with_opposite_shown_repeats_a_stable_revision() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_level());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    // TEST-ONLY seed: a retained selection entry at w2's own home with
+    // the polarity opposite the current view (w2 is homed away, the
+    // view is home, so the level pair is hide). The lanes must not
+    // disagree about this entry across identical reports: no new
+    // revision may be minted per report (apply rule 6, no write loop).
+    engine.world.settlement.selection_targets.insert(
+        WindowId("w2".to_owned()),
+        crate::world_selection::SelectionTarget {
+            home: crate::session::DomainKey {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(away),
+            },
+            shown: true,
+            rev: 1,
+        },
+    );
+    let targets: Vec<(bool, u64)> = (3..=5)
+        .map(|seq| {
+            let reply = plain(&mut engine, seq, both_facts(), "w1");
+            let target = row(&reply, "w2").visibility.expect("level hide repeats");
+            (target.shown, target.revision)
+        })
+        .collect();
+    assert!(
+        targets.iter().all(|&(shown, _)| !shown),
+        "w2 stays hidden on the away workspace: {targets:?}"
+    );
+    assert!(
+        targets.windows(2).all(|pair| pair[0].1 == pair[1].1),
+        "identical reports keep one stable revision, no write loop: {targets:?}"
+    );
+}
+
+#[test]
+fn stale_entry_with_different_home_repeats_a_stable_revision() {
+    let (mut engine, home, away, _boot) = two_window_boot(caps_level());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    // TEST-ONLY seed: a retained selection entry naming a different
+    // home than w2's actual (away) homing. Identical reports must
+    // still settle on one stable level revision.
+    engine.world.settlement.selection_targets.insert(
+        WindowId("w2".to_owned()),
+        crate::world_selection::SelectionTarget {
+            home: crate::session::DomainKey {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(home),
+            },
+            shown: true,
+            rev: 1,
+        },
+    );
+    let targets: Vec<(bool, u64)> = (3..=5)
+        .map(|seq| {
+            let reply = plain(&mut engine, seq, both_facts(), "w1");
+            let target = row(&reply, "w2").visibility.expect("level hide repeats");
+            (target.shown, target.revision)
+        })
+        .collect();
+    assert!(
+        targets.iter().all(|&(shown, _)| !shown),
+        "w2 stays hidden on the away workspace: {targets:?}"
+    );
+    assert!(
+        targets.windows(2).all(|pair| pair[0].1 == pair[1].1),
+        "identical reports keep one stable revision, no write loop: {targets:?}"
+    );
+}
+
+#[test]
+fn level_revision_never_reused_for_a_different_pair_after_ledger_drop() {
+    let (mut engine, home, away, _boot) = two_window_boot(caps_level());
+    let sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let rev_a = row(&sent, "w2")
+        .visibility
+        .expect("hide after send")
+        .revision;
+    // TEST-ONLY seed: a stale opposite-polarity entry forces the
+    // pre-pass and level stamps to mint above the issuing revision in
+    // one publication (the double-stamp chain).
+    engine.world.settlement.selection_targets.insert(
+        WindowId("w2".to_owned()),
+        crate::world_selection::SelectionTarget {
+            home: crate::session::DomainKey {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(away.clone()),
+            },
+            shown: true,
+            rev: 1,
+        },
+    );
+    let doubled = plain(&mut engine, 3, both_facts(), "w1");
+    let rev_b = row(&doubled, "w2")
+        .visibility
+        .expect("hide after double stamp")
+        .revision;
+    assert!(!row(&doubled, "w2").visibility.unwrap().shown);
+    assert!(rev_b > rev_a, "double stamp mints above the send hide rev");
+    // TEST-ONLY simulate the lost-output prune dropping both level
+    // ledgers for the live lifetime (never closed).
+    engine
+        .world
+        .settlement
+        .level_targets
+        .remove(&WindowId("w2".to_owned()));
+    engine
+        .world
+        .settlement
+        .selection_targets
+        .remove(&WindowId("w2".to_owned()));
+    let _ = home;
+    // A different pair must never reuse or go below the last
+    // published revision for this lifetime. A cross-output external
+    // move rehomes w2 in one report (no proving gap for the mint to
+    // overtake the spent revision).
+    let mut moved = report(
+        4,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-b", 800)],
+        None,
+        None,
+        "w1",
+    );
+    moved.screens.push(screen("out-b", 800));
+    let reply = accepted(&mut engine, &moved);
+    let target = row(&reply, "w2").visibility.expect("shown on out-b");
+    assert!(target.shown, "w2 shows on its new output view");
+    assert!(
+        target.revision > rev_b,
+        "different pair mints strictly newer than spent rev {rev_b}, got {}",
+        target.revision
+    );
+}
+
+#[test]
+fn transient_follows_root_across_outputs() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut boot_report = report(1, vec![sfact("w1", "out-a", 0)], None, None, "");
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let ring_b = ring_ids(&boot, "out-b");
+    assert!(!ring_b.is_empty(), "second output boots a ring: {ring_b:?}");
+    // The second output boots with only its view workspace; the
+    // transient follows the root onto it and shows there.
+    let away_b = ring_b[0].clone();
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let facts = || vec![sfact("w1", "out-a", 0), w2.clone()];
+    let mut introduced_report = report(2, facts(), None, None, "");
+    introduced_report.screens.push(screen("out-b", 800));
+    let _introduced = accepted(&mut engine, &introduced_report);
+    let mut send_report = report(
+        3,
+        facts(),
+        Some(3),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+            target_output: OutputId("out-b".to_owned()),
+            target_workspace: WorkspaceId(away_b.clone()),
+            follow: false,
+        }),
+        "w1",
+    );
+    send_report.screens.push(screen("out-b", 800));
+    let _sent = accepted(&mut engine, &send_report);
+    // Arrival: the adapter now reports both windows on the new output.
+    let mut w2_b = sfact("w2", "out-b", 900);
+    transient(&mut w2_b, "w1");
+    let mut later_report = report(4, vec![sfact("w1", "out-b", 800), w2_b], None, None, "");
+    later_report.screens.push(screen("out-b", 800));
+    let later = accepted(&mut engine, &later_report);
+    let member = row(&later, "w2");
+    assert_eq!(
+        member.workspace, away_b,
+        "transient crosses outputs with its root"
+    );
+    let target = member
+        .visibility
+        .expect("transient follows root visibility cross-output");
+    assert!(target.shown, "shown on the root's cross-output view home");
+}
+
+#[test]
+fn transient_chain_deeper_than_three_follows_root() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let chain: Vec<WindowFact> = {
+        let mut facts = vec![sfact("w1", "out-a", 0)];
+        for (index, owner) in [(2, "w1"), (3, "w2"), (4, "w3"), (5, "w4")] {
+            let mut fact = sfact(&format!("w{index}"), "out-a", index * 100);
+            transient(&mut fact, owner);
+            facts.push(fact);
+        }
+        facts
+    };
+    let introduced = accepted(&mut engine, &report(2, chain.clone(), None, None, ""));
+    for window in ["w2", "w3", "w4", "w5"] {
+        assert_eq!(
+            row(&introduced, window).workspace,
+            home,
+            "{window} takes root home through the chain"
+        );
+    }
+    let _sent = send(&mut engine, 3, "w1", &away, chain.clone());
+    let later = plain(&mut engine, 4, chain.clone(), "");
+    let repeated = plain(&mut engine, 5, chain, "");
+    for window in ["w2", "w3", "w4", "w5"] {
+        let member = row(&later, window);
+        assert_eq!(member.workspace, away, "{window} moved with its root");
+        let target = member
+            .visibility
+            .expect("deep transient hides on hidden root home");
+        assert!(!target.shown, "{window} follows root visibility");
+        assert_eq!(
+            row(&repeated, window)
+                .visibility
+                .map(|target| target.revision),
+            Some(target.revision),
+            "{window} keeps a stable revision (no write loop)"
+        );
+    }
+}
+
+#[test]
+fn broken_root_transient_stays_shown_when_its_root_is_sent_away() {
+    let mut engine = engine_with_caps(caps_level());
+    let mut w1 = sfact("w1", "out-a", 0);
+    transient(&mut w1, "w2");
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![w1.clone(), w2.clone()], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let _sent = send(&mut engine, 2, "w1", &away, vec![w1.clone(), w2.clone()]);
+    let later = plain(&mut engine, 3, vec![w1, w2], "");
+    let member = row(&later, "w2");
+    let _ = home;
+    assert!(
+        member.visibility.is_none(),
+        "broken-root transient stays shown: no controlled hide"
+    );
+}
+
+#[test]
+fn focus_on_minimized_suppression_owned_window_selects_first() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.minimized = Some(true);
+    w2.visibility.visible = Some(false);
+    w2.visibility.suppression_owned = Some(true);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(3),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("minimized owned-suppression focus is granted");
+    assert_eq!(effect.target.0, "w2");
+    assert!(effect.after_shown.is_some(), "focus awaits its show");
+    let shown = row(&focused, "w2")
+        .visibility
+        .expect("selected home shows the focused window");
+    assert!(shown.shown);
+    // The view really moved: the next plain publication level-hides w1.
+    let later = plain(&mut engine, 4, both_facts(), "");
+    assert!(!row(&later, "w1").visibility.expect("w1 hides").shown);
+}
+
+#[test]
+fn focus_owned_suppressed_selects_first_in_shared_mode() {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        caps_both(),
+        vec![(
+            "mode".to_owned(),
+            crate::connection::RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    let boot = plain(&mut engine, 1, both_facts(), "");
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let away = ring[1].clone();
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.visibility.visible = Some(false);
+    w2.visibility.suppression_owned = Some(true);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(3),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("shared-mode owned-suppression focus is granted");
+    assert_eq!(effect.target.0, "w2");
+    assert!(effect.after_shown.is_some(), "focus awaits its show");
+    let shown = row(&focused, "w2")
+        .visibility
+        .expect("selected home shows the focused window");
+    assert!(shown.shown);
+    let later = plain(&mut engine, 4, both_facts(), "");
+    assert!(!row(&later, "w1").visibility.expect("w1 hides").shown);
+}
+
+#[test]
+fn sticky_null_on_proved_static_secondary_admits_only_for_native_sticky_non_host_owned() {
+    let run = |caps: HostCapabilities, primary: Option<&str>| {
+        // Per-output-local mode: two independent output rings, matching
+        // the primary-only authority harness this admission belongs to.
+        let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+            "gen-1",
+            "adapter-1",
+            caps,
+            vec![(
+                "mode".to_owned(),
+                crate::connection::RawSettingValue::String("per-output-local".to_owned()),
+            )],
+        )
+        .expect("generation");
+        let mut w1 = sfact("w1", "out-a", 0);
+        w1.sticky = Some(false);
+        let w2 = sfact("w2", "out-b", 800);
+        let mut report = report(1, vec![w1, w2], None, None, "");
+        report.screens.push(screen("out-b", 800));
+        report.primary_output = primary.map(|p| OutputId(p.to_owned()));
+        let _reply = accepted(&mut engine, &report);
+        engine
+    };
+    let has_member = |engine: &WorldEngine, window: &str| {
+        engine
+            .logical_members_all()
+            .iter()
+            .any(|member| member.0 == window)
+    };
+    let derived_hold = |engine: &WorldEngine, window: &str| {
+        engine
+            .world
+            .staged
+            .derived
+            .get(&WindowId(window.to_owned()))
+            .expect("classified window")
+            .hold
+    };
+    // Non-host-owned with native sticky: the secondary's sticky null is
+    // unobservable-but-safe under the proved primary, so w2 homes.
+    let admitted = run(
+        HostCapabilities {
+            host_owned: false,
+            native_sticky: true,
+            window_suppression: true,
+            maximize: true,
+            fullscreen: true,
+            ..Default::default()
+        },
+        Some("out-a"),
+    );
+    assert!(!derived_hold(&admitted, "w1"), "primary window is not held");
+    assert!(
+        has_member(&admitted, "w2"),
+        "proved static secondary admits the sticky-null window"
+    );
+    assert!(
+        !derived_hold(&admitted, "w2"),
+        "admitted secondary is not held"
+    );
+    // With native sticky but no proved primary (two screens, no
+    // designation), the same null stays fail-closed.
+    let held = run(
+        HostCapabilities {
+            host_owned: false,
+            native_sticky: true,
+            window_suppression: true,
+            maximize: true,
+            fullscreen: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        derived_hold(&held, "w2"),
+        "sticky null without a proved primary must hold"
+    );
+}

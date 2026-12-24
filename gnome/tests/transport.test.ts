@@ -302,6 +302,8 @@ function capabilities(): HostCapabilities {
         birthClear: true,
         nativeSelectorScope: "all-outputs",
         windowSuppression: false,
+        stateNeutralSuppression: false,
+        levelTriggeredVisibility: false,
         maximize: true,
         fullscreen: true,
         nativeSticky: true,

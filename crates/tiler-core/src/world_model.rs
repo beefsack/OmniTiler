@@ -1208,6 +1208,9 @@ impl WorldTransaction<'_> {
             || s.selection_targets
                 .values()
                 .any(|target| target.uses_workspace(candidate))
+            || s.level_targets
+                .values()
+                .any(|target| target.uses_workspace(candidate))
             || s.retained_selection
                 .values()
                 .any(|retained| retained.uses_workspace(candidate))

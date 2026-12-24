@@ -847,6 +847,8 @@ impl WorldEngine {
             || !request.application_identity.grammar_valid()
             || !request.capabilities.detached_fullscreen_view_valid()
             || !request.capabilities.native_dynamic_roster_valid()
+            || !request.capabilities.state_neutral_suppression_valid()
+            || !request.capabilities.level_triggered_visibility_valid()
         {
             return refuse();
         }
@@ -975,6 +977,8 @@ impl WorldEngine {
             settlement.operation_settled.clear();
             settlement.switch_settled.clear();
             settlement.selection_targets.clear();
+            settlement.level_targets.clear();
+            settlement.level_high_water.clear();
             settlement.retained_selection.clear();
             settlement.selection_scopes.clear();
         }

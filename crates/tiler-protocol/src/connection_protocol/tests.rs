@@ -148,6 +148,8 @@ fn fixture_caps() -> HostCapabilities {
         birth_clear: true,
         native_selector_scope: NativeSelectorScope::PerOutput,
         window_suppression: true,
+        state_neutral_suppression: false,
+        level_triggered_visibility: false,
         maximize: true,
         fullscreen: true,
         native_sticky: true,
@@ -563,6 +565,8 @@ fn setting_name_utf8_bounds_and_unknown_name_diagnostics_round_trip() {
         birth_clear: false,
         native_selector_scope: NativeSelectorScope::PerOutput,
         window_suppression: false,
+        state_neutral_suppression: false,
+        level_triggered_visibility: false,
         maximize: false,
         fullscreen: false,
         native_sticky: false,
@@ -654,17 +658,17 @@ fn non_overlay_pager_is_a_required_capability_with_no_wire_default() {
 #[test]
 fn native_dynamic_roster_is_a_required_capability_with_no_wire_default() {
     let valid = handshake_native_text();
-    assert!(valid.contains("\"nonOverlayPager\":false,\"nativeDynamicRoster\":false"));
+    assert!(valid.contains("\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false"));
     let request = decode_handshake_request(&valid).unwrap();
     assert!(!request.capabilities.native_dynamic_roster);
     assert_eq!(encode_handshake_request(&request).unwrap(), valid);
     // Missing key refuses on shape, never defaulting false.
-    let missing = valid.replace(",\"nativeDynamicRoster\":false", "");
+    let missing = valid.replace(",\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false", "");
     assert_eq!(decode_handshake_request(&missing), Err(CodecError("shape")));
     // Present but non-boolean refuses on type.
     let typed = valid.replace(
-        "\"nativeDynamicRoster\":false",
-        "\"nativeDynamicRoster\":null",
+        "\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false",
+        "\"nativeDynamicRoster\":null,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false",
     );
     assert_eq!(decode_handshake_request(&typed), Err(CodecError("type")));
 }
@@ -675,8 +679,8 @@ fn native_dynamic_roster_requires_host_owned_approved_scope() {
     // refuses on the cross-field capability gate (per-output is not an
     // approved GN4 scope, shared or not).
     let per_output = handshake_native_text().replace(
-        "\"nativeDynamicRoster\":false",
-        "\"nativeDynamicRoster\":true",
+        "\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false",
+        "\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false",
     );
     assert_eq!(
         decode_handshake_request(&per_output),
@@ -740,6 +744,8 @@ fn primary_only_selector_round_trips_typed_and_unknown_tokens_refuse() {
             birth_clear: false,
             native_selector_scope: NativeSelectorScope::PrimaryOnly,
             window_suppression: false,
+            state_neutral_suppression: false,
+            level_triggered_visibility: false,
             maximize: false,
             fullscreen: false,
             native_sticky: false,
@@ -952,7 +958,7 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
             "fullscreen": true,
             "detachedFullscreenView": false,
             "nonOverlayPager": false,
-            "nativeDynamicRoster": false,
+            "nativeDynamicRoster": false, "stateNeutralSuppression": false, "levelTriggeredVisibility": false,
             "nativeSticky": true,
             "above": false,
             "warp": false,

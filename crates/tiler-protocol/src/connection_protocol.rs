@@ -453,6 +453,8 @@ pub(crate) fn decode_host_capabilities(
         "detachedFullscreenView",
         "nonOverlayPager",
         "nativeDynamicRoster",
+        "stateNeutralSuppression",
+        "levelTriggeredVisibility",
     ];
     exact(v, &ck)?;
     let cm = object(v)?;
@@ -497,9 +499,14 @@ pub(crate) fn decode_host_capabilities(
         detached_fullscreen_view: boolean(&cm["detachedFullscreenView"])?,
         non_overlay_pager: boolean(&cm["nonOverlayPager"])?,
         native_dynamic_roster: boolean(&cm["nativeDynamicRoster"])?,
+        state_neutral_suppression: boolean(&cm["stateNeutralSuppression"])?,
+        level_triggered_visibility: boolean(&cm["levelTriggeredVisibility"])?,
         unavailable_facts: unavailable,
     };
-    if !capabilities.detached_fullscreen_view_valid() || !capabilities.native_dynamic_roster_valid()
+    if !capabilities.detached_fullscreen_view_valid()
+        || !capabilities.native_dynamic_roster_valid()
+        || !capabilities.state_neutral_suppression_valid()
+        || !capabilities.level_triggered_visibility_valid()
     {
         return Err(CodecError("capability"));
     }
@@ -880,7 +887,7 @@ pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{}}}",
+        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{},\"stateNeutralSuppression\":{},\"levelTriggeredVisibility\":{}}}",
         c.host_owned,
         c.equal_count,
         c.shared_native_roster,
@@ -896,7 +903,9 @@ pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
         facts,
         c.detached_fullscreen_view,
         c.non_overlay_pager,
-        c.native_dynamic_roster
+        c.native_dynamic_roster,
+        c.state_neutral_suppression,
+        c.level_triggered_visibility
     )
 }
 

@@ -99,6 +99,19 @@ pub struct HostCapabilities {
     pub birth_clear: bool,
     pub native_selector_scope: NativeSelectorScope,
     pub window_suppression: bool,
+    /// Suppression leaves window state untouched (GNOME tiler-owned):
+    /// maximised, fullscreen and minimised windows may hide, hides
+    /// confirm on owned host-hidden facts, and the apply rule's focus
+    /// clear applies. `true` requires `host_owned: false` and
+    /// `window_suppression: true`
+    /// ([`Self::state_neutral_suppression_valid`]).
+    pub state_neutral_suppression: bool,
+    /// Core publishes visibility for every eligible window on every
+    /// publication from its home (GNOME tiler-owned in 0.1): shown iff
+    /// its home is its output's current view. `true` requires
+    /// `host_owned: false` and `window_suppression: true`
+    /// ([`Self::level_triggered_visibility_valid`]).
+    pub level_triggered_visibility: bool,
     pub maximize: bool,
     pub fullscreen: bool,
     pub native_sticky: bool,
@@ -134,6 +147,8 @@ impl Default for HostCapabilities {
             birth_clear: false,
             native_selector_scope: NativeSelectorScope::PerOutput,
             window_suppression: false,
+            state_neutral_suppression: false,
+            level_triggered_visibility: false,
             maximize: false,
             fullscreen: false,
             native_sticky: false,
@@ -174,6 +189,26 @@ impl HostCapabilities {
                     self.native_selector_scope,
                     NativeSelectorScope::AllOutputs | NativeSelectorScope::PrimaryOnly
                 ))
+    }
+
+    /// Closed state-neutral-suppression capability invariant: hiding
+    /// must leave window state untouched, so an enabled declaration
+    /// requires a non-host-owned suppression-capable host. Shared by
+    /// the typed engine handshake, the wire handshake codec, and the
+    /// GN5 resume declaration gate.
+    #[must_use]
+    pub fn state_neutral_suppression_valid(&self) -> bool {
+        !self.state_neutral_suppression || (!self.host_owned && self.window_suppression)
+    }
+
+    /// Closed level-triggered-visibility capability invariant: core
+    /// owns publication of every eligible window's visibility from its
+    /// home, so an enabled declaration requires a non-host-owned
+    /// suppression-capable host. Shared by the typed engine handshake,
+    /// the wire handshake codec, and the GN5 resume declaration gate.
+    #[must_use]
+    pub fn level_triggered_visibility_valid(&self) -> bool {
+        !self.level_triggered_visibility || (!self.host_owned && self.window_suppression)
     }
 
     /// Test/support helper: default capabilities for a connection with no

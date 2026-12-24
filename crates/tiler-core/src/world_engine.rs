@@ -679,6 +679,21 @@ impl WorldEngine {
                 Some(ProtocolKind::Malformed),
             );
         }
+        // Direct typed capability invariants (same rules as the wire
+        // gate): state-neutral suppression and level-triggered
+        // visibility each require a non-host-owned suppression-capable
+        // host. Refusal mints no generation and mutates no state.
+        if !request.capabilities.state_neutral_suppression_valid()
+            || !request.capabilities.level_triggered_visibility_valid()
+        {
+            return reply(
+                request.adapter.clone(),
+                request.request.clone(),
+                None,
+                false,
+                Some(ProtocolKind::Malformed),
+            );
+        }
         let next_number = if self.connection.adapter.is_none() {
             self.connection.connection_number
         } else {

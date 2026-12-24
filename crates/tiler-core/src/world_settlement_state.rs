@@ -222,6 +222,22 @@ pub(crate) struct SettlementState {
     pub(crate) operation_settled: BTreeMap<(WindowId, OperationKind), OperationEvent>,
     pub(crate) switch_settled: BTreeMap<OutputId, SwitchEvent>,
     pub(crate) selection_targets: BTreeMap<WindowId, SelectionTarget>,
+    /// Retained level-triggered visibility authorizations
+    /// (`levelTriggeredVisibility` only): one entry per window holding
+    /// the home/shown pair last granted and its minting revision, so
+    /// repeated publications republish the same revision until the
+    /// desired pair changes (ordinary observation revisions never
+    /// renew a grant).
+    pub(crate) level_targets: BTreeMap<WindowId, SelectionTarget>,
+    /// Per-lifetime level revision floor: the last pair stamped into
+    /// `level_targets` with its revision, retained across the prunes
+    /// that drop `level_targets` entries (homing change, lost output)
+    /// so a vacant restamp can never reuse a spent revision for a
+    /// different pair or go backwards. Dropped only with the lifetime
+    /// (explicit close / retention reset), and deliberately not
+    /// consulted by workspace-id collision checks: a stale home here
+    /// must not keep a workspace row alive.
+    pub(crate) level_high_water: BTreeMap<WindowId, SelectionTarget>,
     pub(crate) retained_selection: BTreeMap<OutputId, RetainedSelection>,
     pub(crate) selection_scopes: BTreeMap<OutputId, SelectionScope>,
 }
@@ -264,6 +280,8 @@ impl SettlementState {
             operation_settled: BTreeMap::new(),
             switch_settled: BTreeMap::new(),
             selection_targets: BTreeMap::new(),
+            level_targets: BTreeMap::new(),
+            level_high_water: BTreeMap::new(),
             retained_selection: BTreeMap::new(),
             selection_scopes: BTreeMap::new(),
         }

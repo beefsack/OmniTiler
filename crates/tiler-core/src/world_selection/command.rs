@@ -68,24 +68,31 @@ impl WorldTransaction<'_> {
         if !owned_supported && fact.owned == Some(true) {
             return false;
         }
-        if fact.minimized != Some(false)
-            || fact.host_hidden != Some(false)
-            || fact.fullscreen != Some(false)
-        {
-            return false;
-        }
-        let maximize_supported = self
-            .connection
-            .capabilities()
-            .is_some_and(|caps| caps.maximize);
-        if maximize_supported && fact.maximized != Some(false) {
-            return false;
+        // State-neutral suppression (contract amendment 2026-12-24):
+        // the minimised/host-hidden/fullscreen/maximised facts and the
+        // derived hidden/overlay flags do not withhold a route target.
+        // Classification and every other gate (readable suppression and
+        // visibility facts, holds, exclusions) are unchanged.
+        let state_neutral = self.connection.state_neutral_suppression();
+        if !state_neutral {
+            if fact.minimized != Some(false)
+                || fact.host_hidden != Some(false)
+                || fact.fullscreen != Some(false)
+            {
+                return false;
+            }
+            let maximize_supported = self
+                .connection
+                .capabilities()
+                .is_some_and(|caps| caps.maximize);
+            if maximize_supported && fact.maximized != Some(false) {
+                return false;
+            }
         }
         let derived = self.derived_for(window);
         !(derived.hold
-            || derived.hidden
-            || derived.overlay_fullscreen
-            || derived.overlay_maximized
+            || (!state_neutral
+                && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized))
             || derived.excluded
             || derived.own_excluded)
     }
@@ -195,7 +202,18 @@ impl WorldTransaction<'_> {
         if fact.owned == Some(true) {
             return true;
         }
-        if fact.minimized == Some(true) {
+        if fact.minimized == Some(true) && !self.connection.state_neutral_suppression() {
+            return true;
+        }
+        // A transient whose root owner is unreadable or unmanaged (or
+        // in a cycle) is not homed from that root and takes no target:
+        // its family stays shown (contract amendment 2026-12-24).
+        if !self.connection.host_owned_workspace_domains()
+            && matches!(
+                self.transient_root(window),
+                crate::world_members::TransientRoot::Broken
+            )
+        {
             return true;
         }
         false
@@ -673,6 +691,11 @@ impl WorldTransaction<'_> {
             .connection
             .capabilities()
             .is_some_and(|caps| caps.window_suppression);
+        // State-neutral suppression (contract amendment 2026-12-24):
+        // in this gate only, the minimised/host-hidden/fullscreen and
+        // capability-gated maximised facts and the derived hidden and
+        // overlay flags do not withhold a target.
+        let state_neutral = self.connection.state_neutral_suppression();
         for desire in windows.iter_mut() {
             if desire.visibility.is_some() {
                 continue;
@@ -681,6 +704,15 @@ impl WorldTransaction<'_> {
             let Some(entry) = self.world.settlement.selection_targets.get(&window) else {
                 continue;
             };
+            // A broken transient root publishes no controlled hide.
+            // Non-host-owned only, matching `selection_member_blocked`
+            // (this decorator already early-returns on host-owned
+            // hosts; the gate keeps the rule in one shape).
+            let broken_root = !self.connection.host_owned_workspace_domains()
+                && matches!(
+                    self.transient_root(&window),
+                    crate::world_members::TransientRoot::Broken
+                );
             if desire.output != entry.home.output || desire.workspace != entry.home.workspace.0 {
                 continue;
             }
@@ -741,6 +773,7 @@ impl WorldTransaction<'_> {
                 && domain_readable
                 && (homing_current || committed_mover)
                 && view_current
+                && !broken_root
                 && (self.world.engine_knows_window_any(&window)
                     || self.world.workspace.members.contains_key(&window));
             match self.world.staged.facts.get(&window) {
@@ -775,26 +808,28 @@ impl WorldTransaction<'_> {
                     // unsupported `null` is the contract-valid absent
                     // value and must not hold the show; `Some(true)`
                     // still withholds via the overlay gate below.
-                    if fact.minimized != Some(false)
-                        || fact.host_hidden != Some(false)
-                        || fact.fullscreen != Some(false)
-                    {
-                        controlled = false;
-                    }
-                    let maximize_supported = self
-                        .connection
-                        .capabilities()
-                        .is_some_and(|caps| caps.maximize);
-                    if maximize_supported && fact.maximized != Some(false) {
-                        controlled = false;
+                    // State-neutral hosts skip these four fact gates.
+                    if !state_neutral {
+                        if fact.minimized != Some(false)
+                            || fact.host_hidden != Some(false)
+                            || fact.fullscreen != Some(false)
+                        {
+                            controlled = false;
+                        }
+                        let maximize_supported = self
+                            .connection
+                            .capabilities()
+                            .is_some_and(|caps| caps.maximize);
+                        if maximize_supported && fact.maximized != Some(false) {
+                            controlled = false;
+                        }
                     }
                 }
                 None => controlled = false,
             }
             if derived.hold
-                || derived.hidden
-                || derived.overlay_fullscreen
-                || derived.overlay_maximized
+                || (!state_neutral
+                    && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized))
             {
                 controlled = false;
             }
@@ -819,6 +854,285 @@ impl WorldTransaction<'_> {
             {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::Minimized);
             } else if let Some(reason) = self.world.hold_reasons.get(&entry.home).copied() {
+                desire.visibility_authority = ScopeAuthority::Hold(reason);
+            } else {
+                desire.visibility_authority = ScopeAuthority::Hold(HoldReason::Unreadable);
+            }
+        }
+    }
+
+    /// Stamp the unified level revision ledger for one lifetime.
+    /// Under `levelTriggeredVisibility` this ledger is the single
+    /// revision authority across the selection and level lanes
+    /// (contract apply rule 6): the published target follows the
+    /// current home/shown pair, its revision never goes backwards,
+    /// a changed pair always mints a strictly newer revision, and
+    /// an unchanged pair keeps its revision. `proposed` is the
+    /// calling lane's mint (a selection entry's issuing revision, a
+    /// just-published selection target revision, or this round's
+    /// issuing revision); a changed or first pair never mints
+    /// below the current issuing revision.
+    fn stamp_level_target(
+        &mut self,
+        window: &WindowId,
+        home: &DomainKey,
+        shown: bool,
+        proposed: u64,
+    ) -> u64 {
+        let mint = self.world.state_revision + 1;
+        // High-water floor: survives the prunes that drop the ledger
+        // entry (homing change, lost output), so a vacant restamp
+        // mints strictly above every revision this live lifetime has
+        // published for a different pair (a double stamp can mint
+        // above `mint` in one publication, and the next mint would
+        // otherwise reissue that spent number).
+        let floor = self.world.settlement.level_high_water.get(window).cloned();
+        let entry = self
+            .world
+            .settlement
+            .level_targets
+            .entry(window.clone())
+            .or_insert_with(|| {
+                let rev = match &floor {
+                    Some(hw) if hw.home == *home && hw.shown == shown => hw.rev.max(proposed),
+                    Some(hw) => proposed.max(mint).max(hw.rev + 1),
+                    None => proposed.max(mint),
+                };
+                SelectionTarget {
+                    home: home.clone(),
+                    shown,
+                    rev,
+                }
+            });
+        let rev = if entry.home == *home && entry.shown == shown {
+            entry.rev
+        } else {
+            let mut rev = proposed.max(mint).max(entry.rev + 1);
+            if let Some(hw) = &floor
+                && (hw.home != *home || hw.shown != shown)
+            {
+                rev = rev.max(hw.rev + 1);
+            }
+            *entry = SelectionTarget {
+                home: home.clone(),
+                shown,
+                rev,
+            };
+            rev
+        };
+        self.world.settlement.level_high_water.insert(
+            window.clone(),
+            SelectionTarget {
+                home: home.clone(),
+                shown,
+                rev,
+            },
+        );
+        rev
+    }
+
+    /// Unify retained selection entries into the level revision
+    /// ledger before selection decoration and the arrival freeze, so
+    /// a frozen switch member's revision is exactly the revision
+    /// that will be published for its pair. Each entry's revision
+    /// is written back to the stamped value; later lane changes
+    /// (sends remapping or retiring entries, level publication
+    /// overriding a stale entry) re-stamp through the same ledger
+    /// and can never resurrect a spent revision. No-op without
+    /// `levelTriggeredVisibility`.
+    pub(crate) fn stamp_selection_targets(&mut self) {
+        if !self.connection.level_triggered_visibility()
+            || self.connection.host_owned_workspace_domains()
+        {
+            return;
+        }
+        let entries: Vec<(WindowId, DomainKey, bool, u64)> = self
+            .world
+            .settlement
+            .selection_targets
+            .iter()
+            .map(|(window, entry)| (window.clone(), entry.home.clone(), entry.shown, entry.rev))
+            .collect();
+        for (window, home, shown, proposed) in entries {
+            let rev = self.stamp_level_target(&window, &home, shown, proposed);
+            if let Some(entry) = self.world.settlement.selection_targets.get_mut(&window)
+                && entry.home == home
+                && entry.shown == shown
+            {
+                entry.rev = rev;
+            }
+        }
+    }
+
+    /// Level-triggered visibility publication (`levelTriggeredVisibility`
+    /// only, contract amendment 2026-12-24): every eligible window is
+    /// published from its home on every publication, shown iff its home
+    /// is its output's current view, whether or not any selection is
+    /// active (a send without follow, a restored window, or a new window
+    /// on a hidden workspace all converge here). Runs after selection
+    /// decoration and the arrival freeze, so level targets never join
+    /// a frozen switch; the unified stamp (see
+    /// [`Self::stamp_selection_targets`]) already aligned retained
+    /// selection entries before the freeze, so a frozen member's
+    /// revision agrees with what is published here. An eligible
+    /// window's row is (re)published from its current home/view even
+    /// when the selection lane already targeted it: a stale retained
+    /// entry never stops the level rule, and its revision is
+    /// re-stamped through the unified ledger.
+    ///
+    /// Eligibility is the contract definition: homed, not held,
+    /// excluded or own-excluded, not user-sticky (a transient is judged
+    /// by its root owner's home and sticky value), not native-owned
+    /// where ownership is supplied, with readable suppression and
+    /// visibility facts and a readable home domain. A broken transient
+    /// root is never eligible (its family stays shown). No target at
+    /// all is published while the home output's current view is
+    /// unknown. Eligible windows always carry their target; authority
+    /// is `Controlled` only under the selection-decorate safety gates
+    /// (with the state-neutral fact/derived relaxations when that
+    /// capability is declared), otherwise a `Hold` naming the blocker.
+    pub(crate) fn decorate_level_visibility(
+        &mut self,
+        held_scopes: &BTreeSet<DomainKey>,
+        windows: &mut [WindowDesire],
+    ) {
+        if !self.connection.level_triggered_visibility()
+            || self.connection.host_owned_workspace_domains()
+        {
+            return;
+        }
+        let caps_ok = self
+            .connection
+            .capabilities()
+            .is_some_and(|caps| caps.window_suppression);
+        let state_neutral = self.connection.state_neutral_suppression();
+        for desire in windows.iter_mut() {
+            let window = desire.lifetime.clone();
+            let Some(home) = self.staged_homing(&window) else {
+                continue;
+            };
+            if desire.output != home.output || desire.workspace != home.workspace.0 {
+                continue;
+            }
+            let Some(fact) = self.world.staged.facts.get(&window).cloned() else {
+                continue;
+            };
+            if fact.suppression_available != Some(true) {
+                continue;
+            }
+            if fact.visibility.visible.is_none() || fact.visibility.suppression_owned.is_none() {
+                continue;
+            }
+            if fact.owned == Some(true) {
+                continue;
+            }
+            let sticky_subject = match self.transient_root(&window) {
+                crate::world_members::TransientRoot::Broken => continue,
+                crate::world_members::TransientRoot::Root(root) => root,
+                crate::world_members::TransientRoot::NotTransient => window.clone(),
+            };
+            if self.derived_for(&sticky_subject).sticky {
+                continue;
+            }
+            let derived = self.derived_for(&window);
+            if self.is_excluded_window(&window) || derived.excluded || derived.own_excluded {
+                continue;
+            }
+            let Some(current_view) = self.effective_view(&home.output) else {
+                continue;
+            };
+            let shown = current_view == home.workspace.0;
+            // Unified revision authority: propose the selection
+            // lane's already-published revision (this round's
+            // selection target, else the retained entry's stamped
+            // revision), else this round's issuing revision. The
+            // stamp keeps an unchanged pair's revision, mints a
+            // strictly newer one for a changed pair, and never goes
+            // backwards across lanes. A retained selection entry
+            // adopts the full published pair (home, shown, revision)
+            // so the lanes can never disagree again: a rev-only
+            // writeback would leave a stale pair for the pre-pass to
+            // restamp on every report, minting a new revision per
+            // report (a write loop).
+            let proposed = desire
+                .visibility
+                .map(|target| target.revision)
+                .or_else(|| {
+                    self.world
+                        .settlement
+                        .selection_targets
+                        .get(&window)
+                        .filter(|entry| entry.home == home)
+                        .map(|entry| entry.rev)
+                })
+                .unwrap_or_else(|| self.world.state_revision + 1);
+            let revision = self.stamp_level_target(&window, &home, shown, proposed);
+            if let Some(entry) = self.world.settlement.selection_targets.get_mut(&window) {
+                entry.home = home.clone();
+                entry.shown = shown;
+                entry.rev = revision;
+            }
+            let target = VisibilityTarget {
+                shown,
+                revision,
+                fallback: false,
+            };
+            let domain_readable = self
+                .world
+                .staged
+                .domains
+                .iter()
+                .any(|domain| domain.key == home && domain.readable);
+            let mut controlled = caps_ok
+                && self.world.staged.observation.inventory_complete
+                && !self.world.staged.gesture_barrier
+                && !held_scopes.contains(&home)
+                && !self.is_held_window(&window)
+                && domain_readable
+                && (self.world.engine_knows_window_any(&window)
+                    || self.world.workspace.members.contains_key(&window));
+            let owned_supported = self.connection.capabilities().is_none_or(|caps| {
+                !caps
+                    .unavailable_facts
+                    .contains(&crate::connection::FactName::Owned)
+            });
+            if owned_supported && fact.owned.is_none() {
+                controlled = false;
+            }
+            if !state_neutral {
+                if fact.minimized != Some(false)
+                    || fact.host_hidden != Some(false)
+                    || fact.fullscreen != Some(false)
+                {
+                    controlled = false;
+                }
+                let maximize_supported = self
+                    .connection
+                    .capabilities()
+                    .is_some_and(|caps| caps.maximize);
+                if maximize_supported && fact.maximized != Some(false) {
+                    controlled = false;
+                }
+            }
+            if derived.hold
+                || (!state_neutral
+                    && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized))
+            {
+                controlled = false;
+            }
+            if controlled {
+                desire.visibility = Some(target);
+                desire.visibility_authority = ScopeAuthority::Controlled;
+                continue;
+            }
+            desire.visibility = Some(target);
+            if self.world.staged.gesture_barrier {
+                desire.visibility_authority = ScopeAuthority::Hold(HoldReason::GestureBarrier);
+            } else if !self.world.staged.observation.inventory_complete {
+                desire.visibility_authority = ScopeAuthority::Hold(HoldReason::IncompleteInventory);
+            } else if fact.minimized == Some(true) {
+                desire.visibility_authority = ScopeAuthority::Hold(HoldReason::Minimized);
+            } else if let Some(reason) = self.world.hold_reasons.get(&home).copied() {
                 desire.visibility_authority = ScopeAuthority::Hold(reason);
             } else {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::Unreadable);
@@ -991,6 +1305,19 @@ impl WorldTransaction<'_> {
                 .settlement
                 .selection_targets
                 .retain(|window, _| !closed.contains(window));
+            // Level entries die with the lifetime too: a reused lifetime
+            // must never inherit the old minting revision. The
+            // high-water floor dies with it for the same reason; every
+            // other prune (homing change, lost output) keeps the floor
+            // so a live lifetime never reuses a spent revision.
+            self.world
+                .settlement
+                .level_targets
+                .retain(|window, _| !closed.contains(window));
+            self.world
+                .settlement
+                .level_high_water
+                .retain(|window, _| !closed.contains(window));
         }
         let live_outputs =
             selection_known_outputs(&self.world.staged.screens, &self.world.staged.held_screens);
@@ -1013,6 +1340,64 @@ impl WorldTransaction<'_> {
                 .settlement
                 .selection_targets
                 .retain(|_, entry| !lost.contains(&entry.home.output));
+            self.world
+                .settlement
+                .level_targets
+                .retain(|_, entry| !lost.contains(&entry.home.output));
+        }
+        // Level entries follow the same live/incomplete pruning as
+        // selection entries (home-current or still live/held/excluded/
+        // known), so a departed lifetime never resurrects a stale grant.
+        if !self.world.settlement.level_targets.is_empty() {
+            if observation.inventory_complete {
+                let live: BTreeSet<&WindowId> = observation
+                    .raw_windows
+                    .iter()
+                    .map(|fact| &fact.window)
+                    .collect();
+                let held: BTreeSet<&WindowId> = self
+                    .world
+                    .staged
+                    .held_windows
+                    .iter()
+                    .map(|held| &held.window)
+                    .collect();
+                let excluded = self.world.staged.excluded.clone();
+                let known: BTreeSet<WindowId> = self
+                    .world
+                    .settlement
+                    .level_targets
+                    .keys()
+                    .filter(|window| {
+                        self.world.workspace.members.contains_key(*window)
+                            || self.world.engine_knows_window_any(window)
+                    })
+                    .cloned()
+                    .collect();
+                self.world.settlement.level_targets.retain(|window, entry| {
+                    if lost.contains(&entry.home.output) {
+                        return false;
+                    }
+                    if let Some(homed) = self.world.staged.homing.get(window) {
+                        return homed == &entry.home;
+                    }
+                    live.contains(window)
+                        || held.contains(window)
+                        || excluded.contains(window)
+                        || known.contains(window)
+                });
+            } else {
+                self.world.settlement.level_targets.retain(|window, entry| {
+                    if lost.contains(&entry.home.output) {
+                        return false;
+                    }
+                    self.world
+                        .staged
+                        .homing
+                        .get(window)
+                        .is_none_or(|homed| homed == &entry.home)
+                });
+            }
         }
         if observation.inventory_complete {
             let live: BTreeSet<&WindowId> = observation

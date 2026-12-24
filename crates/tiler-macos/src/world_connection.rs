@@ -63,6 +63,8 @@ pub(crate) fn macos_capabilities() -> HostCapabilities {
         birth_clear: false,
         native_selector_scope: NativeSelectorScope::PerOutput,
         window_suppression: false,
+        state_neutral_suppression: false,
+        level_triggered_visibility: false,
         maximize: false,
         fullscreen: false,
         native_sticky: false,

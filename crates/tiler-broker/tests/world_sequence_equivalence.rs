@@ -306,6 +306,8 @@ fn capabilities() -> HostCapabilities {
         birth_clear: false,
         native_selector_scope: NativeSelectorScope::PerOutput,
         window_suppression: false,
+        state_neutral_suppression: false,
+        level_triggered_visibility: false,
         maximize: true,
         fullscreen: true,
         native_sticky: true,
@@ -329,7 +331,7 @@ fn handshake_json(adapter: &str, req: &str) -> String {
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
           \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\
-          \"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
+          \"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     )
 }
 

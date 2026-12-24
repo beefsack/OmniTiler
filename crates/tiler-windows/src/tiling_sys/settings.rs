@@ -83,6 +83,8 @@ pub(super) fn windows_capabilities() -> HostCapabilities {
         birth_clear: false,
         native_selector_scope: NativeSelectorScope::PerOutput,
         window_suppression: true,
+        state_neutral_suppression: false,
+        level_triggered_visibility: false,
         maximize: true,
         fullscreen: true,
         native_sticky: false,

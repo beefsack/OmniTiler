@@ -64,6 +64,8 @@ export function gnomeCapabilities(
         birthClear: true,
         nativeSelectorScope: workspacesOnlyOnPrimary ? "primary-only" : "all-outputs",
         windowSuppression: false,
+        stateNeutralSuppression: false,
+        levelTriggeredVisibility: false,
         maximize: true,
         fullscreen: true,
         nativeSticky: true,

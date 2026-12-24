@@ -43,7 +43,7 @@
             "unavailableFacts": [],
             "detachedFullscreenView": false,
             "nonOverlayPager": false,
-            "nativeDynamicRoster": false
+            "nativeDynamicRoster": false, "stateNeutralSuppression": false, "levelTriggeredVisibility": false
           }
         }
       },
@@ -3818,7 +3818,7 @@
             "unavailableFacts": [],
             "detachedFullscreenView": false,
             "nonOverlayPager": false,
-            "nativeDynamicRoster": false
+            "nativeDynamicRoster": false, "stateNeutralSuppression": false, "levelTriggeredVisibility": false
           }
         }
       },

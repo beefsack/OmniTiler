@@ -197,6 +197,8 @@ mod world_intent_restore_tests;
 #[cfg(test)]
 mod world_intent_save_tests;
 #[cfg(test)]
+mod world_level_visibility_tests;
+#[cfg(test)]
 mod world_linked_focus_memory_tests;
 #[cfg(test)]
 mod world_logical_contract_tests;

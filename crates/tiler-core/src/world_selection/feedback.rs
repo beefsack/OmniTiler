@@ -264,7 +264,13 @@ impl WorldTransaction<'_> {
                         continue;
                     };
                     attempt.as_visibility().is_some_and(|evidence| {
-                        switch_confirms_target(member, evidence, issuing_obs, report_obs)
+                        switch_confirms_target(
+                            member,
+                            evidence,
+                            issuing_obs,
+                            report_obs,
+                            self.connection.state_neutral_suppression(),
+                        )
                     })
                 };
                 binding.switch_evidence.insert(
@@ -534,7 +540,13 @@ impl WorldTransaction<'_> {
         if self.staged_homing(&member.window).as_ref() != Some(&member.home) {
             return false;
         }
-        if fact.minimized != Some(false) || fact.host_hidden != Some(false) {
+        // State-neutral hide confirmation (contract amendment
+        // 2026-12-24): a hide confirms on hidden with owned
+        // suppression whatever the minimised/host-hidden state on that
+        // owned hide. Shows keep both fact gates; excluded, held and
+        // closed still cannot supply proof (checked above).
+        let hide_confirmed = self.connection.state_neutral_suppression() && !member.shown;
+        if !hide_confirmed && (fact.minimized != Some(false) || fact.host_hidden != Some(false)) {
             return false;
         }
         if member.shown {

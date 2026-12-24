@@ -299,7 +299,7 @@ fn settings_reply_overflow_within_request_bound_refuses_without_mutating_readine
           \"applicationIdentity\":{{\"appId\":null,\"executable\":\"/usr/bin/kwin\",\"processId\":\"pid-own-1\"}},\
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\
-          \"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false}}}}"
+          \"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
     );
     let hs_reply: serde_json::Value =
         serde_json::from_str(&broker.discover_connection(&hs).expect("handshake succeeds"))

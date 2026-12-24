@@ -279,8 +279,13 @@ pub(crate) fn classify_stage(
     // held, or unknown designation across multiple screens proves no
     // primary, so no output relaxes `sticky: null`. A held primary row
     // beside a valid screen row also proves nothing.
+    // The same proved-primary proof admits `sticky: null` on a static
+    // secondary for a non-host-owned host with native sticky support
+    // (contract amendment 2026-12-24): ownership does not change what a
+    // proved primary proves about the secondary's unobservable pin.
     let proved_primary: Option<&OutputId> = if ctx.capabilities.is_some_and(|caps| {
         caps.host_owned_selector_scope() == Some(NativeSelectorScope::PrimaryOnly)
+            || (!caps.host_owned && caps.native_sticky)
     }) {
         crate::world_transaction::WorldTransaction::primary_only_authority_in_parts(
             input.screens,
