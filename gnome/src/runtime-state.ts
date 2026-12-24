@@ -577,6 +577,24 @@ export interface RuntimeState {
     // bytes are read, reported or written.
     intentStore: WorldIntentStore | null;
     intentGate: IntentApplyGate | null;
+    // Owned two-phase apply (section 5): epoch of the latest
+    // phase-1 dispatch and the cancel for its pending redraw
+    // phase. A newer phase-1 dispatch, a generation fence
+    // (clearRetained) or teardown supersedes the pending phase;
+    // the epoch recheck at resume is the second fence.
+    ownedPhaseEpoch: number;
+    ownedPhase2Cancel: (() => void) | null;
+    // Signature of the last member/creation receipt set that
+    // licensed a phase-2 follow-up wake. A phase 2 whose only
+    // progress is an identical repeating receipt does not wake
+    // again (the sync path's once-only member follow-up bound).
+    ownedPhase2ReceiptKey: string | null;
+    // Owned intent-store construction retry (set by the
+    // extension entry when the first construction fails closed):
+    // re-attempted from requestBind on existing bind events
+    // only, never on a timer. Returns true when both the store
+    // and its gate are in place.
+    intentRetry: (() => boolean) | null;
 }
 
 export function createState(): RuntimeState {
@@ -678,10 +696,33 @@ export function createState(): RuntimeState {
         ownedMode: false,
         intentStore: null,
         intentGate: null,
+        ownedPhaseEpoch: 0,
+        ownedPhase2Cancel: null,
+        ownedPhase2ReceiptKey: null,
+        intentRetry: null,
     };
 }
 
+// Arm the visibility ledger for owned mode (section 7): the
+// arm lands before the enable sweep and never follows the
+// owned verdict anywhere else silently. Native mode stays
+// disarmed, so its hide/sweep/release paths stay inert.
+export function armOwnedVisibility(state: RuntimeState): void {
+    state.visibilityArmed = state.ownedMode === true;
+}
+
 export function clearRetained(state: RuntimeState): void {
+    // A pending owned phase 2 belongs to the dead generation:
+    // cancel its redraw later and advance the epoch so a
+    // callback already queued elsewhere drops on its recheck.
+    state.ownedPhaseEpoch += 1;
+    const ownedPhase2Cancel = state.ownedPhase2Cancel;
+    state.ownedPhase2Cancel = null;
+    try {
+        ownedPhase2Cancel?.();
+    } catch (error) {
+        void error;
+    }
     state.retained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
     state.creationSpent.clear();
     state.viewDispatched.clear();

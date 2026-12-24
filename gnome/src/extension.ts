@@ -25,6 +25,7 @@ import { normalizeScopeClassList, readBakedScopeClass } from "./observe";
 import { createOmnitilerLogger } from "./log";
 import {
     MUTTER_SCHEMA,
+    armOwnedVisibility,
     cancelShowSettleWait,
     clearRetained,
     createState,
@@ -62,6 +63,7 @@ import { watchPrepareForSleep } from "./logind";
 import { wireSignals } from "./signal-wiring";
 import { createStateVisibility } from "./visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "./world-intent";
+import type { WorldIntentStore } from "../../ts/world-client/src/index";
 import { INTERFACE_ACCENT_KEY, INTERFACE_ACCENT_SCHEMA } from "./appearance";
 
 export default class OmnitilerExtension extends Extension {
@@ -90,19 +92,22 @@ export default class OmnitilerExtension extends Extension {
         // Visibility ledger for this enable, constructed before
         // every early return below so the section 7 enable sweep
         // (counts a previous enable may have leaked) runs first.
-        // Disarmed in native mode: the sweep and hide stay inert
-        // until stage 4's owned mode arms the state.
+        // Native mode never arms it: sweep and hide stay inert.
         state.visibility = createStateVisibility(state);
+        // Owned-mode resolution before the sweep (section 7):
+        // the probe verdict is recorded and, in owned mode, the
+        // ledger arms here - before the enable sweep and
+        // independent of whether settings are readable below.
+        // No developer setting is wired yet, so the requested
+        // input stays false and runtime owned mode remains
+        // unreachable (stage 5 connects the GSettings key).
+        state.ownedMode = resolveOwnedMode(false, state.visibility.available);
+        armOwnedVisibility(state);
         try {
             state.visibility.releaseAllAndSweep("enable");
         } catch (error) {
             void error;
         }
-        // Owned-mode resolution (stage 4a): the probe verdict is
-        // recorded, but no developer setting is wired yet, so the
-        // switch stays off at runtime. Stage 5 connects the
-        // GSettings key as the requested input here.
-        state.ownedMode = resolveOwnedMode(false, state.visibility.available);
         // Meta 51 leaves is_wayland_compositor explicitly undefined at
         // runtime; missing means the supported Wayland-only branch.
         const wayland = compatIsWaylandCompositor(Meta);
@@ -498,23 +503,47 @@ export default class OmnitilerExtension extends Extension {
         }
         // Owned mode only: intent store + apply gate over the
         // same transport (native mode reads/writes no intent
-        // bytes, exactly as before stage 4).
-        if (state.ownedMode && state.transport !== null && state.client !== null) {
-            try {
-                const intentStore = createGnomeIntentStore(state);
-                if (intentStore !== null) {
-                    state.intentStore = intentStore;
-                    state.intentGate = createGnomeIntentGate(state, intentStore);
+        // bytes, exactly as before stage 4). A fail-closed
+        // construction arms one retry on state, re-attempted
+        // from requestBind on existing bind events only.
+        if (state.ownedMode) {
+            const tryConstructIntent = (): boolean => {
+                if (state.intentStore !== null && state.intentGate !== null) {
+                    return true;
                 }
-            } catch (error) {
-                void error;
-                state.intentStore = null;
-                state.intentGate = null;
-            }
-            if (state.intentStore === null || state.intentGate === null) {
-                // Fail closed: binder/capture guards refuse all
-                // owned traffic until a later enable constructs
-                // both. Native mode is untouched.
+                if (state.transport === null || state.client === null) {
+                    return false;
+                }
+                let created: WorldIntentStore | null = null;
+                try {
+                    created = createGnomeIntentStore(state);
+                    if (created === null) {
+                        return false;
+                    }
+                    const gate = createGnomeIntentGate(state, created);
+                    state.intentStore = created;
+                    state.intentGate = gate;
+                    return true;
+                } catch (error) {
+                    void error;
+                    // A gate construction that threw after the
+                    // store was created must not strand it live:
+                    // stop the orphan before failing closed.
+                    try {
+                        created?.stop();
+                    } catch (stopError) {
+                        void stopError;
+                    }
+                    state.intentStore = null;
+                    state.intentGate = null;
+                    return false;
+                }
+            };
+            state.intentRetry = tryConstructIntent;
+            if (!tryConstructIntent()) {
+                // Fail closed until a retry lands on a bind
+                // event: binder/capture guards refuse all owned
+                // traffic meanwhile. Native mode is untouched.
                 state.log.warn("event=intent-store-unavailable owned-fail-closed");
             }
         }
@@ -563,6 +592,16 @@ export default class OmnitilerExtension extends Extension {
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        // A pending owned phase 2 must not write after the
+        // release below: cancel its redraw later first (the
+        // disposed/epoch rechecks are the second fence).
+        const ownedPhase2Cancel = state.ownedPhase2Cancel;
+        state.ownedPhase2Cancel = null;
+        try {
+            ownedPhase2Cancel?.();
+        } catch (error) {
+            void error;
+        }
         // Section 7 disable row, first: release the visibility
         // ledger and sweep anything still inhibited, then dispose
         // the module so late callbacks (deadline, transport
@@ -582,6 +621,7 @@ export default class OmnitilerExtension extends Extension {
         }
         state.intentGate = null;
         state.intentStore = null;
+        state.intentRetry = null;
         // Strip first: its disposal restores Activities, so no
         // later teardown throw (however guarded the steps below
         // are) can strand it hidden ahead of presentation

@@ -18,9 +18,11 @@ import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
 import { stableSequenceId, windowLivenessOk, windowMatchesScope, type ObservedWindowFact, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
+import type { ApplyOutcome } from "./apply-lane-types";
 import { applyHost, liveStaticProof, shellHost } from "./shell-host";
 import { logInlineCommandFailures } from "./log";
 import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
+import { scheduleBeforeRedraw } from "./compat";
 import {
     MAX_BIND_ATTEMPTS,
     MAX_CAPTURE_ROUNDS,
@@ -1588,9 +1590,21 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
 // settings generation unaccepted or the client unbound.
 export function requestBind(state: RuntimeState): void {
     // Owned mode without a constructed intent store/gate fails
-    // closed: no handshake, no settings, no capture at all.
+    // closed: no handshake, no settings, no capture at all. A
+    // fail-closed enable arms one construction retry (set by the
+    // extension entry); it runs here, on this existing bind
+    // event, and nowhere on a timer.
     if (!ownedIntentReady(state)) {
-        return;
+        if (state.ownedMode === true && !state.disposed && state.intentRetry !== null) {
+            try {
+                state.intentRetry();
+            } catch (error) {
+                void error;
+            }
+        }
+        if (!ownedIntentReady(state)) {
+            return;
+        }
     }
     // No bind while sleeping, and none while a disruptive-edge
     // recovery still owes a positive current DisplayConfig: the
@@ -2165,20 +2179,26 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // only when no intent write is owed, else it is
                 // held until the write lands (or dropped stale,
                 // with a recapture).
-                const runApply = (): "apply" | "member-only" | null => {
-                    let result: "apply" | "member-only" | null = null;
+                const runApply = (): "apply" | "member-only" | "phased" | null => {
+                    let result: "apply" | "member-only" | "phased" | null = null;
                     try {
                         result = applyOutcome(state, value.reply, snapshot);
                     } finally {
                         state.activePagerClickScope = null;
                         state.activeSoleCloseScope = null;
                     }
+                    if (result === "phased") {
+                        // Owned phase 1 only uninhibited arrivals:
+                        // presentation accepts once, after phase 2
+                        // lands its writes (runOwnedPhase2).
+                        return result;
+                    }
                     refreshAcceptedFocusAfterApply(state);
                     armWaylandWake(state);
                     state.presentation?.acceptReply(value.reply);
                     return result;
                 };
-                let followup: "apply" | "member-only" | null = null;
+                let followup: "apply" | "member-only" | "phased" | null = null;
                 if (state.ownedMode === true && state.intentGate === null) {
                     // Defence in depth (the binder/capture guards
                     // already fail closed before any capture):
@@ -2189,7 +2209,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 }
                 if (state.ownedMode === true && state.intentGate !== null) {
                     const floorAtSubmit = state.client?.nativeInvalidFloor ?? "0";
-                    let syncFollowup: "apply" | "member-only" | null = null;
+                    let syncFollowup: "apply" | "member-only" | "phased" | null = null;
                     // Set once submit returns: an apply the gate
                     // resumes later lands outside this round, so
                     // its receipt needs a covering capture wake
@@ -2209,7 +2229,9 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                             const result = runApply();
                             if (!submitReturned) {
                                 syncFollowup = result;
-                            } else if (result !== null) {
+                            } else if (result !== null && result !== "phased") {
+                                // A phased resume schedules its own
+                                // follow-up capture from phase 2.
                                 scheduleCaptureWake(state);
                             }
                         },
@@ -2326,7 +2348,17 @@ export async function runCapture(state: RuntimeState): Promise<void> {
     }
 }
 
-function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): "apply" | "member-only" | null {
+// Detailed form: phase 2 needs the outcome itself (state/view
+// writes, focus disposition, member/creation receipts) and
+// whether the apply threw, none of which the continuation
+// enum carries. The enum wrapper below keeps every other
+// call site unchanged.
+function runSyncApplyOutcomeDetailed(
+    state: RuntimeState,
+    reply: WorldReply,
+    snapshot: ObserveSnapshot,
+    host: ApplyHost,
+): { result: "apply" | "member-only" | null; outcome: ApplyOutcome | null; threw: boolean } {
     try {
         const observedByWin = new Map(snapshot.windows.map((w) => [w.win, w] as const));
         // Arm the own-advance note for exactly this synchronous
@@ -2339,13 +2371,13 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         state.ownFocusExpectation = reply.focusRequest?.cause === "explicit-command"
             ? reply.focusRequest.target
             : null;
-        const outcome = applyWorldReply(applyHost(state), reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal);
+        const outcome = applyWorldReply(host, reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal);
         state.ownFocusExpectation = null;
         if (outcome.deferredOverview) {
             // Nothing actuated: no continuation is licensed.
             state.ownFocusAdvance = null;
             state.log.debug("event=apply-deferred-overview");
-            return null;
+            return { result: null, outcome, threw: false };
         }
         // Only a post-write read-back proving the target
         // foreground earns the continuation, pinned as the
@@ -2372,12 +2404,12 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         }
         mergeRetained(state, outcome);
         if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0 || outcome.focusFeedback !== null) {
-            return "apply";
+            return { result: "apply", outcome, threw: false };
         }
         // L1: creation receipts (refused/threw appends emit no native
         // event) get the same immediate follow-up as member receipts
         // instead of stalling until an unrelated native event.
-        return outcome.members.length > 0 || outcome.creations.length > 0 ? "member-only" : null;
+        return { result: outcome.members.length > 0 || outcome.creations.length > 0 ? "member-only" : null, outcome, threw: false };
     } catch (error) {
         void error;
         // A throw after a landed notify must not leave any
@@ -2386,7 +2418,367 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         state.ownFocusExpectation = null;
         state.ownFocusAdvance = null;
         state.log.warn("event=apply-failed");
-        return null;
+        return { result: null, outcome: null, threw: true };
+    }
+}
+
+function runSyncApplyOutcome(
+    state: RuntimeState,
+    reply: WorldReply,
+    snapshot: ObserveSnapshot,
+    host: ApplyHost,
+): "apply" | "member-only" | null {
+    return runSyncApplyOutcomeDetailed(state, reply, snapshot, host).result;
+}
+
+// Cancel a pending owned phase 2: bump the epoch (the resume
+// recheck's second fence) and remove its redraw later.
+function cancelOwnedPhase2(state: RuntimeState): void {
+    state.ownedPhaseEpoch += 1;
+    const cancel = state.ownedPhase2Cancel;
+    state.ownedPhase2Cancel = null;
+    try {
+        cancel?.();
+    } catch (error) {
+        void error;
+    }
+}
+
+// Owned two-phase apply (section 5): a controlled visibility
+// target splits the apply across one redraw. Phase 1 (inside
+// the intent gate, so nothing writes before the intent write
+// lands) uninhibits every arriving family; phase 2 runs at the
+// next redraw's before-redraw later - deferred frames, focus
+// spend, then the departing hides in one synchronous block -
+// and ends with a follow-up capture only when something
+// actually changed (progress-gated, see runOwnedPhase2).
+// Converged replies - and replies without controlled
+// visibility rows - keep the single synchronous path.
+function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): "apply" | "member-only" | "phased" | null {
+    // Every newer owned reply supersedes a pending phase 2,
+    // before the split decision: rows-less and held replies
+    // included. Nothing is lost thereby - visibility, frame
+    // and focus targets are level-triggered per reply, so the
+    // newer reply re-derives whatever still applies; a held
+    // row explicitly supersedes the older hide. Phase 2 itself
+    // bypasses this entry (runSyncApplyOutcome direct), so it
+    // cannot self-cancel.
+    if (state.ownedMode === true) {
+        cancelOwnedPhase2(state);
+    }
+    if (state.ownedMode === true && state.visibilityArmed === true && state.visibility !== null) {
+        // Split on live ledger state, not row presence: core
+        // republishes a controlled target for every window on
+        // every publication, so row presence alone would phase
+        // (and recapture) forever on a settled desktop. Phase
+        // only when an arriving family is actually ledger-
+        // hidden or a departing family is not yet hidden; a
+        // converged reply takes the ordinary synchronous path.
+        const visibility = state.visibility;
+        const suppressedByUs = (win: WindowLike): boolean => {
+            try {
+                return visibility.isLedgered(win) === true;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        };
+        let needsPhase = false;
+        for (const row of reply.windows) {
+            if (row.visibility === null || row.visibility === undefined
+                || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
+                continue;
+            }
+            const win = state.liveIndex.get(row.win) ?? null;
+            if (win === null) {
+                continue;
+            }
+            const suppressed = suppressedByUs(win);
+            if ((row.visibility.shown === true && suppressed) || (row.visibility.shown === false && !suppressed)) {
+                needsPhase = true;
+                break;
+            }
+        }
+        if (needsPhase) {
+            const deferredReason = ownedVisibilityDeferred(state);
+            if (deferredReason !== null) {
+                state.log.debug(`event=owned-apply-deferred reason=${deferredReason}`);
+                return null;
+            }
+            return dispatchOwnedPhase1(state, reply, snapshot);
+        }
+    }
+    return runSyncApplyOutcome(state, reply, snapshot, applyHost(state));
+}
+
+// The held/grab/overview predicate (section 5): while a native
+// grab is active or the overview is not proved hidden, hides
+// and shows wait. Convergence rides existing events only -
+// grab-op-end wakes a capture, overview-hidden captures
+// directly - so this never polls. Returns the defer reason.
+function ownedVisibilityDeferred(state: RuntimeState): string | null {
+    if (state.grabWindow !== null) {
+        return "grab";
+    }
+    try {
+        if (state.inputTracker?.isGrabActive() === true) {
+            return "grab";
+        }
+    } catch (error) {
+        void error;
+        return "grab";
+    }
+    let overview: boolean | null = null;
+    try {
+        overview = applyHost(state).overviewVisible();
+    } catch (error) {
+        void error;
+        overview = null;
+    }
+    return overview === false ? null : "overview";
+}
+
+function dispatchOwnedPhase1(
+    state: RuntimeState,
+    reply: WorldReply,
+    snapshot: ObserveSnapshot,
+): "apply" | "member-only" | "phased" | null {
+    const visibility = state.visibility;
+    if (visibility === null) {
+        return runSyncApplyOutcome(state, reply, snapshot, applyHost(state));
+    }
+    const factByWin = new Map(snapshot.windows.map((w) => [w.win, w] as const));
+    const suppressedByUs = (win: WindowLike): boolean => {
+        try {
+            return visibility.isLedgered(win) === true;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    };
+    const arrivingWins: Array<{ id: string; win: WindowLike; wasSuppressed: boolean }> = [];
+    let showFailed = false;
+    for (const row of reply.windows) {
+        if (row.visibility?.shown !== true || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
+            continue;
+        }
+        const fact = factByWin.get(row.win);
+        const win = state.liveIndex.get(row.win) ?? null;
+        if (fact === undefined || win === null) {
+            continue;
+        }
+        arrivingWins.push({ id: row.win, win, wasSuppressed: suppressedByUs(win) });
+        try {
+            if (visibility.showFamilyContaining(win) !== true) {
+                showFailed = true;
+            }
+        } catch (error) {
+            void error;
+            showFailed = true;
+        }
+    }
+    if (showFailed) {
+        state.log.warn("event=owned-show-failed");
+    }
+    // Phase-1 progress (any family actually released) rides
+    // the phase-2 closure: it licences exactly one follow-up
+    // capture after phase 2 so core observes the shows. A
+    // show that released nothing adds no wake of its own.
+    const phase1Progress = arrivingWins.some((entry) => entry.wasSuppressed && !suppressedByUs(entry.win));
+    // The click/sole-close scopes licence this reply's apply;
+    // phase 2 runs after the gate's exit cleared them, so they
+    // ride the scheduled closure and are restored there.
+    scheduleOwnedPhase2(state, reply, snapshot, state.activePagerClickScope, state.activeSoleCloseScope, phase1Progress);
+    return "phased";
+}
+
+function scheduleOwnedPhase2(
+    state: RuntimeState,
+    reply: WorldReply,
+    snapshot: ObserveSnapshot,
+    pagerClickScope: RuntimeState["activePagerClickScope"],
+    soleCloseScope: RuntimeState["activeSoleCloseScope"],
+    phase1Progress: boolean,
+): void {
+    cancelOwnedPhase2(state);
+    const epoch = state.ownedPhaseEpoch;
+    const generation = state.settingsGeneration;
+    const floorAtPhase1 = state.client?.nativeInvalidFloor ?? "0";
+    let fired = false;
+    let cancel: (() => void) | null = null;
+    const runPhase2 = (): boolean => {
+        if (fired) {
+            return false;
+        }
+        fired = true;
+        if (state.ownedPhase2Cancel === cancel) {
+            state.ownedPhase2Cancel = null;
+        }
+        runOwnedPhase2(state, reply, snapshot, epoch, generation, floorAtPhase1, pagerClickScope, soleCloseScope, phase1Progress);
+        return false;
+    };
+    try {
+        cancel = scheduleBeforeRedraw(global.display, runPhase2);
+    } catch (error) {
+        void error;
+        cancel = null;
+    }
+    if (cancel === null) {
+        // No laters API on this host: an idle later still puts
+        // phase 2 after the current synchronous pass. Owned
+        // mode requires the probed GNOME 50+ surface, so this
+        // is only a defensive fallback.
+        const idleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, (): boolean => runPhase2());
+        cancel = (): void => {
+            try {
+                GLib.source_remove(idleId);
+            } catch (error) {
+                void error;
+            }
+        };
+    }
+    state.ownedPhase2Cancel = cancel;
+}
+
+function runOwnedPhase2(
+    state: RuntimeState,
+    reply: WorldReply,
+    snapshot: ObserveSnapshot,
+    epoch: number,
+    generation: number,
+    floorAtPhase1: string,
+    pagerClickScope: RuntimeState["activePagerClickScope"],
+    soleCloseScope: RuntimeState["activeSoleCloseScope"],
+    phase1Progress: boolean,
+): void {
+    // Freshness recheck at resume: disable, a generation fence
+    // or any native invalidation past the phase-1 watermark
+    // cancels the phase without writes. The epoch check drops
+    // a phase a newer reply superseded; the dropped phase
+    // still recaptures so core settles from fresh facts.
+    const fresh = !state.disposed
+        && state.ownedPhaseEpoch === epoch
+        && state.settingsGeneration === generation
+        && compareU64(state.client?.nativeInvalidFloor ?? floorAtPhase1, floorAtPhase1) <= 0;
+    if (!fresh) {
+        if (!state.disposed) {
+            scheduleCaptureWake(state);
+        }
+        return;
+    }
+    const deferredReason = ownedVisibilityDeferred(state);
+    if (deferredReason !== null) {
+        state.log.debug(`event=owned-apply-deferred reason=${deferredReason}`);
+        scheduleCaptureWake(state);
+        return;
+    }
+    const host: ApplyHost = { ...applyHost(state), ownedFocusAfterFrames: true };
+    // Progress snapshot for the follow-up decision: ledger
+    // membership of every controlled-visibility window, the
+    // frame-attempt counter (advances per attempted write;
+    // vetoes never reach it), and the detailed apply outcome
+    // below. A phase 2 that changes none of these - refused
+    // hide/show, refused focus, all frames already at
+    // target - must not recapture by itself: it retries on
+    // the next native event or reply. Anything shown,
+    // hidden, written or threw licences exactly one
+    // follow-up capture so core observes it.
+    const visibility = state.visibility;
+    const suppressedBefore = new Map<string, boolean>();
+    if (visibility !== null) {
+        for (const row of reply.windows) {
+            if (row.visibility === null || row.visibility === undefined
+                || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
+                continue;
+            }
+            const win = state.liveIndex.get(row.win) ?? null;
+            if (win === null) {
+                continue;
+            }
+            let suppressed = false;
+            try {
+                suppressed = visibility.isLedgered(win) === true;
+            } catch (error) {
+                void error;
+                suppressed = false;
+            }
+            suppressedBefore.set(row.win, suppressed);
+        }
+    }
+    const frameAttemptsBefore = state.frameAttemptCounter;
+    state.activePagerClickScope = pagerClickScope;
+    state.activeSoleCloseScope = soleCloseScope;
+    let detailed: { result: "apply" | "member-only" | null; outcome: ApplyOutcome | null; threw: boolean } = { result: null, outcome: null, threw: false };
+    try {
+        detailed = runSyncApplyOutcomeDetailed(state, reply, snapshot, host);
+    } finally {
+        state.activePagerClickScope = null;
+        state.activeSoleCloseScope = null;
+    }
+    // Progress beyond the ledger/frame diffs: anything
+    // written (state/view attempts, frames), a focus actually
+    // called (disposition called, threw setters included;
+    // not-called refusals never count), a new member/creation
+    // receipt set (once-only bound via the stored signature,
+    // so a repeating receipt cannot spin), or an apply that
+    // threw (partial writes before the throw may have landed;
+    // the recapture observes them). A refused hide/show with
+    // none of these still parks below.
+    let phase2Progress = phase1Progress || state.frameAttemptCounter !== frameAttemptsBefore || detailed.threw;
+    if (!phase2Progress && detailed.outcome !== null) {
+        const outcome = detailed.outcome;
+        if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0) {
+            phase2Progress = true;
+        } else if (outcome.focusFeedback?.disposition.kind === "called") {
+            phase2Progress = true;
+        } else if (outcome.members.length > 0 || outcome.creations.length > 0) {
+            const receiptKey = JSON.stringify([outcome.members, outcome.creations]);
+            if (receiptKey !== state.ownedPhase2ReceiptKey) {
+                state.ownedPhase2ReceiptKey = receiptKey;
+                phase2Progress = true;
+            }
+        }
+    }
+    if (!phase2Progress && visibility !== null) {
+        for (const [winId, wasSuppressed] of suppressedBefore) {
+            const win = state.liveIndex.get(winId) ?? null;
+            if (win === null) {
+                continue;
+            }
+            let suppressed = false;
+            try {
+                suppressed = visibility.isLedgered(win) === true;
+            } catch (error) {
+                void error;
+                suppressed = false;
+            }
+            if (suppressed !== wasSuppressed) {
+                phase2Progress = true;
+                break;
+            }
+        }
+    }
+    try {
+        refreshAcceptedFocusAfterApply(state);
+    } catch (error) {
+        void error;
+    }
+    try {
+        armWaylandWake(state);
+    } catch (error) {
+        void error;
+    }
+    try {
+        state.presentation?.acceptReply(reply);
+    } catch (error) {
+        void error;
+    }
+    // Follow-up capture only when something actually
+    // changed (see the progress snapshot above); a no-
+    // progress phase 2 parks here and retries on the next
+    // native event or reply instead of spinning redraws.
+    if (phase2Progress) {
+        scheduleCaptureWake(state);
     }
 }
 

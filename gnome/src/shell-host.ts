@@ -238,6 +238,18 @@ export function applyHost(state: RuntimeState): ApplyHost {
         ownedMode: state.ownedMode === true,
         isSuppressedByUs: (win: WindowLike): boolean =>
             state.visibility?.isLedgered(win) === true,
+        // Owned phase-2 departing hide: the ledger recomputes
+        // the family, clears family focus and inhibits parent
+        // first. The armed gate inside the visibility module
+        // keeps this inert outside owned mode.
+        hideDepartingFamily: (win: WindowLike): boolean => {
+            try {
+                return state.visibility?.hideFamilyContaining(win) === true;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
         overviewVisible: (): boolean | null => host.getOverviewVisible(),
         readLiveFrame: readFrameRect,
         readLiveMembership: (win: WindowLike): { out: string; ws: string } | null => {

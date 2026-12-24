@@ -247,6 +247,22 @@ function focusAdmissionVeto(
     return null;
 }
 
+// Live ledger membership read for the owned focus gate: an
+// unreadable answer counts as held, so the exemption below
+// never fires on missing evidence.
+function ledgerHolds(host: ApplyHost, win: WindowLike): boolean {
+    const read = host.isSuppressedByUs;
+    if (read === undefined) {
+        return false;
+    }
+    try {
+        return read(win) === true;
+    } catch (error) {
+        void error;
+        return true;
+    }
+}
+
 function makeSelectionLane(ctx: SelectionLaneContext) {
     const { host, reply } = ctx;
     // Genuine arrival brackets, KWin-shaped: core proves a spent
@@ -478,11 +494,30 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
     let provenArrival: WorldArrivalBracket[] = [];
     let focusDeferred = false;
     if (focusRequest !== null && focusRequest.afterShown !== null) {
-        const ready = lane.checkSelectionReady(focusRequest.afterShown, focusRequest.target);
-        if (ready.status === "proven") {
-            provenArrival = ready.arrival;
-        } else {
-            focusDeferred = true;
+        // A proved-minimized target is refused here, never
+        // deferred: activate() would unminimise it, and the
+        // spend block below turns the veto into a terminal
+        // not-called feedback instead of a forever-deferred
+        // request. Unreadable/null reads keep the readiness
+        // deferral exactly as before.
+        // Owned only: native keeps its defer-and-rejudge
+        // behaviour for a minimised afterShown target unchanged.
+        let targetMinimized = false;
+        const targetWin = host.ownedMode === true ? ctx.resolveLive(focusRequest.target) : null;
+        if (targetWin !== null) {
+            try {
+                targetMinimized = targetWin.minimized === true;
+            } catch (error) {
+                void error;
+            }
+        }
+        if (!targetMinimized) {
+            const ready = lane.checkSelectionReady(focusRequest.afterShown, focusRequest.target);
+            if (ready.status === "proven") {
+                provenArrival = ready.arrival;
+            } else {
+                focusDeferred = true;
+            }
         }
     }
     // Shared with the spend block below when the matching-View check
@@ -661,6 +696,14 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             if (noCallReason === null && focusRequest.afterShown === null) {
                 if (minimized !== false || readRawHidden(win) !== false) {
                     noCallReason = "focus-show-blocked";
+                } else if (host.ownedMode === true && !ledgerHolds(host, win)) {
+                    // Owned and actually shown (raw-hidden read
+                    // above passed, ledger membership rechecked
+                    // live): the native workspace/scope proof has
+                    // no meaning - every owned window lives on
+                    // the one native workspace and the logical
+                    // scope is core's visibility target, already
+                    // shown in phase 1 of this apply.
                 } else {
                     let home = focusHome;
                     if (home === undefined) {

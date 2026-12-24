@@ -5,9 +5,10 @@
 // Failure/unreadable keeps known ancestors hidden that pass.
 // Hide refuses on any unhideable/foreign-inhibited member or a
 // pinned root; focus is cleared and re-read first. Requires
-// probed API + armed host (stage 4, false in stage 3): disarmed
-// + empty ledger returns before listing/marking, dispose()
-// silences late callbacks. Native mode untouched.
+// probed API + armed host (owned mode arms it at enable before
+// the sweep; native mode never arms): disarmed + empty ledger
+// returns before listing/marking, dispose() silences late
+// callbacks. Native mode untouched.
 
 import GLib from "gi://GLib";
 import Meta from "gi://Meta";
@@ -15,7 +16,7 @@ import type { DisplayLike, WindowLike } from "gi://Meta";
 import { compatUnsetInputFocus, hasFunction } from "./compat";
 import type { OmnitilerLogger } from "./log";
 import { nativeStickyOf, windowMatchesScope, windowTypeFor } from "./observe";
-import { constNumber, displayTimeNow, type RuntimeState } from "./runtime-state";
+import { advanceCounter, constNumber, displayTimeNow, type RuntimeState } from "./runtime-state";
 
 declare const global: { display: DisplayLike };
 
@@ -37,6 +38,11 @@ export interface VisibilityHost {
     primaryOnly(): boolean;
     primaryMonitorIndex(): number | null;
     logger: OmnitilerLogger;
+    // Fires at the top of every release (releaseAll, sweep,
+    // deadline): the state owner cancels any pending owned
+    // phase 2 and fences gate-held applies, so nothing can
+    // re-hide after a release (section 7 review B1).
+    readonly onRelease?: () => void;
 }
 
 interface WindowInfo {
@@ -184,6 +190,7 @@ export class GnomeVisibility {
     // gives the roster sweep to enable/disable only (below).
     // Disarmed+empty returns before listing windows.
     releaseAll(reason: string): void {
+        this.fireReleaseHook();
         this.cancelReleaseDeadline();
         if (this.disposed || !this.available || (this.ledger.size === 0 && !this.isArmed())) {
             return;
@@ -197,6 +204,7 @@ export class GnomeVisibility {
     // (armed only) sweep the roster for anything still
     // inhibited, including another authority's counts.
     releaseAllAndSweep(reason: string): void {
+        this.fireReleaseHook();
         this.cancelReleaseDeadline();
         if (this.disposed || !this.available || (this.ledger.size === 0 && !this.isArmed())) {
             return;
@@ -214,6 +222,22 @@ export class GnomeVisibility {
         }
         if (activity) {
             this.host.logger.debug(`event=visibility-release reason=${reason} remaining=${this.ledger.size}`);
+        }
+    }
+
+    private fireReleaseHook(): void {
+        // Owned releases only: in native mode the ledger is
+        // never armed, and fenceLocalAuthority reaches
+        // releaseAll there too - a native fence must not move
+        // the invalid counter or the client floor. Armed
+        // owned releases fire even with an empty ledger.
+        if (!this.isArmed()) {
+            return;
+        }
+        try {
+            this.host.onRelease?.();
+        } catch (error) {
+            void error;
         }
     }
 
@@ -710,7 +734,14 @@ export function createStateVisibility(state: RuntimeState): GnomeVisibility {
         },
         isMemberHideable: (win: WindowLike): boolean => {
             try {
-                return state.liveSet.has(win)
+                // The grabbed window is held: a move/resize drag
+                // must never have its surface inhibited
+                // mid-gesture. The owned apply predicate defers
+                // whole visibility phases during any grab; this
+                // is the member-level second fence for a grab
+                // that began on a family member after that check.
+                return win !== state.grabWindow
+                    && state.liveSet.has(win)
                     && (state.scope.length === 0 || windowMatchesScope(win, state.scope));
             } catch (error) { void error; return false; }
         },
@@ -729,5 +760,26 @@ export function createStateVisibility(state: RuntimeState): GnomeVisibility {
             } catch (error) { void error; return null; }
         },
         logger: state.log,
+        // Every release (transport failure, rebind deadline,
+        // fence, teardown) cancels a pending owned phase 2 and
+        // advances the invalid floor, so a gate-held apply also
+        // drops on freshness instead of re-hiding afterwards.
+        // A fresh capture after rebind re-derives legitimate
+        // hides, so cancelling here is always safe.
+        onRelease: (): void => {
+            state.ownedPhaseEpoch += 1;
+            const cancel = state.ownedPhase2Cancel;
+            state.ownedPhase2Cancel = null;
+            try {
+                cancel?.();
+            } catch (error) {
+                void error;
+            }
+            try {
+                state.client?.noteNativeInvalid(advanceCounter(state, "invalid"));
+            } catch (error) {
+                void error;
+            }
+        },
     });
 }

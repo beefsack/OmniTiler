@@ -312,6 +312,9 @@ export class FakeWindow implements WindowLike {
     manager: WorkspaceManagerLike | null = null;
     monitor = 0;
     transientForWin: WindowLike | null = null;
+    // Owning display, bound by the FakeDisplay constructor:
+    // lets inhibit_mapped record the section 5 crash shape.
+    ownerDisplay: FakeDisplay | null = null;
 
     constructor(seq: number, appId: string | null, rect: { x: number; y: number; width: number; height: number }, workspace: WorkspaceLike | null) {
         this.stableSequence = seq;
@@ -367,7 +370,30 @@ export class FakeWindow implements WindowLike {
     showing_on_its_workspace(): boolean {
         return !this.minimized && !this.showingDesktop && this.mappedInhibitCount === 0;
     }
-    inhibit_mapped(): void { this.mappedInhibitCount += 1; }
+    inhibit_mapped(): void {
+        // Section 5 crash invariant, enforced by recording: an
+        // inhibit landing on any member of the focused window's
+        // modal family (the focus itself or an ancestor chain
+        // sharing its root) is a violation, whatever the caller.
+        const display = this.ownerDisplay;
+        if (display !== null && display.focus !== null) {
+            const rootOf = (win: FakeWindow): FakeWindow => {
+                let current = win;
+                for (let hops = 0; hops < 64; hops += 1) {
+                    const parent = current.transientForWin as FakeWindow | null;
+                    if (parent === null || parent === undefined || parent === current) {
+                        return current;
+                    }
+                    current = parent;
+                }
+                return current;
+            };
+            if (rootOf(this) === rootOf(display.focus)) {
+                display.inhibitViolations.push(`seq=${this.stableSequence} focus=${display.focus.stableSequence}`);
+            }
+        }
+        this.mappedInhibitCount += 1;
+    }
     uninhibit_mapped(): void {
         if (this.mappedInhibitCount <= 0) {
             throw new Error("uninhibit_mapped below zero");
@@ -727,6 +753,9 @@ export class FakeDisplay implements DisplayLike {
     manager: FakeManager;
     windows: FakeWindow[];
     focus: FakeWindow | null;
+    // Every inhibit of a focused-family member, recorded by
+    // FakeWindow.inhibit_mapped. Success paths keep this empty.
+    inhibitViolations: string[] = [];
     readonly laters = new FakeLaters();
     private compositor: { get_laters(): FakeLaters } | null = null;
     get_compositor(): { get_laters(): FakeLaters } {
@@ -768,6 +797,7 @@ export class FakeDisplay implements DisplayLike {
         // workspace carrying no manager of its own.
         for (const win of windows) {
             win.manager = manager;
+            win.ownerDisplay = this;
         }
     }
     get_workspace_manager(): WorkspaceManagerLike { return this.manager; }
@@ -930,6 +960,9 @@ export function applyHost(opts: {
     windowCount?: (ws: WorkspaceLike) => number | null;
     nowMs?: () => string;
     nowMsClock?: { value: string };
+    ownedMode?: boolean;
+    isSuppressedByUs?: (win: WindowLike) => boolean;
+    hideDepartingFamily?: (win: WindowLike) => boolean;
 }): ApplyHost {
     let frameSeq = 0;
     const pendingWaylandResizes = new Map<string, PendingWaylandResize>();
@@ -1002,6 +1035,9 @@ export function applyHost(opts: {
         ...(opts.focusFollowsCursorProved === undefined
             ? {}
             : { focusFollowsCursorProved: opts.focusFollowsCursorProved }),
+        ...(opts.ownedMode === undefined ? {} : { ownedMode: opts.ownedMode }),
+        ...(opts.isSuppressedByUs === undefined ? {} : { isSuppressedByUs: opts.isSuppressedByUs }),
+        ...(opts.hideDepartingFamily === undefined ? {} : { hideDepartingFamily: opts.hideDepartingFamily }),
         inScope: (winId: string): boolean => {
             if (opts.scope.length === 0) {
                 return true;

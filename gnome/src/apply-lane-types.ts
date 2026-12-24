@@ -64,6 +64,18 @@ export interface ApplyHost {
     // while this extension holds the window inhibited. Absent
     // reads as never suppressed.
     readonly isSuppressedByUs?: (win: WindowLike) => boolean;
+    // Owned two-phase apply (section 5, phase 2 only): spend the
+    // focus request after this reply's state/frame lanes instead
+    // of before them, so arrival brackets sample the frames this
+    // phase just wrote. Absent/false keeps the native order.
+    readonly ownedFocusAfterFrames?: boolean;
+    // Owned departing hide (section 5 step 4): hide the whole
+    // live family containing the window, parent first, after
+    // the focus spend. The visibility module recomputes the
+    // family at call time and clears any family focus first;
+    // a refusal (held/unreadable/pinned/focus kept) leaves the
+    // family shown. Absent reads as never hidden.
+    readonly hideDepartingFamily?: (win: WindowLike) => boolean;
     readonly overviewVisible: () => boolean | null;
     readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;
     readonly readLiveMembership: (win: WindowLike) => { out: string; ws: string } | null;

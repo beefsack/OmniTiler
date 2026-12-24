@@ -135,7 +135,79 @@ export function applyWorldReply(
     };
 
     const laneCtx: SelectionLaneContext = { host, reply, observedByWin, resolveLive, setterOf, cutFocusedWin };
-    spendFocusRequest(laneCtx, out);
+    // Section 5 step 4 stale-focus clearing (owned only): when
+    // the target is empty (no focus request) or the spend was
+    // refused (not-called), focus on a window this reply is
+    // about to hide - or live ledger/raw-hidden proof that it
+    // is already hidden - is stale; unset it. Narrowly scoped:
+    // held rows, sticky windows and shown targets keep focus.
+    // Runs after the spend on both the phased path (before the
+    // departing hides) and the synchronous owned path (so
+    // converged replies still clear focus on hidden windows).
+    const clearStaleOwnedFocus = (): void => {
+        let focusedId: string | null = null;
+        try {
+            focusedId = host.focusedWinId();
+        } catch (error) {
+            void error;
+            focusedId = null;
+        }
+        if (focusedId === null) {
+            return;
+        }
+        const refused = out.focusFeedback?.disposition.kind === "not-called";
+        const noTarget = reply.focusRequest === null || reply.focusRequest === undefined || refused;
+        if (!noTarget) {
+            return;
+        }
+        let focusedWin: WindowLike | null = null;
+        try {
+            focusedWin = host.resolveWindow(focusedId);
+        } catch (error) {
+            void error;
+            focusedWin = null;
+        }
+        if (focusedWin === null) {
+            return;
+        }
+        const focusedRow = reply.windows.find((r) => r.win === focusedId);
+        const activelyHidden = focusedRow !== undefined
+            && focusedRow.visibility?.shown === false
+            && focusedRow.visibility_auth === "controlled"
+            && focusedRow.visibility_hold === "";
+        let proofHidden = false;
+        let sticky = false;
+        try {
+            proofHidden = host.isSuppressedByUs?.(focusedWin) === true || readRawHidden(focusedWin) === true;
+        } catch (error) {
+            void error;
+            proofHidden = false;
+        }
+        try {
+            sticky = host.readLiveSticky(focusedWin) === true;
+        } catch (error) {
+            void error;
+            sticky = false;
+        }
+        if ((activelyHidden || proofHidden) && !sticky) {
+            try {
+                host.unsetInputFocus?.();
+            } catch (error) {
+                void error;
+            }
+        }
+    };
+    // Owned phase 2 (section 5 step 3): the focus spend waits
+    // until this reply's state/frame lanes have run, so the
+    // afterShown brackets sample the frames this phase wrote.
+    // Every other apply keeps the native spend-first order.
+    const ownedPhased = host.ownedMode === true && host.ownedFocusAfterFrames === true;
+    if (!ownedPhased) {
+        spendFocusRequest(laneCtx, out);
+        if (host.ownedMode === true) {
+            clearStaleOwnedFocus();
+        }
+    }
 
 
     const stateSpent = new Set<string>();
@@ -340,8 +412,24 @@ export function applyWorldReply(
                 }
                 // Off-workspace residents can report hidden=false
                 // without being safe to resize. Require fresh raw
-                // showability at the observed native home.
-                if (!veto && (observed.hidden !== false || observed.nativeWs === null || readRawHidden(win) !== false)) {
+                // showability at the observed native home. The
+                // owned arriving arm is the one exception: the
+                // capture fact was ledger-hidden (suppressedByUs),
+                // phase 1 uninhibited the family, and the fresh
+                // reads prove the window now raw-shown and out of
+                // the ledger - writing its deferred frame is the
+                // point of the two-phase apply.
+                const rawHiddenNow = readRawHidden(win);
+                let arrivingShown = false;
+                if (host.ownedMode === true && observed.suppressedByUs === true && rawHiddenNow === false) {
+                    try {
+                        arrivingShown = host.isSuppressedByUs?.(win) !== true;
+                    } catch (error) {
+                        void error;
+                        arrivingShown = false;
+                    }
+                }
+                if (!veto && ((observed.hidden !== false && !arrivingShown) || observed.nativeWs === null || rawHiddenNow !== false)) {
                     veto = true;
                 }
                 if (!veto) {
@@ -355,11 +443,25 @@ export function applyWorldReply(
                 }
                 if (!veto) {
                     // Never write a retained transfer's destination
-                    // frame at its source home, matching KDE.
+                    // frame at its source home, matching KDE. Owned
+                    // same-output transfers are the exception on
+                    // live-home equality alone: the check above
+                    // proved this window already at its observed
+                    // native home, and owned binds are always "",
+                    // so the bind half would veto every owned
+                    // same-output frame. (The flight retires only
+                    // on a consumed member receipt - the
+                    // contract's already-at-target disposition,
+                    // which this adapter does not emit yet; the
+                    // write is still at the window's actual
+                    // current home.)
+                    // Cross-output transfers keep the full veto.
                     const transfer = reply.transfers.find((t) => t.kind === "window" && t.win === row.win);
                     if (transfer !== undefined) {
                         const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
-                        veto = transfer.out !== observed.out || !targetRow?.bind || targetRow.bind !== observed.nativeWs;
+                        veto = transfer.out !== observed.out
+                            || !(host.ownedMode === true && transfer.out === observed.out)
+                            && (!targetRow?.bind || targetRow.bind !== observed.nativeWs);
                     }
                 }
             }
@@ -436,6 +538,43 @@ export function applyWorldReply(
         }
     }
 
+    // Owned phase 2, steps 3-4 (section 5): spend the focus
+    // request, then in this same synchronous block hide every
+    // controlled departing family. The visibility lane
+    // recomputes each family from live topology at call time,
+    // clears any focus inside it (re-read, refused while focus
+    // is kept) and inhibits parent first, so no shown parent
+    // ever sits over a hidden modal at any intermediate step.
+    // No redraw can interleave: this block never yields.
+    if (ownedPhased) {
+        spendFocusRequest(laneCtx, out);
+        // Section 5 step 4, before any hide (helper above).
+        clearStaleOwnedFocus();
+        const hideDeparting = host.hideDepartingFamily;
+        if (hideDeparting !== undefined) {
+            for (const row of reply.windows) {
+                const target = row.visibility;
+                if (target === null || target === undefined || target.shown !== false || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
+                    continue;
+                }
+                const win = resolveLive(row.win);
+                if (win === null) {
+                    continue;
+                }
+                let hidden = false;
+                try {
+                    hidden = hideDeparting(win) === true;
+                } catch (error) {
+                    void error;
+                    hidden = false;
+                }
+                if (!hidden) {
+                    log.debug(`event=owned-departing-hide-refused win=${row.win}`);
+                }
+            }
+        }
+    }
+
     // Native creation (static roster only): explicit core desires
     // only, each executed at most once per stable op. Every veto
     // holds silently with no native call and no receipt (the desire
@@ -448,6 +587,12 @@ export function applyWorldReply(
     // defers completion to a later capture, uncorrelated.
     const creationSpentThisReply = new Set<string>();
     for (const desire of reply.nativeCreations) {
+        // Owned mode has no native roster actuation (stage 5
+        // carry owns membership moves): never create a native
+        // workspace for a logical roster row.
+        if (host.ownedMode === true) {
+            continue;
+        }
         if (desire.op === "" || desire.ws === "" || desire.out === "") {
             continue;
         }
@@ -628,6 +773,14 @@ export function applyWorldReply(
     // the call with only the exact live post read. Without an exact
     // live read the transfer holds silently (no row).
     for (const transfer of reply.transfers) {
+        // Owned mode actuates membership by visibility + focus
+        // only (stage 5 carry owns native home moves): a native
+        // member write here could move a window to a monitor the
+        // logical home does not name. Hold silently, like an
+        // unresolved native target.
+        if (host.ownedMode === true) {
+            continue;
+        }
         if (transfer.kind !== "window") {
             continue;
         }
