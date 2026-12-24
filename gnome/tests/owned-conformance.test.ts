@@ -1322,15 +1322,11 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
                 `focus stays with win-b: ${JSON.stringify(removed.focusRequest)}`,
             );
             // out-b returns while win-b still holds focus (facts
-            // still observed on out-a). The first return reply
-            // reclaims the home but publishes no visibility
-            // target for win-b: its fact output (out-a) differs
-            // from its reclaimed home (out-b), so level
-            // decoration skips it this round and the move rides
-            // the policy transfer instead. Only prior-view
-            // history is not restored (decisions/workspaces.md:
-            // 266-277); the returning active workspace is shown
-            // once the window is observed on out-b, below.
+            // still observed on out-a). The return reply reclaims
+            // the home, shows the returning active workspace under
+            // a focusless policy view flight, and never hides the
+            // focused window. Only prior-view history is not
+            // restored (decisions/workspaces.md:266-277).
             const back = await captureHot(client, hotplugSnapshot([
                 { win: "win-a", out: "out-a", suppressed: true },
                 { win: "win-b", out: "out-a" },
@@ -1338,7 +1334,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             ], ["out-a", "out-b"], "win-b"), 0);
             assert.equal(rowOf(back, "win-b").out, "out-b", "focused window reclaims to the returned display");
             assert.equal(rowOf(back, "win-b").ws, viewB);
-            assert.equal(rowOf(back, "win-b").visibility ?? null, null, "no visibility target while the fact still observes the survivor output");
+            assert.equal(rowOf(back, "win-b").visibility?.shown, true, "returning workspace is shown on the return reply itself, never hidden");
             assert.equal(rowOf(back, "win-a").ws, hiddenB);
             assert.equal(rowOf(back, "win-a").visibility?.shown, false);
             assert.ok(
@@ -1347,14 +1343,10 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             );
             const policyFlight = back.transfers.find((t) => t.kind === "window" && t.win === "win-b");
             assert.ok(policyFlight !== undefined, `policy transfer carries win-b home: ${JSON.stringify(back.transfers)}`);
-            // No policy view flight for out-b is minted on
-            // return: pinned as observed, differs from
-            // decisions/workspaces.md:274. Pre-existing core
-            // behaviour (reviewer-confirmed); core unchanged.
-            assert.equal(
-                back.transfers.some((t) => t.kind === "view" && t.out === "out-b"),
-                false,
-                `no view flight for the returned display: ${JSON.stringify(back.transfers)}`,
+            const viewFlight = back.transfers.find((t) => t.kind === "view" && t.out === "out-b");
+            assert.ok(
+                viewFlight !== undefined && viewFlight.ws === viewB,
+                `policy view flight shows the returned display: ${JSON.stringify(back.transfers)}`,
             );
             assert.equal(policyFlight.out, "out-b");
             assert.equal(policyFlight.ws, viewB);
@@ -1370,13 +1362,20 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             const settled = await captureHot(client, hotplugSnapshot(settledWins, ["out-a", "out-b"], "win-b"), 0, moved.members);
             assert.equal(rowOf(settled, "win-b").out, "out-b");
             assert.equal(rowOf(settled, "win-b").ws, viewB);
-            // One further round with the same facts: pinned as
-            // observed (shown:false), differs from
-            // decisions/workspaces.md:274.
+            assert.equal(rowOf(settled, "win-b").visibility?.shown, true, "returning workspace shown once observed home");
+            // One further round with the same facts: still shown,
+            // and no new view operation is minted (the outstanding
+            // policy flight keeps its identity or has retired).
             const settled2 = await captureHot(client, hotplugSnapshot(settledWins, ["out-a", "out-b"], "win-b"), 0);
             assert.equal(rowOf(settled2, "win-b").out, "out-b");
             assert.equal(rowOf(settled2, "win-b").ws, viewB);
-            assert.equal(rowOf(settled2, "win-b").visibility?.shown, false, "returning workspace stays hidden in broker-only drive despite focus (see comment above)");
+            assert.equal(rowOf(settled2, "win-b").visibility?.shown, true, "returning workspace stays shown at quiescence");
+            assert.ok(
+                settled2.transfers
+                    .filter((t) => t.kind === "view" && t.out === "out-b")
+                    .every((t) => t.op === viewFlight.op),
+                `quiescence mints no repeated view operation: ${JSON.stringify(settled2.transfers)}`,
+            );
             assert.ok(
                 (settled2.focusRequest?.target ?? "win-b") === "win-b",
                 `focus stays with win-b once home: ${JSON.stringify(settled2.focusRequest)}`,

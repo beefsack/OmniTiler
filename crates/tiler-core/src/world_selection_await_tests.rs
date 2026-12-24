@@ -16226,3 +16226,664 @@ fn shared_per_output_partial_settlement_reselect_validates() {
     crate::world_reply_validation::validate_reply_v4(&reply, engine.capabilities())
         .expect("partial-settlement reselect reply validates");
 }
+
+// Focused-return view policy (decisions/workspaces.md
+// #kde-aligned-output-reconnection): on return the focused window's
+// workspace is shown on the returned display with focus retained, in
+// every host mode. Drives the native-free (Windows-shape) and
+// level-triggered (GNOME owned-shape) capability sets.
+fn screen_id_named(output: &str, x: i32) -> crate::world_report::ScreenReport {
+    let mut row = screen(output, x);
+    row.identity = crate::world_report::OutputIdentity {
+        manufacturer: Some("SynthMfg".to_owned()),
+        model: Some(format!("SynthModel-{output}")),
+        serial: Some(format!("serial-{output}")),
+        connector: None,
+    };
+    row
+}
+
+fn caps_level_return() -> HostCapabilities {
+    HostCapabilities {
+        window_suppression: true,
+        level_triggered_visibility: true,
+        state_neutral_suppression: true,
+        maximize: true,
+        ..Default::default()
+    }
+}
+
+fn focused_return_screens(seq_outputs: &[&str]) -> Vec<crate::world_report::ScreenReport> {
+    seq_outputs
+        .iter()
+        .map(|output| {
+            let x = match *output {
+                "out-a" => 0,
+                "out-b" => 800,
+                _ => 1600,
+            };
+            screen_id_named(output, x)
+        })
+        .collect()
+}
+
+fn assert_win_never_hidden(reply: &crate::world_report::WorldReplyV4, window: &str) {
+    let row = row(reply, window);
+    assert_ne!(
+        row.visibility.as_ref().map(|target| target.shown),
+        Some(false),
+        "{window} must never be hidden while focused: {reply:?}"
+    );
+}
+
+fn policy_view_ops(
+    reply: &crate::world_report::WorldReplyV4,
+    output: &str,
+    workspace: &str,
+) -> Vec<String> {
+    reply
+        .transfers
+        .iter()
+        .filter(|t| {
+            t.operation_id.starts_with("op-dpv-")
+                && matches!(t.kind, crate::world_report::TransferKind::View)
+                && t.target_output.0 == output
+                && t.target_workspace == workspace
+        })
+        .map(|t| t.operation_id.clone())
+        .collect()
+}
+
+fn drive_focused_return(caps: HostCapabilities, already_home: bool) {
+    let mut engine = engine_with_caps(caps);
+    let boot = accepted(
+        &mut engine,
+        &report_multi(
+            1,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-b", 800),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            focused_return_screens(&["out-a", "out-b"]),
+        ),
+    );
+    let view_a = ring_ids(&boot, "out-a")[0].clone();
+    let view_b = ring_ids(&boot, "out-b")[0].clone();
+    assert_eq!(row(&boot, "w-b").workspace, view_b, "boot home: {boot:?}");
+    // out-b disconnects while w-b is focused; it rides the survivor.
+    let gone = accepted(
+        &mut engine,
+        &report_multi(
+            2,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-a", 0),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-b",
+            focused_return_screens(&["out-a"]),
+        ),
+    );
+    assert_eq!(row(&gone, "w-b").workspace, view_b, "displaced: {gone:?}");
+    assert_win_never_hidden(&gone, "w-b");
+    // out-b returns while w-b still holds focus.
+    let back_facts = if already_home {
+        vec![
+            sfact("w-a", "out-a", 0),
+            sfact("w-b", "out-b", 800),
+            sfact("w-c", "out-a", 0),
+        ]
+    } else {
+        vec![
+            sfact("w-a", "out-a", 0),
+            sfact("w-b", "out-a", 0),
+            sfact("w-c", "out-a", 0),
+        ]
+    };
+    let back = accepted(
+        &mut engine,
+        &report_multi(
+            3,
+            back_facts,
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-b",
+            focused_return_screens(&["out-a", "out-b"]),
+        ),
+    );
+    assert_eq!(row(&back, "w-b").output.0, "out-b", "return home: {back:?}");
+    assert_eq!(row(&back, "w-b").workspace, view_b, "return ws: {back:?}");
+    let ops = policy_view_ops(&back, "out-b", &view_b);
+    assert_eq!(
+        ops.len(),
+        1,
+        "one focusless policy view flight shows the returning workspace: {back:?}"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-b".to_owned()))
+        .expect("policy binding on the returned display");
+    assert_eq!(binding.parent_op, ops[0], "binding rides the policy parent");
+    assert!(binding.effect.is_none(), "policy binding is focusless");
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-b".to_owned()))),
+        Some(view_b.clone()),
+        "returned display shows the focused workspace"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(view_a.clone()),
+        "survivor view preserved on return"
+    );
+    assert_eq!(
+        row(&back, "w-c").workspace,
+        view_a,
+        "survivor home: {back:?}"
+    );
+    assert_win_never_hidden(&back, "w-b");
+    assert_eq!(
+        row(&back, "w-b").visibility.as_ref().map(|t| t.shown),
+        Some(true),
+        "shown on the return reply itself, survivor-observed or already home: {back:?}"
+    );
+    // Arrival / quiescence: the same facts repeated mint no new view op.
+    let mut seen_ops = ops.clone();
+    for seq in 4..=6u64 {
+        let arrived = accepted(
+            &mut engine,
+            &report_multi(
+                seq,
+                vec![
+                    sfact("w-a", "out-a", 0),
+                    sfact("w-b", "out-b", 800),
+                    sfact("w-c", "out-a", 0),
+                ],
+                vec![],
+                None,
+                None,
+                vec![],
+                "w-b",
+                focused_return_screens(&["out-a", "out-b"]),
+            ),
+        );
+        assert_eq!(
+            row(&arrived, "w-b").visibility.as_ref().map(|t| t.shown),
+            Some(true),
+            "settled home is shown (seq {seq}): {arrived:?}"
+        );
+        assert_win_never_hidden(&arrived, "w-b");
+        for op in policy_view_ops(&arrived, "out-b", &view_b) {
+            if !seen_ops.contains(&op) {
+                seen_ops.push(op);
+            }
+        }
+        assert_eq!(
+            seen_ops, ops,
+            "quiescence mints no repeated view operation (seq {seq})"
+        );
+    }
+}
+
+#[test]
+fn focused_return_survivor_observed_native_free() {
+    drive_focused_return(caps(), false);
+}
+
+#[test]
+fn focused_return_survivor_observed_level_triggered() {
+    drive_focused_return(caps_level_return(), false);
+}
+
+#[test]
+fn focused_return_already_home_native_free() {
+    drive_focused_return(caps(), true);
+}
+
+#[test]
+fn focused_return_already_home_level_triggered() {
+    drive_focused_return(caps_level_return(), true);
+}
+
+#[test]
+fn focused_return_no_focus_mints_no_policy_view() {
+    for caps in [caps(), caps_level_return()] {
+        let mut engine = engine_with_caps(caps);
+        let boot = accepted(
+            &mut engine,
+            &report_multi(
+                1,
+                vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-b", 800)],
+                vec![],
+                None,
+                None,
+                vec![],
+                "",
+                focused_return_screens(&["out-a", "out-b"]),
+            ),
+        );
+        let view_b = ring_ids(&boot, "out-b")[0].clone();
+        let _gone = accepted(
+            &mut engine,
+            &report_multi(
+                2,
+                vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-a", 0)],
+                vec![],
+                None,
+                None,
+                vec![],
+                "",
+                focused_return_screens(&["out-a"]),
+            ),
+        );
+        let back = accepted(
+            &mut engine,
+            &report_multi(
+                3,
+                vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-a", 0)],
+                vec![],
+                None,
+                None,
+                vec![],
+                "",
+                focused_return_screens(&["out-a", "out-b"]),
+            ),
+        );
+        assert!(
+            policy_view_ops(&back, "out-b", &view_b).is_empty(),
+            "no focused window: no policy view on return: {back:?}"
+        );
+        assert_eq!(row(&back, "w-b").output.0, "out-b", "returned: {back:?}");
+        assert_eq!(row(&back, "w-b").workspace, view_b, "returned ws: {back:?}");
+    }
+}
+
+#[test]
+fn focused_survivor_keeps_view_and_focus_across_return() {
+    let mut engine = engine_with_caps(caps_level_return());
+    let boot = accepted(
+        &mut engine,
+        &report_multi(
+            1,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-b", 800),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            focused_return_screens(&["out-a", "out-b"]),
+        ),
+    );
+    let view_a = ring_ids(&boot, "out-a")[0].clone();
+    let view_b = ring_ids(&boot, "out-b")[0].clone();
+    let gone = accepted(
+        &mut engine,
+        &report_multi(
+            2,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-a", 0),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-c",
+            focused_return_screens(&["out-a"]),
+        ),
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(view_a.clone()),
+        "survivor view unchanged on removal"
+    );
+    assert_win_never_hidden(&gone, "w-c");
+    let back = accepted(
+        &mut engine,
+        &report_multi(
+            3,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-a", 0),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-c",
+            focused_return_screens(&["out-a", "out-b"]),
+        ),
+    );
+    assert!(
+        policy_view_ops(&back, "out-b", &view_b).is_empty(),
+        "survivor focus: no policy view steals the return: {back:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(view_a.clone()),
+        "survivor view unchanged on return"
+    );
+    assert_eq!(
+        row(&back, "w-c").workspace,
+        view_a,
+        "survivor home: {back:?}"
+    );
+    assert_eq!(row(&back, "w-b").output.0, "out-b", "returned: {back:?}");
+    assert_win_never_hidden(&back, "w-c");
+    assert!(
+        back.focus_request
+            .as_ref()
+            .is_none_or(|focus| focus.target.0 == "w-c"),
+        "focus never stolen from the survivor window: {back:?}"
+    );
+}
+
+#[test]
+fn focused_window_sent_elsewhere_while_away_stays_put_on_return() {
+    let mut engine = engine_with_caps(caps_level_return());
+    let boot = accepted(
+        &mut engine,
+        &report_multi(
+            1,
+            vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-b", 800)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            focused_return_screens(&["out-a", "out-b"]),
+        ),
+    );
+    let view_a = ring_ids(&boot, "out-a")[0].clone();
+    let view_b = ring_ids(&boot, "out-b")[0].clone();
+    let _gone = accepted(
+        &mut engine,
+        &report_multi(
+            2,
+            vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-a", 0)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-b",
+            focused_return_screens(&["out-a"]),
+        ),
+    );
+    // While out-b is away the focused window is sent (with follow, so
+    // it keeps focus) to the survivor's own workspace: it has left
+    // the returning unit for good.
+    let sent_view_a = view_a.clone();
+    let sent = accepted(
+        &mut engine,
+        &report_multi(
+            3,
+            vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-a", 0)],
+            vec![],
+            Some(3),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w-b".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(sent_view_a),
+                follow: true,
+            }),
+            vec![],
+            "w-b",
+            focused_return_screens(&["out-a"]),
+        ),
+    );
+    assert_eq!(
+        row(&sent, "w-b").workspace,
+        view_a,
+        "send commits: {sent:?}"
+    );
+    assert_win_never_hidden(&sent, "w-b");
+    let back = accepted(
+        &mut engine,
+        &report_multi(
+            4,
+            vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-a", 0)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-b",
+            focused_return_screens(&["out-a", "out-b"]),
+        ),
+    );
+    assert!(
+        policy_view_ops(&back, "out-b", &view_b).is_empty(),
+        "sent elsewhere: no policy view for the returning unit: {back:?}"
+    );
+    assert!(
+        !back.transfers.iter().any(|t| {
+            t.operation_id.starts_with("op-hp-")
+                && matches!(&t.kind, crate::world_report::TransferKind::Window(w) if w.0 == "w-b")
+        }),
+        "sent elsewhere: no return pullback: {back:?}"
+    );
+    assert_eq!(row(&back, "w-b").output.0, "out-a", "stays put: {back:?}");
+    assert_eq!(
+        row(&back, "w-b").workspace,
+        view_a,
+        "stays put ws: {back:?}"
+    );
+    assert_win_never_hidden(&back, "w-b");
+}
+
+#[test]
+fn two_displays_returning_together_show_only_the_focused_return() {
+    let mut engine = engine_with_caps(caps_level_return());
+    let boot = accepted(
+        &mut engine,
+        &report_multi(
+            1,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-b", 800),
+                sfact("w-c", "out-c", 1600),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            focused_return_screens(&["out-a", "out-b", "out-c"]),
+        ),
+    );
+    let view_b = ring_ids(&boot, "out-b")[0].clone();
+    let view_c = ring_ids(&boot, "out-c")[0].clone();
+    let gone = accepted(
+        &mut engine,
+        &report_multi(
+            2,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-a", 0),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-c",
+            focused_return_screens(&["out-a"]),
+        ),
+    );
+    assert_win_never_hidden(&gone, "w-c");
+    let back = accepted(
+        &mut engine,
+        &report_multi(
+            3,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-a", 0),
+                sfact("w-c", "out-a", 0),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-c",
+            focused_return_screens(&["out-a", "out-b", "out-c"]),
+        ),
+    );
+    assert_eq!(
+        policy_view_ops(&back, "out-c", &view_c).len(),
+        1,
+        "focused return shows its workspace: {back:?}"
+    );
+    assert!(
+        policy_view_ops(&back, "out-b", &view_b).is_empty(),
+        "unfocused return shows no policy view: {back:?}"
+    );
+    assert_eq!(row(&back, "w-b").output.0, "out-b", "returned: {back:?}");
+    assert_eq!(row(&back, "w-c").output.0, "out-c", "returned: {back:?}");
+    assert_eq!(row(&back, "w-c").workspace, view_c, "returned ws: {back:?}");
+    assert_win_never_hidden(&back, "w-c");
+    let settled = accepted(
+        &mut engine,
+        &report_multi(
+            4,
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-b", 800),
+                sfact("w-c", "out-c", 1600),
+            ],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w-c",
+            focused_return_screens(&["out-a", "out-b", "out-c"]),
+        ),
+    );
+    assert_eq!(
+        row(&settled, "w-c").visibility.as_ref().map(|t| t.shown),
+        Some(true),
+        "focused return shown once home: {settled:?}"
+    );
+    assert_win_never_hidden(&settled, "w-c");
+}
+
+#[test]
+fn focused_return_host_never_moves_window_republishes_same_op() {
+    // The host never actuates the return flights: identical
+    // survivor-observed facts repeat for several reports. The same
+    // policy view op republishes each time (no new view operation is
+    // minted) and the focused window is shown on every reply.
+    for caps in [caps(), caps_level_return()] {
+        let mut engine = engine_with_caps(caps);
+        let boot = accepted(
+            &mut engine,
+            &report_multi(
+                1,
+                vec![
+                    sfact("w-a", "out-a", 0),
+                    sfact("w-b", "out-b", 800),
+                    sfact("w-c", "out-a", 0),
+                ],
+                vec![],
+                None,
+                None,
+                vec![],
+                "",
+                focused_return_screens(&["out-a", "out-b"]),
+            ),
+        );
+        let view_b = ring_ids(&boot, "out-b")[0].clone();
+        let _gone = accepted(
+            &mut engine,
+            &report_multi(
+                2,
+                vec![
+                    sfact("w-a", "out-a", 0),
+                    sfact("w-b", "out-a", 0),
+                    sfact("w-c", "out-a", 0),
+                ],
+                vec![],
+                None,
+                None,
+                vec![],
+                "w-b",
+                focused_return_screens(&["out-a"]),
+            ),
+        );
+        let survivor_facts = || {
+            vec![
+                sfact("w-a", "out-a", 0),
+                sfact("w-b", "out-a", 0),
+                sfact("w-c", "out-a", 0),
+            ]
+        };
+        let back = accepted(
+            &mut engine,
+            &report_multi(
+                3,
+                survivor_facts(),
+                vec![],
+                None,
+                None,
+                vec![],
+                "w-b",
+                focused_return_screens(&["out-a", "out-b"]),
+            ),
+        );
+        let ops = policy_view_ops(&back, "out-b", &view_b);
+        assert_eq!(ops.len(), 1, "return mints one policy view op: {back:?}");
+        assert_eq!(
+            row(&back, "w-b").visibility.as_ref().map(|t| t.shown),
+            Some(true),
+            "shown on the return reply: {back:?}"
+        );
+        for seq in 4..=6u64 {
+            let repeated = accepted(
+                &mut engine,
+                &report_multi(
+                    seq,
+                    survivor_facts(),
+                    vec![],
+                    None,
+                    None,
+                    vec![],
+                    "w-b",
+                    focused_return_screens(&["out-a", "out-b"]),
+                ),
+            );
+            assert_eq!(
+                policy_view_ops(&repeated, "out-b", &view_b),
+                ops,
+                "same op republishes, no new view operation (seq {seq}): {repeated:?}"
+            );
+            assert_eq!(
+                row(&repeated, "w-b").output.0,
+                "out-b",
+                "home stays the returned display (seq {seq}): {repeated:?}"
+            );
+            // No hide is ever published for the focused window. (After
+            // the return reply's shown grant is spent its repeat
+            // replies may carry no target at all, which commands no
+            // visibility write - the window stays shown where the host
+            // left it.)
+            assert_win_never_hidden(&repeated, "w-b");
+        }
+    }
+}

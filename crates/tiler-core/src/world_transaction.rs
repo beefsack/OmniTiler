@@ -38,6 +38,11 @@ pub(crate) struct TransactionScratch {
     /// Command whose provisional selection was pruned before its focus could publish.
     pub(crate) pruned_selection_command: Option<u64>,
     pub(crate) pending_policy_selections: Vec<PendingSelection>,
+    /// Retention-widened return view flights minted this report: the
+    /// settlement hold for same-report policy flights applies only to
+    /// these (see `settle_retained_views`); displacement flights settle
+    /// exactly as before the widening.
+    pub(crate) return_policy_view_ops: Vec<String>,
     pub(crate) staged_dropped_operations: BTreeMap<(WindowId, OperationKind), OperationEvent>,
     pub(crate) staged_dropped_switches: BTreeMap<OutputId, SwitchEvent>,
     pub(crate) release_unrelated_roster_frames: bool,

@@ -498,6 +498,7 @@ impl WorldTransaction<'_> {
         // Shared mode never displaces: disconnected output history
         // discards while the one shared history persists.
         let mut fresh_views: Vec<(OutputId, String)> = Vec::new();
+        let mut fresh_return_views: Vec<(OutputId, String)> = Vec::new();
         let mut fresh_members: Vec<(WindowId, DomainKey, DomainKey)> = Vec::new();
         if !shared {
             // Returns first: a live panel whose physical reconnect identity
@@ -594,6 +595,7 @@ impl WorldTransaction<'_> {
                 }
                 for id in &owned {
                     fresh_views.push((origin_id.clone(), id.clone()));
+                    fresh_return_views.push((origin_id.clone(), id.clone()));
                 }
                 // Members homed away from the origin (pre-rekey view) ride
                 // one policy transfer each back home. Staged admitted
@@ -1014,20 +1016,37 @@ impl WorldTransaction<'_> {
         // native) and bind one focusless frozen selection under the same
         // parent. Operation identities pin the creating revision plus a
         // per-run index: stable across repeated snapshots of the
-        // outstanding intent, yet distinct for every cycle.
+        // outstanding intent, yet distinct for every cycle. The retained
+        // home (just rekeyed onto the moving workspace above) is a match
+        // beside observed homing on RETURN entries only: on return the
+        // fact still observes the survivor, so observed homing collapses
+        // to the survivor view and never names the returning workspace.
+        // Displacement entries keep the observed-only match exactly:
+        // the retained home there names the just-rekeyed displaced unit
+        // on the survivor, and matching it would switch the survivor's
+        // view to the displaced workspace (pinned against for
+        // non-fresh rehomes on the shared roster).
         let epoch = self.world.state_revision;
         if !staged_focused.is_empty() {
             let active = WindowId(staged_focused.clone());
-            if let Some(homing) = self.logical_homing(&active) {
-                for (index, (output, workspace)) in fresh_views.into_iter().enumerate() {
-                    if homing.workspace.0 == workspace
-                        && self.effective_view(&output).as_deref() != Some(workspace.as_str())
-                    {
-                        self.retain_policy_view(
-                            &output,
-                            &workspace,
-                            format!("op-dpv-{epoch}-{index}"),
-                        );
+            let homing = self.logical_homing(&active);
+            let retained = self.core_homing(&active);
+            for (index, (output, workspace)) in fresh_views.into_iter().enumerate() {
+                let observed_hit = homing
+                    .as_ref()
+                    .is_some_and(|home| home.workspace.0 == workspace);
+                let retained_hit = retained.as_ref().is_some_and(|home| {
+                    home.output == output
+                        && home.workspace.0 == workspace
+                        && fresh_return_views.contains(&(output.clone(), workspace.clone()))
+                });
+                if (observed_hit || retained_hit)
+                    && self.effective_view(&output).as_deref() != Some(workspace.as_str())
+                {
+                    let operation_id = format!("op-dpv-{epoch}-{index}");
+                    self.retain_policy_view(&output, &workspace, operation_id.clone());
+                    if retained_hit {
+                        self.scratch.return_policy_view_ops.push(operation_id);
                     }
                 }
             }

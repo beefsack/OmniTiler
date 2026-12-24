@@ -596,6 +596,15 @@ export function ownedHotplugBlocked(state: RuntimeState): boolean {
     return state.ownedMode && state.ownedHotplugPaused && !ownedDisplayConfigFresh(state);
 }
 
+// True while capture must stop for an owned hotplug pause: either
+// the display-blocked pause above, or a pause that began (or
+// repeated) after the running capture's epoch was taken, fencing
+// every later round of that run.
+function ownedHotplugFenced(state: RuntimeState, hotplugEpoch: number): boolean {
+    return ownedHotplugBlocked(state)
+        || (state.ownedHotplugPaused && state.ownedHotplugEpoch !== hotplugEpoch);
+}
+
 // Owned-mode monitors-changed (section 7, "Display removed or
 // returned"): pause capture locally instead of retiring the
 // session. The session, retained attempts, bindings and intent
@@ -1895,8 +1904,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // after this run started fences every later round:
             // no send rides the pre-signal epoch. The ticket
             // stays queued for the recovery capture.
-            if (ownedHotplugBlocked(state)
-                || (state.ownedHotplugPaused && state.ownedHotplugEpoch !== hotplugEpoch)) {
+            if (ownedHotplugFenced(state, hotplugEpoch)) {
                 state.capturePending = true;
                 break;
             }
@@ -1943,8 +1951,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     // clear the pause or re-arm the deadline from
                     // under it. The recovery capture re-derives
                     // the rebind from the reset client then.
-                    if (ownedHotplugBlocked(state)
-                        || (state.ownedHotplugPaused && state.ownedHotplugEpoch !== hotplugEpoch)) {
+                    if (ownedHotplugFenced(state, hotplugEpoch)) {
                         state.capturePending = true;
                         break;
                     }
@@ -2132,8 +2139,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // cancel, and the cut is dropped like every other
             // pre-signal queued work. The recovery capture
             // re-derives everything from live facts.
-            if (ownedHotplugBlocked(state)
-                || (state.ownedHotplugPaused && state.ownedHotplugEpoch !== hotplugEpoch)) {
+            if (ownedHotplugFenced(state, hotplugEpoch)) {
                 dropCommandCut(state, job.cut?.entries ?? job.send, "monitors-changed");
                 state.capturePending = true;
                 break;
@@ -2150,8 +2156,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // replay: a pause that began while the resend
                 // was in flight must not fall through to the
                 // ambiguous/mismatch retirements below.
-                if (ownedHotplugBlocked(state)
-                    || (state.ownedHotplugPaused && state.ownedHotplugEpoch !== hotplugEpoch)) {
+                if (ownedHotplugFenced(state, hotplugEpoch)) {
                     dropCommandCut(state, job.cut?.entries ?? job.send, "monitors-changed");
                     state.capturePending = true;
                     break;

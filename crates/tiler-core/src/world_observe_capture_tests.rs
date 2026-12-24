@@ -16179,6 +16179,615 @@ fn host_disconnect_rig() -> (WorldEngine, HostRig) {
     )
 }
 
+fn host_policy_view_ops(
+    reply: &crate::world_report::WorldReplyV4,
+    output: &str,
+    workspace: &str,
+) -> Vec<String> {
+    reply
+        .transfers
+        .iter()
+        .filter(|t| {
+            t.operation_id.starts_with("op-dpv-")
+                && matches!(t.kind, TransferKind::View)
+                && t.target_output.0 == output
+                && t.target_workspace == workspace
+        })
+        .map(|t| t.operation_id.clone())
+        .collect()
+}
+
+fn host_row<'a>(
+    reply: &'a crate::world_report::WorldReplyV4,
+    window: &str,
+) -> &'a crate::world_report::WindowDesire {
+    reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .unwrap_or_else(|| panic!("missing window row {window}"))
+}
+
+#[test]
+fn host_focused_return_view_policy_survivor_observed() {
+    // KDE host-owned return: the focused window is still observed on
+    // the survivor (stale vanished-native receipt) while its panel
+    // returns currently showing the sibling desktop. The returning
+    // active workspace is shown under a focusless op-dpv parent.
+    let (mut engine, rig) = host_disconnect_rig();
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "removed origin displaced"
+    );
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        },
+        "focused window reclaimed home"
+    );
+    assert_eq!(
+        host_row(&back, "win-b").output.0,
+        "out-b",
+        "row home: {back:?}"
+    );
+    let ops = host_policy_view_ops(&back, "out-b", &rig.b1);
+    assert_eq!(
+        ops.len(),
+        1,
+        "one focusless policy view flight shows the returning workspace: {back:?}"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-b".to_owned()))
+        .expect("policy binding on the returned display");
+    assert_eq!(binding.parent_op, ops[0], "binding rides the policy parent");
+    assert!(binding.effect.is_none(), "policy binding is focusless");
+    assert!(
+        host_row(&back, "win-b").visibility.is_none(),
+        "host-owned publishes no per-window hide: {back:?}"
+    );
+    // Arrival: the host actuated the view (current nb1) and moved the
+    // window home. No new view operation is minted.
+    let mut seen = ops.clone();
+    for seq in 4..=5u64 {
+        let settled = host_accepted(
+            &mut engine,
+            &host_report(
+                seq,
+                vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+                vec![
+                    host_native("out-a", &["na1", "na2"], "na1"),
+                    host_native("out-b", &["nb1", "nb2"], "nb1"),
+                ],
+                vec![
+                    host_fact("win-a", "out-a", 0, "na1"),
+                    host_fact("win-b", "out-b", 800, "nb1"),
+                ],
+                "win-b",
+                None,
+            ),
+        );
+        assert!(
+            host_row(&settled, "win-b").visibility.is_none(),
+            "host-owned never hides the focused window (seq {seq}): {settled:?}"
+        );
+        for op in host_policy_view_ops(&settled, "out-b", &rig.b1) {
+            if !seen.contains(&op) {
+                seen.push(op);
+            }
+        }
+        assert_eq!(seen, ops, "quiescence mints no repeated view operation");
+    }
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-b".to_owned()))),
+        Some(rig.b1.clone()),
+        "returned display shows the focused workspace"
+    );
+}
+
+#[test]
+fn host_focused_return_view_policy_already_home() {
+    // The host already moved the focused window back before the
+    // return report lands; the returned display still currently
+    // shows the sibling desktop, so the policy view must land on
+    // the return reply itself.
+    let (mut engine, rig) = host_disconnect_rig();
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        },
+        "focused window home on return"
+    );
+    let ops = host_policy_view_ops(&back, "out-b", &rig.b1);
+    assert_eq!(
+        ops.len(),
+        1,
+        "already home: policy view flight on the return reply: {back:?}"
+    );
+    assert!(
+        host_row(&back, "win-b").visibility.is_none(),
+        "host-owned publishes no per-window hide: {back:?}"
+    );
+}
+
+/// Three-desktop host-owned rig driven to a focused return whose
+/// policy view flight is published on seq 3 (returned monitor
+/// currently showing its second desktop). Returns the engine, the
+/// returned monitor's logical ids `(b1, b2, b3)`, and the policy op.
+fn host_focused_return_mint() -> (WorldEngine, String, String, String, String) {
+    let mut engine = engine_settle_host();
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3"], "na1"),
+                host_native("out-b", &["nb1", "nb2", "nb3"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "nb1"),
+            ],
+            "",
+            None,
+        ),
+    );
+    assert!(boot.transfers.is_empty(), "baseline: {boot:?}");
+    let ring_b = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(ring_b.len(), 3, "adopted natives: {ring_b:?}");
+    let (b1, b2, b3) = (ring_b[0].clone(), ring_b[1].clone(), ring_b[2].clone());
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3"], "na1"),
+                host_native("out-b", &["nb1", "nb2", "nb3"], "nb2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let ops = host_policy_view_ops(&back, "out-b", &b1);
+    assert_eq!(ops.len(), 1, "policy view minted on return: {back:?}");
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-b".to_owned())),
+        "policy binding frozen at publish"
+    );
+    (engine, b1, b2, b3, ops[0].clone())
+}
+
+fn host_user_switch_report(seq: u64) -> crate::world_report::WorldReportV4 {
+    // The user switches the returned monitor to its third desktop
+    // after the policy flight was published.
+    host_report(
+        seq,
+        vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+        vec![
+            host_native("out-a", &["na1", "na2", "na3"], "na1"),
+            host_native("out-b", &["nb1", "nb2", "nb3"], "nb3"),
+        ],
+        vec![
+            host_fact("win-a", "out-a", 0, "na1"),
+            host_fact("win-b", "out-a", 100, "nb1"),
+        ],
+        "win-b",
+        None,
+    )
+}
+
+#[test]
+fn host_focused_return_user_switch_third_desktop_wins() {
+    let (mut engine, b1, _b2, b3, op) = host_focused_return_mint();
+    // The very next report: the user has switched the returned
+    // monitor to its third desktop. The user wins - the echo differing
+    // from the last proved view supersedes the policy flight and it
+    // retires instead of being held or re-actuated.
+    let switched = host_accepted(&mut engine, &host_user_switch_report(4));
+    assert!(
+        switched.transfers.iter().all(|t| t.operation_id != op),
+        "user view change retires the policy flight: {switched:?}"
+    );
+    assert!(
+        host_policy_view_ops(&switched, "out-b", &b1).is_empty(),
+        "no policy view republishes after supersession: {switched:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-b".to_owned()))),
+        Some(b3),
+        "returned monitor shows the user's third desktop"
+    );
+}
+
+#[test]
+fn host_focused_return_binding_pruned_flight_still_supersedes() {
+    let (mut engine, b1, _b2, b3, op) = host_focused_return_mint();
+    // The binding is pruned while the view flight persists. The
+    // same-report hold must not become a forever hold: a real user
+    // view change still supersedes the bindingless flight. (Under a
+    // bindingless-ever hold this flight would republish below.)
+    engine.tx(|tx| {
+        tx.prune_selection_for_outputs(std::slice::from_ref(&OutputId("out-b".to_owned())))
+    });
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-b".to_owned())),
+        "binding pruned, flight persists"
+    );
+    let switched = host_accepted(&mut engine, &host_user_switch_report(4));
+    assert!(
+        switched.transfers.iter().all(|t| t.operation_id != op),
+        "bindingless flight still superseded by the user switch: {switched:?}"
+    );
+    assert!(
+        host_policy_view_ops(&switched, "out-b", &b1).is_empty(),
+        "no policy view republishes after supersession: {switched:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-b".to_owned()))),
+        Some(b3),
+        "returned monitor shows the user's third desktop"
+    );
+}
+
+/// Host-owned engine on the shared native roster (the real KDE
+/// setting; `engine_settle_host` above is the independent roster).
+fn engine_settle_host_shared() -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            native_selector_scope: crate::connection::NativeSelectorScope::PerOutput,
+            fullscreen: true,
+            maximize: true,
+            native_sticky: true,
+            above: true,
+            ..Default::default()
+        },
+    )
+    .expect("generation")
+}
+
+#[test]
+fn host_shared_roster_disconnect_keeps_survivor_view_no_policy_view() {
+    // Shared-roster disconnect (KDE): the focused window is on the
+    // removed display and rehomes to the survivor's existing
+    // non-fresh unit. Pinned (reference-outcomes 2026-11-09): no
+    // `op-dpv-*` policy view is minted and the survivor keeps its
+    // own view - disconnect behaves exactly as before the focused
+    // return policy, in every host mode.
+    let mut engine = engine_settle_host_shared();
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let row_a = boot
+        .windows
+        .iter()
+        .find(|w| w.lifetime.0 == "win-a")
+        .expect("win-a row");
+    let survivor_ws = row_a.workspace.clone();
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert!(
+        gone.transfers
+            .iter()
+            .all(|t| !matches!(t.kind, TransferKind::View)),
+        "disconnect mints no policy view on the shared roster: {gone:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(survivor_ws.clone()),
+        "survivor keeps its own view on disconnect"
+    );
+    let row_b = gone
+        .windows
+        .iter()
+        .find(|w| w.lifetime.0 == "win-b")
+        .expect("win-b row");
+    assert_eq!(row_b.output.0, "out-a", "win-b rehomed to the survivor");
+    assert_ne!(
+        row_b.workspace, survivor_ws,
+        "win-b keeps its distinct displaced workspace"
+    );
+}
+
+#[test]
+fn host_shared_roster_return_reclaims_displaced_unit_survivor_view_kept() {
+    // Shared-roster return of the same journey: the displaced unit
+    // rides home to the returned display under its renamed handle
+    // (same physical identity), the focused window returns with it,
+    // and the survivor keeps its own view throughout.
+    let mut engine = engine_settle_host_shared();
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let survivor_ws = boot
+        .windows
+        .iter()
+        .find(|w| w.lifetime.0 == "win-a")
+        .expect("win-a row")
+        .workspace
+        .clone();
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let displaced_ws = engine
+        .tx_ro(|tx| {
+            tx.world
+                .workspace
+                .members
+                .get(&WindowId("win-b".to_owned()))
+                .map(|state| state.home.workspace.0.clone())
+        })
+        .expect("win-b home after disconnect");
+    // Return under a renamed handle carrying the same physical
+    // identity; the returned display re-inits to its first desktop.
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b2", &["na1", "na2"], "na1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    // The return rekey homes win-b's members entry onto the returned
+    // handle under the same displaced workspace identity (the
+    // producer journey actuates the move from here; the KWin
+    // disconnect journey covers the published row end to end).
+    let _ = back;
+    assert_eq!(
+        engine.tx_ro(|tx| {
+            tx.world
+                .workspace
+                .members
+                .get(&WindowId("win-b".to_owned()))
+                .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone()))
+        }),
+        Some(("out-b2".to_owned(), displaced_ws)),
+        "win-b's home rides home to the returned output in its displaced workspace"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(survivor_ws),
+        "survivor keeps its own view across the return"
+    );
+}
+
+#[test]
+fn host_indep_disconnect_user_switch_in_report_wins_immediately() {
+    // Host-owned independent roster, focused window on the removed
+    // display: displacement legitimately mints its policy view via
+    // observed homing, but a user desktop switch carried in the
+    // disconnect report itself supersedes that just-minted flight
+    // at once (pre-existing behaviour). The same-report settlement
+    // hold applies only to retention-widened return flights, never
+    // to displacement flights.
+    let mut engine = engine_settle_host();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let a2 = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-a")
+        .and_then(|ring| ring.get(1).cloned())
+        .expect("survivor second workspace");
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na2")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na2"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert!(
+        gone.transfers
+            .iter()
+            .all(|t| !matches!(t.kind, TransferKind::View)),
+        "same-report user switch supersedes the displacement view at once: {gone:?}"
+    );
+    assert_eq!(
+        gone.outputs
+            .iter()
+            .find(|o| o.output.0 == "out-a")
+            .and_then(|o| o.logical_view.clone()),
+        Some(a2.clone()),
+        "survivor.logical_view stays the user's switched-to workspace: {gone:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(a2),
+        "survivor shows the user's workspace"
+    );
+}
+
 #[test]
 fn host_return_keeps_outstanding_send_without_pullback() {
     let (mut engine, rig) = host_disconnect_rig();

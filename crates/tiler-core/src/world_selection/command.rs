@@ -565,6 +565,52 @@ impl WorldTransaction<'_> {
                 },
             );
         }
+        // Commandless policy carriers only: a returning member still
+        // observed on the survivor stages at the survivor view, but its
+        // retained home was just rekeyed onto the returning workspace,
+        // so the retained home grants its frozen show/hide here (the
+        // migration-mover grant below is the same shape). Displacement
+        // grants the same entry from staged homing above.
+        if pending.command_seq.is_none() {
+            let mut grants: Vec<(WindowId, DomainKey, bool)> = Vec::new();
+            let members: Vec<WindowId> = self.world.workspace.members.keys().cloned().collect();
+            for window in members {
+                if self
+                    .world
+                    .staged
+                    .homing
+                    .get(&window)
+                    .is_some_and(|home| selected.contains(home) || departing.contains(home))
+                {
+                    continue;
+                }
+                let Some(home) = self.core_homing(&window) else {
+                    continue;
+                };
+                let shown = if selected.contains(&home) {
+                    true
+                } else if departing.contains(&home) {
+                    false
+                } else {
+                    continue;
+                };
+                if self.selection_member_blocked(&window) {
+                    continue;
+                }
+                grants.push((window, home, shown));
+            }
+            grants.sort();
+            for (window, home, shown) in grants {
+                self.world.settlement.selection_targets.insert(
+                    window,
+                    SelectionTarget {
+                        home,
+                        shown,
+                        rev: pending.rev,
+                    },
+                );
+            }
+        }
         // Native-free whole-workspace migration members ride the
         // committed target home (show) even though staged homing still
         // names the source cell until arrival: the core already moved the
@@ -645,12 +691,34 @@ impl WorldTransaction<'_> {
                     // drops it): the in-scope homing registers fresh
                     // below instead of inheriting the old revision.
                     // Same-home entries keep their revision untouched.
+                    // Exception: a policy-granted entry naming the
+                    // retained home the outstanding `op-hp-*` window
+                    // flight is carrying the window to. While staged
+                    // homing still names the survivor view, the
+                    // survivor scope's stale overwrite would replace it
+                    // with a hide entry, leaving the policy binding
+                    // with no switch members: it would complete at the
+                    // freeze and retire its `op-dpv-*` view flight
+                    // before the window arrives, so the grant stands.
                     let stale = self
                         .world
                         .settlement
                         .selection_targets
                         .get(window)
                         .is_some_and(|entry| entry.home != *homed);
+                    if stale
+                        && let Some(entry) =
+                            self.world.settlement.selection_targets.get(window).cloned()
+                        && self.core_homing(window).as_ref() == Some(&entry.home)
+                        && self.world.settlement.retained.iter().any(|retained| {
+                            retained.policy
+                                && matches!(&retained.target.kind, TransferKind::Window(w) if w == window)
+                                && retained.target.target_output == entry.home.output
+                                && retained.target.target_workspace == entry.home.workspace.0
+                        })
+                    {
+                        continue;
+                    }
                     if !stale && self.world.settlement.selection_targets.contains_key(window) {
                         continue;
                     }

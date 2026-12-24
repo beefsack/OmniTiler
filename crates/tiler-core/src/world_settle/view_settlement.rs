@@ -992,6 +992,33 @@ impl WorldTransaction<'_> {
                     keep.push(retained);
                     continue;
                 };
+                // A retention-widened RETURN flight minted this report
+                // still rides its pending carrier (the freeze drains it
+                // at publish, after this settlement): its echo
+                // difference from the last proved view predates the
+                // flight, so it cannot be external supersession of it.
+                // Hold it issuable this report only; adoption resumes
+                // next report, so a persisted bindingless flight
+                // (binding pruned) still supersedes under a real user
+                // view change. Displacement flights are not held: a
+                // user switch in the disconnect report itself still
+                // supersedes a just-minted displacement view at once,
+                // exactly as before the widening.
+                if retained.target.operation_id.starts_with("op-dpv-")
+                    && self
+                        .scratch
+                        .return_policy_view_ops
+                        .contains(&retained.target.operation_id)
+                    && self
+                        .scratch
+                        .pending_policy_selections
+                        .iter()
+                        .any(|pending| pending.parent_op == retained.target.operation_id)
+                {
+                    retained.target.held = false;
+                    keep.push(retained);
+                    continue;
+                }
                 // An absent prior baseline never counts as a change: the
                 // first readable echo after a gap holds (it may seed the
                 // next comparison, never retroactive departure proof).
