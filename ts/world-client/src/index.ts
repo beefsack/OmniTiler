@@ -27,3 +27,4 @@ export * from "./encode";
 export * from "./encode-attempts";
 export * from "./report";
 export * from "./connection";
+export * from "./intent-store";

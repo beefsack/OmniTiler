@@ -57,6 +57,13 @@ export interface ApplyHost {
     // Optional.
     readonly takePendingSoleCloseScope?: () => { readonly out: string; readonly ws: string; readonly focusedWin: string } | null;
     readonly isStillListed: (win: WindowLike) => boolean;
+    // Tiler-owned mode (stage 4): selects the output arrival arm
+    // in the selection lane. Absent reads as native host-owned.
+    readonly ownedMode?: boolean;
+    // Live ledger membership for owned arrival samples: true only
+    // while this extension holds the window inhibited. Absent
+    // reads as never suppressed.
+    readonly isSuppressedByUs?: (win: WindowLike) => boolean;
     readonly overviewVisible: () => boolean | null;
     readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;
     readonly readLiveMembership: (win: WindowLike) => { out: string; ws: string } | null;

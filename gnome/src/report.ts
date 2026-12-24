@@ -22,7 +22,11 @@ export interface RetainedAttempts {
     focus: WorldFocusFeedback[];
 }
 
-function windowFactOf(row: ObservedWindowFact): WorldWindowFact {
+function windowFactOf(
+    row: ObservedWindowFact,
+    ownedMode: boolean,
+    suppressionAvailable: boolean,
+): WorldWindowFact {
     return {
         win: row.win,
         out: row.out,
@@ -49,7 +53,14 @@ function windowFactOf(row: ObservedWindowFact): WorldWindowFact {
         class: row.appId,
         title: row.title,
         windowType: row.windowType,
-        homeSeed: null,
+        // Native mode never seeds (byte-identical null); owned
+        // mode rides the live observe read (switching outputs,
+        // non-sticky only - see observe.ts). Core decides adoption.
+        homeSeed: ownedMode ? (row.homeSeed ?? null) : null,
+        ...(ownedMode ? {
+            suppressionAvailable,
+            suppressionOwned: row.suppressedByUs === true,
+        } : {}),
     };
 }
 
@@ -80,6 +91,12 @@ export interface BuildReportExtras {
     // presentation adapter. Absent rides the legacy snapshot-only
     // defaults below (direct producer callers, offline fixtures).
     readonly presentation?: BuildReportPresentationMaterial;
+    // Tiler-owned mode (stage 4): hostOwned false, no native rows,
+    // suppression facts and seeds ride, intent records come from
+    // the store. Absent/false keeps the native report byte-identical.
+    readonly ownedMode?: boolean;
+    readonly suppressionAvailable?: boolean;
+    readonly intentRecords?: ReadonlyArray<{ readonly win: string; readonly data: string }>;
 }
 
 export function buildReport(
@@ -117,19 +134,30 @@ export function buildReport(
             connector: row.connector,
         });
     }
-    const windows = snapshot.windows.map(windowFactOf);
+    const ownedMode = extras?.ownedMode === true;
+    const windows = snapshot.windows.map((row) => windowFactOf(row, ownedMode, extras?.suppressionAvailable === true));
+    // Shown witness cohort (owned only): live evidence per row -
+    // not minimized, not hidden (the raw is_hidden read), and not
+    // in the suppression ledger. Native mode passes no cohort, as
+    // before, so its visible bytes are unchanged.
+    const shownWindows = ownedMode
+        ? new Set(snapshot.windows
+            .filter((w) => !w.minimized && !w.hidden && w.suppressedByUs !== true)
+            .map((w) => w.win))
+        : undefined;
     const focused = snapshot.focusedGlobal;
     const input: WorldReportV4Input = {
         screens,
         windows,
         closed: [...closed],
-        native: snapshot.native.map((n) => ({
+        native: ownedMode ? [] : snapshot.native.map((n) => ({
             out: n.out,
             order: n.order,
             current: n.current,
             occupancy: n.occupancy,
         })),
-        hostOwned: true,
+        hostOwned: !ownedMode,
+        ...(shownWindows !== undefined ? { shownWindows } : {}),
         focusedGlobal: focused,
         foregroundKnown: snapshot.foregroundKnown,
         complete: snapshot.complete,
@@ -155,7 +183,7 @@ export function buildReport(
         viewAttempts: retained.views,
         stateAttempts: retained.states,
         focusFeedbacks: retained.focus,
-        intentRecords: [],
+        intentRecords: ownedMode ? [...(extras?.intentRecords ?? [])] : [],
         focusChanges: null,
         cursorHit: extras?.cursorHit ?? null,
         ...(primary !== undefined ? { primary } : {}),

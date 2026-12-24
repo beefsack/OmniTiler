@@ -170,6 +170,11 @@ export function shellHost(state: RuntimeState): ShellHost {
         onDeferredShowCandidateClear: (winId: string): void => {
             state.showSettleParked.delete(winId);
         },
+        // Ledger membership for observe readback separation; the
+        // ledger is empty outside owned mode, so native facts are
+        // unchanged.
+        isSuppressedByUs: (win: WindowLike): boolean =>
+            state.visibility?.isLedgered(win) === true,
     };
 }
 
@@ -228,6 +233,11 @@ export function applyHost(state: RuntimeState): ApplyHost {
             }
         },
         isStillListed: (win: WindowLike): boolean => state.liveSet.has(win),
+        // Owned-mode arrival arm (selection-lane): mode flag plus
+        // live ledger membership. Native hosts never read either.
+        ownedMode: state.ownedMode === true,
+        isSuppressedByUs: (win: WindowLike): boolean =>
+            state.visibility?.isLedgered(win) === true,
         overviewVisible: (): boolean | null => host.getOverviewVisible(),
         readLiveFrame: readFrameRect,
         readLiveMembership: (win: WindowLike): { out: string; ws: string } | null => {

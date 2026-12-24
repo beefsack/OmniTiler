@@ -8,7 +8,7 @@
 import type { BackendLike, CursorTrackerLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
 import type { SettingsLike } from "gi://Gio";
 import type { StageLike } from "gi://Clutter";
-import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry } from "../../ts/world-client/src/index";
+import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry, WorldIntentStore } from "../../ts/world-client/src/index";
 import { WorkspaceLifetimeIds, stableSequenceId, windowLivenessOk, type DisplayConfigState, type ObserveSnapshot, type OutputIdentityRow } from "./observe";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { resolveGnomeAppearance, type GnomeAppearance } from "./appearance";
@@ -20,6 +20,7 @@ import type { GnomePresentationAdapter } from "./presentation";
 import type { DeferredCreationAttempt, PendingWaylandResize } from "./apply-lane-types";
 import type { RetainedAttempts } from "./report";
 import type { GnomeVisibility } from "./visibility";
+import type { IntentApplyGate } from "./intent-apply-gate";
 
 declare const global: {
     display: DisplayLike;
@@ -78,6 +79,54 @@ export function gnomeCapabilities(
         nativeDynamicRoster: dynamicWorkspaces === true,
         unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
     };
+}
+
+// Tiler-owned mode capabilities (GNOME 50+ only, gated on the
+// inhibit_mapped probe, never on version numbers): the extension
+// owns one logical workspace list per display and hides windows
+// itself. The Mutter workspace gates no longer declare anything:
+// no shared roster, no dynamic roster, per-output selector scope.
+// birthClear rides true as in native mode - it gates core's
+// automatic birth-clear lane, a host mechanism Mutter still
+// provides under either ownership model.
+export function gnomeOwnedCapabilities(nonOverlayPager = false): HostCapabilities {
+    return {
+        hostOwned: false,
+        equalCount: false,
+        sharedNativeRoster: false,
+        birthClear: true,
+        nativeSelectorScope: "per-output",
+        windowSuppression: true,
+        stateNeutralSuppression: true,
+        levelTriggeredVisibility: true,
+        maximize: true,
+        fullscreen: true,
+        nativeSticky: true,
+        above: false,
+        warp: false,
+        tiledFloatTransfer: false,
+        detachedFullscreenView: false,
+        nonOverlayPager,
+        nativeDynamicRoster: false,
+        unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
+    };
+}
+
+// The owned-mode switch, resolved once at enable: the developer
+// setting AND the capability probe must both hold. Stage 4a wires
+// no settings key (requested is always false at the extension
+// entry), so the mode is unreachable at runtime while remaining
+// constructible from tests; stage 5 connects the GSettings key.
+export function resolveOwnedMode(requested: boolean, probeAvailable: boolean): boolean {
+    return requested === true && probeAvailable === true;
+}
+
+// Owned mode fails closed: without a constructed intent store AND
+// apply gate it must never bind, capture or apply (no ungated
+// writes, no report riding unhydrated intent). Native mode reads
+// no intent bytes and is always ready.
+export function ownedIntentReady(state: RuntimeState): boolean {
+    return state.ownedMode !== true || (state.intentStore !== null && state.intentGate !== null);
 }
 
 export function gnomeIdentity(): ApplicationIdentity {
@@ -518,6 +567,16 @@ export interface RuntimeState {
     // stage 3, which is the structural reason native mode can
     // never hide or sweep a window today.
     visibilityArmed: boolean;
+    // Tiler-owned mode for this enable (resolveOwnedMode at
+    // enable; stage 4a never resolves true at runtime). Selects
+    // the owned handshake, report shape, arrival arm and the
+    // intent controller below.
+    ownedMode: boolean;
+    // Owned-mode intent store + apply gate (world-intent.ts /
+    // intent-apply-gate.ts). Null in native mode, where no intent
+    // bytes are read, reported or written.
+    intentStore: WorldIntentStore | null;
+    intentGate: IntentApplyGate | null;
 }
 
 export function createState(): RuntimeState {
@@ -616,6 +675,9 @@ export function createState(): RuntimeState {
         freshHandshakeRequired: false,
         visibility: null,
         visibilityArmed: false,
+        ownedMode: false,
+        intentStore: null,
+        intentGate: null,
     };
 }
 
@@ -989,9 +1051,23 @@ export function readGnomeSettingsSnapshot(state: RuntimeState): GnomeSettingsSna
     if (defaultTiled !== null) {
         values.push(["defaultTiled", defaultTiled]);
     }
-    const gates = readWorkspaceGates(state);
-    if (gates !== null) {
-        values.push(["mode", gates[0] ? "per-output-local" : "shared"]);
+    if (state.ownedMode) {
+        // Owned mode: the user's workspace-mode choice becomes
+        // effective (design section 9) and core honours the
+        // requested mode for hostOwned:false. An unreadable or
+        // out-of-grammar value omits the key and core keeps its
+        // last-good/default. Note core ignores homeSeeds under a
+        // shared mode (seed homing refuses Shared); that is core
+        // semantics, not worked around here.
+        const ownedMode = extensionStringTri(state, "workspace-mode");
+        if (ownedMode === "per-output-local" || ownedMode === "shared") {
+            values.push(["mode", ownedMode]);
+        }
+    } else {
+        const gates = readWorkspaceGates(state);
+        if (gates !== null) {
+            values.push(["mode", gates[0] ? "per-output-local" : "shared"]);
+        }
     }
     const sameAxis = extensionStringTri(state, "move-same-axis");
     if (sameAxis !== null) {

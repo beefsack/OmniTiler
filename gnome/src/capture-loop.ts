@@ -12,7 +12,7 @@ import GLib from "gi://GLib";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
-import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
+import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, compareU64, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
 import { resolveSettingsAppInfo } from "../settings-launcher.js";
 import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
@@ -31,6 +31,7 @@ import {
     constNumber,
     gnomeCapabilities,
     gnomeIdentity,
+    ownedIntentReady,
     readGnomeSettingsSnapshot,
     readWorkspaceDefaultTiled,
     readWorkspaceGates,
@@ -1503,8 +1504,11 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
     // owner, never a resume replay. Every sent refusal or lost
     // grant falls through to the explicit fresh handshake in
     // this same flight; a nothing-sent refusal (no owner yet)
-    // handshakes into the same local fence.
-    if (!client.resumeAttempted && !state.freshHandshakeRequired) {
+    // handshakes into the same local fence. Owned mode never
+    // resumes (GN5 refuses hostOwned:false; deferred): it always
+    // binds by explicit fresh handshake and restores homes from
+    // the intent store instead.
+    if (!client.resumeAttempted && !state.freshHandshakeRequired && state.ownedMode !== true) {
         let workspaceCount = 0;
         try {
             const live = shellHost(state).currentWorkspaces();
@@ -1583,6 +1587,11 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
 // queued follow-up drains only when the finished flight left the
 // settings generation unaccepted or the client unbound.
 export function requestBind(state: RuntimeState): void {
+    // Owned mode without a constructed intent store/gate fails
+    // closed: no handshake, no settings, no capture at all.
+    if (!ownedIntentReady(state)) {
+        return;
+    }
     // No bind while sleeping, and none while a disruptive-edge
     // recovery still owes a positive current DisplayConfig: the
     // wake/DisplayConfig finish re-arms through noteInvalid.
@@ -1624,7 +1633,13 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
         }
         const previous = state.workspaceGates;
         if (previous === null || gates[0] !== previous[0] || gates[1] !== previous[1]) {
-            client.rebindCapabilities(gnomeIdentity(), gnomeCapabilities(gates[0], gates[1], state.pagerReady));
+            // Owned mode declares no gate-derived capabilities:
+            // its handshake shape is constant, so a gate change
+            // only re-tracks the bound pair (observe projection
+            // and homeSeed rules still read the live gates).
+            if (state.ownedMode !== true) {
+                client.rebindCapabilities(gnomeIdentity(), gnomeCapabilities(gates[0], gates[1], state.pagerReady));
+            }
             state.workspaceGates = gates;
         }
         const generation = state.settingsGeneration;
@@ -1704,6 +1719,12 @@ export const releaseShowSettleCapture: ShowSettleRelease = (state: RuntimeState)
 };
 
 export async function runCapture(state: RuntimeState): Promise<void> {
+    // Owned mode fails closed without store+gate (see requestBind):
+    // no report may ride unhydrated intent and no reply may reach
+    // an ungated apply.
+    if (!ownedIntentReady(state)) {
+        return;
+    }
     const client = state.client;
     // Never capture before the current settings generation was
     // accepted by a completed handshake+settings flight, while
@@ -1809,6 +1830,18 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             if (holdCaptureForShowSettle(state)) {
                 break;
             }
+            // Owned mode: the first report of a generation waits
+            // for the intent seed round (KWin dispatch gate parity):
+            // stored homes must ride the first capture or core
+            // would home every window to the current view. The
+            // store's onHydrated kick re-enters through the wake.
+            if (state.ownedMode === true && state.intentStore !== null && !client.awaitingProof) {
+                const gen = client.generation;
+                if (!state.intentStore.isHydrated(gen)) {
+                    state.intentStore.seed(gen);
+                    break;
+                }
+            }
             // An enumeration error fails closed: the emptied index
             // must never be read as a positive "all closed" claim.
             const windows = buildLiveIndex(state);
@@ -1912,6 +1945,16 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 : null;
             if (presentationMaterial !== null) {
                 gestureExtras = { ...(gestureExtras ?? {}), presentation: presentationMaterial };
+            }
+            if (state.ownedMode === true) {
+                gestureExtras = {
+                    ...(gestureExtras ?? {}),
+                    ownedMode: true,
+                    suppressionAvailable: state.visibility?.available === true,
+                    intentRecords: state.intentStore?.recordsForReport(
+                        new Set(reportSnapshot.windows.map((w) => w.win)),
+                    ) ?? [],
+                };
             }
             const inner = buildReport(reportSnapshot, closed, delivered, primaryIndex, gestureExtras);
             if (inner === null) {
@@ -2111,16 +2154,95 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 state.lastAcceptedCursor = gestureExtras === undefined
                     ? { cursor: null, hit: null }
                     : { cursor: gestureExtras.cursor ?? null, hit: gestureExtras.cursorHit ?? null };
-                let followup: "apply" | "member-only" | null;
-                try {
-                    followup = applyOutcome(state, value.reply, snapshot);
-                } finally {
+                // Every reply-dependent native write funnels
+                // through this one apply (tiling/state/born-clear
+                // targets, the selection-lane focus spend, view
+                // activation, and the presentation accept behind
+                // it); bindings publication above already landed,
+                // which is the contract order (publish, then
+                // writes). Owned mode routes the whole block
+                // through the intent gate: it runs synchronously
+                // only when no intent write is owed, else it is
+                // held until the write lands (or dropped stale,
+                // with a recapture).
+                const runApply = (): "apply" | "member-only" | null => {
+                    let result: "apply" | "member-only" | null = null;
+                    try {
+                        result = applyOutcome(state, value.reply, snapshot);
+                    } finally {
+                        state.activePagerClickScope = null;
+                        state.activeSoleCloseScope = null;
+                    }
+                    refreshAcceptedFocusAfterApply(state);
+                    armWaylandWake(state);
+                    state.presentation?.acceptReply(value.reply);
+                    return result;
+                };
+                let followup: "apply" | "member-only" | null = null;
+                if (state.ownedMode === true && state.intentGate === null) {
+                    // Defence in depth (the binder/capture guards
+                    // already fail closed before any capture):
+                    // owned mode never applies ungated.
                     state.activePagerClickScope = null;
                     state.activeSoleCloseScope = null;
+                    return "break";
                 }
-                refreshAcceptedFocusAfterApply(state);
-                armWaylandWake(state);
-                state.presentation?.acceptReply(value.reply);
+                if (state.ownedMode === true && state.intentGate !== null) {
+                    const floorAtSubmit = state.client?.nativeInvalidFloor ?? "0";
+                    let syncFollowup: "apply" | "member-only" | null = null;
+                    // Set once submit returns: an apply the gate
+                    // resumes later lands outside this round, so
+                    // its receipt needs a covering capture wake
+                    // (the in-flight ticket in runCapture covers a
+                    // capture already running). The synchronous
+                    // path keeps the in-loop continuation below.
+                    let submitReturned = false;
+                    // The click/sole-close scopes licence THIS
+                    // reply's apply, whenever the gate resumes it:
+                    // capture them now, restore around that apply
+                    // only (cleared in the gate's finally).
+                    const pagerClickScope = state.activePagerClickScope;
+                    const soleCloseScope = state.activeSoleCloseScope;
+                    const disposition = state.intentGate.submit(
+                        value.reply.intentDesired,
+                        (): void => {
+                            const result = runApply();
+                            if (!submitReturned) {
+                                syncFollowup = result;
+                            } else if (result !== null) {
+                                scheduleCaptureWake(state);
+                            }
+                        },
+                        (): boolean => !state.disposed
+                            && state.settingsGeneration === generation
+                            && compareU64(state.client?.nativeInvalidFloor ?? floorAtSubmit, floorAtSubmit) <= 0,
+                        {
+                            enter: (): void => {
+                                state.activePagerClickScope = pagerClickScope;
+                                state.activeSoleCloseScope = soleCloseScope;
+                            },
+                            exit: (): void => {
+                                state.activePagerClickScope = null;
+                                state.activeSoleCloseScope = null;
+                            },
+                        },
+                    );
+                    submitReturned = true;
+                    if (disposition !== "applied") {
+                        // Held or dropped: the click/sole-close
+                        // scopes licence THIS synchronous apply
+                        // only, so they stand down now rather than
+                        // arming a later unrelated apply. The round
+                        // ends here; the gate resumes or the next
+                        // accepted reply re-enters.
+                        state.activePagerClickScope = null;
+                        state.activeSoleCloseScope = null;
+                        return "break";
+                    }
+                    followup = syncFollowup;
+                } else {
+                    followup = runApply();
+                }
                 if (followup === "apply") {
                     return "continue";
                 }

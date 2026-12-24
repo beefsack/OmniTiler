@@ -77,6 +77,13 @@ export class GnomeVisibility {
         try { return this.host.isArmed() === true; } catch (error) { void error; return false; }
     }
 
+    // Ledger membership read for observe/arrival separation of
+    // hidden-by-us from other hiding. Pure set read: no listing,
+    // no probe, safe on a disposed instance (reads false).
+    isLedgered(win: WindowLike): boolean {
+        return !this.disposed && this.ledger.has(win);
+    }
+
     // Window-closed row (section 7): drop the ledger entry; the
     // terminal unmanaged signal is the wiring point. Disarmed
     // with an empty ledger marks nothing.

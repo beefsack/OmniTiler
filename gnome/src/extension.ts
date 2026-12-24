@@ -32,8 +32,10 @@ import {
     extensionBoolTriIn,
     gnomeCapabilities,
     gnomeIdentity,
+    gnomeOwnedCapabilities,
     readExtensionBool,
     readWorkspaceGates,
+    resolveOwnedMode,
     refreshStateAppearance,
     updateFullscreenSuspension,
     writeWorkspaceDefaultTiled,
@@ -59,6 +61,7 @@ import { fetchDisplayConfig } from "./display-config";
 import { watchPrepareForSleep } from "./logind";
 import { wireSignals } from "./signal-wiring";
 import { createStateVisibility } from "./visibility";
+import { createGnomeIntentGate, createGnomeIntentStore } from "./world-intent";
 import { INTERFACE_ACCENT_KEY, INTERFACE_ACCENT_SCHEMA } from "./appearance";
 
 export default class OmnitilerExtension extends Extension {
@@ -95,6 +98,11 @@ export default class OmnitilerExtension extends Extension {
         } catch (error) {
             void error;
         }
+        // Owned-mode resolution (stage 4a): the probe verdict is
+        // recorded, but no developer setting is wired yet, so the
+        // switch stays off at runtime. Stage 5 connects the
+        // GSettings key as the requested input here.
+        state.ownedMode = resolveOwnedMode(false, state.visibility.available);
         // Meta 51 leaves is_wayland_compositor explicitly undefined at
         // runtime; missing means the supported Wayland-only branch.
         const wayland = compatIsWaylandCompositor(Meta);
@@ -374,7 +382,9 @@ export default class OmnitilerExtension extends Extension {
         }
         state.pagerReady = pagerReady;
         const identity = gnomeIdentity();
-        const capabilities = gnomeCapabilities(gates[0], gates[1], pagerReady);
+        const capabilities = state.ownedMode
+            ? gnomeOwnedCapabilities(pagerReady)
+            : gnomeCapabilities(gates[0], gates[1], pagerReady);
         state.workspaceGates = gates;
         state.focusFollowsCursor = readExtensionBool(state, "focus-follows-cursor");
         try {
@@ -486,6 +496,28 @@ export default class OmnitilerExtension extends Extension {
                 state.client = null;
             }
         }
+        // Owned mode only: intent store + apply gate over the
+        // same transport (native mode reads/writes no intent
+        // bytes, exactly as before stage 4).
+        if (state.ownedMode && state.transport !== null && state.client !== null) {
+            try {
+                const intentStore = createGnomeIntentStore(state);
+                if (intentStore !== null) {
+                    state.intentStore = intentStore;
+                    state.intentGate = createGnomeIntentGate(state, intentStore);
+                }
+            } catch (error) {
+                void error;
+                state.intentStore = null;
+                state.intentGate = null;
+            }
+            if (state.intentStore === null || state.intentGate === null) {
+                // Fail closed: binder/capture guards refuse all
+                // owned traffic until a later enable constructs
+                // both. Native mode is untouched.
+                state.log.warn("event=intent-store-unavailable owned-fail-closed");
+            }
+        }
         state.inputTracker = createInputTracker(state);
         updateFullscreenSuspension(state);
         wireSignals(state);
@@ -542,6 +574,14 @@ export default class OmnitilerExtension extends Extension {
         } catch (error) {
             void error;
         }
+        try {
+            state.intentGate?.dispose();
+            state.intentStore?.stop();
+        } catch (error) {
+            void error;
+        }
+        state.intentGate = null;
+        state.intentStore = null;
         // Strip first: its disposal restores Activities, so no
         // later teardown throw (however guarded the steps below
         // are) can strand it hidden ahead of presentation

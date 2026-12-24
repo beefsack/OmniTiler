@@ -1,0 +1,753 @@
+// Stage 4a owned-mode unit tests: native handshake byte pin (golden
+// captured from the pre-4a producer), owned capabilities + probe
+// refusal, settings mode, observe seeds/readbacks, report shape,
+// the output arrival arm, and the intent apply gate. The real-core
+// owned handshake/report journey lives in owned-conformance.test.ts.
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+
+import type { WindowLike, WorkspaceLike } from "gi://Meta";
+import {
+    buildHandshakeRequest,
+    type WorldIntentDesire,
+    type WorldIntentStore,
+    type WorldReply,
+} from "../../ts/world-client/src/index";
+import { applyWorldReply } from "../src/apply";
+import OmnitilerExtension from "../src/extension";
+import { requestBind, runCapture } from "../src/capture-loop";
+import { IntentApplyGate } from "../src/intent-apply-gate";
+import { silentLogger } from "../src/log";
+import { captureObservation } from "../src/observe";
+import { buildReport, type RetainedAttempts } from "../src/report";
+import {
+    createState,
+    gnomeCapabilities,
+    gnomeIdentity,
+    gnomeOwnedCapabilities,
+    ownedIntentReady,
+    readGnomeSettingsSnapshot,
+    resolveOwnedMode,
+    type RuntimeState,
+} from "../src/runtime-state";
+import { GnomeVisibility, type VisibilityHost } from "../src/visibility";
+import { createGnomeIntentGate, createGnomeIntentStore } from "../src/world-intent";
+import { __flushGlue } from "./gjs/GLib";
+import { __resetMain, layoutManager } from "./gjs/main";
+import { gjsFake } from "./gjs/state";
+import {
+    FakeDisplay,
+    FakeManager,
+    FakeWindow,
+    applyHost,
+    observedFact,
+    readyConfig,
+    replyShell,
+    shellHost,
+} from "./support/shell-fakes";
+import {
+    acceptCapture,
+    bootParked,
+    cleanGlobal,
+    flushMicrotasks,
+    installFakeGlobal,
+    pendingPlannerBody,
+    shortcutSettings,
+} from "./support/shell-harness";
+
+const IDENTITY = gnomeIdentity();
+
+// Goldens captured byte-exact from the pre-stage-4a native producer
+// (buildHandshakeRequest over gnomeCapabilities for every gate
+// combination, adapter-1 / req-0). Stage 4a must not change native
+// handshake bytes by a single character.
+const GOLDEN_ALL_STATIC =
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+const GOLDEN_PRIMARY_STATIC =
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"primary-only\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+const GOLDEN_ALL_DYNAMIC =
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+const GOLDEN_PRIMARY_DYNAMIC =
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"primary-only\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+const GOLDEN_ALL_STATIC_PAGER =
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+
+describe("native handshake golden pin", () => {
+    it("keeps native handshake bytes identical for every gate combination", () => {
+        assert.equal(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, gnomeCapabilities(false, false, false)), GOLDEN_ALL_STATIC);
+        assert.equal(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, gnomeCapabilities(true, false, false)), GOLDEN_PRIMARY_STATIC);
+        assert.equal(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, gnomeCapabilities(false, true, false)), GOLDEN_ALL_DYNAMIC);
+        assert.equal(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, gnomeCapabilities(true, true, false)), GOLDEN_PRIMARY_DYNAMIC);
+        assert.equal(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, gnomeCapabilities(false, false, true)), GOLDEN_ALL_STATIC_PAGER);
+    });
+});
+
+describe("owned capabilities and probe", () => {
+    it("declares the owned contract shape and builds a valid handshake", () => {
+        const caps = gnomeOwnedCapabilities(true);
+        assert.equal(caps.hostOwned, false);
+        assert.equal(caps.windowSuppression, true);
+        assert.equal(caps.stateNeutralSuppression, true);
+        assert.equal(caps.levelTriggeredVisibility, true);
+        assert.equal(caps.nativeSelectorScope, "per-output");
+        assert.equal(caps.sharedNativeRoster, false);
+        assert.equal(caps.nativeDynamicRoster, false);
+        assert.equal(caps.equalCount, false);
+        assert.equal(caps.birthClear, true);
+        assert.equal(caps.maximize, true);
+        assert.equal(caps.fullscreen, true);
+        assert.equal(caps.nativeSticky, true);
+        assert.equal(caps.nonOverlayPager, true);
+        assert.deepEqual(caps.unavailableFacts, gnomeCapabilities(false, false).unavailableFacts);
+        assert.notEqual(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, caps), null);
+    });
+
+    it("refuses owned declarations without window suppression", () => {
+        const caps = { ...gnomeOwnedCapabilities(false), windowSuppression: false };
+        assert.equal(buildHandshakeRequest("adapter-1", "req-0", IDENTITY, caps), null);
+    });
+
+    it("resolves the switch only when requested and probed", () => {
+        assert.equal(resolveOwnedMode(true, true), true);
+        assert.equal(resolveOwnedMode(true, false), false);
+        assert.equal(resolveOwnedMode(false, true), false);
+        assert.equal(resolveOwnedMode(false, false), false);
+    });
+
+    it("probes all three inhibit functions on the prototype target", () => {
+        const base: VisibilityHost = {
+            listWindows: (): readonly WindowLike[] => [],
+            getFocusWindow: (): WindowLike | null => null,
+            clearFocus: (): boolean => false,
+            isMemberHideable: (): boolean => false,
+            isArmed: (): boolean => false,
+            capabilityTarget: (): object | null => ({}),
+            primaryOnly: (): boolean => false,
+            primaryMonitorIndex: (): number | null => 0,
+            logger: silentLogger,
+        };
+        assert.equal(new GnomeVisibility(base).available, false);
+        const full: VisibilityHost = {
+            ...base,
+            capabilityTarget: (): object | null => ({
+                inhibit_mapped: (): void => undefined,
+                uninhibit_mapped: (): void => undefined,
+                is_mapped_inhibited: (): boolean => false,
+            }),
+        };
+        assert.equal(new GnomeVisibility(full).available, true);
+        const partial: VisibilityHost = {
+            ...base,
+            capabilityTarget: (): object | null => ({
+                inhibit_mapped: (): void => undefined,
+                uninhibit_mapped: (): void => undefined,
+            }),
+        };
+        assert.equal(new GnomeVisibility(partial).available, false);
+        assert.equal(resolveOwnedMode(true, new GnomeVisibility(partial).available), false);
+    });
+});
+
+describe("owned settings mode", () => {
+    function stateWithWorkspaceMode(value: string | null): RuntimeState {
+        const state = createState();
+        state.ownedMode = true;
+        state.extensionSettings = {
+            get_string: (key: string): string => {
+                if (key === "workspace-mode" && value !== null) {
+                    return value;
+                }
+                throw new Error("unreadable in test");
+            },
+        } as unknown as RuntimeState["extensionSettings"];
+        return state;
+    }
+
+    it("sends the extension workspace-mode in owned mode", () => {
+        const shared = readGnomeSettingsSnapshot(stateWithWorkspaceMode("shared"));
+        assert.deepEqual(shared.values.find(([key]) => key === "mode"), ["mode", "shared"]);
+        const perOutput = readGnomeSettingsSnapshot(stateWithWorkspaceMode("per-output-local"));
+        assert.deepEqual(perOutput.values.find(([key]) => key === "mode"), ["mode", "per-output-local"]);
+    });
+
+    it("omits mode when unreadable or out of grammar in owned mode", () => {
+        assert.equal(readGnomeSettingsSnapshot(stateWithWorkspaceMode(null)).values.some(([key]) => key === "mode"), false);
+        assert.equal(readGnomeSettingsSnapshot(stateWithWorkspaceMode("bogus")).values.some(([key]) => key === "mode"), false);
+    });
+});
+
+describe("observe seeds and suppression readback", () => {
+    it("seeds the live workspace index on switching outputs", () => {
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(70, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const snapshot = captureObservation(shellHost(display), [], readyConfig());
+        assert.ok(snapshot !== null);
+        assert.equal(snapshot.windows[0]?.homeSeed, 1);
+        assert.equal(snapshot.windows[0]?.suppressedByUs, false);
+    });
+
+    it("never seeds a sticky window", () => {
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        win.onAllWorkspaces = true;
+        const display = new FakeDisplay(manager, [win], win);
+        const snapshot = captureObservation(shellHost(display), [], readyConfig());
+        assert.ok(snapshot !== null);
+        assert.equal(snapshot.windows[0]?.homeSeed, null);
+    });
+
+    it("separates ledger-hidden windows from deferred-show candidates", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(72, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[0] as WorkspaceLike);
+        win.hidden = true;
+        const candidates: string[] = [];
+        const host = {
+            ...shellHost(new FakeDisplay(manager, [win], win)),
+            isSuppressedByUs: (): boolean => true,
+            onDeferredShowCandidate: (winId: string): void => { candidates.push(winId); },
+        };
+        const snapshot = captureObservation(host, [], readyConfig());
+        assert.ok(snapshot !== null);
+        assert.equal(snapshot.windows[0]?.suppressedByUs, true);
+        assert.equal(snapshot.windows[0]?.hidden, true);
+        assert.deepEqual(candidates, []);
+    });
+});
+
+const EMPTY_RETAINED: RetainedAttempts = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
+
+describe("owned report shape", () => {
+    function snapshot() {
+        const shown = { ...observedFact("10", { x: 0, y: 0, w: 800, h: 600 }), homeSeed: 2, suppressedByUs: false };
+        const hiddenByUs = {
+            ...observedFact("11", { x: 820, y: 0, w: 800, h: 600 }),
+            hidden: true,
+            homeSeed: 2,
+            suppressedByUs: true,
+        };
+        return {
+            windows: [shown, hiddenByUs],
+            native: [{ out: "o0", order: ["w0"], current: "w0", occupancy: [{ native: "w0", count: 2 }] }],
+            focusedGlobal: "10",
+            foregroundKnown: true,
+            complete: true,
+            workspaceCount: 1,
+            primaryOnly: false,
+            displayConfig: readyConfig(),
+            outputs: [{
+                out: "o0", connector: "HDMI-1", manufacturer: "ACME", model: "Mon", serial: "S1",
+                full: { x: 0, y: 0, w: 1920, h: 1080 }, work: { x: 0, y: 0, w: 1920, h: 1040 },
+                scale: 1, monitorIndex: 0,
+            }],
+        };
+    }
+
+    it("rides owned facts and no native rows", () => {
+        const inner = buildReport(snapshot(), [], EMPTY_RETAINED, 0, {
+            ownedMode: true,
+            suppressionAvailable: true,
+            intentRecords: [{ win: "10", data: "opaque-bytes" }],
+        });
+        assert.ok(inner !== null);
+        assert.equal(inner.includes("\"nativeWs\""), false);
+        assert.equal(inner.includes("\"native\":[]"), true);
+        assert.equal(inner.includes("\"suppressionAvailable\":true"), true);
+        assert.equal(inner.includes("\"suppressionOwned\":true"), true);
+        assert.equal(inner.includes("\"suppressionOwned\":false"), true);
+        assert.equal(inner.includes("\"visible\":true"), true);
+        assert.equal(inner.includes("\"visible\":false"), true);
+        assert.equal(inner.includes("\"hostHidden\":true"), true);
+        assert.equal(inner.includes("\"homeSeed\":2"), true);
+        assert.equal(inner.includes("\"intentRecords\":[{\"win\":\"10\",\"data\":\"opaque-bytes\"}]"), true);
+    });
+
+    it("keeps the native report shape without owned extras", () => {
+        const inner = buildReport(snapshot(), [], EMPTY_RETAINED, 0);
+        assert.ok(inner !== null);
+        assert.equal(inner.includes("\"nativeWs\":\"w0\""), true);
+        assert.equal(inner.includes("\"suppressionAvailable\":false"), true);
+        assert.equal(inner.includes("\"suppressionOwned\":false"), true);
+        assert.equal(inner.includes("\"suppressionOwned\":true"), false);
+        assert.equal(inner.includes("\"homeSeed\":null"), true);
+        assert.equal(inner.includes("\"intentRecords\":[]"), true);
+    });
+});
+
+function ownedArrivalReply(overrides: { obs?: string; afterObs?: string } = {}): WorldReply {
+    const row: WorldReply["windows"][number] = {
+        win: "50", out: "o-B", ws: "ws-b2", alloc: null, frame: null,
+        frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+        frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+        visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
+    };
+    return replyShell([row], {
+        obs: overrides.obs ?? "1762",
+        workspaces: [
+            { id: "ws-a1", out: "o-A", bind: "", scope: { kind: "output", out: "o-A" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            { id: "ws-b2", out: "o-B", bind: "", scope: { kind: "output", out: "o-B" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+        ],
+        outputs: [
+            { out: "o-A", view: "ws-a1", mode: "tiled", hold: "" },
+            { out: "o-B", view: "ws-b2", mode: "tiled", hold: "" },
+        ],
+        focusRequest: {
+            id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b2", cmdSeq: "9",
+            afterShown: {
+                op: "op-9", obs: overrides.afterObs ?? "1762",
+                members: [{ win: "50", out: "o-B", ws: "ws-b2", frame: null }],
+                views: [{ out: "o-B", ws: "ws-b2" }],
+                selected: [{ out: "o-B", ws: "ws-b2" }],
+                departing: [],
+            },
+        },
+    });
+}
+
+describe("owned output arrival arm", () => {
+    function setup(opts: {
+        liveOut?: string;
+        suppressed?: boolean;
+    } = {}) {
+        const win = new FakeWindow(50, "App", { x: 10, y: 39, width: 753, height: 975 }, null);
+        const host = {
+            ...applyHost({
+                windows: new Map<string, WindowLike>([["50", win]]),
+                focused: null,
+                scope: [],
+                primaryOut: "o-A",
+                primaryOnly: false,
+                monitorIndexByOut: { "o-A": 0, "o-B": 1 },
+                liveMembership: (): { out: string; ws: string } => ({ out: opts.liveOut ?? "o-B", ws: "wb2" }),
+            }),
+            ownedMode: true,
+            isSuppressedByUs: (): boolean => opts.suppressed === true,
+        };
+        const observed = new Map([["50", observedFact("50", { x: 10, y: 39, w: 753, h: 975 })]]);
+        return { win, host, observed };
+    }
+
+    it("proves arrival on the output arm and spends focus", () => {
+        const { win, host, observed } = setup();
+        const outcome = applyWorldReply(host, ownedArrivalReply(), observed, false);
+        assert.equal(win.activated, true);
+        assert.equal(outcome.focusFeedback?.disposition.kind, "called");
+        const bracket = outcome.focusFeedback?.arrival[0];
+        assert.equal(bracket?.kind, "output");
+        assert.equal(bracket?.out, "o-B");
+        assert.equal(bracket?.home, null);
+        assert.equal(bracket?.before.visible, true);
+        assert.equal(bracket?.before.suppressionOwned, false);
+        assert.equal(bracket?.after.visible, true);
+    });
+
+    it("defers on the wrong live output", () => {
+        const { win, host, observed } = setup({ liveOut: "o-A" });
+        const outcome = applyWorldReply(host, ownedArrivalReply(), observed, false);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(win.activated, false);
+    });
+
+    it("defers while the member is ledger-suppressed", () => {
+        const { win, host, observed } = setup({ suppressed: true });
+        const outcome = applyWorldReply(host, ownedArrivalReply(), observed, false);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(win.activated, false);
+    });
+
+    it("defers on a stale bracket watermark", () => {
+        const { win, host, observed } = setup();
+        const outcome = applyWorldReply(host, ownedArrivalReply({ obs: "1761" }), observed, false);
+        assert.equal(outcome.focusFeedback, null);
+        assert.equal(win.activated, false);
+    });
+});
+
+class StubIntentStore implements WorldIntentStore {
+    readonly enabled = true;
+    desired: WorldIntentDesire[] = [];
+    durable = new Map<string, string | null>();
+    writeCount = 0;
+    private pendingSettle: ((ok: boolean) => void) | null = null;
+    private flightSnapshot: Array<readonly [string, string | null]> = [];
+
+    isHydrated = (): boolean => true;
+    seed = (): void => undefined;
+    recordsForReport = (live: ReadonlySet<string>): Array<{ win: string; data: string }> =>
+        [...this.durable.entries()]
+            .filter(([win, data]) => live.has(win) && data !== null)
+            .map(([win, data]) => ({ win, data: data as string }));
+    setDesired = (desires: ReadonlyArray<WorldIntentDesire>): boolean => {
+        this.desired = desires.map((d) => ({ win: d.win, data: d.data }));
+        return true;
+    };
+    needsWrite = (): boolean => this.desired.some((d) => this.durable.get(d.win) !== d.data);
+    persist = (onSettled?: (ok: boolean) => void): void => {
+        this.writeCount += 1;
+        this.flightSnapshot = this.desired.map((d) => [d.win, d.data] as const);
+        this.pendingSettle = onSettled ?? null;
+    };
+    settle(ok: boolean): void {
+        if (ok) {
+            for (const [win, data] of this.flightSnapshot) {
+                this.durable.set(win, data);
+            }
+        }
+        const cb = this.pendingSettle;
+        this.pendingSettle = null;
+        cb?.(ok);
+    }
+    stop = (): void => undefined;
+}
+
+describe("intent apply gate", () => {
+    function setup() {
+        const store = new StubIntentStore();
+        let gen: string | null = "gen-1";
+        let recaptures = 0;
+        let wakes = 0;
+        const gate = new IntentApplyGate({
+            store,
+            generation: (): string | null => gen,
+            recapture: (): void => { recaptures += 1; },
+            wakeOwed: (): void => { wakes += 1; },
+            log: (): void => undefined,
+        });
+        return {
+            store,
+            gate,
+            setGen: (value: string | null): void => { gen = value; },
+            recaptures: (): number => recaptures,
+            wakes: (): number => wakes,
+        };
+    }
+
+    const DESIRES: WorldIntentDesire[] = [{ win: "10", data: "bytes-a" }];
+
+    it("applies synchronously when no write is owed", () => {
+        const { gate } = setup();
+        let applied = 0;
+        const disposition = gate.submit([], (): void => { applied += 1; }, (): boolean => true);
+        assert.equal(disposition, "applied");
+        assert.equal(applied, 1);
+    });
+
+    it("holds apply until the write lands", () => {
+        const { store, gate } = setup();
+        let applied = 0;
+        const disposition = gate.submit(DESIRES, (): void => { applied += 1; }, (): boolean => true);
+        assert.equal(disposition, "held");
+        assert.equal(applied, 0);
+        store.settle(true);
+        assert.equal(applied, 1);
+    });
+
+    it("drops apply on failure and retries on the next accepted reply (no timer)", () => {
+        const { store, gate, recaptures, wakes } = setup();
+        let applied = 0;
+        const apply = (): void => { applied += 1; };
+        assert.equal(gate.submit(DESIRES, apply, (): boolean => true), "held");
+        store.settle(false);
+        assert.equal(applied, 0);
+        // Failure wakes an already-owed capture only: no forced
+        // recapture, and the very next accepted reply (same
+        // desires, immediately) retries the covering write.
+        assert.equal(wakes(), 1);
+        assert.equal(recaptures(), 0);
+        assert.equal(gate.submit(DESIRES, apply, (): boolean => true), "held");
+        assert.equal(store.writeCount, 2);
+        store.settle(true);
+        assert.equal(applied, 1);
+    });
+
+    it("restores held click scopes around the resumed apply only", () => {
+        const { store, gate } = setup();
+        const scopes = { active: null as string | null };
+        const order: string[] = [];
+        const hooks = {
+            enter: (): void => { scopes.active = "pager-scope"; order.push("enter"); },
+            exit: (): void => { scopes.active = null; order.push("exit"); },
+        };
+        let seenInApply: string | null = null;
+        const disposition = gate.submit(
+            DESIRES,
+            (): void => { seenInApply = scopes.active; order.push("apply"); },
+            (): boolean => true,
+            hooks,
+        );
+        assert.equal(disposition, "held");
+        assert.deepEqual(order, [], "hooks must not run at submit time");
+        store.settle(true);
+        assert.deepEqual(order, ["enter", "apply", "exit"]);
+        assert.equal(seenInApply, "pager-scope");
+        assert.equal(scopes.active, null, "scopes cleared after the apply");
+    });
+
+    it("never enters scopes for an apply dropped on write failure", () => {
+        const { store, gate } = setup();
+        const order: string[] = [];
+        const hooks = {
+            enter: (): void => { order.push("enter"); },
+            exit: (): void => { order.push("exit"); },
+        };
+        assert.equal(gate.submit(DESIRES, (): void => { order.push("apply"); }, (): boolean => true, hooks), "held");
+        store.settle(false);
+        assert.deepEqual(order, []);
+    });
+
+    it("keeps a newer held apply across a stale-generation failed flight", () => {
+        const { store, gate, setGen } = setup();
+        let appliedA = 0;
+        let appliedB = 0;
+        assert.equal(gate.submit(DESIRES, (): void => { appliedA += 1; }, (): boolean => true), "held");
+        // Generation rotates; a newer reply is accepted under gen-2
+        // while the gen-1 flight is still out.
+        setGen("gen-2");
+        const desiresB: WorldIntentDesire[] = [{ win: "10", data: "bytes-b" }];
+        assert.equal(gate.submit(desiresB, (): void => { appliedB += 1; }, (): boolean => true), "held");
+        store.settle(false);
+        // The stale failure must not drop B: its write is driven
+        // now under the current generation.
+        assert.equal(appliedA, 0);
+        assert.equal(appliedB, 0);
+        assert.equal(store.writeCount, 2);
+        store.settle(true);
+        assert.equal(appliedB, 1);
+    });
+
+    it("keeps a newer held apply across a stale-generation successful flight", () => {
+        const { store, gate, setGen } = setup();
+        let appliedA = 0;
+        let appliedB = 0;
+        assert.equal(gate.submit(DESIRES, (): void => { appliedA += 1; }, (): boolean => true), "held");
+        setGen("gen-2");
+        const desiresB: WorldIntentDesire[] = [{ win: "10", data: "bytes-b" }];
+        assert.equal(gate.submit(desiresB, (): void => { appliedB += 1; }, (): boolean => true), "held");
+        store.settle(true);
+        assert.equal(appliedA, 0);
+        assert.equal(appliedB, 0);
+        assert.equal(store.writeCount, 2);
+        store.settle(true);
+        assert.equal(appliedB, 1);
+    });
+
+    it("keeps only the latest held reply across a flight", () => {
+        const { store, gate } = setup();
+        let appliedA = 0;
+        let appliedB = 0;
+        assert.equal(gate.submit(DESIRES, (): void => { appliedA += 1; }, (): boolean => true), "held");
+        const desiresB: WorldIntentDesire[] = [{ win: "10", data: "bytes-b" }];
+        assert.equal(gate.submit(desiresB, (): void => { appliedB += 1; }, (): boolean => true), "held");
+        assert.equal(store.writeCount, 1);
+        store.settle(true);
+        assert.equal(store.writeCount, 2);
+        assert.equal(appliedA, 0);
+        assert.equal(appliedB, 0);
+        store.settle(true);
+        assert.equal(appliedA, 0);
+        assert.equal(appliedB, 1);
+    });
+
+    it("drops a stale held apply and recaptures", () => {
+        const { store, gate, recaptures } = setup();
+        let applied = 0;
+        assert.equal(gate.submit(DESIRES, (): void => { applied += 1; }, (): boolean => false), "held");
+        store.settle(true);
+        assert.equal(applied, 0);
+        assert.equal(recaptures(), 1);
+    });
+
+    it("drops silently on generation rotation", () => {
+        const { store, gate, setGen, recaptures } = setup();
+        let applied = 0;
+        assert.equal(gate.submit(DESIRES, (): void => { applied += 1; }, (): boolean => true), "held");
+        setGen("gen-2");
+        store.settle(true);
+        assert.equal(applied, 0);
+        assert.equal(recaptures(), 0);
+    });
+});
+
+describe("held apply follow-up through runCapture", () => {
+    function frameRow(out: string): WorldReply["windows"][number] {
+        return {
+            win: "71", out, ws: "ws-a", alloc: null, frame: [25, 25, 250, 250],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+    }
+
+    // Real extension boot (native enable), then owned mode is
+    // switched on with the stub store behind the real gate
+    // wiring: generation from the bound client, recapture and
+    // owed-wake through the production wake paths.
+    async function setup() {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        const ext = new OmnitilerExtension();
+        await bootParked(ext);
+        const state = (ext as unknown as { _state: RuntimeState })._state;
+        const store = new StubIntentStore();
+        state.ownedMode = true;
+        state.intentStore = store;
+        state.intentGate = createGnomeIntentGate(state, store);
+        const captures = (): number =>
+            gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
+        // One native event drives one capture; its reply carries
+        // a frame target plus an intent desire owed to the store.
+        const trigger = async (withFrame = true): Promise<void> => {
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const inFlight = pendingPlannerBody("DescribeWorld");
+            const report = inFlight.report as { windows?: Array<{ win?: string; out?: string }> };
+            const out = report.windows?.find((row) => row.win === "71")?.out;
+            assert.ok(out !== undefined, "trigger report carries the window output");
+            await acceptCapture({
+                windows: withFrame ? [frameRow(out)] : [],
+                intentDesired: [{ win: "71", data: "bytes-a" }],
+            });
+        };
+        return { ext, scope, win, state, store, captures, trigger };
+    }
+
+    it("sends the covering follow-up capture when a held apply resumes", async () => {
+        const { ext, scope, win, state, store, captures, trigger } = await setup();
+        try {
+            const booted = captures();
+            await trigger();
+            assert.deepEqual(win.moveCalls, [], "no native writes while the intent write is held");
+            assert.equal(store.writeCount, 1);
+            store.settle(true);
+            assert.deepEqual(win.moveCalls, [[false, 25, 25, 250, 250]], "apply runs exactly once when the write lands");
+            // No other native event: the resumed apply alone must
+            // drive the follow-up capture carrying its receipt.
+            __flushGlue();
+            await flushMicrotasks();
+            const followup = pendingPlannerBody("DescribeWorld");
+            const report = followup.report as { propertyAttempts?: Array<{ kind?: string; win?: string }> };
+            const receipts = (report.propertyAttempts ?? []).filter((row) => row.kind === "frame" && row.win === "71");
+            assert.equal(receipts.length, 1, "follow-up carries the resumed apply's receipt");
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(captures(), booted + 2, "exactly the trigger and its follow-up captures");
+            assert.equal(win.moveCalls.length, 1, "apply still ran exactly once");
+            assert.equal(state.captureWakeId, null);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("sends no extra capture on the synchronous apply path", async () => {
+        const { ext, scope, win, state, store, captures, trigger } = await setup();
+        try {
+            // Desire already durable: the gate applies inline and
+            // the capture loop's own continuation carries the
+            // receipt - no wake may be scheduled on top.
+            store.durable.set("71", "bytes-a");
+            const booted = captures();
+            await trigger();
+            assert.deepEqual(win.moveCalls, [[false, 25, 25, 250, 250]], "synchronous apply wrote the frame");
+            assert.equal(store.writeCount, 0);
+            const followup = pendingPlannerBody("DescribeWorld");
+            const report = followup.report as { propertyAttempts?: Array<{ kind?: string; win?: string }> };
+            const receipts = (report.propertyAttempts ?? []).filter((row) => row.kind === "frame" && row.win === "71");
+            assert.equal(receipts.length, 1, "in-loop continuation carries the receipt");
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(captures(), booted + 2, "trigger plus its in-loop continuation, nothing extra");
+            assert.equal(state.captureWakeId, null, "no capture wake was scheduled");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("schedules nothing when a held apply resumes with no targets", async () => {
+        const { ext, scope, win, state, store, captures, trigger } = await setup();
+        try {
+            const booted = captures();
+            await trigger(false);
+            assert.equal(store.writeCount, 1);
+            store.settle(true);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(win.moveCalls, []);
+            assert.equal(captures(), booted + 1, "a null apply result schedules no capture");
+            assert.equal(state.captureWakeId, null);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("forces no capture when the held intent write fails", async () => {
+        const { ext, scope, win, state, store, captures, trigger } = await setup();
+        try {
+            const booted = captures();
+            await trigger();
+            assert.deepEqual(win.moveCalls, []);
+            store.settle(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(win.moveCalls, [], "failed write drops the held apply");
+            assert.equal(captures(), booted + 1, "no follow-up capture is forced");
+            assert.equal(state.captureWakeId, null);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+});
+
+describe("owned mode fails closed without its intent store/gate", () => {
+    it("readiness requires both store and gate in owned mode, never in native", () => {
+        const state = createState();
+        assert.equal(ownedIntentReady(state), true, "native mode is untouched");
+        state.ownedMode = true;
+        assert.equal(ownedIntentReady(state), false);
+        state.intentStore = {} as RuntimeState["intentStore"];
+        assert.equal(ownedIntentReady(state), false, "store alone is not ready");
+        state.intentGate = {} as RuntimeState["intentGate"];
+        assert.equal(ownedIntentReady(state), true);
+    });
+
+    it("construction with no transport yields no store (the extension fail-closed trigger)", () => {
+        const state = createState();
+        state.ownedMode = true;
+        assert.equal(createGnomeIntentStore(state), null);
+        assert.equal(ownedIntentReady(state), false);
+    });
+
+    it("never binds or captures and never applies ungated", async () => {
+        const state = createState();
+        state.ownedMode = true;
+        let handshakes = 0;
+        let captures = 0;
+        state.client = {
+            bound: true,
+            awaitingProof: false,
+            generation: "gen-1",
+            handshake: async (): Promise<unknown> => { handshakes += 1; return null; },
+            capture: async (): Promise<unknown> => { captures += 1; return null; },
+        } as unknown as RuntimeState["client"];
+        state.displayConfig = readyConfig();
+        requestBind(state);
+        assert.equal(state.bindInFlight, false);
+        assert.equal(handshakes, 0);
+        await runCapture(state);
+        assert.equal(captures, 0);
+        assert.equal(state.captureInFlight, false);
+    });
+});

@@ -86,6 +86,12 @@ export interface WorldWindowFact {
     // switching displays only). Absent or null rides null; every
     // current producer sends null.
     readonly homeSeed?: number | null;
+    // Tiler-owned suppression facts (hostOwned:false hosts only).
+    // Absent rides false/false, so every existing producer's bytes
+    // are unchanged; a host that hides windows itself sets both
+    // from its own ledger/probe.
+    readonly suppressionAvailable?: boolean;
+    readonly suppressionOwned?: boolean;
 }
 
 export interface WorldNativeFact {
@@ -175,7 +181,12 @@ function encodeV4WindowRow(w: WorldWindowFact, hostOwned: boolean, shown: boolea
     // flag is not script-readable. True needs the same-capture positive
     // shown witness (the host-supplied shown cohort); neither a missing
     // hit nor being on the selected desktop alone proves visibility.
-    const visible: boolean | null = (w.minimized || w.hidden) ? false : (shown ? true : null);
+    if ((w.suppressionAvailable !== undefined && typeof w.suppressionAvailable !== "boolean")
+        || (w.suppressionOwned !== undefined && typeof w.suppressionOwned !== "boolean")) {
+        return null;
+    }
+    const suppressionOwned = w.suppressionOwned === true;
+    const visible: boolean | null = (w.minimized || w.hidden || suppressionOwned) ? false : (shown ? true : null);
     const esc = encodeV4String;
     const maximized = w.maximizeMode !== 0;
     let row = `{"win":${esc(w.win)},"out":${esc(w.out)},"rect":${rect},` +
@@ -205,8 +216,8 @@ function encodeV4WindowRow(w: WorldWindowFact, hostOwned: boolean, shown: boolea
         `"type":${esc(w.windowType)},` +
         `"activationPolicy":null,"layer":null,"shellSurface":null,` +
         `"fullscreenOwner":null,"fullscreenExitable":${encodeV4NullableBool(w.fullScreenable)},` +
-        `"suppressionAvailable":false,` +
-        `"visibility":{"visible":${encodeV4NullableBool(visible)},"suppressionOwned":false},` +
+        `"suppressionAvailable":${encodeV4Bool(w.suppressionAvailable === true)},` +
+        `"visibility":{"visible":${encodeV4NullableBool(visible)},"suppressionOwned":${encodeV4Bool(suppressionOwned)}},` +
         `"detachedSurface":null,"homeSeed":${homeSeed === null ? "null" : String(homeSeed)}}`;
     return row;
 }

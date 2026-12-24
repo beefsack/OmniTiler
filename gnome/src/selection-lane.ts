@@ -286,26 +286,44 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
             void error;
         }
         const hostHidden = readRawHidden(win);
+        // Owned mode (stage 4): the ledger is the suppression
+        // witness. Native mode never reads it and suppressionOwned
+        // stays false, keeping native samples byte-identical.
+        let suppressionOwned = false;
+        if (host.ownedMode === true) {
+            try {
+                suppressionOwned = host.isSuppressedByUs?.(win) === true;
+            } catch (error) {
+                void error;
+                suppressionOwned = false;
+            }
+        }
         let visible: boolean | null = null;
         if (minimized === true || hostHidden === true) {
             visible = false;
         } else if (minimized === false && hostHidden === false) {
-            let home: { out: string; ws: string } | null = null;
-            try {
-                home = host.readLiveMembership(win);
-            } catch (error) {
-                void error;
-                home = null;
-            }
-            if (home !== null && liveScopeShows(host, home.out, home.ws)) {
-                visible = true;
+            if (host.ownedMode === true) {
+                // Live evidence only: not minimized, not raw-hidden
+                // (both read above), and not held in our ledger.
+                visible = suppressionOwned ? false : true;
+            } else {
+                let home: { out: string; ws: string } | null = null;
+                try {
+                    home = host.readLiveMembership(win);
+                } catch (error) {
+                    void error;
+                    home = null;
+                }
+                if (home !== null && liveScopeShows(host, home.out, home.ws)) {
+                    visible = true;
+                }
             }
         }
         return {
             obs: bracketObs,
             lifetimeMatched,
             visible,
-            suppressionOwned: false,
+            suppressionOwned,
             minimized,
             hostHidden,
         };
@@ -320,12 +338,15 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
             return null;
         }
         let home: { out: string; ws: string } | null = null;
+        let liveOut: string | null = null;
         try {
             const live = host.readLiveMembership(win);
             home = live !== null && live.out !== "" && live.ws !== "" ? { out: live.out, ws: live.ws } : null;
+            liveOut = live !== null && live.out !== "" ? live.out : null;
         } catch (error) {
             void error;
             home = null;
+            liveOut = null;
         }
         let frame: [number, number, number, number] | null = null;
         try {
@@ -342,6 +363,14 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
         const after = sampleVisibility(winId, win);
         if (after === null) {
             return null;
+        }
+        if (host.ownedMode === true) {
+            // Output arm (stage 4, G8): core proves against the
+            // frozen member home output; the logical-workspace half
+            // of the proof is core's retained homing, which the host
+            // cannot read. The live output read between the samples
+            // is the whole location evidence the host owns.
+            return { win: winId, obs: bracketObs, before, kind: "output", out: liveOut, home: null, frame, after };
         }
         return { win: winId, obs: bracketObs, before, home, frame, after };
     };
@@ -386,10 +415,20 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
             if (bracket === null) {
                 return notReady;
             }
-            const native = row.bind !== "" ? row.bind : null;
-            if (bracket.home === null || bracket.home.out !== member.out
-                || native === null || bracket.home.ws !== native) {
-                return notReady;
+            if (host.ownedMode === true) {
+                // Output arm: the live output read must name the
+                // frozen member output. The native bind comparison
+                // has no meaning without native homes (bind is
+                // always empty in owned replies).
+                if (bracket.kind !== "output" || bracket.out !== member.out || member.out === "") {
+                    return notReady;
+                }
+            } else {
+                const native = row.bind !== "" ? row.bind : null;
+                if (bracket.home === null || bracket.home.out !== member.out
+                    || native === null || bracket.home.ws !== native) {
+                    return notReady;
+                }
             }
             if (member.frame === null) {
                 if (bracket.frame === null) {
@@ -413,7 +452,16 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
             if (row === undefined) {
                 return notReady;
             }
-            if (!liveScopeShows(host, scope.out, row.bind !== "" ? row.bind : null)) {
+            if (host.ownedMode === true) {
+                // No native view to prove against: the reply's own
+                // output view must name the frozen scope, and every
+                // frozen member bracket above already proved its
+                // member live-shown on its output.
+                const outRow = reply.outputs.find((o) => o.out === scope.out);
+                if (outRow === undefined || outRow.view !== scope.ws) {
+                    return notReady;
+                }
+            } else if (!liveScopeShows(host, scope.out, row.bind !== "" ? row.bind : null)) {
                 return notReady;
             }
         }

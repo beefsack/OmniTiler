@@ -162,6 +162,11 @@ export interface ShellHost {
     // observed, so a later stale hide is a new transition.
     // Held/unreadable rows never clear (no re-arm on gaps).
     readonly onDeferredShowCandidateClear?: (winId: string) => void;
+    // Tiler-owned ledger membership read (stage 4): separates
+    // hidden-by-us from other hiding for the report facts and the
+    // deferred-show collector. Absent reads as never suppressed
+    // (native mode, offline hosts), keeping native facts identical.
+    readonly isSuppressedByUs?: (win: WindowLike) => boolean;
 }
 
 export interface ObservedWindowFact {
@@ -197,6 +202,18 @@ export interface ObservedWindowFact {
     readonly appId: string | null;
     readonly windowType: string;
     readonly wantsInput: boolean;
+    // Live ledger membership at observe time (owned mode only has
+    // a ledger; absent/false in native mode). A ledger-hidden
+    // window still reports hidden=true (its raw is_hidden read);
+    // this fact is what separates hidden-by-us for
+    // suppressionOwned and keeps it out of the deferred-show
+    // collector and the shown cohort.
+    readonly suppressedByUs?: boolean;
+    // Native workspace index for first-admission seeding (owned
+    // mode, switching outputs, non-sticky only; null elsewhere).
+    // Core decides adoption (first admission, no stored intent);
+    // the host only ever reports the live index.
+    readonly homeSeed?: number | null;
 }
 
 export interface NativeWorkspaceFact {
@@ -834,6 +851,36 @@ export function captureObservation(
         const hidden = normalizedHiddenOf(
             win, rawHidden, minimized, alwaysOnAll, switchingOutput, nativeWs, activeNative,
         );
+        // Hidden-by-us separation (stage 4 readback): a throwing or
+        // absent hook reads as not suppressed, never as hidden.
+        let suppressedByUs = false;
+        if (host.isSuppressedByUs !== undefined) {
+            try {
+                suppressedByUs = host.isSuppressedByUs(win) === true;
+            } catch (error) {
+                void error;
+                suppressedByUs = false;
+            }
+        }
+        // First-admission seed (owned mode): the live native
+        // workspace index on a switching output only - never a
+        // primary-only secondary (no native history there; it
+        // joins the current view) and never a sticky window
+        // (core would drop the seed anyway). Unreadable index
+        // rides null; core decides adoption.
+        let homeSeed: number | null = null;
+        if (switchingOutput && alwaysOnAll === false
+            && !(primaryOnly && monitorIndex !== primaryMonitorIndex)
+            && ws !== null && workspaceLivenessOk(ws, enumerated)
+            && typeof ws.index === "function") {
+            try {
+                const index = ws.index();
+                homeSeed = Number.isInteger(index) && index >= 0 ? index : null;
+            } catch (error) {
+                void error;
+                homeSeed = null;
+            }
+        }
         let resizable: boolean | null = null;
         try {
             resizable = typeof win.allows_resize === "function" ? win.allows_resize() === true : null;
@@ -858,7 +905,7 @@ export function captureObservation(
         // predicate is read only for rows matching every other
         // fact, so the common path allocates and reads nothing
         // extra. The capture lane gates on this after enumeration.
-        if (host.onDeferredShowCandidate !== undefined && rawHidden === true && minimized === false
+        if (host.onDeferredShowCandidate !== undefined && !suppressedByUs && rawHidden === true && minimized === false
             && nativeWs !== null && activeNative !== ""
             && ((switchingOutput && nativeWs === activeNative)
                 || (primaryOnly && primaryMonitorIndex >= 0 && monitorIndex !== primaryMonitorIndex && alwaysOnAll !== false))) {
@@ -911,6 +958,8 @@ export function captureObservation(
             appId: appIdFor(win),
             windowType: kind.type,
             wantsInput: kind.wantsInput,
+            suppressedByUs,
+            homeSeed,
         });
     }
     if (truncated) {
