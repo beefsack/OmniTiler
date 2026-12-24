@@ -332,9 +332,13 @@ impl WorldTransaction<'_> {
 
     /// Fallback when the retained view left the ring: the known native
     /// echo if it names a ringed logical and no flight owns the output,
-    /// else the ring head. Without an owning flight, the head path needs an
-    /// unknown echo (legacy behavior); a known echo matches the shown view.
-    /// Shared mode keeps the ring head.
+    /// else the observed previous view when it is still ringed and the
+    /// departed view still lives on another output (a reclaim on
+    /// return), else the ring head. Deletion and prune leave the
+    /// departed id in no ring and keep the head fallback. Without an
+    /// owning flight, the head path needs an unknown echo (legacy
+    /// behavior); a known echo matches the shown view. Shared mode
+    /// keeps the ring head.
     pub(crate) fn preferred_view_fallback(&self, output: &str) -> Option<String> {
         if self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
         {
@@ -352,6 +356,28 @@ impl WorldTransaction<'_> {
             {
                 return Some(echo);
             }
+        }
+        if let Some(previous) = self.world.workspace.history.previous(output)
+            && self
+                .world
+                .workspace
+                .mapping
+                .get(output)
+                .is_some_and(|ring| ring.contains(&previous))
+            && self
+                .world
+                .workspace
+                .views
+                .get(output)
+                .is_some_and(|departed| {
+                    self.world
+                        .workspace
+                        .mapping
+                        .iter()
+                        .any(|(other, ring)| other != output && ring.contains(departed))
+                })
+        {
+            return Some(previous);
         }
         self.world
             .workspace

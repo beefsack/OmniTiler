@@ -450,12 +450,18 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   on KDE (shared-roster producer journeys: focused workspace shown on
   the current leg, return pulls displaced windows home, explicitly
   moved/sent windows stay; the non-current leg is covered offline in
-  core); live KDE proof outstanding. Open choice, not decided: when the
-  workspace a remaining display was showing goes home, it falls back to
-  that display's first workspace (ring head, existing fallback, same on
-  the independent route), not the one it showed before the disconnect.
-  Reclaim still needs a readable panel identity (existing hold,
-  unchanged).
+  core); live KDE proof outstanding. When the workspace a remaining
+  display was switched to at disconnect goes home on return, that
+  display shows again the workspace it showed most recently before
+  it last switched to that workspace, if that workspace is still
+  on it (implemented offline on both routes, User 2026-12-24); a
+  switch the user made while it was away stands instead, and if the
+  earlier workspace is gone it falls back to its first workspace
+  (ring head). If the user switched between several returning
+  workspaces while away, the remembered one is also going home, so
+  the display shows its first workspace instead of the one from
+  before the disconnect. Reclaim still needs
+  a readable panel identity (existing hold, unchanged).
 - Then Ours Windows: TBD (host topology journey untraced; single
   configured output in this profile). TBD; queued.
 - Variant hook: provisional/TBD (host-topology hook, to discuss;

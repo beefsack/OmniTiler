@@ -2594,3 +2594,122 @@ fn gn4_superseded_predecessor_retires_on_vanish_without_retained_flight() {
         "pruned workspace never republishes a transfer"
     );
 }
+
+fn deleted_desktop_report(
+    base: &WorldReportV4,
+    seq: u64,
+    order: &[&str],
+    current: &str,
+) -> WorldReportV4 {
+    let mut report = report_at(base, seq);
+    report.native = vec![obs("out-a", order, current)];
+    report
+}
+
+fn bound_logical_for(reply: &WorldReplyV4, native: &str) -> String {
+    reply
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-a" && row.native_binding.as_deref() == Some(native))
+        .map(|row| row.id.clone())
+        .unwrap_or_else(|| panic!("{native} bound in {reply:?}"))
+}
+
+// Shown empty desktop deleted natively, no flight: echo adoption
+// wins over the observed previous.
+#[test]
+fn gn4_deleted_shown_desktop_adopts_echo_not_previous() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut base = boot();
+    base.windows = vec![host_fact("win-a", "out-a", "native-1", 8)];
+    let first = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 1, &["native-1", "native-2", "native-3"], "native-1"),
+    );
+    let n1 = bound_logical_for(&first, "native-1");
+    let n2 = bound_logical_for(&first, "native-2");
+    let _ = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 2, &["native-1", "native-2", "native-3"], "native-2"),
+    );
+    let _ = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 3, &["native-1", "native-2", "native-3"], "native-3"),
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(n2.clone()),
+        "precondition: observed previous is the second workspace"
+    );
+    let reply = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 4, &["native-1", "native-2"], "native-1"),
+    );
+    assert_eq!(
+        view(&reply, "out-a").as_deref(),
+        Some(n1.as_str()),
+        "deleted shown desktop falls to the echo, not observed previous: {reply:?}"
+    );
+}
+
+// Shown desktop deleted natively while a command select flight owns
+// the output and targets the deleted row: the departed id lives in
+// no ring, so the fallback keeps the ring head, not the observed
+// previous (reconnect restore needs a reclaiming ring).
+#[test]
+fn gn4_deleted_flight_target_keeps_ring_head_fallback() {
+    let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
+    let mut base = boot();
+    base.windows = vec![host_fact("win-a", "out-a", "native-2", 8)];
+    let order4 = ["native-1", "native-2", "native-3", "native-4"];
+    let first = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 1, &order4, "native-2"),
+    );
+    let n1 = bound_logical_for(&first, "native-1");
+    let n2 = bound_logical_for(&first, "native-2");
+    let n3 = bound_logical_for(&first, "native-3");
+    let n4 = bound_logical_for(&first, "native-4");
+    let _ = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 2, &order4, "native-3"),
+    );
+    let _ = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 3, &order4, "native-4"),
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(n3.clone()),
+        "precondition: observed previous is the third workspace"
+    );
+    let mut cmd = deleted_desktop_report(&base, 4, &order4, "native-4");
+    cmd.command_seq = Some(4);
+    cmd.command = Some(WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::directional::WorkspaceId(n1.clone()),
+    });
+    let issued = accepted(&mut engine, &cmd);
+    assert!(
+        issued.transfers.iter().any(|transfer| {
+            transfer.target_output.0 == "out-a"
+                && transfer.target_workspace == n1
+                && matches!(transfer.kind, TransferKind::View)
+        }),
+        "select flight owns the output: {issued:?}"
+    );
+    let reply = accepted(
+        &mut engine,
+        &deleted_desktop_report(&base, 5, &["native-2", "native-3", "native-4"], "native-4"),
+    );
+    assert!(
+        !ring_ids(&reply, "out-a").iter().any(|row| row == &n1),
+        "deleted row pruned: {reply:?}"
+    );
+    let chosen = view(&reply, "out-a");
+    assert_eq!(
+        chosen.as_deref(),
+        Some(n2.as_str()),
+        "deleted flight target keeps the ring-head fallback (previous={n3}, echo={n4}): {reply:?}"
+    );
+}

@@ -601,7 +601,7 @@ describe("world genuine-producer output disconnect and return journeys", () => {
         }
     });
 
-    it("returns a survivor that was showing its second workspace to its ring head (existing fallback)", async () => {
+    it("returns a survivor that was showing its second workspace to that workspace", async () => {
         const h = await makeHarness("win-c", ["win-a", "win-b", "win-c", "win-d"], {
             outputs: OUTPUTS,
             desktops: ["ws1", "ws2", "ws3"],
@@ -639,12 +639,11 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             assert.equal(rowByWin(reply, "win-a")["ws"], survivorFirst, "first survivor workspace keeps its windows");
             assert.equal(rowByWin(reply, "win-b")["ws"], survivorSecond, "second survivor workspace keeps its windows");
             const outputs = reply["outputs"] as Array<Record<string, unknown>>;
-            // Existing fallback, not a decision: when the reclaimed unit
-            // leaves, the survivor's desired view becomes its ring head.
-            // Whether it should instead restore the workspace it showed
-            // before the disconnect is an open choice.
-            assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], survivorFirst,
-                "survivor falls back to its ring head after the return");
+            // When the reclaimed unit leaves, the survivor's view
+            // returns to the workspace it showed before the
+            // disconnect took it (user decision 2026-12-24).
+            assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], survivorSecond,
+                "survivor view is restored after the return");
             appliedMatchesReply(h, reply);
         } finally {
             await h.stop();

@@ -123,7 +123,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - 2026-12-21: User decision: clarify [D5.2(e) and D5.2(g)](decisions/workspaces.md#workspace-scope-vocabulary) so numbered follow sends from a proved static secondary resolve on the primary's ring, and follow sends into a static secondary with no reported current view are admitted with fresh re-proof on arrival.
 - 2026-12-22: User decision: amend [GN4](decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01) so GNOME reports a window hidden only by its inactive native workspace as not host-hidden, while focus, frame and state writes still wait for raw native visibility.
 - 2026-12-22: User decision: one [shared app menu](decisions/settings.md#shared-app-menu) on every platform, with `Quit` on Windows and macOS only, and a separate [GNOME top-bar pager](decisions/gnome.md#gnome-top-bar-pager).
-- 2026-12-24: User decision: on every host, [show the workspace in use](decisions/workspaces.md#output-disconnection) on a remaining display when its display disconnects, and [return it](decisions/workspaces.md#output-reconnection) with that display; replaces the 2026-11-09 KDE outcome.
+- 2026-12-24: User decision: on every host, [show the workspace in use](decisions/workspaces.md#output-disconnection) on a remaining display when its display disconnects, and [return it](decisions/workspaces.md#output-reconnection) with that display, and the remaining display going back to its own earlier workspace when the returned one goes home (limits in the reconnection rule); replaces the 2026-11-09 KDE outcome.
 
 ## Tentative decisions
 

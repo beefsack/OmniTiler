@@ -1846,3 +1846,876 @@ fn recovered_suppressed_transfer_does_not_hold_output_writes_indefinitely() {
         "recovered suppressed transfer must not hold DP frame writes indefinitely"
     );
 }
+
+struct SlotScene {
+    screens: Vec<tiler_core::world_report::ScreenReport>,
+    order: Vec<String>,
+    currents: std::collections::BTreeMap<String, String>,
+    homes: Vec<(String, String, String)>,
+    focused: String,
+}
+
+fn scene_capture(seq: u64, scene: &SlotScene) -> WorldReportV4 {
+    let order_refs: Vec<&str> = scene.order.iter().map(String::as_str).collect();
+    let counts: Vec<Option<u32>> = scene
+        .order
+        .iter()
+        .map(|native| {
+            Some(
+                scene
+                    .homes
+                    .iter()
+                    .filter(|(_, _, home_native)| home_native == native)
+                    .count() as u32,
+            )
+        })
+        .collect();
+    let windows = scene
+        .homes
+        .iter()
+        .map(|(window, output, native)| {
+            let mut fact = fact_native(window, output, Some(native));
+            fact.visibility.visible = Some(
+                scene
+                    .currents
+                    .get(output)
+                    .is_some_and(|current| current == native),
+            );
+            fact
+        })
+        .collect();
+    let natives = scene
+        .screens
+        .iter()
+        .map(|screen| {
+            native_obs_occ(
+                &screen.output.0,
+                &order_refs,
+                scene.currents.get(&screen.output.0).map(String::as_str),
+                &counts,
+            )
+        })
+        .collect();
+    let mut capture = report(
+        seq,
+        seq,
+        scene.screens.clone(),
+        windows,
+        natives,
+        None,
+        None,
+        true,
+    );
+    capture.focused_global = scene.focused.clone();
+    capture.foreground_known = !scene.focused.is_empty();
+    capture
+}
+
+fn resolve_plan_slot(plan: &SharedRosterPlan, slot: &RosterSlot, appended: &[String]) -> String {
+    match slot {
+        RosterSlot::Existing(native) => native.clone(),
+        RosterSlot::Append(step) => {
+            let index = plan
+                .slots
+                .iter()
+                .filter_map(|candidate| match candidate {
+                    RosterSlot::Append(found) => Some(found),
+                    RosterSlot::Existing(_) => None,
+                })
+                .position(|found| found == step)
+                .expect("append step listed in plan slots");
+            appended[index].clone()
+        }
+    }
+}
+
+fn plan_appended_ids(plan: &SharedRosterPlan) -> Vec<String> {
+    let count = plan
+        .slots
+        .iter()
+        .filter(|slot| matches!(slot, RosterSlot::Append(_)))
+        .count();
+    let mut appended = Vec::new();
+    let mut next = 4;
+    while appended.len() < count {
+        let id = format!("d{next}");
+        next += 1;
+        if !plan.baseline.native_order.contains(&id) {
+            appended.push(id);
+        }
+    }
+    appended
+}
+
+fn plan_order_after(plan: &SharedRosterPlan, appended: &[String]) -> Vec<String> {
+    let mut order = plan.baseline.native_order.clone();
+    let mut appends = appended.iter();
+    for slot in &plan.slots {
+        if let RosterSlot::Append(_) = slot {
+            order.push(appends.next().expect("appended id").clone());
+        }
+    }
+    for removal in &plan.removals {
+        order.retain(|native| native != &removal.native);
+    }
+    order
+}
+
+fn plan_view_logical(plan: &SharedRosterPlan, output: &str, appended: &[String]) -> Option<String> {
+    let output_id = tiler_core::directional::OutputId(output.to_owned());
+    if let Some(view) = plan.views.iter().find(|view| view.output.0 == output) {
+        let native = resolve_plan_slot(plan, &view.target, appended);
+        let order = plan_order_after(plan, appended);
+        let index = order.iter().position(|candidate| candidate == &native)?;
+        return plan.projections.get(&output_id)?.get(index).cloned();
+    }
+    // No view step: the baseline current native already names the
+    // target slot; read its logical from the plan projection.
+    let current = plan.baseline_currents.get(&output_id)?;
+    let order = plan_order_after(plan, appended);
+    let index = order.iter().position(|candidate| candidate == current)?;
+    plan.projections.get(&output_id)?.get(index).cloned()
+}
+
+fn actuate_desired_plan(
+    engine: &mut WorldEngine,
+    scene: &mut SlotScene,
+    seq: &mut u64,
+) -> Option<WorldReplyV4> {
+    let mut last = None;
+    for _ in 0..6 {
+        let Some(plan) = engine.desired_shared_roster_plan().cloned() else {
+            break;
+        };
+        let appended = plan_appended_ids(&plan);
+        let feedback = exact_plan_feedback(
+            &plan,
+            &appended.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        for member in &plan.members {
+            if let Some(home) = scene
+                .homes
+                .iter_mut()
+                .find(|(window, _, _)| window == &member.window.0)
+            {
+                home.1 = member.output.0.clone();
+                home.2 = resolve_plan_slot(&plan, &member.target, &appended);
+            }
+        }
+        for view in &plan.views {
+            scene.currents.insert(
+                view.output.0.clone(),
+                resolve_plan_slot(&plan, &view.target, &appended),
+            );
+        }
+        scene.order = plan_order_after(&plan, &appended);
+        *seq += 1;
+        let arrival = scene_capture(*seq, scene);
+        last = Some(apply_feedback(engine, &arrival, &feedback));
+    }
+    last
+}
+
+struct RestoreIds {
+    s_ws: String,
+    a_ws: String,
+    b_ws: String,
+}
+
+/// Shared-roster prefix: DP shows its second workspace, HDMI
+/// disconnects with b focused, the displacement plan is actuated
+/// and settled, so DP shows the displaced unit. Returns the engine,
+/// scene, last seq used, and the logical ids.
+fn restore_rig() -> (WorldEngine, SlotScene, u64, RestoreIds) {
+    let mut engine = slot_engine();
+    let mut scene = SlotScene {
+        screens: vec![
+            identified_screen(DP, 0, "a"),
+            identified_screen(HDMI, 800, "b"),
+        ],
+        order: ORDER.iter().map(|id| (*id).to_owned()).collect(),
+        currents: [
+            (DP.to_owned(), "d2".to_owned()),
+            (HDMI.to_owned(), "d1".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        homes: vec![
+            ("b".to_owned(), HDMI.to_owned(), "d1".to_owned()),
+            ("s".to_owned(), DP.to_owned(), "d1".to_owned()),
+            ("a".to_owned(), DP.to_owned(), "d2".to_owned()),
+        ],
+        focused: "b".to_owned(),
+    };
+    let mut seq = 1;
+    let boot = accepted(&mut engine, &scene_capture(seq, &scene));
+    let ids = RestoreIds {
+        s_ws: member_workspace(&boot, "s").to_owned(),
+        a_ws: member_workspace(&boot, "a").to_owned(),
+        b_ws: member_workspace(&boot, "b").to_owned(),
+    };
+    assert_eq!(
+        published_view(&boot, DP).as_deref(),
+        Some(ids.a_ws.as_str()),
+        "DP shows its second workspace before disconnect"
+    );
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    // Disconnect HDMI: b is now observed on DP.
+    scene.screens = vec![identified_screen(DP, 0, "a")];
+    scene.currents.remove(HDMI);
+    for home in &mut scene.homes {
+        if home.0 == "b" {
+            home.1 = DP.to_owned();
+        }
+    }
+    seq += 1;
+    let gone = accepted(&mut engine, &scene_capture(seq, &scene));
+    assert!(
+        gone.transfers.iter().any(|transfer| {
+            transfer.target_output.0 == DP
+                && transfer.target_workspace == ids.b_ws
+                && matches!(transfer.kind, TransferKind::View)
+                && transfer.command_seq.is_none()
+        }),
+        "focusless policy view shows the displaced unit: {gone:?}"
+    );
+    assert!(gone.focus_request.is_none(), "no focus effect: {gone:?}");
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("displacement plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(ids.b_ws.as_str()),
+        "DP shows the displaced unit while HDMI away"
+    );
+    (engine, scene, seq, ids)
+}
+
+fn return_hdmi(
+    engine: &mut WorldEngine,
+    scene: &mut SlotScene,
+    seq: &mut u64,
+) -> (WorldReplyV4, SharedRosterPlan) {
+    scene.screens.push(identified_screen("out-b2", 800, "b"));
+    let first = scene.order[0].clone();
+    scene.currents.insert("out-b2".to_owned(), first);
+    *seq += 1;
+    let reply = accepted(engine, &scene_capture(*seq, scene));
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("return plan");
+    (reply, plan)
+}
+
+#[test]
+fn slots_return_restores_survivor_second_view() {
+    let (mut engine, mut scene, mut seq, ids) = restore_rig();
+    let (back, plan) = return_hdmi(&mut engine, &mut scene, &mut seq);
+    assert!(back.focus_request.is_none(), "no focus effect: {back:?}");
+    assert!(
+        back.transfers
+            .iter()
+            .all(|transfer| transfer.command_seq.is_none()),
+        "restore invents no command: {back:?}"
+    );
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, DP, &appended).as_deref(),
+        Some(ids.a_ws.as_str()),
+        "return plan restores DP to its second workspace: {plan:?}"
+    );
+    assert_eq!(
+        plan_view_logical(&plan, "out-b2", &appended).as_deref(),
+        Some(ids.b_ws.as_str()),
+        "returning display keeps its existing return view: {plan:?}"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("return plan settles");
+    assert_no_legacy_roster_mutations(&settled);
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(ids.a_ws.as_str()),
+        "DP shows its second workspace again after return"
+    );
+    assert_eq!(
+        published_view(&settled, "out-b2").as_deref(),
+        Some(ids.b_ws.as_str()),
+        "returning display shows the returning workspace"
+    );
+    assert_eq!(member_workspace(&settled, "b"), ids.b_ws.as_str());
+    assert_eq!(member_workspace(&settled, "a"), ids.a_ws.as_str());
+}
+
+#[test]
+fn slots_return_keeps_user_switch_while_away() {
+    let (mut engine, mut scene, mut seq, ids) = restore_rig();
+    // While away the user switches DP to its first workspace.
+    scene.currents.insert(DP.to_owned(), "d1".to_owned());
+    seq += 1;
+    let switched = accepted(&mut engine, &scene_capture(seq, &scene));
+    assert_eq!(
+        published_view(&switched, DP).as_deref(),
+        Some(ids.s_ws.as_str()),
+        "user view while away"
+    );
+    let (_back, plan) = return_hdmi(&mut engine, &mut scene, &mut seq);
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, DP, &appended).as_deref(),
+        Some(ids.s_ws.as_str()),
+        "user's latest choice stands in the return plan"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("return plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(ids.s_ws.as_str()),
+        "DP still shows the user's choice after return"
+    );
+    assert_eq!(member_workspace(&settled, "b"), ids.b_ws.as_str());
+}
+
+#[test]
+fn slots_return_restores_latest_own_after_user_returns_to_displaced() {
+    let mut engine = slot_engine();
+    let mut scene = SlotScene {
+        screens: vec![
+            identified_screen(DP, 0, "a"),
+            identified_screen(HDMI, 800, "b"),
+        ],
+        order: vec![
+            "d1".to_owned(),
+            "d2".to_owned(),
+            "d3".to_owned(),
+            "d4".to_owned(),
+        ],
+        currents: [
+            (DP.to_owned(), "d2".to_owned()),
+            (HDMI.to_owned(), "d1".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        homes: vec![
+            ("b".to_owned(), HDMI.to_owned(), "d1".to_owned()),
+            ("s".to_owned(), DP.to_owned(), "d1".to_owned()),
+            ("a".to_owned(), DP.to_owned(), "d2".to_owned()),
+            ("t".to_owned(), DP.to_owned(), "d3".to_owned()),
+        ],
+        focused: "b".to_owned(),
+    };
+    let mut seq = 1;
+    let boot = accepted(&mut engine, &scene_capture(seq, &scene));
+    let t_ws = member_workspace(&boot, "t").to_owned();
+    let b_ws = member_workspace(&boot, "b").to_owned();
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    scene.screens = vec![identified_screen(DP, 0, "a")];
+    scene.currents.remove(HDMI);
+    for home in &mut scene.homes {
+        if home.0 == "b" {
+            home.1 = DP.to_owned();
+        }
+    }
+    seq += 1;
+    let _gone = accepted(&mut engine, &scene_capture(seq, &scene));
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("displacement plan settles");
+    let displaced_native = published_view_native(&settled, DP, &b_ws);
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(b_ws.as_str()),
+        "DP shows the displaced unit while away"
+    );
+    // User switches to the third workspace, then back to the
+    // displaced unit: the most recent own view is the third.
+    let third_native = scene
+        .homes
+        .iter()
+        .find(|(window, _, _)| window == "t")
+        .map(|(_, _, native)| native.clone())
+        .expect("t home");
+    scene.currents.insert(DP.to_owned(), third_native);
+    seq += 1;
+    let _away = accepted(&mut engine, &scene_capture(seq, &scene));
+    scene.currents.insert(DP.to_owned(), displaced_native);
+    seq += 1;
+    let _back = accepted(&mut engine, &scene_capture(seq, &scene));
+    let (_reply, plan) = return_hdmi(&mut engine, &mut scene, &mut seq);
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, DP, &appended).as_deref(),
+        Some(t_ws.as_str()),
+        "return plan restores the most recent own workspace: {plan:?}"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("return plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(t_ws.as_str()),
+        "DP shows its most recent own workspace after return"
+    );
+}
+
+fn published_view_native(reply: &WorldReplyV4, output: &str, logical: &str) -> String {
+    reply
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == output && row.id == logical)
+        .and_then(|row| row.native_binding.clone())
+        .expect("logical has a native binding")
+}
+
+// Both of HDMI's occupied workspaces (d1 focused, d4 occupied) are
+// displaced to DP; the user switches DP from the displaced d1 unit
+// to the displaced d4 unit while away. On return both go home, so
+// the observed previous (the d1 displaced unit) leaves with them
+// and DP falls back to its ring head, not its pre-displacement
+// second workspace.
+#[test]
+fn slots_return_survivor_switched_between_displaced_falls_to_ring_head() {
+    let mut engine = slot_engine();
+    let mut scene = SlotScene {
+        screens: vec![
+            identified_screen(DP, 0, "a"),
+            identified_screen(HDMI, 800, "b"),
+        ],
+        order: vec![
+            "d1".to_owned(),
+            "d2".to_owned(),
+            "d3".to_owned(),
+            "d4".to_owned(),
+        ],
+        currents: [
+            (DP.to_owned(), "d2".to_owned()),
+            (HDMI.to_owned(), "d1".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        homes: vec![
+            ("b".to_owned(), HDMI.to_owned(), "d1".to_owned()),
+            ("s".to_owned(), DP.to_owned(), "d1".to_owned()),
+            ("a".to_owned(), DP.to_owned(), "d2".to_owned()),
+            ("t".to_owned(), DP.to_owned(), "d3".to_owned()),
+            ("r2".to_owned(), HDMI.to_owned(), "d4".to_owned()),
+        ],
+        focused: "b".to_owned(),
+    };
+    let mut seq = 1;
+    let boot = accepted(&mut engine, &scene_capture(seq, &scene));
+    let s_ws = member_workspace(&boot, "s").to_owned();
+    let a_ws = member_workspace(&boot, "a").to_owned();
+    let b_ws = member_workspace(&boot, "b").to_owned();
+    let r2_ws = member_workspace(&boot, "r2").to_owned();
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    scene.screens = vec![identified_screen(DP, 0, "a")];
+    scene.currents.remove(HDMI);
+    for home in &mut scene.homes {
+        if home.0 == "b" || home.0 == "r2" {
+            home.1 = DP.to_owned();
+        }
+    }
+    seq += 1;
+    let _gone = accepted(&mut engine, &scene_capture(seq, &scene));
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("displacement plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(b_ws.as_str()),
+        "DP shows the first displaced unit while away"
+    );
+    assert!(
+        ring_ids(&settled, DP).iter().any(|row| row == &r2_ws),
+        "second displaced unit held on DP while away: {:?}",
+        ring_ids(&settled, DP)
+    );
+    // User switches to the second displaced unit while away, by
+    // the native it is bound to on DP.
+    let r2_native = published_view_native(&settled, DP, &r2_ws);
+    scene.currents.insert(DP.to_owned(), r2_native);
+    scene.focused = "r2".to_owned();
+    seq += 1;
+    let switched = accepted(&mut engine, &scene_capture(seq, &scene));
+    assert_eq!(
+        published_view(&switched, DP).as_deref(),
+        Some(r2_ws.as_str()),
+        "user switch shows the second displaced unit"
+    );
+    let (_back, plan) = return_hdmi(&mut engine, &mut scene, &mut seq);
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, DP, &appended).as_deref(),
+        Some(s_ws.as_str()),
+        "observed previous left with the displaced units, so the return plan falls back to DP's ring head, not its pre-displacement second workspace: {plan:?}"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("return plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(s_ws.as_str()),
+        "DP shows its ring head after return"
+    );
+    assert_ne!(
+        published_view(&settled, DP).as_deref(),
+        Some(a_ws.as_str()),
+        "DP does not restore its pre-displacement second workspace"
+    );
+    assert_eq!(
+        settled
+            .workspaces
+            .iter()
+            .find(|row| row.id == r2_ws)
+            .map(|row| row.output.0.as_str()),
+        Some("out-b2"),
+        "second displaced unit rides home"
+    );
+    assert_eq!(member_workspace(&settled, "b"), b_ws.as_str());
+    assert_eq!(member_workspace(&settled, "r2"), r2_ws.as_str());
+}
+
+#[test]
+fn slots_return_falls_back_to_ring_head_when_remembered_pruned() {
+    let (mut engine, mut scene, mut seq, ids) = restore_rig();
+    // While away, a moves natively onto the first workspace; the
+    // remembered second workspace empties unshown and prunes.
+    for home in &mut scene.homes {
+        if home.0 == "a" {
+            home.2 = "d1".to_owned();
+        }
+    }
+    seq += 1;
+    let moved = accepted(&mut engine, &scene_capture(seq, &scene));
+    let settled = actuate_desired_plan(&mut engine, &mut scene, &mut seq).unwrap_or(moved);
+    assert!(
+        !ring_ids(&settled, DP).iter().any(|row| row == &ids.a_ws),
+        "remembered workspace pruned while away: {:?}",
+        ring_ids(&settled, DP)
+    );
+    let (_reply, plan) = return_hdmi(&mut engine, &mut scene, &mut seq);
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, DP, &appended).as_deref(),
+        Some(ids.s_ws.as_str()),
+        "existing ring-head fallback when the remembered workspace is gone: {plan:?}"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("return plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(ids.s_ws.as_str()),
+        "DP falls back to its first workspace"
+    );
+    assert_eq!(member_workspace(&settled, "b"), ids.b_ws.as_str());
+}
+
+#[test]
+fn slots_return_after_survivor_focused_disconnect_leaves_view() {
+    let mut engine = slot_engine();
+    let mut scene = SlotScene {
+        screens: vec![
+            identified_screen(DP, 0, "a"),
+            identified_screen(HDMI, 800, "b"),
+        ],
+        order: ORDER.iter().map(|id| (*id).to_owned()).collect(),
+        currents: [
+            (DP.to_owned(), "d2".to_owned()),
+            (HDMI.to_owned(), "d1".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        homes: vec![
+            ("s".to_owned(), DP.to_owned(), "d1".to_owned()),
+            ("a".to_owned(), DP.to_owned(), "d2".to_owned()),
+            ("b".to_owned(), HDMI.to_owned(), "d1".to_owned()),
+        ],
+        focused: "s".to_owned(),
+    };
+    let mut seq = 1;
+    let boot = accepted(&mut engine, &scene_capture(seq, &scene));
+    let a_ws = member_workspace(&boot, "a").to_owned();
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    scene.screens = vec![identified_screen(DP, 0, "a")];
+    scene.currents.remove(HDMI);
+    for home in &mut scene.homes {
+        if home.0 == "b" {
+            home.1 = DP.to_owned();
+        }
+    }
+    seq += 1;
+    let gone = accepted(&mut engine, &scene_capture(seq, &scene));
+    assert!(
+        gone.transfers
+            .iter()
+            .all(|transfer| !(transfer.target_output.0 == DP
+                && matches!(transfer.kind, TransferKind::View))),
+        "no policy view when focus is on the survivor: {gone:?}"
+    );
+    assert_eq!(
+        published_view(&gone, DP).as_deref(),
+        Some(a_ws.as_str()),
+        "survivor view untouched by disconnect"
+    );
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    let (_reply, plan) = return_hdmi(&mut engine, &mut scene, &mut seq);
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, DP, &appended).as_deref(),
+        Some(a_ws.as_str()),
+        "survivor view untouched by return when it never switched"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("return plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(a_ws.as_str()),
+        "DP view unchanged across the whole journey"
+    );
+}
+
+#[test]
+fn slots_displaced_view_never_returning_user_switches_stand() {
+    let (mut engine, mut scene, mut seq, ids) = restore_rig();
+    // HDMI never returns: user switches DP to its first, then its
+    // second workspace. The published view follows each switch and
+    // nothing restores the pre-displacement view spontaneously.
+    scene.currents.insert(DP.to_owned(), "d1".to_owned());
+    seq += 1;
+    let first = accepted(&mut engine, &scene_capture(seq, &scene));
+    assert_eq!(
+        published_view(&first, DP).as_deref(),
+        Some(ids.s_ws.as_str()),
+        "first user switch stands"
+    );
+    let second_native = scene
+        .homes
+        .iter()
+        .find(|(window, _, _)| window == "a")
+        .map(|(_, _, native)| native.clone())
+        .expect("a home");
+    scene.currents.insert(DP.to_owned(), second_native);
+    seq += 1;
+    let second = accepted(&mut engine, &scene_capture(seq, &scene));
+    assert_eq!(
+        published_view(&second, DP).as_deref(),
+        Some(ids.a_ws.as_str()),
+        "second user switch stands"
+    );
+    assert!(
+        ring_ids(&second, DP).iter().any(|row| row == &ids.b_ws),
+        "displaced unit still held on DP while away"
+    );
+    assert_eq!(member_workspace(&second, "b"), ids.b_ws.as_str());
+}
+
+#[test]
+fn slots_chain_restores_each_survivor_only_when_its_unit_leaves() {
+    let mut engine = slot_engine();
+    let mut scene = SlotScene {
+        screens: vec![
+            identified_screen(DP, 0, "a"),
+            identified_screen(HDMI, 700, "b"),
+            identified_screen("out-c", 1600, "c"),
+        ],
+        order: ORDER.iter().map(|id| (*id).to_owned()).collect(),
+        currents: [
+            (DP.to_owned(), "d2".to_owned()),
+            (HDMI.to_owned(), "d1".to_owned()),
+            ("out-c".to_owned(), "d2".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        homes: vec![
+            ("b".to_owned(), HDMI.to_owned(), "d1".to_owned()),
+            ("s".to_owned(), DP.to_owned(), "d1".to_owned()),
+            ("a".to_owned(), DP.to_owned(), "d2".to_owned()),
+            ("c1".to_owned(), "out-c".to_owned(), "d1".to_owned()),
+            ("c".to_owned(), "out-c".to_owned(), "d2".to_owned()),
+        ],
+        focused: "b".to_owned(),
+    };
+    let mut seq = 1;
+    let boot = accepted(&mut engine, &scene_capture(seq, &scene));
+    let (a_ws, b_ws, c_ws) = (
+        member_workspace(&boot, "a").to_owned(),
+        member_workspace(&boot, "b").to_owned(),
+        member_workspace(&boot, "c").to_owned(),
+    );
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    // B disconnects onto A (nearest geometry); A shows B's unit.
+    scene.screens = vec![
+        identified_screen(DP, 0, "a"),
+        identified_screen("out-c", 1600, "c"),
+    ];
+    scene.currents.remove(HDMI);
+    for home in &mut scene.homes {
+        if home.0 == "b" {
+            home.1 = DP.to_owned();
+        }
+    }
+    seq += 1;
+    let _gone_b = accepted(&mut engine, &scene_capture(seq, &scene));
+    let settled = actuate_desired_plan(&mut engine, &mut scene, &mut seq)
+        .expect("B displacement plan settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(b_ws.as_str()),
+        "A shows B's unit while B away"
+    );
+    // A disconnects onto C, carrying B's units; C shows B's unit.
+    scene.screens = vec![identified_screen("out-c", 1600, "c")];
+    scene.currents.remove(DP);
+    for home in &mut scene.homes {
+        if ["s", "a", "b"].contains(&home.0.as_str()) {
+            home.1 = "out-c".to_owned();
+        }
+    }
+    seq += 1;
+    let _gone_a = accepted(&mut engine, &scene_capture(seq, &scene));
+    let settled = actuate_desired_plan(&mut engine, &mut scene, &mut seq)
+        .expect("A displacement plan settles");
+    assert_eq!(
+        published_view(&settled, "out-c").as_deref(),
+        Some(b_ws.as_str()),
+        "C shows B's unit while A and B away"
+    );
+    // A returns: only A's own units go home; B's unit stays on C,
+    // so C does not restore yet.
+    scene.screens = vec![
+        identified_screen("out-a2", 0, "a"),
+        identified_screen("out-c", 1600, "c"),
+    ];
+    let first = scene.order[0].clone();
+    scene.currents.insert("out-a2".to_owned(), first);
+    seq += 1;
+    let _back_a = accepted(&mut engine, &scene_capture(seq, &scene));
+    // A's return report itself reclaims its units; no plan is
+    // pending for it in this scene.
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).unwrap_or_else(|| _back_a.clone());
+    assert_eq!(member_workspace(&settled, "a"), a_ws.as_str());
+    assert_eq!(member_workspace(&settled, "b"), b_ws.as_str());
+    assert_eq!(
+        published_view(&settled, "out-c").as_deref(),
+        Some(b_ws.as_str()),
+        "C still shows B's unit after A's return"
+    );
+    let a2_view = published_view(&settled, "out-a2")
+        .as_deref()
+        .map(str::to_owned);
+    // B returns: B's unit leaves C, so C restores its own second
+    // workspace; A's view is untouched.
+    scene.screens = vec![
+        identified_screen("out-a2", 0, "a"),
+        identified_screen("out-b2", 700, "b"),
+        identified_screen("out-c", 1600, "c"),
+    ];
+    let first = scene.order[0].clone();
+    scene.currents.insert("out-b2".to_owned(), first);
+    seq += 1;
+    let _back_b = accepted(&mut engine, &scene_capture(seq, &scene));
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("B return plan");
+    let appended = plan_appended_ids(&plan);
+    assert_eq!(
+        plan_view_logical(&plan, "out-c", &appended).as_deref(),
+        Some(c_ws.as_str()),
+        "return plan restores C to its own second workspace: {plan:?}"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("B return plan settles");
+    assert_eq!(
+        published_view(&settled, "out-c").as_deref(),
+        Some(c_ws.as_str()),
+        "C shows its own second workspace after B's return"
+    );
+    assert_eq!(
+        published_view(&settled, "out-a2")
+            .as_deref()
+            .map(str::to_owned),
+        a2_view,
+        "A's view untouched by B's return"
+    );
+    assert_eq!(member_workspace(&settled, "b"), b_ws.as_str());
+    assert!(
+        !ring_ids(&settled, "out-c").iter().any(|row| row == &b_ws),
+        "B's unit left C's ring"
+    );
+}
+
+// Migrating the workspace the source shows: the source refill (last
+// remaining) wins over the roster seed's observed previous.
+#[test]
+fn slots_migration_shown_source_refill_wins_over_seed() {
+    let mut engine = slot_engine();
+    let mut scene = SlotScene {
+        screens: vec![
+            identified_screen(DP, 0, "a"),
+            identified_screen(HDMI, 800, "b"),
+        ],
+        order: vec!["d1".to_owned(), "d2".to_owned(), "d3".to_owned()],
+        currents: [
+            (DP.to_owned(), "d3".to_owned()),
+            (HDMI.to_owned(), "d1".to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        homes: vec![
+            ("s".to_owned(), DP.to_owned(), "d1".to_owned()),
+            ("a".to_owned(), DP.to_owned(), "d2".to_owned()),
+            ("t".to_owned(), DP.to_owned(), "d3".to_owned()),
+            ("u".to_owned(), HDMI.to_owned(), "d1".to_owned()),
+        ],
+        focused: "a".to_owned(),
+    };
+    let mut seq = 1;
+    let boot = accepted(&mut engine, &scene_capture(seq, &scene));
+    let s_ws = member_workspace(&boot, "s").to_owned();
+    let a_ws = member_workspace(&boot, "a").to_owned();
+    let t_ws = member_workspace(&boot, "t").to_owned();
+    let boot_settled = actuate_desired_plan(&mut engine, &mut scene, &mut seq).unwrap_or(boot);
+    let spare_ws = logical_for(&boot_settled, DP, "d4").expect("trailing spare");
+    // User path on DP: d3 -> d1 -> d2, so observed previous is s_ws.
+    scene.currents.insert(DP.to_owned(), "d1".to_owned());
+    seq += 1;
+    let _ = accepted(&mut engine, &scene_capture(seq, &scene));
+    scene.currents.insert(DP.to_owned(), "d2".to_owned());
+    seq += 1;
+    let _ = accepted(&mut engine, &scene_capture(seq, &scene));
+    let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
+    assert_eq!(
+        engine.settled_shared_roster().is_some(),
+        true,
+        "baseline settled before migration"
+    );
+    // Migrate the shown workspace (a_ws on d2) DP -> HDMI.
+    let mut migrate = scene_capture(seq + 1, &scene);
+    command(
+        &mut migrate,
+        99,
+        WorldCommand::MigrateWorkspace {
+            source_output: tiler_core::directional::OutputId(DP.to_owned()),
+            target_output: tiler_core::directional::OutputId(HDMI.to_owned()),
+            workspace: tiler_core::directional::WorkspaceId(a_ws.clone()),
+        },
+    );
+    seq += 1;
+    let issued = accepted(&mut engine, &migrate);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("migration plan");
+    let appended = plan_appended_ids(&plan);
+    let dp_view = plan_view_logical(&plan, DP, &appended);
+    assert_eq!(
+        dp_view.as_deref(),
+        Some(spare_ws.as_str()),
+        "source plan view is the last-remaining refill (trailing spare), not seed previous {s_ws} or t={t_ws}: {plan:?} issued={issued:?}"
+    );
+    let settled =
+        actuate_desired_plan(&mut engine, &mut scene, &mut seq).expect("migration settles");
+    assert_eq!(
+        published_view(&settled, DP).as_deref(),
+        Some(spare_ws.as_str()),
+        "source shows refill after migration settles"
+    );
+}

@@ -18882,5 +18882,1157 @@ fn publish_v4_projects_explicit_refill_parent_for_unrelated_opaque_ids() {
     assert_eq!(win_xfer.parent, None);
 }
 
+struct RestoreRig {
+    a1: String,
+    a2: String,
+    a3: String,
+    b1: String,
+}
+
+fn restore_facts(
+    win_a_native: &str,
+    win_b_output: &str,
+    win_b_native: &str,
+) -> Vec<crate::world_report::WindowFact> {
+    vec![
+        host_fact("win-s", "out-a", 0, "na1"),
+        host_fact("win-a", "out-a", 0, win_a_native),
+        host_fact("win-t", "out-a", 0, "na3"),
+        host_fact("win-b", win_b_output, 100, win_b_native),
+    ]
+}
+
+/// Independent-roster prefix through the actuated displacement switch:
+/// out-a shows its second workspace, out-b disconnects with win-b
+/// focused, the policy view shows the displaced unit on out-a, and
+/// the next report proves it. Returns the engine after seq 3.
+fn host_restore_prefix() -> (WorldEngine, RestoreRig) {
+    let mut engine = engine_settle_host();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            restore_facts("na2", "out-b", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    let ring_a = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-a")
+        .cloned()
+        .unwrap_or_default();
+    let ring_b = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b")
+        .cloned()
+        .unwrap_or_default();
+    let rig = RestoreRig {
+        a1: ring_a[0].clone(),
+        a2: ring_a[1].clone(),
+        a3: ring_a[2].clone(),
+        b1: ring_b[0].clone(),
+    };
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a2),
+        "survivor shows its second workspace before disconnect"
+    );
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3"], "na2")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_policy_view_ops(&gone, "out-a", &rig.b1).len(),
+        1,
+        "displacement policy view shows the displaced unit: {gone:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.b1),
+        "survivor retained view is the displaced unit while away"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        None,
+        "policy view does not rotate the logical toggle pair"
+    );
+    // Actuated: the created backing for the displaced unit is now
+    // out-a's native current (nb1 stands in for the created id),
+    // and the adapter's accepted attempt for the policy view lands.
+    let policy_op = host_policy_view_ops(&gone, "out-a", &rig.b1)[0].clone();
+    let mut actuated = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "nb1")],
+        restore_facts("na2", "out-a", "nb1"),
+        "win-b",
+        None,
+    );
+    actuated.view_attempts = vec![ViewAttempt {
+        operation_id: policy_op,
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: rig.b1.clone(),
+        disposition: FrameSetter::Accepted,
+        pre: Some(ViewRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("na2").expect("native id"),
+        }),
+        post: Some(ViewRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("nb1").expect("native id"),
+        }),
+        baseline: None,
+        attempt_ms: 7,
+        post_member: None,
+    }];
+    let member_op = host_hp_for(&gone, "win-b")[0].clone();
+    actuated.member_attempts = vec![MemberAttempt {
+        operation_id: member_op,
+        window: WindowId("win-b".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: rig.b1.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: None,
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        }),
+        attempt_ms: 8,
+    }];
+    let _actuated = host_accepted(&mut engine, &actuated);
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(rig.a2.clone()),
+        "observed history records the survivor's pre-displacement view"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        None,
+        "observed policy switch still leaves the logical pair alone"
+    );
+    (engine, rig)
+}
+
+fn host_restore_return(
+    engine: &mut WorldEngine,
+    seq: u64,
+    a_order: &[&str],
+    a_current: &str,
+    win_a_native: &str,
+) -> crate::world_report::WorldReplyV4 {
+    host_accepted(
+        engine,
+        &host_report(
+            seq,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", a_order, a_current),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+            ],
+            restore_facts(win_a_native, "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    )
+}
+
+#[test]
+fn host_indep_return_restores_survivor_second_view() {
+    let (mut engine, rig) = host_restore_prefix();
+    let back = host_restore_return(&mut engine, 4, &["na1", "na2", "na3", "nb1"], "nb1", "na2");
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b2".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        },
+        "displaced window rides home"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a2),
+        "survivor shows its second workspace again after return: {back:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(rig.a2.clone()),
+        "survivor effective view restored"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-b2"),
+        Some(&rig.b1),
+        "returning display view is the existing return policy outcome"
+    );
+    assert!(
+        back.focus_request.is_none(),
+        "restore mints no focus: {back:?}"
+    );
+    assert!(
+        back.transfers.iter().all(|t| t.command_seq.is_none()),
+        "restore invents no command: {back:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        None,
+        "restore does not rotate the logical toggle pair"
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        None,
+        "remembered view is consumed on return, not retained"
+    );
+    // Actuated restore: the survivor's native current lands on its
+    // second workspace and stays there.
+    let _settled = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3"], "na2"),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+            ],
+            restore_facts("na2", "out-b2", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a2),
+        "survivor view stable after actuated restore"
+    );
+}
+
+#[test]
+fn host_indep_return_keeps_user_switch_while_away() {
+    let (mut engine, rig) = host_restore_prefix();
+    // While away the user switches out-a to its third workspace and
+    // stays there.
+    let _switched = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "na3")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(rig.a3.clone()),
+        "user view while away is the third workspace"
+    );
+    let back = host_restore_return(&mut engine, 5, &["na1", "na2", "na3", "nb1"], "na3", "na2");
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b2".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        },
+        "displaced window still rides home"
+    );
+    // The user's native choice is the effective (shown) view before
+    // and after return; the synthetic policy binding still owns the
+    // retained map in this harness (no return-flight attempts), so
+    // the retained map is not asserted here.
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(rig.a3.clone()),
+        "survivor effective view is the user's latest choice after return: {back:?}"
+    );
+}
+
+#[test]
+fn host_indep_return_restores_latest_own_after_user_returns_to_displaced() {
+    let (mut engine, rig) = host_restore_prefix();
+    // User switches to the third workspace, then back to the
+    // displaced unit: the most recent own view is the third.
+    let _away = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "na3")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    let _back_to_displaced = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "nb1")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(rig.a3.clone()),
+        "most recent own view is remembered"
+    );
+    let _back = host_restore_return(&mut engine, 6, &["na1", "na2", "na3", "nb1"], "nb1", "na2");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a3),
+        "survivor restores its most recent own workspace"
+    );
+}
+
+#[test]
+fn host_indep_return_falls_back_to_ring_head_when_remembered_pruned() {
+    let (mut engine, rig) = host_restore_prefix();
+    // While away, win-a moves natively onto the first workspace;
+    // the remembered second workspace empties unshown and prunes.
+    // Occupancy counts are known so the empty row may retire.
+    let mut a_native = host_native("out-a", &["na1", "na2", "na3", "nb1"], "nb1");
+    for occ in &mut a_native.occupancy {
+        occ.count = Some(match occ.native.as_str() {
+            "na1" => 2,
+            "na2" => 0,
+            "na3" => 1,
+            _ => 1,
+        });
+    }
+    let _moved = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![a_native],
+            restore_facts("na1", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert!(
+        !engine
+            .world
+            .workspace
+            .mapping
+            .get("out-a")
+            .is_some_and(|ring| ring.contains(&rig.a2)),
+        "remembered workspace pruned while away: {:?}",
+        engine.world.workspace.mapping.get("out-a")
+    );
+    let _back = host_restore_return(&mut engine, 5, &["na1", "na2", "na3", "nb1"], "nb1", "na1");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a1),
+        "existing ring-head fallback when the remembered workspace is gone"
+    );
+    assert_eq!(
+        host_home(&engine, "win-b").workspace.0,
+        rig.b1,
+        "displaced window still rides home"
+    );
+}
+
+// Both of out-b's workspaces are displaced to out-a (nb1 focused,
+// nb2 occupied); the user switches out-a from the displaced nb1
+// to the displaced nb2 while away. On return both displaced units
+// go home, so the observed previous (nb1) leaves with them and
+// out-a falls back to its ring head, not its pre-displacement
+// second workspace.
+#[test]
+fn host_indep_return_survivor_switched_between_displaced_falls_to_ring_head() {
+    let mut engine = engine_settle_host();
+    let facts_to_a = |win_b2_native: &str| {
+        let mut facts = restore_facts("na2", "out-a", "nb1");
+        facts.push(host_fact("win-b2", "out-a", 100, win_b2_native));
+        facts
+    };
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            {
+                let mut facts = restore_facts("na2", "out-b", "nb1");
+                facts.push(host_fact("win-b2", "out-b", 100, "nb2"));
+                facts
+            },
+            "win-b",
+            None,
+        ),
+    );
+    let ring_a = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-a")
+        .cloned()
+        .unwrap_or_default();
+    let rig = RestoreRig {
+        a1: ring_a[0].clone(),
+        a2: ring_a[1].clone(),
+        a3: ring_a[2].clone(),
+        b1: engine
+            .world
+            .workspace
+            .mapping
+            .get("out-b")
+            .and_then(|ring| ring[0].clone().into())
+            .expect("out-b first workspace"),
+    };
+    let b2_home = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b")
+        .and_then(|ring| ring.get(1).cloned())
+        .expect("out-b second workspace");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a2),
+        "survivor shows its second workspace before disconnect"
+    );
+    let order5 = ["na1", "na2", "na3", "nb1", "nb2"];
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3"], "na2")],
+            facts_to_a("nb2"),
+            "win-b",
+            None,
+        ),
+    );
+    let policy_op = host_policy_view_ops(&gone, "out-a", &rig.b1)[0].clone();
+    let mut actuated = host_report(
+        3,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &order5, "nb1")],
+        facts_to_a("nb2"),
+        "win-b",
+        None,
+    );
+    actuated.view_attempts = vec![ViewAttempt {
+        operation_id: policy_op,
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: rig.b1.clone(),
+        disposition: FrameSetter::Accepted,
+        pre: Some(ViewRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("na2").expect("native id"),
+        }),
+        post: Some(ViewRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("nb1").expect("native id"),
+        }),
+        baseline: None,
+        attempt_ms: 7,
+        post_member: None,
+    }];
+    let member_op = host_hp_for(&gone, "win-b")[0].clone();
+    actuated.member_attempts = vec![MemberAttempt {
+        operation_id: member_op,
+        window: WindowId("win-b".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: rig.b1.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: None,
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        }),
+        attempt_ms: 8,
+    }];
+    let member_op2 = host_hp_for(&gone, "win-b2")[0].clone();
+    actuated.member_attempts.push(MemberAttempt {
+        operation_id: member_op2,
+        window: WindowId("win-b2".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: b2_home.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: None,
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(b2_home.clone()),
+        }),
+        attempt_ms: 9,
+    });
+    // Fulfil both displaced units' creation desires: the adapter
+    // backs nb1 with "nb1" and nb2 with "nb2" on out-a.
+    assert!(
+        !gone.native_creations.is_empty(),
+        "displaced units want backing: {:?}",
+        gone.native_creations
+    );
+    actuated.creation_attempts = gone
+        .native_creations
+        .iter()
+        .filter(|d| d.logical_workspace == rig.b1 || d.logical_workspace == b2_home)
+        .map(|d| NativeCreationAttempt {
+            operation_id: d.operation_id.clone(),
+            logical_workspace: d.logical_workspace.clone(),
+            target_output: OutputId("out-a".to_owned()),
+            setter: FrameSetter::Accepted,
+            order_before: vec!["na1".to_owned(), "na2".to_owned(), "na3".to_owned()],
+            order_after: order5.iter().map(|s| (*s).to_owned()).collect(),
+            created_native: Some(
+                if d.logical_workspace == rig.b1 {
+                    "nb1"
+                } else {
+                    "nb2"
+                }
+                .to_owned(),
+            ),
+            attempt_ms: 10,
+        })
+        .collect();
+    let _actuated = host_accepted(&mut engine, &actuated);
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.b1),
+        "survivor shows the first displaced unit while away"
+    );
+    let b2_displaced = host_home(&engine, "win-b2").workspace.0.clone();
+    assert!(
+        engine
+            .world
+            .workspace
+            .mapping
+            .get("out-a")
+            .is_some_and(|ring| ring.contains(&b2_displaced)),
+        "second displaced unit held on out-a: {:?}",
+        engine.world.workspace.mapping.get("out-a")
+    );
+    // User switches to the second displaced unit while away.
+    let _switched = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &order5, "nb2")],
+            facts_to_a("nb2"),
+            "win-b2",
+            None,
+        ),
+    );
+    let b2 = engine
+        .world
+        .workspace
+        .views
+        .get("out-a")
+        .cloned()
+        .expect("survivor view after user switch");
+    assert_eq!(
+        b2, b2_displaced,
+        "user switch shows the second displaced unit"
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(rig.b1.clone()),
+        "observed previous is the first displaced unit"
+    );
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &order5, "nb2"),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+            ],
+            facts_to_a("nb2"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b2".to_owned()),
+            workspace: WorkspaceId(rig.b1.clone()),
+        },
+        "first displaced window rides home: {back:?}"
+    );
+    assert_eq!(
+        host_home(&engine, "win-b2"),
+        DomainKey {
+            output: OutputId("out-b2".to_owned()),
+            workspace: WorkspaceId(b2.clone()),
+        },
+        "second displaced window rides home"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a1),
+        "observed previous left with the displaced units, so the survivor falls back to its ring head, not its pre-displacement second workspace: {back:?}"
+    );
+}
+
+#[test]
+fn host_indep_return_after_survivor_focused_disconnect_leaves_view() {
+    // The focused window is on the survivor at disconnect: no policy
+    // switch, so return leaves the survivor view exactly as it was.
+    let mut engine = engine_settle_host();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+            ],
+            restore_facts("na2", "out-b", "nb1"),
+            "win-a",
+            None,
+        ),
+    );
+    let a2 = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-a")
+        .and_then(|ring| ring.get(1).cloned())
+        .expect("survivor second workspace");
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3"], "na2")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-a",
+            None,
+        ),
+    );
+    assert!(
+        host_policy_view_ops(&gone, "out-a", &a2).is_empty(),
+        "no policy view for the survivor: {gone:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&a2),
+        "survivor view untouched by disconnect"
+    );
+    let _back = host_restore_return(&mut engine, 3, &["na1", "na2", "na3"], "na2", "na2");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&a2),
+        "survivor view untouched by return when it never switched"
+    );
+    assert!(
+        !engine.world.workspace.displaced.contains_key("out-b"),
+        "displaced record reclaimed on return"
+    );
+}
+
+#[test]
+fn host_indep_displaced_view_never_returning_memory_overwritten_by_user() {
+    let (mut engine, rig) = host_restore_prefix();
+    // R never returns: user switches out-a first to its first, then
+    // its third workspace. Each switch overwrites the single
+    // remembered entry; nothing restores the pre-displacement view.
+    let _first = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "na1")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    let _third = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "na3")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&rig.a3),
+        "latest user view stands while away"
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(rig.a1.clone()),
+        "single remembered entry is the latest departing view"
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "displaced record still held while away"
+    );
+}
+
+#[test]
+fn host_indep_chain_restores_each_survivor_only_when_its_unit_leaves() {
+    let mut engine = engine_settle_host();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b", 700, "b"),
+                host_screen("out-c", 1600, "c"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na2"),
+                host_native("out-b", &["nb1", "nb2"], "nb1"),
+                host_native("out-c", &["nc1", "nc2", "nc3"], "nc2"),
+            ],
+            vec![
+                host_fact("win-s", "out-a", 0, "na1"),
+                host_fact("win-a", "out-a", 0, "na2"),
+                host_fact("win-b", "out-b", 700, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let ring = |engine: &WorldEngine, out: &str| {
+        engine
+            .world
+            .workspace
+            .mapping
+            .get(out)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let a2 = ring(&engine, "out-a")[1].clone();
+    let b1 = ring(&engine, "out-b")[0].clone();
+    let c1 = ring(&engine, "out-c")[0].clone();
+    let c2 = ring(&engine, "out-c")[1].clone();
+    // B disconnects onto A (nearest geometry); A shows B's unit.
+    let _gone_b = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-c", 1600, "c"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na2"),
+                host_native("out-c", &["nc1", "nc2", "nc3"], "nc2"),
+            ],
+            vec![
+                host_fact("win-s", "out-a", 0, "na1"),
+                host_fact("win-a", "out-a", 0, "na2"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&b1),
+        "A shows B's unit while B away"
+    );
+    let _actuated_a = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-c", 1600, "c"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2", "nb1"], "nb1"),
+                host_native("out-c", &["nc1", "nc2", "nc3"], "nc2"),
+            ],
+            vec![
+                host_fact("win-s", "out-a", 0, "na1"),
+                host_fact("win-a", "out-a", 0, "na2"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(a2.clone()),
+        "A remembers its own second workspace"
+    );
+    // A disconnects onto C, carrying B's units; C shows B's unit.
+    let _gone_a = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-c", 1600, "c")],
+            vec![host_native("out-c", &["nc1", "nc2", "nc3"], "nc2")],
+            vec![
+                host_fact("win-s", "out-c", 1600, "na1"),
+                host_fact("win-a", "out-c", 1600, "na2"),
+                host_fact("win-b", "out-c", 1700, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-c"),
+        Some(&b1),
+        "C shows B's unit while A and B away"
+    );
+    let _actuated_c = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![host_screen("out-c", 1600, "c")],
+            vec![host_native("out-c", &["nc1", "nc2", "nc3", "nb1"], "nb1")],
+            vec![
+                host_fact("win-s", "out-c", 1600, "na1"),
+                host_fact("win-a", "out-c", 1600, "na2"),
+                host_fact("win-b", "out-c", 1700, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-c"),
+        Some(c2.clone()),
+        "C remembers its own second workspace"
+    );
+    // A returns: A reclaims only its own units; B's unit stays on C,
+    // so C does not restore yet.
+    let _back_a = host_accepted(
+        &mut engine,
+        &host_report(
+            6,
+            vec![
+                host_screen("out-a2", 0, "a"),
+                host_screen("out-c", 1600, "c"),
+            ],
+            vec![
+                host_native("out-a2", &["na1", "na2"], "na1"),
+                host_native("out-c", &["nc1", "nc2", "nc3", "nb1"], "nb1"),
+            ],
+            vec![
+                host_fact("win-s", "out-c", 1600, "na1"),
+                host_fact("win-a", "out-c", 1600, "na2"),
+                host_fact("win-b", "out-c", 1700, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-a"),
+        DomainKey {
+            output: OutputId("out-a2".to_owned()),
+            workspace: WorkspaceId(a2.clone()),
+        },
+        "A reclaims its own unit"
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-c".to_owned()),
+            workspace: WorkspaceId(b1.clone()),
+        },
+        "B's unit stays hosted on C after A's return"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-c"),
+        Some(&b1),
+        "C still shows B's unit after A's return"
+    );
+    let a_view_after_return = engine.world.workspace.views.get("out-a2").cloned();
+    // B returns: B's unit leaves C, so C restores its own second
+    // workspace; A's view is untouched.
+    let _back_b = host_accepted(
+        &mut engine,
+        &host_report(
+            7,
+            vec![
+                host_screen("out-a2", 0, "a"),
+                host_screen("out-b2", 700, "b"),
+                host_screen("out-c", 1600, "c"),
+            ],
+            vec![
+                host_native("out-a2", &["na1", "na2"], "na1"),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+                host_native("out-c", &["nc1", "nc2", "nc3", "nb1"], "nb1"),
+            ],
+            vec![
+                host_fact("win-s", "out-a2", 0, "na1"),
+                host_fact("win-a", "out-a2", 0, "na2"),
+                host_fact("win-b", "out-c", 1700, "nb1"),
+                host_fact("win-c1", "out-c", 1600, "nc1"),
+                host_fact("win-c", "out-c", 1600, "nc2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b2".to_owned()),
+            workspace: WorkspaceId(b1.clone()),
+        },
+        "B reclaims its unit from C"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-c"),
+        Some(&c2),
+        "C restores its own second workspace when B's unit leaves"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a2"),
+        a_view_after_return.as_ref(),
+        "A's view untouched by B's return"
+    );
+    assert_ne!(
+        Some(&c1),
+        engine.world.workspace.views.get("out-c"),
+        "C did not fall back to its ring head"
+    );
+    assert!(
+        engine.world.workspace.displaced.is_empty(),
+        "all displaced records reclaimed"
+    );
+}
+
+// The user selects the survivor's second workspace before the
+// disconnect, so the logical toggle previous is the ring head.
+// Policy displacement and the return restore must not rotate the
+// logical pair; a later SelectPrevious still targets the ring head,
+// now as a real select because the restored current differs from it
+// (the pre-change ring-head current would have made it AlreadyThere).
+#[test]
+fn host_indep_restore_leaves_logical_previous_toggle_target() {
+    let mut engine = engine_settle_host();
+    let screens2 = || vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")];
+    let natives_a = |current: &str| {
+        vec![
+            host_native("out-a", &["na1", "na2", "na3"], current),
+            host_native("out-b", &["nb1", "nb2"], "nb1"),
+        ]
+    };
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            screens2(),
+            natives_a("na1"),
+            restore_facts("na2", "out-b", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    let ring_a = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-a")
+        .cloned()
+        .unwrap_or_default();
+    let ring_b = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b")
+        .cloned()
+        .unwrap_or_default();
+    let (a1, a2, b1) = (ring_a[0].clone(), ring_a[1].clone(), ring_b[0].clone());
+    // User selects the second workspace: logical previous becomes a1.
+    let _sel = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            screens2(),
+            natives_a("na1"),
+            restore_facts("na2", "out-b", "nb1"),
+            "win-b",
+            Some((
+                1,
+                WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: WorkspaceId(a2.clone()),
+                },
+            )),
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some(a1.clone()),
+        "user select rotates the logical pair to the ring head"
+    );
+    // Adapter lands the switch.
+    let _landed = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            screens2(),
+            natives_a("na2"),
+            restore_facts("na2", "out-b", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&a2),
+        "survivor shows its second workspace"
+    );
+    // Disconnect with win-b focused; policy shows b1 on out-a.
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2", "na3"], "na2")],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            None,
+        ),
+    );
+    let policy_op = host_policy_view_ops(&gone, "out-a", &b1)[0].clone();
+    let mut actuated = host_report(
+        5,
+        vec![host_screen("out-a", 0, "a")],
+        vec![host_native("out-a", &["na1", "na2", "na3", "nb1"], "nb1")],
+        restore_facts("na2", "out-a", "nb1"),
+        "win-b",
+        None,
+    );
+    actuated.view_attempts = vec![ViewAttempt {
+        operation_id: policy_op.clone(),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: b1.clone(),
+        disposition: FrameSetter::Accepted,
+        pre: Some(ViewRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("na2").expect("native id"),
+        }),
+        post: Some(ViewRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("nb1").expect("native id"),
+        }),
+        baseline: None,
+        attempt_ms: 7,
+        post_member: None,
+    }];
+    let member_op = host_hp_for(&gone, "win-b")[0].clone();
+    actuated.member_attempts = vec![MemberAttempt {
+        operation_id: member_op,
+        window: WindowId("win-b".to_owned()),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: b1.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: None,
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(b1.clone()),
+        }),
+        attempt_ms: 8,
+    }];
+    let _actuated = host_accepted(&mut engine, &actuated);
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some(a1.clone()),
+        "policy displacement leaves the logical pair alone"
+    );
+    // Return: restore shows a2 again.
+    let back = host_restore_return(&mut engine, 6, &["na1", "na2", "na3", "nb1"], "nb1", "na2");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&a2),
+        "restore returns the survivor to its second workspace: {back:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some(a1.clone()),
+        "restore leaves the logical pair alone"
+    );
+    // Toggle now reselects a1 (the pre-change ring-head current would
+    // have made the same toggle AlreadyThere).
+    let toggled = host_accepted(
+        &mut engine,
+        &host_report(
+            7,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2", "na3", "nb1"], "na2"),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+            ],
+            restore_facts("na2", "out-a", "nb1"),
+            "win-b",
+            Some((
+                2,
+                WorldCommand::SelectPrevious {
+                    output: Some(OutputId("out-a".to_owned())),
+                },
+            )),
+        ),
+    );
+    assert!(
+        toggled.transfers.iter().any(|transfer| {
+            transfer.target_output.0 == "out-a"
+                && transfer.target_workspace == a1
+                && matches!(transfer.kind, TransferKind::View)
+        }),
+        "toggle targets the unchanged logical previous a1: {toggled:?}"
+    );
+}
+
 #[cfg(test)]
 mod refused_before_call_tests;
