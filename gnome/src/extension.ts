@@ -58,6 +58,7 @@ import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
 import { watchPrepareForSleep } from "./logind";
 import { wireSignals } from "./signal-wiring";
+import { createStateVisibility } from "./visibility";
 import { INTERFACE_ACCENT_KEY, INTERFACE_ACCENT_SCHEMA } from "./appearance";
 
 export default class OmnitilerExtension extends Extension {
@@ -83,6 +84,17 @@ export default class OmnitilerExtension extends Extension {
         state.log = createOmnitilerLogger({
             debugLogging: (): boolean => state.debugLoggingEnabled === true,
         });
+        // Visibility ledger for this enable, constructed before
+        // every early return below so the section 7 enable sweep
+        // (counts a previous enable may have leaked) runs first.
+        // Disarmed in native mode: the sweep and hide stay inert
+        // until stage 4's owned mode arms the state.
+        state.visibility = createStateVisibility(state);
+        try {
+            state.visibility.releaseAllAndSweep("enable");
+        } catch (error) {
+            void error;
+        }
         // Meta 51 leaves is_wayland_compositor explicitly undefined at
         // runtime; missing means the supported Wayland-only branch.
         const wayland = compatIsWaylandCompositor(Meta);
@@ -418,14 +430,43 @@ export default class OmnitilerExtension extends Extension {
                     onBound: (): void => {
                         state.log.info("event=planner-bound");
                     },
-                    onSessionLost: (): void => {
+                    onSessionLost: (reason: string): void => {
                         state.log.warn("event=session-lost");
                         // Shared local fence: waits stand down,
                         // retained lanes/commands discard, overlays
                         // hide, owned shortcuts release through the
                         // pause, and lease proof is dropped until
                         // the next owner's bootstrap re-proves it.
-                        fenceLocalAuthority(state);
+                        // The reset reason selects the section 7
+                        // visibility release class inside the fence.
+                        fenceLocalAuthority(state, reason);
+                    },
+                    onTransportFailure: (method: string, kind: string): void => {
+                        // Hung broker (section 7): a timeout or
+                        // transport failure on any request releases
+                        // every hidden window and rebinds, through
+                        // the existing binder. Armed only, so
+                        // native handling of the same failures is
+                        // unchanged; superseded or disposed calls
+                        // never reach here (client-side guard).
+                        if (state.disposed || state.visibilityArmed !== true) {
+                            return;
+                        }
+                        state.log.warn(`event=broker-transport-failure method=${method} kind=${kind}`);
+                        try {
+                            state.visibility?.releaseAll("broker-transport-failure");
+                        } catch (error) {
+                            void error;
+                        }
+                        // Always release, but never queue a rebind
+                        // behind a flight already running: a
+                        // handshake failure notifies from inside
+                        // that flight, and queueing would rerun it
+                        // while still unbound, forever. The flight
+                        // itself is the bounded retry.
+                        if (!state.bindInFlight) {
+                            requestBind(state);
+                        }
                     },
                     onPlannerAppeared: (): void => {
                         // Owner change invalidates any in-flight/current
@@ -490,6 +531,17 @@ export default class OmnitilerExtension extends Extension {
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        // Section 7 disable row, first: release the visibility
+        // ledger and sweep anything still inhibited, then dispose
+        // the module so late callbacks (deadline, transport
+        // failure, focus) do nothing. The release never throws,
+        // so it cannot strand the strip restore below ahead of it.
+        try {
+            state.visibility?.releaseAllAndSweep("disable");
+            state.visibility?.dispose();
+        } catch (error) {
+            void error;
+        }
         // Strip first: its disposal restores Activities, so no
         // later teardown throw (however guarded the steps below
         // are) can strand it hidden ahead of presentation

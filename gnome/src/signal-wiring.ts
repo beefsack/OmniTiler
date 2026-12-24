@@ -74,6 +74,15 @@ export function wireSignals(state: RuntimeState): void {
     }
     connectSafe(display, "notify::focus-window", (): void => {
         if (!state.disposed) {
+            // Section 5 focus rule first: focus landing on a
+            // window OmniTiler hid clears synchronously, before
+            // any capture can treat it as a live foreground.
+            // Empty-ledger (native) states read no focus here.
+            try {
+                state.visibility?.clearFocusIfLedgerHidden();
+            } catch (error) {
+                void error;
+            }
             // Break (or own-advance-note) the press-stamp epoch
             // synchronously with the transition, before the
             // structural capture it schedules can select a cut.

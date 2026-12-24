@@ -302,6 +302,10 @@ export class FakeWindow implements WindowLike {
     stickCalls = 0;
     alwaysOnAll = false;
     onAllWorkspaces = false;
+    // Tiler-owned visibility (stage 3): counted inhibit standing
+    // on this window, Meta 50+ mapped_inhibit_count semantics.
+    mappedInhibitCount = 0;
+    override_redirect = false;
     workspaceCalls: WorkspaceLike[] = [];
     monitorCalls: number[] = [];
     workspace: WorkspaceLike | null;
@@ -360,7 +364,17 @@ export class FakeWindow implements WindowLike {
     }
     get_window_type(): import("gi://Meta").WindowType { return this.windowType as import("gi://Meta").WindowType; }
     is_hidden(): boolean { return this.hidden; }
-    showing_on_its_workspace(): boolean { return !this.minimized && !this.showingDesktop; }
+    showing_on_its_workspace(): boolean {
+        return !this.minimized && !this.showingDesktop && this.mappedInhibitCount === 0;
+    }
+    inhibit_mapped(): void { this.mappedInhibitCount += 1; }
+    uninhibit_mapped(): void {
+        if (this.mappedInhibitCount <= 0) {
+            throw new Error("uninhibit_mapped below zero");
+        }
+        this.mappedInhibitCount -= 1;
+    }
+    is_mapped_inhibited(): boolean { return this.mappedInhibitCount > 0; }
     allows_resize(): boolean { return true; }
     titleText = "fake";
     get_title(): string { return this.titleText; }
@@ -768,6 +782,7 @@ export class FakeDisplay implements DisplayLike {
     get_primary_monitor(): number { return 0; }
     get_current_monitor(): number { return 0; }
     get_current_time(): number { return 42; }
+    unset_input_focus(_time: number): void { this.focus = null; }
     monitorFullscreen = false;
     get_monitor_in_fullscreen(_m: number): boolean { void _m; return this.monitorFullscreen; }
     // Shortcut conflict probe recordings: every probed chord in

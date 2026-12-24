@@ -132,7 +132,16 @@ export interface GnomeWorldClientOptions {
     // counter. Default (no provider) mints a random opaque id.
     readonly adapterIdProvider?: () => string;
     readonly onBound?: () => void;
-    readonly onSessionLost?: () => void;
+    // The reset reason that ended the session (broker exit,
+    // owner replacement, generation mismatch, ...): the shell
+    // fences visibility release by it (section 7 release paths).
+    readonly onSessionLost?: (reason: string) => void;
+    // A timeout or transport failure on any in-flight call (hung
+    // broker, section 7): the shell releases hidden windows and
+    // rebinds; the call itself still surfaces its normal transport
+    // outcome to its caller. Superseded-epoch and disposed calls
+    // never notify, and local cancellations do not either.
+    readonly onTransportFailure?: (method: string, kind: string) => void;
     readonly onPlannerAppeared?: () => void;
     // Gio timeout_msec values forwarded to the transport (the single
     // timeout stack). Defaults: 2 s data calls, 25 s parked wait.
@@ -265,7 +274,8 @@ export class GnomeWorldClient {
     private capabilities: HostCapabilities;
     private readonly adapterIdProvider: (() => string) | undefined;
     private readonly onBound: (() => void) | undefined;
-    private readonly onSessionLost: (() => void) | undefined;
+    private readonly onSessionLost: ((reason: string) => void) | undefined;
+    private readonly onTransportFailure: ((method: string, kind: string) => void) | undefined;
     private readonly onPlannerAppeared: (() => void) | undefined;
     private readonly callTimeoutMs: number;
     private readonly waitTimeoutMs: number;
@@ -333,6 +343,7 @@ export class GnomeWorldClient {
         this.adapterIdProvider = options.adapterIdProvider;
         this.onBound = options.onBound;
         this.onSessionLost = options.onSessionLost;
+        this.onTransportFailure = options.onTransportFailure;
         this.onPlannerAppeared = options.onPlannerAppeared;
         this.callTimeoutMs = options.callTimeoutMs ?? 2000;
         this.waitTimeoutMs = options.waitTimeoutMs ?? 25000;
@@ -449,13 +460,13 @@ export class GnomeWorldClient {
         return isOpaqueId(candidate) ? candidate : `${prefix}-fallback`;
     }
 
-    private failSessionLost(): void {
+    private failSessionLost(reason: string): void {
         if (this.sessionLostNotified || this.disposed) {
             return;
         }
         this.sessionLostNotified = true;
         try {
-            this.onSessionLost?.();
+            this.onSessionLost?.(reason);
         } catch (error) {
             void error;
         }
@@ -467,7 +478,7 @@ export class GnomeWorldClient {
      * settings revision restarts only under a new handshake (the shell
      * re-sends settings immediately after).
      */
-    reset(_reason?: string): void {
+    reset(reason?: string): void {
         this.epoch += 1;
         const wasBound = this.gen !== null;
         this.gen = null;
@@ -490,7 +501,9 @@ export class GnomeWorldClient {
         this.pendingWait = null;
         this.adapter = mintAdapterId(this.adapterIdProvider);
         if (wasBound) {
-            this.failSessionLost();
+            this.failSessionLost(
+                typeof reason === "string" && reason !== "" ? reason : "session-lost",
+            );
         }
     }
 
@@ -529,12 +542,21 @@ export class GnomeWorldClient {
     // Single timeout stack: the Gio timeout_msec inside the transport
     // call. This client owns no timer of its own.
     private async transportCall(method: string, payload: string, timeoutMs: number): Promise<string> {
+        const epoch = this.epoch;
         try {
             return await this.transport.call(method, payload, { timeoutMs });
         } catch (error) {
-            throw error instanceof GnomeTransportError
+            const failure = error instanceof GnomeTransportError
                 ? error
                 : new GnomeTransportError("unavailable", "service unavailable");
+            if (!this.disposed && epoch === this.epoch && failure.kind !== "cancelled") {
+                try {
+                    this.onTransportFailure?.(method, failure.kind);
+                } catch (notifyError) {
+                    void notifyError;
+                }
+            }
+            throw failure;
         }
     }
 

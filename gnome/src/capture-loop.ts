@@ -562,7 +562,22 @@ export function recoveryDisplayBlocked(state: RuntimeState): boolean {
 // shortcut lane is released through the fail-closed pause, and
 // lease proof is dropped. Shared by session loss (extension
 // onSessionLost) and every disruptive-edge retirement below.
-export function fenceLocalAuthority(state: RuntimeState): void {
+// Section 7 reason classes at the fence. Everything arriving
+// through onSessionLost releases immediately at the fence:
+// session/broker loss, invalid-settings gates, generation
+// mismatches, and failed resume proofs. Only rebinds the
+// extension starts itself (retireAuthority edges below and the
+// binder's own rebind reset) stay hidden while rebinding, under
+// the visibility module's 5 s release deadline. Unknown reasons
+// release immediately: showing now is the safe side.
+const VISIBILITY_REBIND_DEADLINE_REASONS: Record<string, true> = {
+    "rebind": true,
+    "resume-proof-retired": true,
+    "inline-admission-ambiguous": true,
+    "monitors-changed": true,
+};
+
+export function fenceLocalAuthority(state: RuntimeState, reason = "session-lost"): void {
     state.waitEpoch += 1;
     state.waitParked = false;
     // The delayed wait rearm belongs to the dead generation:
@@ -585,6 +600,20 @@ export function fenceLocalAuthority(state: RuntimeState): void {
         void error;
     }
     setCapturePausedLane(state, true);
+    // Visibility release rides the same fence (section 7):
+    // session-lane reasons show the ledger now; extension-started
+    // rebind reasons arm the bounded deadline instead. Disarmed
+    // with an empty ledger both return before any window is
+    // listed, so native mode is untouched.
+    try {
+        if (VISIBILITY_REBIND_DEADLINE_REASONS[reason] === true) {
+            state.visibility?.armReleaseDeadline();
+        } else {
+            state.visibility?.releaseAll(reason);
+        }
+    } catch (error) {
+        void error;
+    }
 }
 
 // Synchronous retirement of old-generation authority on a
@@ -633,7 +662,7 @@ export function retireAuthority(
     // reset() fires the session-lost fence only when a session
     // was bound; an unbound retirement still owes the same local
     // discard, synchronously.
-    fenceLocalAuthority(state);
+    fenceLocalAuthority(state, reason);
     state.settingsGeneration += 1;
     applyCapturePauseLane(state);
 }
@@ -974,6 +1003,13 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 if (goneId !== null) {
                     state.unmanagedIds.add(goneId);
                     state.pendingWaylandResizes.delete(goneId);
+                }
+                // Section 7 window-closed row: drop the ledger
+                // entry; nothing remains to release on a corpse.
+                try {
+                    state.visibility?.forgetWindow(win);
+                } catch (error) {
+                    void error;
                 }
                 unwireWindow(state, win);
                 structuralInvalid(state);
@@ -1603,6 +1639,11 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
                 return;
             }
             state.settingsAcceptedGeneration = generation;
+            // No deadline cancel here: bind success is not a
+            // capture. The section 7 5 s release deadline is
+            // cancelled only by the first successful fresh
+            // capture in runCapture below; a failed capture
+            // leaves it running.
             // The owed fresh handshake has landed: ordinary binds
             // may resume-first again (the client's sent-resume
             // latch still applies within this enable).
@@ -1941,6 +1982,18 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             }
             if (state.disposed || generation !== state.settingsGeneration) {
                 break;
+            }
+            // First successful fresh capture: the broker accepted
+            // this round's report. This (never bind success) is
+            // the section 7 cancel point for the 5 s visibility
+            // release deadline; a failed or stale capture leaves
+            // it running.
+            if (outcome.status === "ok" && !outcome.value.staleReply) {
+                try {
+                    state.visibility?.cancelReleaseDeadline();
+                } catch (error) {
+                    void error;
+                }
             }
             // The one ready commit: bindings, apply, delivered
             // retirement, and batch retire for an inline send.

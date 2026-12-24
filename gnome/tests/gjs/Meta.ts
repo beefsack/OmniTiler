@@ -26,7 +26,18 @@ const WindowClientType = {
     X11: 1,
 } as const;
 
+// Meta.Window class stub: only the prototype trio is probed
+// (visibility availability); the methods ride the prototype so
+// hasFunction probes answer exactly like a 50+ shell. They are
+// never invoked through the class.
+class Window {
+    inhibit_mapped(): void { /* probe-only stub */ }
+    uninhibit_mapped(): void { /* probe-only stub */ }
+    is_mapped_inhibited(): boolean { return false; }
+}
+
 const MetaDefault = {
+    Window,
     // Meta 51 leaves the predicate explicitly undefined at runtime;
     // the getter lets tests model present/absent per case.
     get is_wayland_compositor(): (() => boolean) | undefined {

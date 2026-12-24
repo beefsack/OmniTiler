@@ -1,5 +1,11 @@
 import { gjsFake } from "./state";
 
+// Test-only: make timeout_add throw (deadline arm-failure path).
+let timeoutFailure = false;
+export function __setTimeoutFailure(on: boolean): void {
+    timeoutFailure = on;
+}
+
 class FakeVariant {
     readonly deep = true;
 
@@ -33,6 +39,9 @@ const GLibDefault = {
         gjsFake.glueQueue = gjsFake.glueQueue.filter((entry) => entry.id !== id);
     },
     timeout_add(priority: number, interval: number, callback: () => boolean): number {
+        if (timeoutFailure) {
+            throw new Error("injected timeout_add failure");
+        }
         gjsFake.glueCounter += 1;
         const id = gjsFake.glueCounter;
         gjsFake.glueQueue.push({ id, kind: "timeout", priority, interval, callback });

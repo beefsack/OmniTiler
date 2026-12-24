@@ -112,6 +112,11 @@ declare module "gi://Meta" {
 
     const MetaDefault: {
         is_wayland_compositor: typeof is_wayland_compositor;
+        // Meta.Window class (GIR): only its prototype is probed,
+        // for the inhibit_mapped trio (visibility.ts); absent on
+        // shells without the trio only in the sense that the
+        // prototype lacks the methods, never the class itself.
+        Window?: { readonly prototype: object };
         WindowType: typeof WindowType;
         WindowClientType: typeof WindowClientType;
         FrameType: typeof FrameType;
@@ -283,6 +288,16 @@ declare module "gi://Meta" {
         above: boolean;
         skip_taskbar?: boolean;
         get_transient_for(): WindowLike | null;
+        // GObject property (meta/window.h): true for
+        // override-redirect surfaces (menus, popups, docks).
+        override_redirect?: boolean;
+        // Tiler-owned visibility actuation (Meta 50+ GIR; absent
+        // through 49): counted inhibit of the mapped state. Each
+        // call stacks one count; is_mapped_inhibited reads only
+        // whether any count stands. Callers probe with typeof.
+        inhibit_mapped?(): void;
+        uninhibit_mapped?(): void;
+        is_mapped_inhibited?(): boolean;
         is_on_all_workspaces(): boolean;
         is_always_on_all_workspaces(): boolean;
         is_above(): boolean;

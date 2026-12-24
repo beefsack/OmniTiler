@@ -19,6 +19,7 @@ import type { GnomeShortcutBinder } from "./shortcuts";
 import type { GnomePresentationAdapter } from "./presentation";
 import type { DeferredCreationAttempt, PendingWaylandResize } from "./apply-lane-types";
 import type { RetainedAttempts } from "./report";
+import type { GnomeVisibility } from "./visibility";
 
 declare const global: {
     display: DisplayLike;
@@ -507,6 +508,16 @@ export interface RuntimeState {
     // disruptive-edge retirement, cleared only when a bind for
     // the current settings generation is accepted.
     freshHandshakeRequired: boolean;
+    // Tiler-owned visibility ledger for this enable (visibility.ts):
+    // created at enable before any early return so the enable
+    // sweep and every release path share one instance. Null only
+    // before that construction or after teardown drops it.
+    visibility: GnomeVisibility | null;
+    // Owned-mode arm gate for visibility hide/sweep. Stage 4's
+    // owned mode owns setting this; it stays false throughout
+    // stage 3, which is the structural reason native mode can
+    // never hide or sweep a window today.
+    visibilityArmed: boolean;
 }
 
 export function createState(): RuntimeState {
@@ -603,6 +614,8 @@ export function createState(): RuntimeState {
         unwatchPrepareForSleep: null,
         awaitingRecoveryDisplayConfig: false,
         freshHandshakeRequired: false,
+        visibility: null,
+        visibilityArmed: false,
     };
 }
 
