@@ -188,8 +188,14 @@ contract change:
   with the rules core already uses for a returning display
   (`workspace_scope.rs` `match_physical_return`). `OutputId` is a live handle,
   and core has no single derived reconnect string to store: the "stable output
-  key" in its workspace maps is that handle. An ambiguous or missing match
-  falls back to the current view.
+  key" in its workspace maps is that handle.
+- A stored home whose display is missing when the window is first admitted is
+  treated as if that display had just been unplugged. The window is homed to a
+  separate workspace on a surviving display, that display's current view does
+  not change, and the stored home is kept. When the missing display returns,
+  the window returns to its stored workspace under the ordinary return rules.
+  If a connected display might be the stored one but cannot be matched with
+  certainty, the window joins the current view and its home is replaced.
 - Core emits the home in `intentDesired` whenever homing changes. The extension
   stores the bytes and does not invent them.
 - GNOME adopts KWin's intent controller, including holding apply until the write
@@ -600,7 +606,7 @@ unverified. Those seams are where any simulation leaks.
 | Native switches and gestures defeat simulations | Adopt: carry rule |
 | Minimise-parking is the proven alternative | Reject: overwrites the user's minimised state, animates, and cannot park some windows; activation unminimised the parked window `[live]` |
 | A powered-off or woken display strands windows | Adopt: gate 1 covers power-off as well as unplug |
-| Stored state can leave nothing visible | Covered: unknown homes fall back to the current view (§4) |
+| Stored state can leave nothing visible | Covered: a missing display's windows wait on a surviving display's workspaces, and homes that cannot be matched fall back to the current view (§4) |
 | Cloning windows into a separate layout | Reject: a second copy of focus, stacking and dialogs to keep true |
 | Giving an external display only one workspace | Reject: per-display lists are the goal |
 

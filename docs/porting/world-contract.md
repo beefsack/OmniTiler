@@ -2129,6 +2129,14 @@ v2 presentation relay are unchanged.
   is restored from the record. Core stores and restores `home`, and reads
   `homeSeed`, only where `levelTriggeredVisibility` is true. Geometry, layout tree, ring and history are
   still not persisted.
+- Amendment (User 2026-12-24): A stored home whose display is missing when the
+  window is first admitted is treated as if that display had just been
+  unplugged. The window is homed to a separate workspace on a surviving
+  display, that display's current view does not change, and the stored home is
+  kept. When the missing display returns, the window returns to its stored
+  workspace under the ordinary return rules. If a connected display might be
+  the stored one but cannot be matched with certainty, the window joins the
+  current view and its home is replaced.
 - Import closes at the window's first successful admission. Core retains pending
   records through held/unreadable observations; after admission it ignores late
   records and never overwrites newer runtime intent. An adapter must return a
