@@ -41,8 +41,9 @@ export interface VisibilityHost {
     // Managed by OmniTiler (live-set snapshot plus scope).
     isMemberHideable(win: WindowLike): boolean;
     // Scope read for a just-created window, which is not yet in
-    // the live set: production is scope membership plus not the
-    // grabbed window. Absent reads as in scope (offline hosts).
+    // the live set: production is scope membership only (the
+    // grabbed window is rejected by the hold path itself).
+    // Absent reads as in scope (offline hosts).
     readonly isNewWindowHoldable?: (win: WindowLike) => boolean;
     isArmed(): boolean;
     capabilityTarget(): object | null;
@@ -726,6 +727,12 @@ export class GnomeVisibility {
             return;
         }
         this.deadlineId = id;
+    }
+
+    // True while the 5 s release deadline timer is pending:
+    // a later fence must never extend it by re-arming.
+    hasPendingReleaseDeadline(): boolean {
+        return this.deadlineId !== null;
     }
 
     cancelReleaseDeadline(): void {

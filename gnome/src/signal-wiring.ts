@@ -15,6 +15,7 @@ import {
     connectSafe,
     noteInvalid,
     noteSettingsChanged,
+    pauseOwnedHotplug,
     raiseInvalidFloor,
     releaseShowSettleCapture,
     requestBind,
@@ -221,6 +222,15 @@ export function wireSignals(state: RuntimeState): void {
     if (monitorManager !== null) {
         connectSafe(monitorManager, "monitors-changed", (): void => {
             if (state.disposed) {
+                return;
+            }
+            // Owned mode (section 7, "Display removed or
+            // returned"): pause capture locally instead of
+            // retiring the session - the session stands, capture
+            // waits for a fresh DisplayConfig, and the first
+            // successful capture in the pause epoch resumes it.
+            if (state.ownedMode === true) {
+                pauseOwnedHotplug(state);
                 return;
             }
             // Monitor hotplug is a confirmed disruptive edge: the

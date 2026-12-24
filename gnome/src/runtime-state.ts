@@ -599,6 +599,13 @@ export interface RuntimeState {
     // progress is an identical repeating receipt does not wake
     // again (the sync path's once-only member follow-up bound).
     ownedPhase2ReceiptKey: string | null;
+    // Owned hotplug pause (section 7, display removed or
+    // returned): monitors-changed pauses capture locally
+    // instead of retiring the session; the pause lifts only on
+    // a successful fresh capture in the current hotplug epoch.
+    // The epoch fences captures begun before the latest signal.
+    ownedHotplugPaused: boolean;
+    ownedHotplugEpoch: number;
     // Owned intent-store construction retry (set by the
     // extension entry when the first construction fails closed):
     // re-attempted from requestBind on existing bind events
@@ -711,6 +718,8 @@ export function createState(): RuntimeState {
         ownedPhaseEpoch: 0,
         ownedPhase2Cancel: null,
         ownedPhase2ReceiptKey: null,
+        ownedHotplugPaused: false,
+        ownedHotplugEpoch: 0,
         intentRetry: null,
     };
 }
