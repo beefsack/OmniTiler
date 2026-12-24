@@ -412,7 +412,7 @@ counterpart. Those sources do not prove macOS delivery or the sequences below.
 | Minimal action sequence | Selected core outcome | Unproven native/reference outcome |
 | --- | --- | --- |
 | Disconnect the output holding the surviving focused window; relocate its workspace to a survivor; return the output. Supply visibility verdicts without a logical view echo | Commandless policy selection keeps its existing `op-dpv-*` parent, freezes focusless visibility accounting, and retires through the common completion with no invented `cmdSeq` or focus effect; native focus stays untouched | Exact external receipt-protocol counterparts and native disconnect/return terminal delivery TBD. Existing [output discriminators](#kde-dual-output-admission-and-workspace-scope-discriminators) cover visible policy, not equivalent receipts |
-| Two outputs, each with two native desktops and its own current; tile C/D on R's non-current desktop and A/B on L's current, with C focused on R; disconnect R (KWin moves only the output of R's windows); then return the same panel under a renamed handle | Offline real-core production-entry journey (kwin producer tests) observes: members all join L's same-native unit (C/D on one workspace distinct from A/B, never merged), A/B frames unchanged, no queued command, take, view write or output write, and on return only R's emptied displaced units are reclaimed, with members not pulled back ([workspaces decision](../decisions/workspaces.md)) | User 2026-11-09, distinct from the row above (no surviving-active-window view or relocated focused workspace): members rehome to a non-fresh survivor unit, so no `op-dpv-*` policy view is minted and L keeps its own view; rehomed members are not fresh admissions, so no automatic-admission focus effect and native focus stays untouched (selected, core regression plus the journey's no-effect/no-activation assertions). i3 re-attaches the disappearing output's workspaces to the first output and re-focuses the previously focused container; sway evacuates workspaces to a surviving output with no focus change (source-only: i3 @ `903bcd518df32b0e055b17f5da3f988a0187fd3d` `src/randr.c:860-889`; sway @ `1652c54b73f67df17b7b4ab0b0f7048204aa8104` `sway/tree/output.c:195-257,279-300`). Native focus delivery, KWin/native receipt ordering and the three-output `op-dpv-*` path remain TBD |
+| Two outputs, each with two native desktops and its own current; tile C/D on R's non-current desktop and A/B on L's current, with C focused on R; disconnect R (KWin moves only the output of R's windows); then return the same panel under a renamed handle | Selected (User 2026-12-24, [output disconnection](../decisions/workspaces.md#kde-common-model-output-disconnection)): when R disconnects with C focused, C's workspace is shown on L and C keeps focus and stays visible; displaced C/D stay in their separate workspace, never merged with A/B. Showing C's workspace on L is not implemented yet on KDE. Still observed by the offline kwin producer journey (`kwin/tests/world-producer-disconnect.test.ts`): C/D keep a distinct displaced workspace, A/B frames unchanged, no queued command or output write on disconnect, no automatic-admission focus effect and native focus untouched, and on return in the renamed-handle leg the displaced unit rides home with its then-current contents while L keeps its view | KDE implementation and live proof pending: the producer journey currently asserts the opposite at disconnect (no view write, L's native current unchanged, focus stays on hidden C), so its expected behaviour must change with the implementation. Rehomed members are still not fresh admissions (no admission focus effect, native focus untouched by the policy view itself). Tier 1 source evidence (not live runs): [R-OUT-06](reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output) at i3 4.25.1, sway 1.12, Hyprland v0.57.2 and COSMIC epoch-1.11.0. Native receipt ordering and the three-output `op-dpv-*` path remain TBD |
 | A ws1 contains T1; B ws1 T2, B ws2 F/T3. Disconnect B with T1 focused; native output-only rehome leaves T2 on A's occupied same-native ws1. Select A ws2, explicitly focus T3, send T3 to A ws1, prove native membership, then return B | Occupied same-native merge policy: TBD for user testing; no merge exception selected. Existing generic rules require separate displaced layout, return of then-current contents and no pullback of explicitly moved T3; the no-admission-focus rule stays unchanged. [Tier 1 comparison](reference-outcomes/multi-output.md#r-out-06a-occupied-same-index-evacuation-explicit-member-move-return): COSMIC preserves separate per-output objects; i3/sway/Hyprland global-identity legs preserve whole objects, not equal-index merges | [User-run 2026-11-09](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md#2026-11-09-native-reconnect-triage): F stayed A and T3 appeared B; RC leg 2 FAIL. [Exact offline producer leg](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md#2026-11-10-offline-leg-2-discriminator) reproduced F's non-return and now passes under the existing generic rule: distinct hosted backing settles, F/T2 return and explicitly sent T3 stays A. Pending sends, newcomers and genuine external native moves have controls. Summary logs still cannot prove the live causal path, settlement, physical matching or T3 native-versus-core pullback |
 | Select another workspace whose remembered focus resolves but fails arrival-route eligibility; report correlated visibility verdicts without a logical echo | Freeze no required focus target; common visibility completion reports focus `unproven`. Keep the direct focus effect and all eligibility gates unchanged | Native effect/visibility ordering and reference-WM external receipt counterparts TBD; [focusless completion](../decisions/workspaces.md#focusless-switch-completion) selects accounting, not new focus authority |
 | Select B with a frozen show for A and project-owned hide for C. Omit visibility attempts; in one fresh complete capture, prove A shown and C project-suppressed at their frozen homes, with A arrived and focused and all views settled. | Complete with proven focus. | [Selected per-member rule](../decisions/workspaces.md#selection-visibility-accounting). Equivalent reference-WM receipts and native suppression outcomes TBD. |
@@ -3108,7 +3108,18 @@ Legend:
   src/output/Monitor.cpp:378-456,471-473 (disconnect path: migration call,
   cursor warp to backup, monitor refocus)
   @19fb395d45314960e6f79f17994a84094f1cd4f6
-  (evacuation with return affinity; focused node needs fixture history)
+  (evacuation with return affinity; focused node needs fixture history).
+  Disconnect/reconnect addendum at Hyprland `v0.57.2` (source reading, not a
+  live run; User 2026-12-24): disconnect moves workspaces with
+  `carryFocus=false`/`replace=false` so the survivor keeps its view (occupied
+  or empty) and the disconnected focused window stays focused but hidden;
+  return reactivates the remembered active workspace with `internal=true`
+  and no focus steal. `src/state/workspace/LifecyclePolicy.cpp:95-119,39-93`,
+  `src/state/workspace/LifecyclePolicyAdapter.cpp:146-150,152-161`,
+  `src/state/workspace/PlacementController.cpp:267-300,337-369`,
+  `src/output/Monitor.cpp:453-478,1330,1362-1393`,
+  `src/desktop/state/FocusState.cpp:272-291`. Historical pin above retained
+  for other findings; see [R-OUT-06](reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output).
 - `S-hyp-wsrule`
   Hyprland:src/config/shared/workspace/WorkspaceRule.hpp:11-45
   (workspace rule fields: monitor/persistent/gaps/border/layout, no
@@ -3606,7 +3617,13 @@ Legend:
   fixup), :684-790 (validity plus MRU-last target, else first mapped) and
   src/shell/workspace.rs:655-688 (send/close drops the window from focus
   sets), :1491-1504 (float toggle leaves the tiling tree but keeps the
-  focus entry) @3d55cba0
+  focus entry) @3d55cba0. Disconnect addendum at COSMIC `epoch-1.11.0`
+  (source reading, not a live run): with the survivor's shown workspace
+  occupied the fixup retargets focus to that workspace's stack-last entry
+  (else first mapped); with it empty, the survivor switches to the
+  disconnected active workspace and its window stays focused.
+  `src/shell/focus/mod.rs:639-706,799-806,861-879`, run from
+  `src/lib.rs:340-362`. Historical pin retained for other findings.
 - `S-cos-flttoggle` cosmic-comp:src/shell/workspace.rs:1491-1506
   (toggle unmaximizes first, then swaps tiling<->floating; unfloat
   fresh-maps at focus MRU, no old-slot restore) and :1508-1519 (focused
@@ -5088,7 +5105,13 @@ Legend:
   plus `output_stack` return affinity)
   @3d55cba06c9cf6f27609cdefb520f7857dba20af
   (evacuation destination plus return affinity; exact focus node needs
-  fixture history, settled visuals live)
+  fixture history, settled visuals live). Disconnect/reconnect addendum
+  at COSMIC `epoch-1.11.0` (source reading, not a live run): occupied
+  survivor keeps its shown workspace, empty survivor switches to the
+  disconnected active workspace; return reclaims by `prefers_output`
+  into a fresh set (`active=0`). `src/shell/mod.rs:975-1014,883-951,511-533,733-779`,
+  `src/shell/workspace.rs:498-500,589-645`. Historical pin retained for
+  other findings; see [R-OUT-06](reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output).
 - `S-cos-wskeys` cosmic-comp:data/keybindings.ron:38-47
   (Super+Shift+1..9 `MoveToWorkspace`, Super+Shift+0
   `MoveToLastWorkspace`; no `SendToWorkspace` binding) and :57-64
@@ -5217,7 +5240,14 @@ Legend:
   consult) and :80-99 (`get_first_output`: primary else first active)
   @903bcd518df32b0e055b17f5da3f988a0187fd3d
   (disconnect evacuates to the first remaining output; reconnect is fresh
-  assignment, never return affinity)
+  assignment, never return affinity). Disconnect/reconnect addendum at
+  i3 `4.25.1` (source reading, not a live run): destination is primary
+  else first active; `move_content` then `con_focus`/`workspace_show`
+  shows the disconnected focused workspace (empty survivor workspace
+  closes) with focus kept; return is assignment/first-free only and
+  restores pre-return focus. `src/randr.c:80-99,866-895,456-525`,
+  `src/workspace.c:530-535`, `src/con.c:250-262`. Historical pin retained
+  for other findings; see [R-OUT-06](reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output).
 - `S-i3-wsdir` i3:parser-specs/commands.spec:445-453 (`MOVE_WORKSPACE_TO_OUTPUT_WORD`
   takes `output = word`, admitting directional words) + src/output.c:33-50
   (`get_output_from_string` maps left/right/up/down via
@@ -6312,7 +6342,16 @@ Legend:
   @1652c54b73f67df17b7b4ab0b0f7048204aa8104
   (evacuation destination plus priority return affinity; evacuate/restore
   issue no `seat_set_focus` themselves, destroyed-empty focus via the
-  seat destroy-listener; history never consulted)
+  seat destroy-listener; history never consulted). Disconnect/reconnect
+  addendum at sway `1.12` (source reading, not a live run): the active
+  workspace is seat-stack derived, so evacuating the focused output shows
+  its active workspace on the survivor with focus unchanged (empty
+  survivor workspace destroyed en route); return is by output priority
+  with stack-derived shown workspaces. `sway/desktop/output.c:76-86`,
+  `sway/input/seat.c:1177-1192,1408-1428,1431-1440`,
+  `sway/tree/output.c:205-256,31-57`,
+  `sway/tree/workspace.c:314-332,799-819`. Historical pin retained for
+  other findings; see [R-OUT-06](reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output).
 - `S-cos-act` cosmic-comp:src/state.rs:167 (`not_sandboxed` is
   true with no security context, panel excepted) +
   src/wayland/handlers/xdg_activation.rs:33-70 (such clients get

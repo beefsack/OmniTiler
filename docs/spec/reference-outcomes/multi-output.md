@@ -358,23 +358,35 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
 - Given (all profiles): L and R occupied with distinct workspaces;
   R focused. Record output identity and workspace mapping before
   acting. karousel excluded (single-screen, `S(S-kar-single)`).
+- Given variant (empty survivor view): as above, but L's shown
+  workspace is empty when R disconnects.
+- Given variant (survivor focused): L focused with an occupied shown
+  workspace, R occupied with distinct workspaces, when R disconnects.
 - When: disconnect R (host output removal); then reconnect the same
-  output. No agent hotplug; user host only.
-- Observe: window/workspace evacuation, destination and focus; return
+  output. No agent hotplug; user host only. The return leg follows the
+  R-focused disconnect, with focus wherever the disconnect left it.
+- Observe: per leg, what L shows and where focus is after disconnect;
+  on return, what R shows, what L shows and where focus is; return
   affinity vs fresh reassignment on reconnect.
-- Then COSMIC: occupied workspaces evacuate to the first remaining
-  output L (occupied sets are kept: `can_auto_remove` needs empty plus no
-  token/pin); L keeps showing its current occupied workspace, and the
-  seat sync writes active-output L with focused-output cleared while the
-  frame fixup retargets keyboard focus to L's shown-workspace MRU-last
-  entry (exact node F TBD: L's contents/focus history unstated, so the MRU-last focused node is unspecified; primary F). Reconnect
-  restores return affinity via the workspace `output_stack`
-  (`prefers_output` reclaims same-edid/connector sets into a fresh set
-  showing the first reclaimed entry). Settled client-visible rendering
-  stays TBD (L: frame-driven fixup timing plus client ack unobserved).
-  `S(S-cos-outremove)` + `S(S-cos-focusfix)`; node queued (F), visuals
-  queued (L).
-- Then Hyprland/Dwindle: disconnect moves R's workspaces to L (first remaining monitor; return address recorded, active remembered) via whole-workspace reassignment (float reposition, FS setBox, pin stays); reconnect returns them to the same address with the remembered active reactivated (return affinity, not fresh reassignment). Exact focused node TBD (F: R/L contents and focus history unstated). `S(S-hyp-monlife)`; queued.
+- Then COSMIC: `epoch-1.11.0` (source reading, not a live run)
+  (i) R focused disconnects: kept workspaces append to the first
+  remaining output L (`can_auto_remove` needs empty plus no token/pin);
+  with L's shown workspace occupied, L keeps showing it and the frame
+  fixup retargets keyboard focus to that workspace's stack-last entry
+  (else first mapped). (ii) L's shown workspace empty: L switches to
+  R's active workspace and R's focused window stays focused and
+  visible. (iii) L focused disconnects: unchanged if L's active
+  workspace is occupied; the empty-L switch in (ii) applies regardless
+  of focus. (iv) R returns: workspaces preferring R reclaim via
+  `output_stack` into a fresh set showing the first reclaimed entry;
+  L keeps its active workspace (adjusted only if its active left);
+  focus stays L-side. `cosmic-comp epoch-1.11.0`:
+  `src/shell/mod.rs:975-1014,883-951,511-533,733-779`,
+  `src/shell/workspace.rs:498-500,589-645`,
+  `src/shell/focus/mod.rs:639-706,799-806,861-879`, `src/lib.rs:340-362`;
+  `S(S-cos-outremove)` + `S(S-cos-focusfix)` (historical pins retained
+  in the index).
+- Then Hyprland/Dwindle: `v0.57.2` (source reading, not a live run) (i) R focused disconnects: R workspaces move to the first remaining monitor with return address recorded and active remembered, via whole-workspace reassignment with `carryFocus=false` and `replace=false`, so L keeps showing its own occupied workspace; no refocus is issued, R's window keeps keyboard focus hidden on the inactive workspace now on L, and only the focused monitor moves to L. (ii) L's shown workspace empty: L keeps its own empty workspace. (iii) L focused disconnects: L view and window focus unchanged. (iv) R returns: workspaces return by recorded address and R shows its remembered active workspace; L is unchanged; activation is `internal=true`, so no focus is stolen. `Hyprland v0.57.2`: `src/state/workspace/LifecyclePolicy.cpp:95-119,39-93`, `src/state/workspace/LifecyclePolicyAdapter.cpp:146-150,152-161`, `src/state/workspace/PlacementController.cpp:267-300,337-369`, `src/output/Monitor.cpp:453-478,1330,1347,1362-1393`, `src/desktop/state/FocusState.cpp:272-291`; `S(S-hyp-monlife)` (historical pin retained in the index).
 - Then bspwm: retains R's monitor/desktops in place at shipped
   `remove_unplugged_monitors=false` (no evacuation: L keeps showing its
   current desktop, and the removal path writes no focus so R/L focus
@@ -382,7 +394,7 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   monitor via `update_root` (return affinity, not fresh reassignment).
   Named remove-unplugged=true variant merges desktops into L
   before removing R, not destruction. `S(S-bsp-monrm)`.
-- Then i3: disconnect evacuates R's workspaces to the first remaining output L via `move_content` (empty-unfocused workspaces destroyed, the rest detached/attached with floating-coordinate fix; focus follows the moved focused con via `con_focus` plus `workspace_show`, docks moved); L shows the moved focused workspace. Reconnect assigns R fresh via `init_ws_for_output` (assignment else first-assigned else first-free; no identity/affinity store, never consulting previous-workspace history), so the evacuated workspaces stay on L (fresh assignment, not return affinity). Exact evacuated focus node and fresh identity stay TBD (F: R/L contents, focus history and workspace names/numbers unstated; profile fixes shipped defaults with no custom rules). `S(S-i3-ws)`; focus/identity queued.
+- Then i3: `4.25.1` (source reading, not a live run) (i) R focused disconnects: the destination is the primary else first active remaining output; `move_content` saves the focused con, evacuates R workspaces there (empty-unfocused destroyed, rest detached/attached with floating-coordinate fix, docks moved), then `con_focus` plus `workspace_show` restores it, so L shows R's focused workspace and that window keeps focus visible. (ii) L's shown workspace empty: same switch (`workspace_show` closes the empty old workspace). (iii) L focused disconnects: the saved focused con is on L, re-focused and re-shown - no change. (iv) R returns: `init_ws_for_output` moves only assignment-matching workspaces to R, else first assigned else first free; evacuated workspaces stay on L (no return affinity), and focus is restored to the pre-return focused workspace. `i3 4.25.1`: `src/randr.c:80-99,866-895,456-525`, `src/workspace.c:530-535`, `src/con.c:250-262`; `S(S-i3-ws)` (historical pin retained in the index).
 - Then xmonad/Tall+Navigation2D: no window/workspace migration in
   source: root `ConfigureEvent` runs `rescreen`, which reassigns the
   retained workspaces (stacks intact) across the new screen rects
@@ -393,18 +405,25 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   return affinity). Focus stays with the retained current workspace,
   actuated via `setTopFocus` (`peek`, else root).
   `S(S-xmo-rescreen)` + `S(S-xmo-topfocus)`.
-- Then sway: disconnect evacuates each workspace to its output-priority
-  highest-available else output-order fallback (`root->outputs`
-  items[0] else noop fallback), destroying empties (sticky-only empties
-  evacuate stickies first); evacuate/restore issue no `seat_set_focus`
-  themselves, but destroyed-empty focus is decided by the seat
-  destroy-listener (sibling/workspace/last-known fallback, visible-only
-  guard). Reconnect restores via the same priority affinity (workspaces
-  whose highest-available is the new output move back, plus
-  fallback-output workspaces), never consulting previous-workspace
-  history. Exact evacuated and post-reconnect focus stays TBD (F: R/L
-  contents and seat focus stack/history unstated).
-  `S(S-sway-evac)`; focus queued.
+- Then sway: `1.12` (source reading, not a live run) the active
+  workspace is derived from the seat focus stack (first tiling child of
+  the output, else `items[0]`; focusing pushes parents, workspace, then
+  container). (i) R focused disconnects: evacuate to the priority
+  highest-available else fallback output, destroying empties; no
+  `seat_set_focus` is issued, so the stack head (R container) is now
+  on L, L shows R's active workspace and that window stays focused
+  and visible. (ii) L's shown workspace empty: same - the empty L
+  workspace is destroyed en route and R's workspace wins. (iii) L
+  focused disconnects: stack head and derived active workspace stay
+  on L - no change. (iv) R returns by output priority: R shows the
+  stack-derived workspace (R's disconnect-time focused workspace if
+  still in the stack, else `items[0]`), L shows the next stack
+  workspace for L, focus unchanged, never consulting previous-workspace
+  history. `sway 1.12`: `sway/tree/output.c:205-256,31-57`,
+  `sway/desktop/output.c:76-86`,
+  `sway/input/seat.c:1177-1192,1408-1428,1431-1440`,
+  `sway/tree/workspace.c:314-332,799-819`; `S(S-sway-evac)`
+  (historical pin retained in the index).
 - Then qtile/Columns: no evacuation merge in source: on host output removal the `screen_change` hook runs `reconfigure_screens`, which re-keys the remaining outputs and `hide`s groups whose screen left (contents retained, never merged into L; L keeps showing its group), with no focus retarget in the removal path (retained-`current_window` `layout_all` only). Reconnect re-runs the same assignment (`get_available_group` config-order scan, affinity-gated, no identity/affinity store), so the return mapping is fresh assignment, not stored return affinity. Exact evacuated focus and return identity stay TBD (F: R/L contents, focus history and group numbering unstated). `S(S-qti-screen)` + `S(S-qti-ws)`; focus/identity queued.
 - Then awesome/tile: evacuates R clients to L's first tag via the shipped-default screen-removed fallback (tags emit `request::screen` with no rc handler, then `removal-pending` plus `request::tag`, then `delete` into the first tag of a remaining screen; history cleared); exact evacuated focus stays TBD (F: R-side focused client unstated, and the fallback path writes no focus). Reconnect creates fresh per-screen tags with no identity/affinity store (fresh reassignment, not return affinity). `S(S-awe-ws)`; focus queued.
 - Then niri: disconnect moves R's workspaces to L before the trailing
@@ -422,8 +441,13 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   no hotplug counterpart). `S(S-kar-single)`.
 - Then paneru: TBD (macOS display disconnect is host-owned;
   virtual-row vs native-Space fate untraced). TBD; queued.
-- Then Ours KDE: TBD (host output-removal domain journey plus
-  Engine re-seed untraced). TBD; queued.
+- Then Ours KDE: selected (User 2026-12-24, [output
+  disconnection](../../decisions/workspaces.md#kde-common-model-output-disconnection)):
+  legs (i)-(iii) keep a surviving focused window visible on a remaining
+  display, or leave a working survivor's view and focus unchanged;
+  leg (iv) returns workspaces with then-current contents. Showing the
+  focused workspace on the survivor at disconnect is not implemented
+  yet on KDE; live KDE proof pending.
 - Then Ours Windows: TBD (host topology journey untraced; single
   configured output in this profile). TBD; queued.
 - Variant hook: provisional/TBD (host-topology hook, to discuss;
