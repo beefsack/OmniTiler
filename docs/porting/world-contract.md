@@ -2098,12 +2098,12 @@ v2 presentation relay are unchanged.
 - Core defines/validates and decides save/restore. Adapters store/return `data`
   unchanged in a lifetime-bound native per-window slot or adapter-owned atomic
   external slot; they never interpret it as policy. Both storage routes have
-  identical obligations: <=1024 opaque UTF-8 bytes, atomic publication before
+  identical obligations: <=8192 opaque UTF-8 bytes, atomic publication before
   dependent writes, and a restart-verifiable exact native-window lifetime binding.
   Independent native property preimages must also be persisted atomically before
   dependent property writes; a failed preimage disables only that property.
   No new storage capability is introduced.
-  The core record is a compact JSON string <=1024 UTF-8 bytes with internal
+  The core record is a compact JSON string <=8192 UTF-8 bytes with internal
   fields tabulated below.
   No geometry, layout tree, workspace ring or MRU/history is persisted. Invalid
   version/shape or unverified storage lifetime ownership returns no intent and no
@@ -2125,8 +2125,9 @@ v2 presentation relay are unchanged.
 
 - Amendment (User 2026-12-24): A record may carry the window's `home`:
   workspace ordinal and output identity (manufacturer, model, serial and
-  connector), and the 1024-byte bound is raised to fit the worst case. `home`
-  is restored from the record. Geometry, layout tree, ring and history are
+  connector), and the record bound is raised from 1024 to 8192 bytes to fit the worst case. `home`
+  is restored from the record. Core stores and restores `home`, and reads
+  `homeSeed`, only where `levelTriggeredVisibility` is true. Geometry, layout tree, ring and history are
   still not persisted.
 - Import closes at the window's first successful admission. Core retains pending
   records through held/unreadable observations; after admission it ignores late
