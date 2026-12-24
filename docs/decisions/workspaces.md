@@ -71,6 +71,7 @@
 - Assumes / revisit if: all three modes remain valid across platforms; no new setting. Windows stored `shared` token remains unchanged.
 - Status: active, 2026-10-24; amended 2026-12-04; static-secondary admission amended 2026-12-20; D5.2(e) clarified 2026-12-21; D5.2(g) clarified 2026-12-21, final wording ratified User 2026-12-22.
 - Evidence: [workspace mode outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#stage-7-workspace-modes-outcome-2026-10-28), [row-identity discriminator](../spec/reference-outcomes.md#shared-workspace-reply-identity); row identity approved 2026-11-06, external reference/native counterparts TBD.
+- Amendment (User 2026-12-23): GNOME's `primary-only` mapping applies to native mode only. In GNOME tiler-owned mode, `sticky: null` on a non-primary output under a proved primary is admitted the same way.
 
 ### Separate-view labels
 - Decision: Use `Displays have separate workspaces - own set per display` for per-output-local and `Displays have separate workspaces - swap across displays` for global-unique; `shared` remains `Workspaces span displays`. KDE adopts these labels; Windows distinct existing labels need no follow-up; macOS unchanged.
@@ -306,3 +307,10 @@
 - Assumes / revisit if: physical feel and output/DPI arrangements remain user-owned; revisit only if `SetForegroundWindow` demonstrably fails on real Windows 11 desktops without a narrow fallback.
 - Status: active, 2026-10-26; `0xE8` focus-priming narrowed 2026-12-02 (D4.1).
 - Evidence: [focus startup](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-directional-focus-startup.md#physical-acceptance-2026-10-26), [workspace tiling](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-tiling.md).
+
+### Reveal hidden windows on stop
+- Decision: wherever OmniTiler owns the workspaces, stopping (quit, disable, mode off, or losing the authority that can show them) reveals every window it hid. On GNOME they gather on the current native workspace.
+- Why: a hidden window with nothing left to show it is lost to the user ([Resilience](../principles.md#resilience)).
+- Rejected: keeping windows hidden for a later owner; spreading them over native GNOME workspaces.
+- Assumes / revisit if: a lock flash is acceptable; a crash of the owner is covered by each host's recovery.
+- Status: active, User 2026-12-23. Windows already does this ([recovery](#windows-owner-workspace-storage-and-recovery), [window state](window-state.md)).

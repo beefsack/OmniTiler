@@ -6,6 +6,7 @@
 - Assumes / revisit if: no request-vs-selection classification choice is recorded; explicit user selection (Alt+Tab/taskbar) is separate. INS-07 no-steal applies to inactive-workspace tiling admission, not existing-window activation.
 - Status: active, 2026-10-13
 - Evidence: [approval](../research/release-0.1-triage.md#user-decisions-2026-10-12), [requirement](../spec/functional-spec.md#activation), [reference evidence](../spec/reference-outcomes/activation.md#r-act-01-hidden-window-sends-an-unsolicited-activation-request).
+- Amendment (User 2026-12-24): GNOME tiler-owned mode differs; see GNOME tiler-owned activation.
 
 ### Windows OS-permitted activation during fullscreen
 - Decision: in `Switch and focus`, honor OS-permitted activation even while fullscreen window/game is foreground; no tiler gaming guard downgrades it to urgency-only. This supersedes earlier Windows guard-in-both-modes wording. `Mark urgent only` default and non-permitted requests unchanged; Windows only. KDE native exception/no-guard policy unchanged.
@@ -27,6 +28,13 @@
 - Assumes / revisit if: KDE D27 is verification-only, no longer blocked; source trace complete but native outcomes TBD. Real-game must-pass covers active/idle/paused play; expectation is not evidence. Reopen only if real switch-away during active play observed.
 - Status: active, 2026-10-13
 - Evidence: [KWin D27 trace](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/research/d27-kwin-activation-trace.md), [activation requirement](../spec/functional-spec.md#activation).
+
+### GNOME tiler-owned activation
+- Decision: in GNOME tiler-owned mode, when GNOME accepts a focus request for a window on a hidden workspace, its display switches to that workspace and focuses it. OmniTiler relies on GNOME's own check that the request is recent; a stale request does not switch. There is no extra protection for fullscreen windows, matching the KDE native activation exception.
+- Why: GNOME reports the user's own picks and app requests the same way, so refusing requests would also break links, notifications, docks and app shortcuts. During keyboard and mouse play, most background requests are already stale.
+- Rejected: `Mark urgent only` in this mode; allowing requests over fullscreen only while GNOME's own interface is open; patching GNOME Shell.
+- Assumes / revisit if: mouse movement and controller input do not count as recent input, an X11 request without a timestamp counts as fresh, and an X11 app can update its own activity time. Check a real game, including controller play, before the mode is on by default. Reopen if a game is interrupted during active play, or if Mutter exposes who made the request.
+- Status: active, User 2026-12-24.
 
 ### Urgency mark/clear scope
 - Decision (REQ-ACT-02): product-owned urgency mark/clear is deferred beyond 0.1, decided under the standing Tier 1 alignment rule (User 2026-11-13). No urgency state, wire fields, UI or native mark/clear override is added for 0.1. Preserve KDE native activation ownership and the earlier Windows native-only behavior until the planned indicator; that indicator's cleared-on-visit decision is unchanged.

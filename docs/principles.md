@@ -81,6 +81,7 @@ Durable project trade-off rules, approved by the user.
     ([mechanism limits](decisions/gaming.md#anti-cheat-mechanism-limits)).
   - Performance: no noticeable performance impact while a game runs,
     demonstrated by measurement.
+  - Exception (User 2026-12-24): where a recorded decision follows the host's own check on focus requests, a request the host accepts may switch away from a fullscreen window.
 - Yields to: explicit user actions, for placement, focus and fullscreen
   state. Anti-cheat safety and performance are `absolute`.
 

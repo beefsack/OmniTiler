@@ -16,7 +16,7 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
 | --- | --- | --- | --- | --- |
 | Shared v4 baseline | Bound handshake with capabilities (`sharedNativeRoster` and `nativeDynamicRoster` required on wire), revisioned settings, fresh correlated observations; screen/window inventory and completeness, `closed` as positive evidence, `foregroundKnown`, unified `propertyAttempts` (empty when none), separate focus feedback and creation proof | Apply only latest eligible desired state within authority, subject/lifetime, generation and freshness fences; report exact attempts or real no-calls and independent readbacks; never choose substitute targets | Queue ACK is filing only; disposition is separate from world. Retry by the route's identity; capture incorporation does not imply native apply or command execution | Capabilities, not port names, choose selector/roster, above, native sticky, warp and unavailable-fact behavior; no unsupported setters |
 | KDE / Linux broker | V4 envelope `v,adapter,gen,source,sourceSeq,nativeInvalid,report`; outer envelope alone carries `v`, `report` holds unversioned capture facts, and `tiler-broker` constructs the v4 standalone report with correlation, clock and sequences | Apply only eligible bound capture; renderer projection confers no setter authority | Exact remembered source bytes replay before drain; requester-only Take, Wait is wakeup; retry unremembered rejection with a fresh source | Implemented offline + scoped fixture legs; shared native roster, capability-gated selector, no KDE warp; physical risk-based battery pending ([backlog](../backlog.md)) |
-| GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | Native Mutter workspaces (`all-outputs` or `primary-only`; `nativeDynamicRoster` reflects `dynamic-workspaces` per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true` | Same broker replay/wakeup contract plus [same-owner lock-screen suspend and verified resume](#gnome-lock-lifecycle) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
+| GNOME / Linux broker (Wave 3) | GNOME 48+ Wayland extension via shared `tiler-broker` (`--host gnome`) with optional `inlineCommands` on `DescribeWorld`; declares `FactName::ProcessId` in `unavailableFacts` | 50+ with `per-display-workspaces`: tiler-owned per-output with `windowSuppression` and mapped-inhibition hiding; otherwise native Mutter workspaces (`all-outputs` or `primary-only`; `nativeDynamicRoster` reflects `dynamic-workspaces` per [GN4](../decisions/gnome.md#gnome-workspace-strategy-01-vs-post-01)), live-anchored `St.Widget` overlays, `nonOverlayPager: true`; Amendment (User 2026-12-24) | Same broker replay/wakeup contract plus [same-owner lock-screen suspend and verified resume](#gnome-lock-lifecycle) | Planned Wave 3 ([GNOME decisions](../decisions/gnome.md)) |
 | Typed shared route | Same facts and bound connection using typed values; caller-owned ordered commands; no wire stamps manufactured for JSON | Prepared typed publication and explicit incorporation; same outbound semantics, independent latest-only apply fence | Typed report-only replay with no new command execution; returned per-sequence outcomes, caller owns issuer delivery | Shared implementation proved offline |
 | macOS | Typed in-process route (`tiler-macos`) with bound handshake, revisioned settings, AX/CG observations, and `detachedFullscreenView: true` (`sharedNativeRoster: false`, `maximize: false`) | SIP-on Native Spaces (targeted Dock swipe `os_major >= 27` + MC AX fallback), composed maximize, active border; passive drag and group underlay in Wave 2D | Preserve per-issuer outcomes and in-flight evidence. The v4 pager carries unhomed detached slots for explicit selection. | Adapter landed on `main` (offline + signed fixture legs); signed acceptance of unhomed detached indicator selection, Wave 0/2D fixes, and physical risk-based battery pending ([macOS notes](macos-port-notes.md)) |
 | Windows | Typed in-process route (`tiler-windows`) with bound handshake, revisioned settings and source-first reports; retained warp declared (`warp: true`, `sharedNativeRoster: false`) | Tiler-owned `SW_HIDE` workspaces + crash ledger, dedicated input/render threads, `SWP_ASYNCWINDOWPOS` moves (Wave 2C), exact-once `SetCursorPos` warp lane | Preserve per-issuer outcomes and in-flight evidence | Adapter landed on `main` (offline + unit/live legs); Wave 0/2C fixes and physical risk-based battery pending ([Windows notes](windows-port-notes.md)) |
@@ -67,6 +67,8 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   (`MAX_SETTLED_RESULTS = 1024`) and [inline batch outcomes](#linux-broker-inline-command-batches)
   in the originating capture reply.
   Offline conformance is not native acceptance.
+- Amendment (User 2026-12-24): the GNOME tiler-owned additions to this
+  contract are not yet implemented.
 
 ## Ownership and G4 exceptions
 
@@ -256,6 +258,8 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `nativeDynamicRoster` | bool | no | The host alone creates and removes native workspaces. True requires `hostOwned:true` and `nativeSelectorScope:"all-outputs"` or `"primary-only"`, regardless of `sharedNativeRoster`. No missing-key default. KDE, Windows and macOS declare false. |
 | | `nativeSelectorScope` | `per-output/all-outputs/primary-only` | no | Effective native view selector coupling, not just API availability; ignored when hostOwned=false. Other values are invalid. |
 | | `windowSuppression` | bool | no | Independent recoverable per-window hide mechanism. |
+| | `stateNeutralSuppression` | bool | no | hiding changes no window state. Requires `hostOwned:false` and `windowSuppression:true`. Maximised, fullscreen and minimised windows are then eligible to hide, a hide is confirmed by `hostHidden` with owned suppression, and the apply rule's focus clear applies. In the selection-route and selection-decorate gates only, the derived hidden, overlay-fullscreen and overlay-maximised flags do not withhold a target either; classification and all other overlay uses are unchanged. Amendment (User 2026-12-24). |
+| | `levelTriggeredVisibility` | bool | no | core publishes visibility for every eligible window on every publication, from its home, not only for a selection: shown iff its home is its output's current view. Requires `hostOwned:false` and `windowSuppression:true`, and in 0.1 is true only for GNOME tiler-owned mode. Eligible means homed, not held, excluded or own-excluded, not user-sticky (a transient is judged by its root owner's home and sticky value), not native-owned where ownership is supplied, with readable suppression and visibility facts and a readable home domain. No controlled target is published while the home output's current view is unknown. With `stateNeutralSuppression`, maximised, fullscreen, minimised and host-hidden facts do not block a hide or a show; without it, they block as today. Windows adopts this rule after 0.1. Both capabilities are false for KDE and macOS, and for Windows in 0.1. Amendment (User 2026-12-24). |
 | | `maximize,fullscreen,nativeSticky,above,warp` | bool | no | Native state/stacking/cursor actuation support, not semantic command support or permission. |
 | | `tiledFloatTransfer` | bool | no | Tiled source can become a float while crossing outputs without unsupported remap. |
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=22 entries. |
@@ -295,6 +299,8 @@ identical bare ID in a Desktop position remains a Desktop ID.
   lifecycle. A lone valid screen with no held screens is the exception: it
   remains primary even without a valid designation.
   When a valid non-held primary output is designated on the incoming report and `nativeSticky: true`, `WindowFact.sticky: null` on a distinct valid non-held secondary output means the user pin is unobservable on that static output: core classifies the window as not semantically sticky (preserving any OmniTiler-retained semantic sticky intent) without recording or writing `sticky: false`, while `SetSticky`/`ToggleSticky` still refuse `StateUnknown`. `sticky: null` continues to hold fail-closed on the primary output, on held outputs, and whenever no valid primary is proved.
+  Amendment (User 2026-12-24): the `sticky: null` secondary admission also
+  applies to `hostOwned:false` with `nativeSticky:true` and a proved primary.
 - A change to native selector coupling requires a new handshake before further
   world writes ([D5.2](../decisions/contract.md#host-capabilities-and-settings)).
 - `above:false` forbids persistent project stacking targets; `warp:false`
@@ -751,6 +757,7 @@ continuity and the handling of unresolved native writes.
 | `suppressionAvailable` | bool | yes | Per-window recoverable hide support/readability. |
 | `visibility` | VisibilityFact | no | Current native visibility and recovery ownership. |
 | `detachedSurface` | DetachedRef | required nullable | Exact detached fullscreen membership, null on capability-false hosts. |
+| `homeSeed` | native workspace index | required nullable | read only on a window's first admission with no stored intent. It creates the logical rows, the carry rule gathers the windows onto the active native workspace, relative order is kept and numbers may compact when gaps are pruned, and secondary windows under primary-only have no native history and join the current view. Seeds are not carried on the handshake. Amendment (User 2026-12-24). |
 
 - With `detachedSurface:null`, an omitted or empty `nativeWs` is a read gap,
   explicit null is known neither, and a bounded nonempty ID is Desktop
@@ -772,7 +779,9 @@ continuity and the handling of unresolved native writes.
   visibility/focus/frame facts, not an adapter's logical membership echo.
   Native-owned domains still report nativeWs for core translation. Restart
   intent retains the existing explicit float/tile/sticky classifications;
-  it does not restore a logical workspace/output map. Source checks and the
+  it does not restore a logical workspace/output map except `home`; a
+  record's `home` is restored and no other logical workspace/output map is
+  restored. Amendment (User 2026-12-24). Source checks and the
   distinction from native adoption are recorded in the
   [correction evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#milestone-3-source-checked-corrections).
   [Intent ownership](../decisions/contract.md#intent-ownership-and-persistence).
@@ -803,6 +812,12 @@ continuity and the handling of unresolved native writes.
   heuristic. User-invoked Window-menu Zoom has no readable maximize state and
   is ordinary frame drift, not a native maximize/restore command for this route.
   [M4 amendment](../decisions/contract.md#window-state-commands-r14).
+- Amendment (User 2026-12-24): With `hostOwned:false`, a transient takes its
+  root owner's home, moves with it, and follows it for visibility whatever its
+  own sticky value; `focus` on a window with owned suppression selects its
+  workspace. A transient whose root owner is unreadable or unmanaged is not
+  homed from that root, core publishes no controlled hide for it, and its
+  family stays shown.
 
 ### Neutral classification vocabulary and applicability
 
@@ -2105,6 +2120,11 @@ v2 presentation relay are unchanged.
   [Intent](../decisions/contract.md#intent-ownership-and-persistence),
   [evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-migration.md#b-reconciliations-and-open-points).
 
+- Amendment (User 2026-12-24): A record may carry the window's `home`:
+  workspace ordinal and output identity (manufacturer, model, serial and
+  connector), and the 1024-byte bound is raised to fit the worst case. `home`
+  is restored from the record. Geometry, layout tree, ring and history are
+  still not persisted.
 - Import closes at the window's first successful admission. Core retains pending
   records through held/unreadable observations; after admission it ignores late
   records and never overwrites newer runtime intent. An adapter must return a
@@ -2516,12 +2536,15 @@ v2 presentation relay are unchanged.
    under fresh identity/desktop/foreground/game/fullscreen/visibility/property
    gates and `visibility.fallback:true`, reported as fallback; otherwise report
    not-called and keep visible.
-5. At most one write per lifetime/revision/target. A disagreeing fact never
+5. Amendment (User 2026-12-24): A `stateNeutralSuppression` host may hide
+   after it has cleared native focus from every departing window, including
+   for focusless selections.
+6. At most one write per lifetime/revision/target. A disagreeing fact never
    rewrites that same target at that revision; only new intent grants a new
    authorization stamped with its existing world revision in `visibility.rev`.
    Ordinary observation revisions do not renew it; `VisibilityAttempt.revision`
    names that authorization revision, not the later report's revision.
-6. Issued writes stay spent across supersession/reset; report late visibility
+7. Issued writes stay spent across supersession/reset; report late visibility
    attempt evidence without letting an old target override the new desired target.
 
 - Core freezes switch target sets internally. An exact correlated visibility
@@ -2547,6 +2570,10 @@ v2 presentation relay are unchanged.
   visibilityResults/selectionProofs/visibilitySettled rows, timers or polling.
   [Ordering and accounting](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#normative-apply-rule-contract-text),
   [cross-output barrier](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#phase-0-questions).
+- Amendment (User 2026-12-24): Under `stateNeutralSuppression`, a hide is
+  confirmed by a member hidden with project-owned suppression whatever its
+  minimised state or its host-hidden state on that owned hide. Excluded, held
+  and closed windows still cannot supply this proof.
 
 ## Freshness and recovery
 
