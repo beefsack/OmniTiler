@@ -1569,6 +1569,10 @@ fn panel_c() -> OutputIdentity {
     identity("Acme", "PanelThree", "serial-c", "DP-3")
 }
 
+fn panel_d() -> OutputIdentity {
+    identity("Acme", "PanelFour", "serial-d", "DP-4")
+}
+
 fn emitted_home(reply: &crate::world_report::WorldReplyV4, win: &str) -> Option<IntentHome> {
     reply
         .intent_desired
@@ -3563,5 +3567,784 @@ fn primary_only_host_never_creates_entry() {
             .map(|state| state.home.output.0.as_str()),
         Some("out-gone"),
         "member never reclaimed to the returned display"
+    );
+}
+
+#[test]
+fn ordinary_return_sole_member_nonlast_row_survives_policy_flight() {
+    // Bug 1 repro: ordinary unplug. out-b present at start with w2 sole
+    // on row0 and w3 sole on row1; unplug out-b; return out-b while the
+    // facts are still observed on the survivor (policy flights minted).
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-b", 800),
+                fact("w3", "out-b", 900),
+            ],
+            None,
+            None,
+            vec![
+                stored_record("w2", &home_only(0, &panel_b())),
+                stored_record("w3", &home_only(1, &panel_b())),
+            ],
+        ),
+    );
+    let ring_b_boot = ring_ids(&boot, "out-b");
+    let home2 = member_home(&engine, "w2");
+    let home3 = member_home(&engine, "w3");
+    assert_eq!(home2.output.0, "out-b");
+    assert_eq!(home3.output.0, "out-b");
+    assert_ne!(
+        home2.workspace.0, home3.workspace.0,
+        "distinct rows: {ring_b_boot:?}"
+    );
+
+    let _unplugged = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-b").is_some(),
+        "displaced entry exists"
+    );
+    assert_eq!(member_home(&engine, "w2").output.0, "out-a");
+    assert_eq!(member_home(&engine, "w2").workspace.0, home2.workspace.0);
+    assert_eq!(member_home(&engine, "w3").workspace.0, home3.workspace.0);
+
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let ring_b_back = ring_ids(&back, "out-b");
+    let member2 = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("w2".to_owned()))
+        .cloned();
+    let member3 = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("w3".to_owned()))
+        .cloned();
+    assert!(
+        ring_b_back.iter().any(|id| id == &home2.workspace.0),
+        "return report keeps sole-member nonlast row0 {} on out-b ring {ring_b_back:?} (boot {ring_b_boot:?}); transfers={:?} members w2={member2:?} w3={member3:?}",
+        home2.workspace.0,
+        back.transfers
+    );
+    assert_eq!(
+        member_home(&engine, "w2"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: home2.workspace.clone()
+        },
+        "w2 home survives return report; ring_b={ring_b_back:?} transfers={:?}",
+        back.transfers
+    );
+    assert_eq!(
+        member_home(&engine, "w3"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: home3.workspace.clone()
+        },
+    );
+
+    // Next report, facts still on survivor: member must not be evicted
+    // and re-admitted as a newcomer losing its home.
+    let _still = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w2"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: home2.workspace.clone()
+        },
+        "w2 home survives next report"
+    );
+
+    // Arrival on origin settles home.
+    let landed = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-b", 800),
+                fact("w3", "out-b", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w2"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: home2.workspace.clone()
+        },
+    );
+    assert_eq!(
+        emitted_home(&landed, "w2").map(|h| h.ordinal),
+        Some(member_position(&engine, "w2", "out-b") as u32)
+    );
+}
+
+#[test]
+fn cross_entry_send_sole_member_on_returning_nonlast_row_survives() {
+    // Bug 1 repro (Reviewer probe PB4j): two synthetic entries from
+    // restored homes share the survivor. The focused window is sent
+    // onto the second entry's first owned row; that row's original
+    // window then closes, leaving the sent window sole member on a
+    // non-trailing owned row. When the second entry's display returns
+    // while the window is still factually on the survivor (return scan
+    // mints a fresh policy flight), the row must survive with its
+    // member homed.
+    let mut engine = engine_with_caps(caps_level());
+    let a = screen("out-a", 0, panel_a());
+    let b = screen("out-b", 800, panel_b());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![a.clone(), b.clone()],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 100),
+                fact("w3", "out-a", 200),
+            ],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(0, &panel_gone())),
+                stored_record("w2", &home_only(1, &panel_c())),
+                stored_record("w3", &home_only(0, &panel_c())),
+            ],
+        ),
+    );
+    let entry_c = entry_for_serial(&engine, "serial-c").expect("entry C").1;
+    assert_eq!(entry_c.workspaces.len(), 2, "entry C owns two rows");
+    let c_first = entry_c.workspaces[0].clone();
+    let c_second = entry_c.workspaces[1].clone();
+    assert_eq!(member_home(&engine, "w3").workspace.0, c_first);
+    assert_eq!(member_home(&engine, "w2").workspace.0, c_second);
+
+    // w3 closes: C's first row empties.
+    let _r2 = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![a.clone(), b.clone()],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        !engine
+            .world
+            .workspace
+            .members
+            .contains_key(&WindowId("w3".to_owned()))
+    );
+
+    // Focused w1 is sent onto C's first owned row (same report home).
+    let _r3 = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![a.clone(), b.clone()],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            Some(3),
+            Some(WorldCommand::Send {
+                window: WindowSubject::Window(WindowId("w1".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(c_first.clone()),
+                follow: false,
+            }),
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(c_first.clone())
+        },
+        "focused send lands w1 sole on C first row immediately"
+    );
+    let _r4 = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![a.clone(), b.clone()],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").workspace.0, c_first);
+
+    // X's display returns alone; w1 stays homed via C.
+    let gone = screen("out-gone", 1600, panel_gone());
+    let _r5 = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![a.clone(), b.clone(), gone],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "X reclaimed alone"
+    );
+    assert_eq!(member_home(&engine, "w1").workspace.0, c_first);
+
+    // C returns while w1 is still factually on the survivor: the
+    // return scan mints a policy flight for w1 (fact not on origin).
+    let c_screen = screen("out-c", 2400, panel_c());
+    let back = accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![a, b, screen("out-gone", 1600, panel_gone()), c_screen],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let ring_c = ring_ids(&back, "out-c");
+    assert!(
+        ring_c.iter().any(|id| id == &c_first),
+        "returning non-trailing row {c_first} kept on out-c ring {ring_c:?}"
+    );
+    assert_eq!(
+        member_home(&engine, "w1"),
+        DomainKey {
+            output: OutputId("out-c".to_owned()),
+            workspace: WorkspaceId(c_first.clone())
+        },
+        "sole member home survives C return"
+    );
+    assert_eq!(
+        member_home(&engine, "w2"),
+        DomainKey {
+            output: OutputId("out-c".to_owned()),
+            workspace: WorkspaceId(c_second.clone())
+        },
+        "trailing-row member home survives C return"
+    );
+}
+
+fn edge_screens() -> Vec<ScreenReport> {
+    vec![
+        screen("out-a", 0, panel_a()),
+        screen("out-b", 800, panel_b()),
+        screen("out-c", 1600, panel_c()),
+        screen("out-d", 2400, panel_d()),
+    ]
+}
+
+fn edge_screens_no_d() -> Vec<ScreenReport> {
+    vec![
+        screen("out-a", 0, panel_a()),
+        screen("out-b", 800, panel_b()),
+        screen("out-c", 1600, panel_c()),
+    ]
+}
+
+/// Ordinary boot on A/B/C/D, then unplug the edge display D: w2/w3
+/// displace onto C (their nearest survivor, still touching B).
+fn boot_edge_displaced() -> (WorldEngine, String, String) {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            edge_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-d", 2400),
+                fact("w3", "out-d", 2500),
+            ],
+            None,
+            None,
+            vec![
+                stored_record("w2", &home_only(0, &panel_d())),
+                stored_record("w3", &home_only(1, &panel_d())),
+            ],
+        ),
+    );
+    let row0 = member_home(&engine, "w2").workspace.0;
+    let row1 = member_home(&engine, "w3").workspace.0;
+    assert_eq!(member_home(&engine, "w2").output.0, "out-d");
+    assert_ne!(row0, row1);
+    let _gone = accepted(
+        &mut engine,
+        &report(
+            2,
+            edge_screens_no_d(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-c", 1600),
+                fact("w3", "out-c", 1700),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        entry_for_serial(&engine, "serial-d")
+            .expect("entry D")
+            .1
+            .dest,
+        "out-c",
+        "D displaces onto nearest survivor C"
+    );
+    (engine, row0, row1)
+}
+
+fn displaced_c_facts() -> Vec<WindowFact> {
+    vec![
+        fact("w1", "out-a", 0),
+        fact("w2", "out-c", 1600),
+        fact("w3", "out-c", 1700),
+    ]
+}
+
+fn has_pullback(reply: &crate::world_report::WorldReplyV4, window: &str) -> bool {
+    reply.transfers.iter().any(|t| {
+        t.operation_id.starts_with("op-hp")
+            && matches!(&t.kind, crate::world_report::TransferKind::Window(w) if w.0 == window)
+    })
+}
+
+#[test]
+fn ordinary_edge_move_out_in_flight_at_return_lands_on_target() {
+    let (mut engine, row0, _row1) = boot_edge_displaced();
+    let moved = accepted(
+        &mut engine,
+        &report(
+            3,
+            edge_screens_no_d(),
+            displaced_c_facts(),
+            Some(10),
+            Some(WorldCommand::MoveDirectional {
+                window: WindowSubject::Window(WindowId("w2".to_owned())),
+                direction: crate::directional::Direction::Left,
+                same_axis: crate::directional::SameAxisMove::GroupWithNeighbor,
+            }),
+            Vec::new(),
+        ),
+    );
+    assert!(
+        any_transfer_for(&moved, "w2"),
+        "move flight minted: {:?}",
+        moved.transfers
+    );
+
+    // D returns while the move to B is still in flight.
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            edge_screens(),
+            displaced_c_facts(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        ring_ids(&back, "out-d").iter().any(|id| id == &row0),
+        "mover row survives return report: {:?}",
+        ring_ids(&back, "out-d")
+    );
+    assert_eq!(
+        member_home(&engine, "w2"),
+        DomainKey {
+            output: OutputId("out-d".to_owned()),
+            workspace: WorkspaceId(row0.clone())
+        },
+        "mover survives return report at its source row"
+    );
+    assert!(
+        !has_pullback(&back, "w2"),
+        "no pull-back at return: {:?}",
+        back.transfers
+    );
+
+    // Soak with the fact still on C: flight stays live toward B.
+    let soak = accepted(
+        &mut engine,
+        &report(
+            5,
+            edge_screens(),
+            displaced_c_facts(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        any_transfer_for(&soak, "w2"),
+        "flight still live in soak: {:?}",
+        soak.transfers
+    );
+    assert!(
+        !has_pullback(&soak, "w2"),
+        "no pull-back in soak: {:?}",
+        soak.transfers
+    );
+
+    // Landing observed on B: the window stays where sent and the
+    // flight retires.
+    let landed_facts = vec![
+        fact("w1", "out-a", 0),
+        fact("w2", "out-b", 800),
+        fact("w3", "out-c", 1700),
+    ];
+    let _landed = accepted(
+        &mut engine,
+        &report(
+            6,
+            edge_screens(),
+            landed_facts.clone(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w2").output.0,
+        "out-b",
+        "landed move stays sent"
+    );
+    let still = accepted(
+        &mut engine,
+        &report(7, edge_screens(), landed_facts, None, None, Vec::new()),
+    );
+    assert_eq!(member_home(&engine, "w2").output.0, "out-b");
+    assert!(
+        !any_transfer_for(&still, "w2"),
+        "flight retired after landing: {:?}",
+        still.transfers
+    );
+}
+
+#[test]
+fn ordinary_edge_send_out_in_flight_at_return_lands_on_target() {
+    let (mut engine, row0, _row1) = boot_edge_displaced();
+    // The send mover must be the observed focus (facts[0]) to issue.
+    let mut send_facts = displaced_c_facts();
+    send_facts.swap(0, 2);
+    let sent = accepted(
+        &mut engine,
+        &report(
+            3,
+            edge_screens_no_d(),
+            send_facts,
+            Some(11),
+            Some(WorldCommand::SendDirectional {
+                window: WindowSubject::Window(WindowId("w3".to_owned())),
+                direction: crate::directional::Direction::Left,
+                follow: false,
+            }),
+            Vec::new(),
+        ),
+    );
+    assert!(
+        any_transfer_for(&sent, "w3"),
+        "send flight minted: {:?}",
+        sent.transfers
+    );
+    assert_eq!(
+        member_home(&engine, "w3").output.0,
+        "out-b",
+        "send commits target at mint"
+    );
+
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            edge_screens(),
+            displaced_c_facts(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    // The sender's own row is empty once committed away and may trim;
+    // the resident sibling row (fresh policy flight) survives.
+    assert!(
+        ring_ids(&back, "out-d").iter().any(|id| id == &row0),
+        "resident row survives return report: {:?}",
+        ring_ids(&back, "out-d")
+    );
+    assert_eq!(
+        member_home(&engine, "w3").output.0,
+        "out-b",
+        "send stays committed at return"
+    );
+    assert!(
+        !has_pullback(&back, "w3"),
+        "no pull-back at return: {:?}",
+        back.transfers
+    );
+
+    let soak = accepted(
+        &mut engine,
+        &report(
+            5,
+            edge_screens(),
+            displaced_c_facts(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        any_transfer_for(&soak, "w3"),
+        "flight still live in soak: {:?}",
+        soak.transfers
+    );
+
+    let landed_facts = vec![
+        fact("w1", "out-a", 0),
+        fact("w2", "out-c", 1600),
+        fact("w3", "out-b", 900),
+    ];
+    let _landed = accepted(
+        &mut engine,
+        &report(
+            6,
+            edge_screens(),
+            landed_facts.clone(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w3").output.0,
+        "out-b",
+        "landed send stays sent"
+    );
+    let still = accepted(
+        &mut engine,
+        &report(7, edge_screens(), landed_facts, None, None, Vec::new()),
+    );
+    assert_eq!(member_home(&engine, "w3").output.0, "out-b");
+    assert!(
+        !any_transfer_for(&still, "w3"),
+        "flight retired after landing: {:?}",
+        still.transfers
+    );
+}
+
+#[test]
+fn native_drag_waiting_window_on_synthetic_entry_treated_as_user_move() {
+    // Synthetic entry: panel_gone is missing at start, so w1 waits on
+    // its restored row hosted by out-a. Dragging it to out-b's view
+    // (observed fact on out-b) is a user move: when panel_gone
+    // returns, w1 must stay where dragged and store the new home.
+    // The ordinary twin (panel present at boot, then unplugged) must
+    // end in exactly the same state relative to its drag target.
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    let view_b = ring_ids(&boot, "out-b")[0].clone();
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_some(),
+        "synthetic entry exists"
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-a",
+        "waiting on survivor host"
+    );
+    let dragged_facts = vec![fact("w1", "out-b", 800), fact("w2", "out-b", 900)];
+    let _dragged = accepted(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            dragged_facts.clone(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(view_b.clone())
+        },
+        "drag adopts the target view as the new home"
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-b", 800, panel_b()),
+                screen("out-gone", 1600, panel_gone()),
+            ],
+            dragged_facts,
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1"),
+        DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(view_b.clone())
+        },
+        "dragged window not pulled back on return"
+    );
+    assert!(
+        !has_pullback(&back, "w1"),
+        "no pull-back flight: {:?}",
+        back.transfers
+    );
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-b".to_owned()),
+        "new home stored"
+    );
+
+    // Ordinary twin: panel_gone present at boot, unplugged onto out-b,
+    // dragged to out-a's view, then returned.
+    let mut ordinary = engine_with_caps(caps_level());
+    let three = vec![
+        screen("out-a", 0, panel_a()),
+        screen("out-b", 800, panel_b()),
+        screen("out-gone", 1600, panel_gone()),
+    ];
+    let oboot = accepted(
+        &mut ordinary,
+        &report(
+            1,
+            three.clone(),
+            vec![fact("w1", "out-gone", 1600), fact("w2", "out-b", 800)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    let view_a = ring_ids(&oboot, "out-a")[0].clone();
+    assert_eq!(member_home(&ordinary, "w1").output.0, "out-gone");
+    let gone_facts = vec![fact("w1", "out-b", 800), fact("w2", "out-b", 900)];
+    let _unplugged = accepted(
+        &mut ordinary,
+        &report(2, two_screens(), gone_facts, None, None, Vec::new()),
+    );
+    assert_eq!(
+        entry_for_serial(&ordinary, "serial-gone")
+            .expect("entry")
+            .1
+            .dest,
+        "out-b",
+        "displaced onto nearest survivor"
+    );
+    let dragged_a = vec![fact("w1", "out-a", 0), fact("w2", "out-b", 900)];
+    let _dragged2 = accepted(
+        &mut ordinary,
+        &report(3, two_screens(), dragged_a.clone(), None, None, Vec::new()),
+    );
+    assert_eq!(
+        member_home(&ordinary, "w1"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(view_a.clone())
+        },
+        "ordinary drag adopts the target view"
+    );
+    let back2 = accepted(
+        &mut ordinary,
+        &report(4, three, dragged_a, None, None, Vec::new()),
+    );
+    assert_eq!(
+        member_home(&ordinary, "w1"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(view_a.clone())
+        },
+        "ordinary dragged window not pulled back on return"
+    );
+    assert!(
+        !has_pullback(&back2, "w1"),
+        "no pull-back flight: {:?}",
+        back2.transfers
+    );
+    assert_eq!(
+        emitted_home(&back2, "w1").and_then(|h| h.serial),
+        Some("serial-a".to_owned()),
+        "new home stored"
     );
 }

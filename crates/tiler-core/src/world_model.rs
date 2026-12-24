@@ -572,6 +572,26 @@ impl WorldTransaction<'_> {
                     // homing (rehome covers it) for a later report.
                     let _ = self.relocate_session_for_move(&source, &target);
                 }
+                // Outstanding flights whose target names a returning
+                // row on the dest (hosting) handle follow the row
+                // home: the stale target would dangle once the row
+                // leaves the survivor, and lifecycle's retained check
+                // reads flight keys literally, so the returned row
+                // would prune and its member evict before the flight
+                // can land. Source keys stay verbatim: settlement
+                // evidence (attempt preimages, arrival proofs) is
+                // keyed to them.
+                for retained in &mut self.world.settlement.retained {
+                    if retained.policy || matches!(retained.target.kind, TransferKind::View) {
+                        continue;
+                    }
+                    let target_output = retained.target.target_output.0.clone();
+                    if (target_output == entry.dest || target_output == origin)
+                        && owned.contains(&retained.target.target_workspace)
+                    {
+                        retained.target.target_output = origin_id.clone();
+                    }
+                }
                 for id in &owned {
                     fresh_views.push((origin_id.clone(), id.clone()));
                 }

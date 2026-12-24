@@ -1724,6 +1724,97 @@ fn unrecovered_refusal_suppresses_plan_while_preserving_scoped_guards() {
     );
 }
 
+fn identified_screen(output: &str, x: i32, serial: &str) -> tiler_core::world_report::ScreenReport {
+    let mut row = super::screen(output, x);
+    row.identity = tiler_core::world_report::OutputIdentity {
+        manufacturer: Some("Acme".to_owned()),
+        model: Some(format!("Panel-{serial}")),
+        serial: Some(serial.to_owned()),
+        connector: Some(format!("conn-{serial}")),
+    };
+    row
+}
+
+// Bug 1 slots regression: sole members on returning owned rows
+// survive the return report (and the next) with their homes intact.
+#[test]
+fn slots_return_sole_member_rows_survive() {
+    let mut engine = slot_engine();
+    let screens2 = vec![
+        identified_screen(DP, 0, "a"),
+        identified_screen(HDMI, 800, "b"),
+    ];
+    let boot = capture(
+        1,
+        ORDER,
+        ["d1", "d1"],
+        &[("a", DP, "d1"), ("b", HDMI, "d1"), ("c", HDMI, "d2")],
+    );
+    let mut boot = boot;
+    boot.screens = screens2.clone();
+    let boot_reply = accepted(&mut engine, &boot);
+    let b_ws_b = member_workspace(&boot_reply, "b");
+    let b_ws_c = member_workspace(&boot_reply, "c");
+    // Disconnect HDMI: windows now observed on DP with same shared desktops.
+    let mut gone = capture(
+        2,
+        ORDER,
+        ["d1", "d1"],
+        &[("a", DP, "d1"), ("b", DP, "d1"), ("c", DP, "d2")],
+    );
+    gone.screens = vec![identified_screen(DP, 0, "a")];
+    gone.native = vec![native_obs_occ(
+        DP,
+        ORDER,
+        Some("d1"),
+        &[Some(2), Some(1), Some(0)],
+    )];
+    let _gone_reply = accepted(&mut engine, &gone);
+    // Settle the displacement plan like a producer applying it.
+    if let Some(plan) = engine.desired_shared_roster_plan().cloned() {
+        let fb = exact_plan_feedback(&plan, &["d4", "d5", "d6"]);
+        let mut settled = capture(
+            30,
+            &["d1", "d2", "d3", "d4"],
+            ["d1", "d1"],
+            &[("a", DP, "d1"), ("b", DP, "d2"), ("c", DP, "d3")],
+        );
+        settled.screens = vec![identified_screen(DP, 0, "a")];
+        settled.native = vec![native_obs_occ(
+            DP,
+            &["d1", "d2", "d3", "d4"],
+            Some("d1"),
+            &[Some(1), Some(1), Some(1), Some(0)],
+        )];
+        let _settled_reply = apply_feedback(&mut engine, &settled, &fb);
+    }
+    // Return HDMI: facts still on DP.
+    let mut back = capture(
+        31,
+        &["d1", "d2", "d3", "d4"],
+        ["d1", "d1"],
+        &[("a", DP, "d1"), ("b", DP, "d2"), ("c", DP, "d3")],
+    );
+    back.screens = screens2.clone();
+    let back_reply = accepted(&mut engine, &back);
+    // Next report, still on DP.
+    let mut still = capture(
+        32,
+        &["d1", "d2", "d3", "d4"],
+        ["d1", "d1"],
+        &[("a", DP, "d1"), ("b", DP, "d2"), ("c", DP, "d3")],
+    );
+    still.screens = screens2.clone();
+    let still_reply = accepted(&mut engine, &still);
+    assert!(
+        ring_ids(&back_reply, HDMI).iter().any(|id| id == b_ws_b),
+        "return reply keeps b row {b_ws_b} on HDMI ring {:?}",
+        ring_ids(&back_reply, HDMI)
+    );
+    assert_eq!(member_workspace(&still_reply, "b"), b_ws_b);
+    assert_eq!(member_workspace(&still_reply, "c"), b_ws_c);
+}
+
 #[test]
 fn recovered_suppressed_transfer_does_not_hold_output_writes_indefinitely() {
     let mut engine = slot_engine();

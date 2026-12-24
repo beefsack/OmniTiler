@@ -16,9 +16,34 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::{OutputId, WorkspaceId};
 use crate::session::DomainKey;
-use crate::world_report::TilingMode;
+use crate::world_report::{TilingMode, TransferKind};
 
 impl WorldTransaction<'_> {
+    /// Whether an outstanding flight keeps this row alive: the
+    /// flight names the row as its source or target (by workspace
+    /// id, whose keys may still name a hosting survivor handle
+    /// after a display return rekeyed the member home here) and
+    /// the flight's own window is homed on the row. Landing or a
+    /// refusal settles the flight from later observed evidence;
+    /// pruning the row meanwhile would evict the member first.
+    pub(crate) fn flight_retains_row(&self, output: &str, id: &str) -> bool {
+        let homed_here = |window: &crate::directional::WindowId| {
+            self.world
+                .workspace
+                .members
+                .get(window)
+                .is_some_and(|state| state.home.output.0 == output && state.home.workspace.0 == id)
+        };
+        self.world.settlement.retained.iter().any(|r| {
+            (r.source_workspace == id || r.target.target_workspace == id)
+                && match &r.target.kind {
+                    TransferKind::Window(window) => homed_here(window),
+                    TransferKind::Migration => r.members.iter().any(&homed_here),
+                    TransferKind::View => false,
+                }
+        })
+    }
+
     /// Synthetic trailing lifecycle: per-screen prune/append over
     /// homed occupancy plus equal-count padding, then the live-view
     /// fallback. Caller owns the GN4 gate (see module docs); this
@@ -272,6 +297,7 @@ impl WorldTransaction<'_> {
                             occupied: occupied.contains(&scoped),
                             retained: sticky_homed.contains(&scoped)
                                 || hosted.contains(&scoped)
+                                || self.flight_retains_row(output, id)
                                 || self.world.settlement.retained.iter().any(|r| {
                                     (r.target.target_output.0 == *output
                                         && r.target.target_workspace == *id)

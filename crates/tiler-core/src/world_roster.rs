@@ -810,6 +810,7 @@ impl WorldTransaction<'_> {
                         let retained =
                             holds_padding_prefix
                                 || held.contains(&home)
+                                || self.flight_retains_row(&out.0, id)
                                 || self.world.staged.held_windows.iter().any(|window| {
                                     self.core_homing(&window.window).as_ref() == Some(&home)
                                 })
