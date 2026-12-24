@@ -668,6 +668,7 @@ declare module "gi://GioUnix" {
 
 declare module "gi://GLib" {
     export function source_remove(id: number): void;
+    export function getenv(key: string): string | null;
     export function uuid_string_random(): string;
     // G_PRIORITY_DEFAULT=0, G_PRIORITY_DEFAULT_IDLE=200. Mutter's
     // prefs reload queues at DEFAULT_IDLE+10, so rebind idles run
@@ -689,6 +690,7 @@ declare module "gi://GLib" {
 
     const GlibDefault: {
         Variant: typeof Variant;
+        getenv: typeof getenv;
         uuid_string_random: typeof uuid_string_random;
         source_remove: typeof source_remove;
         PRIORITY_DEFAULT: typeof PRIORITY_DEFAULT;

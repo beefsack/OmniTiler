@@ -165,6 +165,40 @@ then proved fixed.
   sequence and frame rather than comparing IDs. Summary `w-*` IDs are
   positional and can renumber after a close.
 
+#### Tiler-owned mode in the devkit (stage 4 developer switch)
+
+The per-display tiler-owned mode (design stage 4) can be exercised in this
+private devkit only, behind a developer switch. It is not the user-facing
+setting (that GSettings key and Settings toggle are stage 5) and it is off
+unless the launcher flag is given:
+
+```sh
+just dev-gnome --devkit --owned-dev --scope-class OmniTilerTestWindow
+```
+
+Combine it with the `--add-monitor` wrapper above for two outputs. The flag
+is refused with `--live`, `--live-restage`, `--nested`, `--live-remove-autostart`
+and the bare foreground mode (plain `just dev`), before anything is staged or
+spawned. The launcher sets `OMNITILER_DEV_OWNED_MODE=1` only for this devkit
+launch, where it reaches the spawned Shell through `dbus-run-session`
+inheritance; in every other mode it strips any inherited value from its own
+environment. Never export the variable into a login session: the extension
+reads it from the Shell process environment at enable, so a login Shell that
+carries it would enter owned mode when the extension is enabled there.
+
+Verify on the private bus that the Shell journal shows
+`[omnitiler] event=owned-mode-on source=dev-env` and the broker summary shows
+the owned declaration (`hostOwned: false`). On a Shell below 50 (no
+`inhibit_mapped` trio) the extension logs one
+`event=owned-mode-refused ... needs=GNOME-50+ fallback=native` line and stays
+in native mode. Known stage 4 limits: GNOME's own workspace keys are not taken
+over yet and the pager cells are not actionable in this mode, so drive
+per-display switches with the OmniTiler chords (focus a window on the target
+display first): `Super+1`..`Super+9` select, `Super+Shift+1`.. send and
+follow, and `Super+Ctrl+Alt+arrow` send to another output and follow. The
+`workspace-stay-*`, `send-output-*-stay` and `migrate-workspace-*` actions
+have no default binding, so bind them on the private bus first if needed.
+
 A two-output devkit result is reproduction and development evidence. The D1
 follow-send retest on physical outputs passed separately; see
 [Live Evidence](#live-evidence).

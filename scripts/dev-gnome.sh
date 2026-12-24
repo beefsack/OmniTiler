@@ -6,6 +6,7 @@ uuid=omnitiler@omnitiler.com
 mode=
 scope=
 shortcut_recovery=
+owned_dev=
 # Foreground session (no explicit mode): bare = broker normal level,
 # verbose also enables extension debug-logging, trace adds OMNITILER_TRACE=1.
 fg_word= foreground=0 fg_stage_op=none
@@ -135,11 +136,15 @@ while (( $# )); do
       [[ -z "$shortcut_recovery" ]] || die 'duplicate --shortcut-recovery-autostart'
       shortcut_recovery=1
       ;;
+    --owned-dev)
+      [[ -z "$owned_dev" ]] || die 'duplicate --owned-dev'
+      owned_dev=1
+      ;;
     verbose|trace)
       [[ -z "$mode" && -z "$fg_word" ]] || die "unknown argument '$1' (expected a single foreground 'verbose' or 'trace')"
       fg_word="$1"
       ;;
-    *) die "unknown argument '$1' (expected --live, --live-restage, --nested, --devkit, --live-remove-autostart, --live --shortcut-recovery-autostart or --scope-class APP_ID)" ;;
+    *) die "unknown argument '$1' (expected --live, --live-restage, --nested, --devkit, --live-remove-autostart, --live --shortcut-recovery-autostart, --devkit --owned-dev or --scope-class APP_ID)" ;;
   esac
   shift
 done
@@ -152,6 +157,24 @@ done
 # post-install autostart staging to roll back after the swap.
 [[ -z "$shortcut_recovery" || ( "$mode" == --live && "$foreground" == 0 ) ]] \
   || die '--shortcut-recovery-autostart can only be combined with --live'
+
+# Tiler-owned mode is a private-devkit-only developer switch: the
+# extension reads OMNITILER_DEV_OWNED_MODE from the environment of
+# the Shell process it runs in, and only the devkit launch spawns
+# that Shell from this script (its dbus-run-session child inherits
+# exported variables). Every other mode strips any inherited
+# value, so it cannot reach a spawned Shell or broker from the
+# launching environment; the already-running real Shell used by
+# the foreground and --live modes never inherits this script's
+# environment at all.
+[[ -z "$owned_dev" || "$mode" == --devkit ]] \
+  || die '--owned-dev can only be combined with --devkit (the private devkit; never the real session)'
+if [[ "$mode" == --devkit && -n "$owned_dev" ]]; then
+  export OMNITILER_DEV_OWNED_MODE=1
+  printf 'just dev-gnome: tiler-owned dev switch on for this private devkit only\n'
+else
+  unset OMNITILER_DEV_OWNED_MODE
+fi
 
 if [[ "$mode" == --live-remove-autostart ]]; then
   [[ -z "$scope" ]] || die '--scope-class cannot be combined with --live-remove-autostart'

@@ -29,6 +29,9 @@ class FakeVariant {
 
 const GLibDefault = {
     Variant: FakeVariant,
+    getenv(name: string): string | null {
+        return gjsFake.env.get(name) ?? null;
+    },
     PRIORITY_DEFAULT: 0,
     PRIORITY_DEFAULT_IDLE: 200,
     uuid_string_random(): string {

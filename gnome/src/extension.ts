@@ -25,6 +25,7 @@ import { normalizeScopeClassList, readBakedScopeClass } from "./observe";
 import { createOmnitilerLogger } from "./log";
 import {
     MUTTER_SCHEMA,
+    OWNED_DEV_ENV_KEY,
     armOwnedVisibility,
     cancelShowSettleWait,
     clearRetained,
@@ -34,6 +35,7 @@ import {
     gnomeCapabilities,
     gnomeIdentity,
     gnomeOwnedCapabilities,
+    ownedDevSwitchRequested,
     readExtensionBool,
     readWorkspaceGates,
     resolveOwnedMode,
@@ -98,11 +100,23 @@ export default class OmnitilerExtension extends Extension {
         // the probe verdict is recorded and, in owned mode, the
         // ledger arms here - before the enable sweep and
         // independent of whether settings are readable below.
-        // No developer setting is wired yet, so the requested
-        // input stays false and runtime owned mode remains
-        // unreachable (stage 5 connects the GSettings key).
-        state.ownedMode = resolveOwnedMode(false, state.visibility.available);
+        // The requested input is the developer-only switch
+        // (environment variable the private-devkit launcher
+        // sets and strips everywhere else); stage 5 connects
+        // the user-facing GSettings key.
+        let devSwitch = false;
+        try {
+            devSwitch = ownedDevSwitchRequested(GLib.getenv(OWNED_DEV_ENV_KEY));
+        } catch (error) {
+            void error;
+        }
+        state.ownedMode = resolveOwnedMode(devSwitch, state.visibility.available);
         armOwnedVisibility(state);
+        if (state.ownedMode) {
+            state.log.info("event=owned-mode-on source=dev-env");
+        } else if (devSwitch) {
+            state.log.warn("event=owned-mode-refused reason=visibility-unavailable needs=GNOME-50+ fallback=native");
+        }
         try {
             state.visibility.releaseAllAndSweep("enable");
         } catch (error) {

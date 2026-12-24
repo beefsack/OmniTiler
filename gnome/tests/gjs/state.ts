@@ -96,6 +96,8 @@ export interface RecordedDbusCall {
 }
 
 export const gjsFake = {
+    // GLib.getenv backing store (the owned-mode dev switch).
+    env: new Map<string, string>(),
     wayland: true,
     waylandPresent: true,
     settings: null as FakeSettings | null,
@@ -188,6 +190,7 @@ export const gjsFake = {
     pagerSettingsProbes: [] as string[],
     pagerSettingsLaunches: [] as Array<{ id: string; uris: string[] }>,
     reset(): void {
+        this.env = new Map<string, string>();
         this.wayland = true;
         this.waylandPresent = true;
         this.settings = null;

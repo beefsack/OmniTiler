@@ -79,7 +79,7 @@ cat > "$FAKE_BIN/gnome-shell" <<'EOF'
 case "${1:-}" in
   --version) printf 'GNOME Shell 51.1\n' ;;
   --help) printf '%s\n' 'Usage:' '  --nested   run a nested instance' '  --devkit   run a devkit instance' ;;
-  *) : ;;
+  *) if [[ -n "${DEV_GNOME_TEST_SHELL_ENV_LOG:-}" ]]; then printf 'owned=%s\n' "${OMNITILER_DEV_OWNED_MODE:-unset}" >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"; fi ;;
 esac
 EOF
 cat > "$FAKE_BIN/gnome-extensions" <<'EOF'
@@ -618,6 +618,95 @@ DISPLAY_VALUE=fake-display invoke --devkit
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "devkit exited $CODE"; }
 [[ ! -e "$DEST" && ! -e "$CONFIG/autostart" ]] || fail 'devkit touched the autostart area'
 ok 'devkit does not touch the autostart area'
+
+# --owned-dev is a private-devkit-only developer switch: with
+# --devkit it exports OMNITILER_DEV_OWNED_MODE=1 to the spawned
+# Shell (through dbus-run-session inheritance); an inherited value
+# is stripped in every other mode that spawns a Shell, and the
+# flag itself is refused everywhere else before anything happens.
+fresh_case owned-devkit
+export DEV_GNOME_TEST_SHELL_ENV_LOG="$CASE/shell-env.log"
+DISPLAY_VALUE=fake-display invoke --devkit --owned-dev
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "devkit with owned-dev exited $CODE"; }
+assert_contains "$OUT" 'tiler-owned dev switch on for this private devkit only'
+grep -Fxq -- 'owned=1' "$CASE/shell-env.log" || fail 'devkit Shell did not inherit OMNITILER_DEV_OWNED_MODE=1'
+[[ ! -e "$DEST" && ! -e "$CONFIG/autostart" ]] || fail 'owned devkit touched the autostart area'
+ok '--owned-dev with --devkit exports the switch to the private Shell'
+
+fresh_case owned-devkit-flag-first
+export DEV_GNOME_TEST_SHELL_ENV_LOG="$CASE/shell-env.log"
+DISPLAY_VALUE=fake-display invoke --owned-dev --devkit
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "owned-dev before devkit exited $CODE"; }
+grep -Fxq -- 'owned=1' "$CASE/shell-env.log" || fail 'flag-first devkit Shell did not inherit the switch'
+ok '--owned-dev before --devkit is accepted'
+
+fresh_case owned-inherited-devkit
+export DEV_GNOME_TEST_SHELL_ENV_LOG="$CASE/shell-env.log"
+export OMNITILER_DEV_OWNED_MODE=1
+DISPLAY_VALUE=fake-display invoke --devkit
+unset OMNITILER_DEV_OWNED_MODE
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "devkit with inherited switch exited $CODE"; }
+grep -Fxq -- 'owned=unset' "$CASE/shell-env.log" || fail 'inherited switch reached the devkit Shell without the flag'
+ok 'an inherited switch is stripped for --devkit without the flag'
+
+fresh_case owned-inherited-nested
+export DEV_GNOME_TEST_SHELL_ENV_LOG="$CASE/shell-env.log"
+export OMNITILER_DEV_OWNED_MODE=1
+DISPLAY_VALUE=fake-display invoke --nested
+unset OMNITILER_DEV_OWNED_MODE
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "nested with inherited switch exited $CODE"; }
+grep -Fxq -- 'owned=unset' "$CASE/shell-env.log" || fail 'inherited switch reached the nested Shell'
+ok 'an inherited switch is stripped for --nested'
+
+fresh_case owned-refused-live
+invoke --live --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "live with owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" '--owned-dev can only be combined with --devkit'
+[[ ! -e "$INSTALL" ]] || fail 'refused live with owned-dev staged an install'
+ok '--owned-dev is refused with --live and stages nothing'
+
+fresh_case owned-refused-restage
+invoke --live-restage --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "restage with owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" '--owned-dev can only be combined with --devkit'
+ok '--owned-dev is refused with --live-restage'
+
+fresh_case owned-refused-nested
+export DEV_GNOME_TEST_SHELL_ENV_LOG="$CASE/shell-env.log"
+DISPLAY_VALUE=fake-display invoke --nested --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "nested with owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" '--owned-dev can only be combined with --devkit'
+[[ ! -e "$CASE/shell-env.log" ]] || fail 'refused nested with owned-dev spawned a Shell'
+ok '--owned-dev is refused with --nested and spawns nothing'
+
+fresh_case owned-refused-bare
+invoke --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "bare foreground with owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" '--owned-dev can only be combined with --devkit'
+[[ ! -e "$INSTALL" ]] || fail 'refused bare owned-dev staged something'
+ok '--owned-dev is refused in the bare foreground mode (plain just dev)'
+
+fresh_case owned-refused-verbose
+invoke verbose --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "verbose with owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" '--owned-dev can only be combined with --devkit'
+ok '--owned-dev is refused with the foreground verbose word'
+
+fresh_case owned-refused-remove
+mkdir -p -- "$(dirname -- "$DEST")"
+printf '%s\n' "$OWNER_TAG" > "$DEST"
+invoke --live-remove-autostart --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "teardown with owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" '--owned-dev can only be combined with --devkit'
+[[ "$(cat "$DEST")" == "$OWNER_TAG" ]] || fail 'refused teardown with owned-dev touched the staged entry'
+ok '--owned-dev is refused with --live-remove-autostart and leaves the entry alone'
+
+fresh_case owned-duplicate
+DISPLAY_VALUE=fake-display invoke --devkit --owned-dev --owned-dev
+[[ "$CODE" -eq 1 ]] || fail "duplicate owned-dev exited $CODE, expected 1"
+assert_contains "$OUT" 'duplicate --owned-dev'
+ok 'duplicate --owned-dev is refused'
+unset DEV_GNOME_TEST_SHELL_ENV_LOG
 
 # --live stamps its install with the ownership marker naming the
 # expected UUID in non-symlink metadata, and stays non-overwriting:

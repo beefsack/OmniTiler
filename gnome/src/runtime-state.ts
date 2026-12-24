@@ -113,12 +113,22 @@ export function gnomeOwnedCapabilities(nonOverlayPager = false): HostCapabilitie
 }
 
 // The owned-mode switch, resolved once at enable: the developer
-// setting AND the capability probe must both hold. Stage 4a wires
-// no settings key (requested is always false at the extension
-// entry), so the mode is unreachable at runtime while remaining
-// constructible from tests; stage 5 connects the GSettings key.
+// setting AND the capability probe must both hold. Stage 4 reads
+// the setting from the developer environment switch below; stage
+// 5 connects the user-facing GSettings key.
 export function resolveOwnedMode(requested: boolean, probeAvailable: boolean): boolean {
     return requested === true && probeAvailable === true;
+}
+
+// Developer-only stage 4 switch: the launcher exports this as
+// "1" for a private --devkit run only (scripts/dev-gnome.sh
+// strips it in every other mode). Read once at enable from the
+// Shell process environment; absent or any other value is off,
+// so a plain session never enters owned mode.
+export const OWNED_DEV_ENV_KEY = "OMNITILER_DEV_OWNED_MODE";
+
+export function ownedDevSwitchRequested(value: string | null | undefined): boolean {
+    return value === "1";
 }
 
 // Owned mode fails closed: without a constructed intent store AND
@@ -578,9 +588,9 @@ export interface RuntimeState {
     // never hide or sweep a window today.
     visibilityArmed: boolean;
     // Tiler-owned mode for this enable (resolveOwnedMode at
-    // enable; stage 4a never resolves true at runtime). Selects
-    // the owned handshake, report shape, arrival arm and the
-    // intent controller below.
+    // enable: developer switch AND probe). Selects the owned
+    // handshake, report shape, arrival arm and the intent
+    // controller below.
     ownedMode: boolean;
     // Owned-mode intent store + apply gate (world-intent.ts /
     // intent-apply-gate.ts). Null in native mode, where no intent

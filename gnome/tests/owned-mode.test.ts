@@ -22,10 +22,12 @@ import { silentLogger } from "../src/log";
 import { captureObservation } from "../src/observe";
 import { buildReport, type RetainedAttempts } from "../src/report";
 import {
+    OWNED_DEV_ENV_KEY,
     createState,
     gnomeCapabilities,
     gnomeIdentity,
     gnomeOwnedCapabilities,
+    ownedDevSwitchRequested,
     ownedIntentReady,
     readGnomeSettingsSnapshot,
     resolveOwnedMode,
@@ -34,7 +36,9 @@ import {
 import { GnomeVisibility, type VisibilityHost } from "../src/visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "../src/world-intent";
 import { __flushGlue } from "./gjs/GLib";
+import { __appearPlanner, __completeNextPlannerCall } from "./gjs/Gio";
 import { __resetMain, layoutManager } from "./gjs/main";
+import MetaFake from "./gjs/Meta";
 import { gjsFake } from "./gjs/state";
 import {
     FakeDisplay,
@@ -48,11 +52,13 @@ import {
 } from "./support/shell-fakes";
 import {
     acceptCapture,
+    acceptPlannerBind,
     bootParked,
     cleanGlobal,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
+    refusePendingResume,
     shortcutSettings,
 } from "./support/shell-harness";
 
@@ -749,5 +755,259 @@ describe("owned mode fails closed without its intent store/gate", () => {
         await runCapture(state);
         assert.equal(captures, 0);
         assert.equal(state.captureInFlight, false);
+    });
+});
+
+describe("developer switch through enable()", () => {
+    // Whole-path entry tests: enable() itself reads the switch
+    // from the Shell process environment via GLib.getenv, unlike
+    // the rigged setups above that force state.ownedMode after a
+    // native boot. The owned case runs the real intent store and
+    // gate to the first applied capture.
+    function frameRow71(out: string): WorldReply["windows"][number] {
+        return {
+            win: "71", out, ws: "ws-a", alloc: null, frame: [25, 25, 250, 250],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+        };
+    }
+
+    interface EntryRig {
+        ext: OmnitilerExtension;
+        scope: Record<string, unknown>;
+        win: FakeWindow;
+        state: RuntimeState;
+    }
+
+    function setupEntry(devOn: boolean): EntryRig {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        if (devOn) {
+            gjsFake.env.set(OWNED_DEV_ENV_KEY, "1");
+        }
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        return { ext: new OmnitilerExtension(), scope, win, state: null as unknown as RuntimeState };
+    }
+
+    function stateOf(rig: EntryRig): RuntimeState {
+        return (rig.ext as unknown as { _state: RuntimeState })._state;
+    }
+
+    function captureConsole(): { lines: string[]; restore: () => void } {
+        const lines: string[] = [];
+        const original = console.log;
+        console.log = (...args: unknown[]): void => {
+            lines.push(args.map((arg) => String(arg)).join(" "));
+        };
+        return { lines, restore: (): void => { console.log = original; } };
+    }
+
+    function ownedLines(lines: string[], token: string): string[] {
+        return lines.filter((line) => line.includes(token));
+    }
+
+    // Model a Shell surface by removing functions from the fake
+    // Meta.Window prototype the visibility probe reads.
+    function withMetaPrototypeMissing(names: readonly string[]): { restore: () => void } {
+        const proto = MetaFake.Window.prototype as unknown as Record<string, unknown>;
+        const saved = names.map((name) => [name, proto[name]] as const);
+        for (const name of names) {
+            proto[name] = undefined;
+        }
+        return {
+            restore: (): void => {
+                for (const [name, value] of saved) {
+                    proto[name] = value;
+                }
+            },
+        };
+    }
+
+    async function waitForPending(method: string): Promise<Record<string, unknown>> {
+        for (let attempt = 0; attempt < 16; attempt += 1) {
+            const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === method);
+            if (call !== undefined) {
+                return JSON.parse(call.body) as Record<string, unknown>;
+            }
+            await flushMicrotasks();
+            __flushGlue();
+        }
+        assert.fail(`no pending ${method} planner call`);
+    }
+
+    async function bootNative(rig: EntryRig): Promise<Record<string, unknown>> {
+        __appearPlanner(":1.42");
+        rig.ext.enable();
+        await flushMicrotasks();
+        await refusePendingResume();
+        const hs = pendingPlannerBody("DiscoverWorld");
+        assert.equal(hs.type, "handshake");
+        await acceptPlannerBind();
+        await acceptCapture();
+        __flushGlue();
+        await flushMicrotasks();
+        pendingPlannerBody("WaitWorldWake");
+        return hs;
+    }
+
+    async function bootOwned(rig: EntryRig): Promise<{
+        hs: Record<string, unknown>;
+        cap: Record<string, unknown>;
+    }> {
+        __appearPlanner(":1.42");
+        rig.ext.enable();
+        await flushMicrotasks();
+        const hs = pendingPlannerBody("DiscoverWorld");
+        assert.equal(hs.type, "handshake", "owned mode binds by handshake, never resume");
+        await acceptPlannerBind();
+        // The first capture waits for the real intent seed round.
+        const seed = await waitForPending("ReadFloatIntent");
+        const correlation = seed.correlation_id;
+        assert.equal(typeof correlation, "string");
+        assert.equal(__completeNextPlannerCall(JSON.stringify({
+            v: 2, correlation_id: correlation, outcome: "ok", records: [], stored: 0, returned: 0,
+        }), "ReadFloatIntent"), true);
+        await flushMicrotasks();
+        const cap = await waitForPending("DescribeWorld");
+        return { hs, cap };
+    }
+
+    it("reads the switch only as exactly 1", () => {
+        assert.equal(ownedDevSwitchRequested("1"), true);
+        for (const value of [null, undefined, "", "0", "true", "yes", " 1"]) {
+            assert.equal(ownedDevSwitchRequested(value), false, `value ${String(value)} stays off`);
+        }
+    });
+
+    it("stays native with the switch absent, handshake bytes unchanged", async () => {
+        const rig = setupEntry(false);
+        const logs = captureConsole();
+        try {
+            const hs = await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            assert.equal(state.intentStore, null);
+            assert.equal(state.intentGate, null);
+            assert.deepEqual(hs.capabilities, (JSON.parse(GOLDEN_ALL_DYNAMIC) as { capabilities: unknown }).capabilities);
+            assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 0);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 0);
+            assert.equal(gjsFake.plannerCalls.some((call) => call.method === "ReadFloatIntent"), false);
+        } finally {
+            logs.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("runs enable() to the first applied capture with the switch on", async () => {
+        const rig = setupEntry(true);
+        const logs = captureConsole();
+        try {
+            const { hs, cap } = await bootOwned(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, true);
+            assert.equal(state.visibilityArmed, true);
+            assert.notEqual(state.intentStore, null, "real intent store constructed at enable");
+            assert.notEqual(state.intentGate, null, "real intent gate constructed at enable");
+            assert.equal(ownedIntentReady(state), true);
+            const caps = hs.capabilities as Record<string, unknown>;
+            assert.equal(caps.hostOwned, false);
+            assert.equal(caps.windowSuppression, true);
+            assert.equal(caps.stateNeutralSuppression, true);
+            assert.equal(caps.levelTriggeredVisibility, true);
+            assert.equal(caps.nativeSelectorScope, "per-output");
+            assert.equal(caps.sharedNativeRoster, false);
+            assert.equal(caps.nativeDynamicRoster, false);
+            assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 1);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 0);
+            const report = cap.report as {
+                windows?: Array<Record<string, unknown>>;
+                native?: unknown[];
+                intentRecords?: unknown[];
+            };
+            const row = report.windows?.find((entry) => entry.win === "71");
+            assert.ok(row !== undefined, "first report carries the window");
+            assert.equal(row.homeSeed, 0, "live native workspace index seeds the home");
+            assert.equal(row.suppressionAvailable, true);
+            assert.deepEqual(report.native, [], "owned reports carry no native rows");
+            assert.deepEqual(report.intentRecords, [], "seeded store is empty on first start");
+            // First applied capture: the reply's frame lands through
+            // the real gate (no intent desire owed), and the covering
+            // follow-up carries its receipt.
+            const out = row.out;
+            if (typeof out !== "string") {
+                assert.fail("first report window carries its output id");
+            }
+            await acceptCapture({ windows: [frameRow71(out)] });
+            assert.deepEqual(rig.win.moveCalls, [[false, 25, 25, 250, 250]]);
+            const follow = await waitForPending("DescribeWorld");
+            const followReport = follow.report as { propertyAttempts?: Array<Record<string, unknown>> };
+            const receipts = (followReport.propertyAttempts ?? []).filter(
+                (entry) => entry.kind === "frame" && entry.win === "71",
+            );
+            assert.equal(receipts.length, 1);
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            pendingPlannerBody("WaitWorldWake");
+        } finally {
+            logs.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("refuses with one log line and native fallback when a visibility function is missing", async () => {
+        const missing = withMetaPrototypeMissing(["is_mapped_inhibited"]);
+        const rig = setupEntry(true);
+        const logs = captureConsole();
+        try {
+            const hs = await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            assert.equal(state.intentStore, null);
+            assert.deepEqual(hs.capabilities, (JSON.parse(GOLDEN_ALL_DYNAMIC) as { capabilities: unknown }).capabilities);
+            const refused = ownedLines(logs.lines, "owned-mode-refused");
+            assert.equal(refused.length, 1, "exactly one refusal line");
+            assert.equal(refused[0]?.includes("GNOME-50+"), true);
+            assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 0);
+        } finally {
+            logs.restore();
+            missing.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("refuses with one log line on a pre-50 shell surface with no inhibit trio", async () => {
+        // Design section 2: the trio first appears in 50.alpha and
+        // is absent from 48/49, so a below-50 shell is exactly a
+        // probe-empty prototype (never a version-number read).
+        const missing = withMetaPrototypeMissing(["inhibit_mapped", "uninhibit_mapped", "is_mapped_inhibited"]);
+        const rig = setupEntry(true);
+        const logs = captureConsole();
+        try {
+            const hs = await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            assert.deepEqual(hs.capabilities, (JSON.parse(GOLDEN_ALL_DYNAMIC) as { capabilities: unknown }).capabilities);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 1);
+            assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 0);
+        } finally {
+            logs.restore();
+            missing.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
     });
 });
