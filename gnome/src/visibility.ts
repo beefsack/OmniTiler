@@ -183,6 +183,116 @@ export class GnomeVisibility {
         return targets.size === 0 || this.releasePass(targets, false).ok;
     }
 
+    // Live modal family for an owned cross-output send: root
+    // plus transitive modal descendants over the whole roster,
+    // root first, computed now. Topology only - no hideability,
+    // pin or ledger gates (a hidden family must move too).
+    // Null when the roster is unreadable, the anchor is not on
+    // it, or any modal link/type on the chain reads unreadable:
+    // the caller holds the send rather than move half a family.
+    familyMembersOf(anchor: WindowLike): readonly WindowLike[] | null {
+        if (this.disposed || !this.available) {
+            return null;
+        }
+        const roster = this.roster();
+        if (roster === null || !roster.set.has(anchor)) {
+            return null;
+        }
+        const infoOf = (win: WindowLike): WindowInfo | null => {
+            let modal: boolean | null = null;
+            let candidate: boolean | null = null;
+            try {
+                const kind = windowTypeFor(win);
+                modal = kind.modal;
+                candidate = kind.candidate;
+            } catch (error) { void error; }
+            if (modal === null || candidate === null) {
+                return null;
+            }
+            let transientFor: WindowLike | null | undefined;
+            try {
+                const parent = win.get_transient_for();
+                transientFor = parent === null || parent === undefined
+                    ? null
+                    : (typeof parent === "object" ? parent : undefined);
+            } catch (error) { void error; transientFor = undefined; }
+            if (transientFor === undefined && modal === true) {
+                return null;
+            }
+            return { modal, candidate, transientFor, overrideRedirect: null };
+        };
+        const children = new Map<WindowLike, WindowLike[]>();
+        for (const win of roster.list) {
+            let parent: WindowLike | null = null;
+            try {
+                const read = win.get_transient_for();
+                parent = read !== null && read !== undefined && typeof read === "object" ? read : null;
+            } catch (error) {
+                void error;
+                // An unreadable link anywhere on the roster voids
+                // the family (the contract above): dropping just
+                // this child would move a split family.
+                return null;
+            }
+            if (parent === null || !roster.set.has(parent)) {
+                continue;
+            }
+            const siblings = children.get(parent) ?? [];
+            siblings.push(win);
+            children.set(parent, siblings);
+        }
+        let root: WindowLike | null = null;
+        {
+            let current = anchor;
+            const seen = new Set<WindowLike>([anchor]);
+            for (;;) {
+                const info = infoOf(current);
+                if (info === null) {
+                    return null;
+                }
+                if (info.modal !== true) {
+                    root = current;
+                    break;
+                }
+                const parent = info.transientFor ?? null;
+                if (parent === null) {
+                    root = current;
+                    break;
+                }
+                if (seen.has(parent) || !roster.set.has(parent)) {
+                    return null;
+                }
+                seen.add(parent);
+                current = parent;
+            }
+        }
+        if (root === null) {
+            return null;
+        }
+        const members: WindowLike[] = [];
+        const inFamily = new Set<WindowLike>([root]);
+        const queue: WindowLike[] = [root];
+        while (queue.length > 0) {
+            const member = queue.shift() as WindowLike;
+            members.push(member);
+            for (const child of children.get(member) ?? []) {
+                if (inFamily.has(child)) {
+                    continue;
+                }
+                const info = infoOf(child);
+                if (info === null) {
+                    return null;
+                }
+                if (info.modal !== true) {
+                    continue;
+                }
+                inFamily.add(child);
+                queue.push(child);
+            }
+        }
+        return members;
+    }
+
     // Release the ledger only (broker exit, session lost, sleep,
     // deadline, transport failure). A failed first pass is
     // retried once over the remaining entries, same ancestor

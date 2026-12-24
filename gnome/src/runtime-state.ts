@@ -448,6 +448,16 @@ export interface RuntimeState {
     // Follow-view ops already dispatched this generation (armed
     // before the native activation; spend-once per operation).
     viewDispatched: Set<string>;
+    // Owned member sends already spent this generation, keyed
+    // `${op}/${win}` and armed immediately before the first
+    // monitor move or the no-call receipt, so a possibly
+    // executed write never repeats (stage 4b-2). Key separator
+    // "/" cannot appear in an opaque id.
+    memberAttempted: Set<string>;
+    // Logical home per window from the last applied reply:
+    // the owned member receipt's logical preimage (the current
+    // reply already commits the mover to its target).
+    replyHomes: Map<string, { readonly out: string; readonly ws: string }>;
     pendingCreations: DeferredCreationAttempt[];
     // First-write Wayland resize fence per live window lifetime, keyed by
     // canonical window id. Cleared with every generation loss
@@ -654,6 +664,8 @@ export function createState(): RuntimeState {
         retained: { frames: [], members: [], views: [], states: [], creations: [], focus: [] },
         creationSpent: new Set<string>(),
         viewDispatched: new Set<string>(),
+        memberAttempted: new Set<string>(),
+        replyHomes: new Map<string, { readonly out: string; readonly ws: string }>(),
         pendingCreations: [],
         pendingWaylandResizes: new Map<string, PendingWaylandResize>(),
         workspaceIds: new WorkspaceLifetimeIds(),
@@ -726,6 +738,8 @@ export function clearRetained(state: RuntimeState): void {
     state.retained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
     state.creationSpent.clear();
     state.viewDispatched.clear();
+    state.memberAttempted.clear();
+    state.replyHomes.clear();
     state.pendingCreations = [];
     state.pendingWaylandResizes.clear();
     state.waylandWakeOwed = false;

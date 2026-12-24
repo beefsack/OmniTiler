@@ -76,6 +76,25 @@ export interface ApplyHost {
     // a refusal (held/unreadable/pinned/focus kept) leaves the
     // family shown. Absent reads as never hidden.
     readonly hideDepartingFamily?: (win: WindowLike) => boolean;
+    // Tiler-owned send settlement (stage 4b-2): a native grab
+    // defers every owned membership move until grab-op-end
+    // re-drives a capture; absent reads as no grab.
+    readonly grabActive?: () => boolean;
+    // At-most-once owned member spend per (operation, window),
+    // armed immediately before the first monitor move or the
+    // no-call receipt so a possibly executed write never
+    // repeats. Absent reads as never attempted.
+    readonly memberAttempted?: (op: string, win: string) => boolean;
+    readonly markMemberAttempted?: (op: string, win: string) => void;
+    // Logical home from the last applied reply, for the owned
+    // member receipt's logical preimage. Absent or null reads
+    // as unknown (the receipt rides a null pre).
+    readonly previousLogicalHome?: (win: string) => { out: string; ws: string } | null;
+    // Live modal family (root first) for an owned cross-output
+    // send: the whole family moves to the target monitor.
+    // Null holds the send silently; absent reads as the
+    // window alone.
+    readonly ownedFamilyOf?: (win: WindowLike) => readonly WindowLike[] | null;
     readonly overviewVisible: () => boolean | null;
     readonly readLiveFrame: (win: WindowLike) => { x: number; y: number; w: number; h: number } | null;
     readonly readLiveMembership: (win: WindowLike) => { out: string; ws: string } | null;

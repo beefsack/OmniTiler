@@ -11,14 +11,16 @@ import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 
-import type { WorldFocusFeedback } from "../../ts/world-client/src/index";
+import type { WindowLike } from "gi://Meta";
+import type { WorldFocusFeedback, WorldInlineCommandEntry, WorldMemberAttempt, WorldReply } from "../../ts/world-client/src/index";
+import { applyWorldReply, type ApplyOutcome } from "../src/apply";
 import type { GnomeDbusTransport } from "../src/dbus-client";
 import type { ObserveSnapshot } from "../src/observe";
 import { buildReport, type RetainedAttempts } from "../src/report";
 import { createState, gnomeIdentity, gnomeOwnedCapabilities, type RuntimeState } from "../src/runtime-state";
 import { createGnomeIntentStore } from "../src/world-intent";
 import { GnomeWorldClient } from "../src/world-client";
-import { observedFact, readyConfig } from "./support/shell-fakes";
+import { FakeWindow, applyHost, observedFact, readyConfig } from "./support/shell-fakes";
 
 function repoRoot(): string {
     let dir = resolve(process.cwd());
@@ -175,6 +177,96 @@ function ownedSnapshot(homeSeed: number | null): ObserveSnapshot {
             monitorIndex: 0,
         }],
     };
+}
+
+// Two-output owned snapshot for send settlement (stage 4b-2):
+// win-a homes on the given output (suppressed when ledger-hidden),
+// win-b keeps out-b's view populated.
+function sendSnapshot(winAOut: string, winASuppressed = false, focusedWin = "win-a"): ObserveSnapshot {
+    const winA = {
+        ...observedFact("win-a", { x: 0, y: 0, w: 800, h: 600 }),
+        out: winAOut,
+        nativeWs: "",
+        homeSeed: null,
+        suppressedByUs: winASuppressed,
+        hidden: winASuppressed,
+    };
+    const winB = {
+        ...observedFact("win-b", { x: 1920, y: 0, w: 800, h: 600 }),
+        out: "out-b",
+        nativeWs: "",
+        homeSeed: null,
+        suppressedByUs: false,
+        hidden: false,
+    };
+    return {
+        windows: [winA, winB],
+        native: [],
+        focusedGlobal: focusedWin,
+        foregroundKnown: true,
+        complete: true,
+        workspaceCount: 3,
+        primaryOnly: false,
+        displayConfig: readyConfig(),
+        outputs: [
+            {
+                out: "out-a", connector: "HDMI-1", manufacturer: "ACME", model: "Mon", serial: "S1",
+                full: { x: 0, y: 0, w: 1920, h: 1080 }, work: { x: 0, y: 0, w: 1920, h: 1040 }, scale: 1, monitorIndex: 0,
+            },
+            {
+                out: "out-b", connector: "DP-1", manufacturer: "ACME", model: "Mon", serial: "S2",
+                full: { x: 1920, y: 0, w: 1920, h: 1080 }, work: { x: 1920, y: 0, w: 1920, h: 1040 }, scale: 1, monitorIndex: 1,
+            },
+        ],
+    };
+}
+
+async function captureWith(
+    client: GnomeWorldClient,
+    snap: ObserveSnapshot,
+    members: readonly WorldMemberAttempt[],
+    commands?: readonly WorldInlineCommandEntry[],
+): Promise<WorldReply> {
+    const inner = buildReport(snap, [], { ...EMPTY_RETAINED, members: [...members] }, 0, {
+        ownedMode: true,
+        suppressionAvailable: true,
+        intentRecords: [],
+    });
+    assert.ok(inner !== null, "send conformance report must encode");
+    const cap = await client.capture(inner, commands === undefined ? undefined : { inlineCommands: commands });
+    assert.equal(cap.status, "ok", JSON.stringify(cap));
+    assert.ok(cap.status === "ok");
+    return cap.value.reply;
+}
+
+// The production apply lane over a fake live window whose monitor
+// index is the ground truth (move_to_monitor lands it), with the
+// previous reply's logical home as the receipt preimage.
+function sendApply(
+    reply: WorldReply,
+    liveWin: FakeWindow,
+    prevHome: { out: string; ws: string } | null,
+    sourceOut: string,
+): ApplyOutcome {
+    const host = applyHost({
+        windows: new Map([["win-a", liveWin as unknown as WindowLike]]),
+        focused: "win-a",
+        scope: [],
+        ownedMode: true,
+        monitorIndexByOut: { "out-a": 0, "out-b": 1 },
+        liveMembership: (win: WindowLike): { out: string; ws: string } => ({
+            out: (win as unknown as FakeWindow).monitor === 1 ? "out-b" : "out-a",
+            ws: "",
+        }),
+        previousLogicalHome: (): { out: string; ws: string } | null => prevHome,
+        // Broker attempt clocks must not run ahead of the reply
+        // clock that carries them.
+        nowMs: (): string => reply.clock,
+    });
+    const observed = new Map([
+        ["win-a", { ...observedFact("win-a", { x: 0, y: 0, w: 800, h: 600 }), out: sourceOut, nativeWs: "" }],
+    ]);
+    return applyWorldReply(host, reply, observed, false);
 }
 
 function ownedInner(homeSeed: number | null, intentRecords: Array<{ win: string; data: string }>): string {
@@ -499,6 +591,282 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
                 // seed above compacts to ordinal 1.
                 assert.equal(desiredHomeWs(desire.data), 0);
             }
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("retires a same-output send flight on the already-at-target receipt", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundOwnedClient(transport, "per-output-local");
+            const reply0 = await captureWith(client, sendSnapshot("out-a"), []);
+            const home0 = reply0.windows.find((row) => row.win === "win-a");
+            assert.ok(home0 !== undefined, JSON.stringify(reply0.windows));
+            const reply1 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "send-relative", win: "win-a", source: { explicit: "out-a" }, delta: 1, follow: false },
+            ]);
+            const flight = reply1.transfers.find((t) => t.kind === "window" && t.win === "win-a");
+            assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
+            assert.equal(flight.out, "out-a");
+            assert.notEqual(flight.ws, home0.ws);
+            assert.equal(reply1.windows.find((row) => row.win === "win-a")?.ws, flight.ws);
+            const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
+            const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
+            assert.deepEqual(liveWin.monitorCalls, [], "same-output send makes no monitor call");
+            assert.equal(outcome.members.length, 1, JSON.stringify(outcome.members));
+            assert.deepEqual(outcome.members[0]?.disposition, { kind: "already-at-target" });
+            assert.deepEqual(outcome.members[0]?.pre, { kind: "logical", out: "out-a", ws: flight.ws });
+            assert.deepEqual(outcome.members[0]?.post, { kind: "logical", out: "out-a", ws: flight.ws });
+            const reply2 = await captureWith(client, sendSnapshot("out-a"), outcome.members);
+            assert.equal(
+                reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"),
+                false,
+                `flight must retire: ${JSON.stringify(reply2.transfers)}`,
+            );
+            // A later selection including the window is no longer
+            // blocked by the retired flight: its follow focus
+            // surfaces on the capture after that flight retires.
+            const reply3 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "send", win: "win-a", out: "out-a", ws: home0.ws, follow: true },
+            ]);
+            assert.ok(reply3.transfers.some((t) => t.kind === "window" && t.win === "win-a"));
+            const backOutcome = sendApply(reply3, new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null), { out: "out-a", ws: flight.ws }, "out-a");
+            assert.equal(backOutcome.members.length, 1);
+            const reply4 = await captureWith(client, sendSnapshot("out-a", false, "win-b"), backOutcome.members);
+            assert.equal(reply4.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false);
+            // The retired flight no longer blocks a later selection
+            // including the window (real follow activation is
+            // proven in the extension rig; this report carries no
+            // presentation view material).
+            const reply5 = await captureWith(client, sendSnapshot("out-a", false, "win-b"), [], [
+                { op: "focus", win: "win-a" },
+            ]);
+            assert.ok(reply5.focusRequest !== null && reply5.focusRequest !== undefined, JSON.stringify(reply5.focusRequest));
+            assert.equal(reply5.focusRequest?.target, "win-a");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("same-output follow: core envelope targets the destination and persists after retirement", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundOwnedClient(transport, "per-output-local");
+            const reply0 = await captureWith(client, sendSnapshot("out-a"), []);
+            const home0 = reply0.windows.find((row) => row.win === "win-a");
+            assert.ok(home0 !== undefined);
+            const reply1 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "send-relative", win: "win-a", source: { explicit: "out-a" }, delta: 1, follow: true },
+            ]);
+            const flight = reply1.transfers.find((t) => t.kind === "window" && t.win === "win-a");
+            assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
+            const request1 = reply1.focusRequest;
+            assert.ok(request1 !== null && request1 !== undefined, "follow send carries a focus request");
+            assert.equal(request1?.target, "win-a");
+            assert.equal(request1?.out, "out-a");
+            assert.equal(request1?.ws, flight.ws, "request targets the destination, not the source");
+            assert.equal(request1?.afterShown?.op, flight.op);
+            assert.ok(
+                request1?.afterShown?.members.some((member) => member.win === "win-a" && member.out === "out-a" && member.ws === flight.ws),
+                JSON.stringify(request1?.afterShown),
+            );
+            const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
+            const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
+            assert.equal(outcome.members.length, 1);
+            assert.deepEqual(outcome.members[0]?.disposition, { kind: "already-at-target" });
+            const reply2 = await captureWith(client, sendSnapshot("out-a"), outcome.members);
+            assert.equal(reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false);
+            const request2 = reply2.focusRequest;
+            assert.ok(request2 !== null && request2 !== undefined, "follow request persists unblocked after retirement");
+            assert.equal(request2?.target, "win-a");
+            assert.equal(request2?.ws, flight.ws);
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("retires a cross-output send flight on the called receipt after the move", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundOwnedClient(transport, "per-output-local");
+            const reply0 = await captureWith(client, sendSnapshot("out-a"), []);
+            const home0 = reply0.windows.find((row) => row.win === "win-a");
+            assert.ok(home0 !== undefined);
+            const reply1 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "send-directional", win: "win-a", direction: "right", follow: false },
+            ]);
+            const flight = reply1.transfers.find((t) => t.kind === "window" && t.win === "win-a");
+            assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
+            assert.equal(flight.out, "out-b");
+            const targetWs = flight.ws;
+            assert.equal(reply1.windows.find((row) => row.win === "win-a")?.out, "out-b");
+            const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
+            const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
+            assert.deepEqual(liveWin.monitorCalls, [1], "cross-output send moves the live window once");
+            assert.equal(outcome.members.length, 1, JSON.stringify(outcome.members));
+            assert.deepEqual(outcome.members[0]?.disposition, { kind: "called", setter: "accepted" });
+            assert.deepEqual(outcome.members[0]?.pre, { kind: "logical", out: home0.out, ws: home0.ws });
+            assert.deepEqual(outcome.members[0]?.post, { kind: "logical", out: "out-b", ws: targetWs });
+            const reply2 = await captureWith(client, sendSnapshot("out-b"), outcome.members);
+            assert.equal(
+                reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"),
+                false,
+                `flight must retire: ${JSON.stringify(reply2.transfers)}`,
+            );
+            const reply3 = await captureWith(client, sendSnapshot("out-b"), [], [
+                { op: "send-directional", win: "win-a", direction: "left", follow: true },
+            ]);
+            assert.ok(reply3.transfers.some((t) => t.kind === "window" && t.win === "win-a" && t.out === "out-a"));
+            const backWin = new FakeWindow(1, "App", { x: 1920, y: 0, width: 800, height: 600 }, null);
+            backWin.monitor = 1;
+            const backOutcome = sendApply(reply3, backWin, { out: "out-b", ws: targetWs }, "out-b");
+            assert.equal(backWin.monitor, 0);
+            assert.equal(backOutcome.members.length, 1);
+            const reply4 = await captureWith(client, sendSnapshot("out-a", false, "win-b"), backOutcome.members);
+            assert.equal(reply4.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false);
+            const reply5 = await captureWith(client, sendSnapshot("out-a", false, "win-b"), [], [
+                { op: "focus", win: "win-a" },
+            ]);
+            assert.ok(reply5.focusRequest !== null && reply5.focusRequest !== undefined, JSON.stringify(reply5.focusRequest));
+            assert.equal(reply5.focusRequest?.target, "win-a");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("cross-output follow: request targets the destination, survives retirement, spends on proven foreground there", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundOwnedClient(transport, "per-output-local");
+            const reply0 = await captureWith(client, sendSnapshot("out-a"), []);
+            const home0 = reply0.windows.find((row) => row.win === "win-a");
+            assert.ok(home0 !== undefined);
+            const reply1 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "send-directional", win: "win-a", direction: "right", follow: true },
+            ]);
+            const flight = reply1.transfers.find((t) => t.kind === "window" && t.win === "win-a" && t.out === "out-b");
+            assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
+            // Real broker, focused sender: the frozen binding
+            // carries the mover at the destination, and the
+            // request's slot home is the destination (updated
+            // from the frozen member at freeze), never the source.
+            const request1 = reply1.focusRequest;
+            assert.ok(request1 !== null && request1 !== undefined, "follow send carries a focus request");
+            assert.equal(request1?.target, "win-a");
+            assert.equal(request1?.out, "out-b", "request targets the destination output");
+            assert.equal(request1?.ws, flight.ws, "request targets the destination workspace");
+            assert.equal(request1?.afterShown?.op, flight.op);
+            const mover = request1?.afterShown?.members.find((member) => member.win === "win-a");
+            assert.ok(mover !== undefined, `mover frozen in afterShown: ${JSON.stringify(request1?.afterShown)}`);
+            assert.equal(mover?.out, "out-b");
+            assert.equal(mover?.ws, flight.ws);
+            const moverRow = reply1.windows.find((row) => row.win === "win-a");
+            assert.deepEqual(mover?.frame ?? null, moverRow?.frame ?? null, "frozen frame is the published destination frame");
+            const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
+            const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
+            assert.equal(liveWin.monitor, 1);
+            assert.equal(outcome.members.length, 1);
+            // Flight retires on the called receipt; the request
+            // survives retirement while arrival is unproven (the
+            // facts still carry pre-arrival frames, so the frozen
+            // frame equality cannot hold yet).
+            const reply2 = await captureWith(client, sendSnapshot("out-b", false, "win-a"), outcome.members);
+            assert.equal(reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false, "send flight retires");
+            const request2 = reply2.focusRequest;
+            assert.ok(request2 !== null && request2 !== undefined, "follow request persists after retirement");
+            assert.equal(request2?.target, "win-a");
+            assert.equal(request2?.out, "out-b");
+            assert.equal(request2?.ws, flight.ws);
+            // Proven foreground at the destination, at the frozen
+            // frames, completes the binding: the request is spent
+            // exactly then, not before.
+            const frozenFrames = new Map(
+                (request1?.afterShown?.members ?? []).flatMap((member) =>
+                    member.frame !== null && member.frame !== undefined
+                        ? [[member.win, member.frame] as const]
+                        : [],
+                ),
+            );
+            const arrivedBase = sendSnapshot("out-b", false, "win-a");
+            assert.ok(
+                [...frozenFrames.keys()].every((win) => arrivedBase.windows.some((entry) => entry.win === win)),
+                "fact for every frozen member",
+            );
+            const arrived = {
+                ...arrivedBase,
+                windows: arrivedBase.windows.map((fact) => {
+                    const frame = frozenFrames.get(fact.win);
+                    return frame === undefined
+                        ? fact
+                        : { ...fact, rect: { x: frame[0], y: frame[1], w: frame[2], h: frame[3] } };
+                }),
+            };
+            const reply3 = await captureWith(client, arrived, []);
+            assert.equal(reply3.focusRequest ?? null, null, `request spent on proven destination foreground: ${JSON.stringify(reply3.focusRequest)}`);
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("retires a send to a hidden workspace and ends ledger-hidden there", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundOwnedClient(transport, "per-output-local");
+            const reply0 = await captureWith(client, sendSnapshot("out-a"), []);
+            const home0 = reply0.windows.find((row) => row.win === "win-a");
+            assert.ok(home0 !== undefined);
+            const reply1 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "send-relative", win: "win-a", source: { explicit: "out-a" }, delta: 1, follow: false },
+            ]);
+            const flight = reply1.transfers.find((t) => t.kind === "window" && t.win === "win-a");
+            assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
+            const row1 = reply1.windows.find((row) => row.win === "win-a");
+            assert.ok(row1 !== undefined);
+            assert.equal(row1.ws, flight.ws);
+            assert.equal(row1.visibility?.shown, false, "hidden target rides a hidden visibility row");
+            const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
+            const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
+            assert.equal(outcome.members.length, 1);
+            assert.deepEqual(outcome.members[0]?.disposition, { kind: "already-at-target" });
+            const reply2 = await captureWith(client, sendSnapshot("out-a", true), outcome.members);
+            assert.equal(
+                reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"),
+                false,
+                `flight must retire: ${JSON.stringify(reply2.transfers)}`,
+            );
+            const row2 = reply2.windows.find((row) => row.win === "win-a");
+            assert.equal(row2?.ws, flight.ws);
+            assert.equal(row2?.visibility?.shown, false);
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("retires a workspace migration flight member by member", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundOwnedClient(transport, "per-output-local");
+            const reply0 = await captureWith(client, sendSnapshot("out-a"), []);
+            const home0 = reply0.windows.find((row) => row.win === "win-a");
+            assert.ok(home0 !== undefined);
+            const reply1 = await captureWith(client, sendSnapshot("out-a"), [], [
+                { op: "migrate-workspace", from: "out-a", to: "out-b", ws: home0.ws },
+            ]);
+            const flight = reply1.transfers.find((t) => t.kind === "migration");
+            assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
+            assert.equal(flight.out, "out-b");
+            const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
+            const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
+            assert.deepEqual(liveWin.monitorCalls, [1], "migration moves the live member once");
+            assert.ok(outcome.members.length >= 1, JSON.stringify(outcome.members));
+            assert.ok(outcome.members.some((row) => row.win === "win-a" && row.op === flight.op));
+            const reply2 = await captureWith(client, sendSnapshot("out-b"), outcome.members);
+            assert.equal(
+                reply2.transfers.some((t) => t.kind === "migration"),
+                false,
+                `migration must retire: ${JSON.stringify(reply2.transfers)}`,
+            );
         } finally {
             await transport.close();
         }

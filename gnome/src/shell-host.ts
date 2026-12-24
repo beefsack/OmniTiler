@@ -250,6 +250,36 @@ export function applyHost(state: RuntimeState): ApplyHost {
                 return false;
             }
         },
+        // Owned send settlement (stage 4b-2): the grab half of
+        // the owned visibility predicate (capture-loop owns the
+        // whole-apply phase split; the member lane defers on
+        // the same read). Unreadable counts as grabbed.
+        grabActive: (): boolean => {
+            try {
+                if (state.grabWindow !== null) {
+                    return true;
+                }
+                return state.inputTracker?.isGrabActive() === true;
+            } catch (error) {
+                void error;
+                return true;
+            }
+        },
+        memberAttempted: (op: string, win: string): boolean =>
+            state.memberAttempted.has(`${op}/${win}`),
+        markMemberAttempted: (op: string, win: string): void => {
+            state.memberAttempted.add(`${op}/${win}`);
+        },
+        previousLogicalHome: (win: string): { out: string; ws: string } | null =>
+            state.replyHomes.get(win) ?? null,
+        ownedFamilyOf: (win: WindowLike): readonly WindowLike[] | null => {
+            try {
+                return state.visibility?.familyMembersOf(win) ?? null;
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
         overviewVisible: (): boolean | null => host.getOverviewVisible(),
         readLiveFrame: readFrameRect,
         readLiveMembership: (win: WindowLike): { out: string; ws: string } | null => {

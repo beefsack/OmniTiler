@@ -429,6 +429,22 @@ export function applyWorldReply(
                         arrivingShown = false;
                     }
                 }
+                // Ledger-hidden windows never take a frame write,
+                // whatever a stale raw-hidden read says: Mutter
+                // updates is_hidden only at its next visibility
+                // pass, which can lag the inhibit behind this
+                // reply. The arriving arm above is the exception
+                // (phase 1 already removed the ledger entry).
+                if (!veto && host.ownedMode === true && host.isSuppressedByUs !== undefined) {
+                    try {
+                        if (host.isSuppressedByUs(win) === true) {
+                            veto = true;
+                        }
+                    } catch (error) {
+                        void error;
+                        veto = true;
+                    }
+                }
                 if (!veto && ((observed.hidden !== false && !arrivingShown) || observed.nativeWs === null || rawHiddenNow !== false)) {
                     veto = true;
                 }
@@ -449,13 +465,13 @@ export function applyWorldReply(
                     // proved this window already at its observed
                     // native home, and owned binds are always "",
                     // so the bind half would veto every owned
-                    // same-output frame. (The flight retires only
-                    // on a consumed member receipt - the
-                    // contract's already-at-target disposition,
-                    // which this adapter does not emit yet; the
+                    // same-output frame. (The flight retires on
+                    // the consumed already-at-target member
+                    // receipt from the owned send lane below; the
                     // write is still at the window's actual
                     // current home.)
-                    // Cross-output transfers keep the full veto.
+                    // Cross-output transfers keep the full veto:
+                    // their frame rides the owned arrival lane.
                     const transfer = reply.transfers.find((t) => t.kind === "window" && t.win === row.win);
                     if (transfer !== undefined) {
                         const targetRow = reply.workspaces.find((w) => w.id === transfer.ws && w.out === transfer.out);
@@ -765,6 +781,385 @@ export function applyWorldReply(
         }
     }
 
+    // Owned-mode arrival frame (stage 4b-2): the cross-output
+    // send's authorized frame, written only after the move proves
+    // the target live. Mirrors the frame lane's vetoes exactly
+    // (fullscreen/minimized/maximized/hidden/spent) plus the
+    // float-placement exclusion: a frame_op row belongs to the
+    // frame lane, never to a send. Best effort by construction -
+    // every read fails closed to no write, and the member
+    // receipt rides regardless: the next capture re-derives the
+    // frame from fresh facts.
+    const writeOwnedArrivalFrame = (win: WindowLike, winId: string, observed: ObservedWindowFact): void => {
+        const row = reply.windows.find((candidate) => candidate.win === winId);
+        if (row === undefined || row.frame === null || row.frame_op !== "" || row.frame_hold !== "") {
+            return;
+        }
+        // Untouched+frame_op is float placement, excluded above.
+        if (row.frame_auth !== "controlled") {
+            return;
+        }
+        if (stateSpent.has(winId)) {
+            return;
+        }
+        let fs: boolean | null = null;
+        try {
+            fs = host.readLiveFullscreen(win);
+        } catch (error) {
+            void error;
+            fs = null;
+        }
+        if (fs !== false || observed.fullScreen) {
+            return;
+        }
+        let liveUnminimized = false;
+        try {
+            liveUnminimized = win.minimized === false;
+        } catch (error) {
+            void error;
+        }
+        if (!liveUnminimized || observed.minimized) {
+            return;
+        }
+        let liveMaximized: boolean | null = null;
+        try {
+            liveMaximized = host.readLiveMaximized(win);
+        } catch (error) {
+            void error;
+            liveMaximized = null;
+        }
+        if (liveMaximized !== false || observed.maximized !== false || observed.maximizeFlags !== 0) {
+            return;
+        }
+        if (readRawHidden(win) !== false) {
+            return;
+        }
+        try {
+            if (host.isSuppressedByUs?.(win) === true) {
+                return;
+            }
+        } catch (error) {
+            void error;
+            return;
+        }
+        const liveNow = host.readLiveFrame?.(win) ?? readFrameRect(win);
+        if (liveNow === null) {
+            return;
+        }
+        const target = row.frame;
+        if (liveNow.x === target[0] && liveNow.y === target[1] && liveNow.w === target[2] && liveNow.h === target[3]) {
+            return;
+        }
+        let threw = false;
+        let ok = false;
+        let readback: [number, number, number, number] | null = null;
+        let attemptMs = "0";
+        try {
+            win.move_resize_frame(false, target[0], target[1], target[2], target[3]);
+            ok = true;
+        } catch (error) {
+            void error;
+            threw = true;
+        }
+        try {
+            const after = host.readLiveFrame(win) ?? readFrameRect(win);
+            readback = after === null ? null : [after.x, after.y, after.w, after.h];
+        } catch (error) {
+            void error;
+            readback = null;
+        }
+        try {
+            attemptMs = host.nowMs();
+        } catch (error) {
+            void error;
+            attemptMs = "0";
+        }
+        const pending = host.pendingWaylandResizes;
+        if (pending !== undefined && readback !== null) {
+            if (readback[2] !== liveNow.w || readback[3] !== liveNow.h) {
+                pending.delete(winId);
+            } else if (ok && (target[2] !== liveNow.w || target[3] !== liveNow.h)
+                && isNativeWaylandClient(win)) {
+                const prior = pending.get(winId);
+                if (prior === undefined) {
+                    pending.set(winId, {
+                        targetW: target[2], targetH: target[3],
+                        preW: liveNow.w, preH: liveNow.h,
+                        firstAttemptMs: attemptMs,
+                    });
+                    readback = null;
+                } else if (!waylandGraceElapsed(prior.firstAttemptMs, attemptMs)) {
+                    readback = null;
+                }
+            }
+        }
+        out.frames.push({
+            win: winId,
+            target: [target[0], target[1], target[2], target[3]],
+            disposition: { kind: "called", setter: setterOf(ok, threw) },
+            readback,
+            dpiBefore: null,
+            dpiAfter: null,
+            attemptId: host.nextFrameAttemptId(),
+            attemptMs,
+            purpose: { kind: "layout" },
+        });
+    };
+
+    // Owned-mode send settlement (section 8, stage 4b-2): core
+    // commits the logical home in the reply itself, so the
+    // receipt rides logical refs only. Same-output sends spend
+    // the no-call already-at-target disposition; cross-output
+    // sends move the live modal family to the target monitor
+    // (never a native workspace: per-output homes are logical,
+    // and the visibility lane alone decides shown/hidden),
+    // write the authorized frame once the target proves live,
+    // and report the called disposition. Every fence that can
+    // hold (held flight, spent operation, grab, unreadable
+    // family or monitor, gaming fullscreen) holds silently
+    // before the spend is armed; the spend arms immediately
+    // before the first monitor call or the no-call receipt, so
+    // a move that may have executed is never repeated.
+    const settleOwnedMemberTransfer = (op: string, winId: string, transferOut: string, transferWs: string): void => {
+        let grabbed = false;
+        try {
+            grabbed = host.grabActive?.() === true;
+        } catch (error) {
+            void error;
+            grabbed = true;
+        }
+        if (grabbed) {
+            return;
+        }
+        let spent = false;
+        try {
+            spent = host.memberAttempted?.(op, winId) === true;
+        } catch (error) {
+            void error;
+            spent = true;
+        }
+        if (spent) {
+            return;
+        }
+        const win = resolveLive(winId);
+        if (win === null) {
+            return;
+        }
+        const observed = observedByWin.get(winId);
+        if (observed === undefined) {
+            return;
+        }
+        let live: { out: string; ws: string } | null = null;
+        try {
+            live = host.readLiveMembership(win);
+        } catch (error) {
+            void error;
+            live = null;
+        }
+        if (live === null) {
+            return;
+        }
+        const sourceOut = observed.out;
+        const targetRef: WorldMemberRef = { kind: "logical", out: transferOut, ws: transferWs };
+        let prevRef: WorldMemberRef | null = null;
+        try {
+            const prev = host.previousLogicalHome?.(winId) ?? null;
+            if (prev !== null && prev.out === sourceOut) {
+                prevRef = { kind: "logical", out: prev.out, ws: prev.ws };
+            }
+        } catch (error) {
+            void error;
+            prevRef = null;
+        }
+        if (live.out === transferOut) {
+            if (sourceOut !== transferOut) {
+                // Arrived externally under a stale capture: the
+                // next fact settles core-side; wire nothing here.
+                return;
+            }
+            let attemptMs: string;
+            try {
+                attemptMs = host.nowMs();
+            } catch (error) {
+                void error;
+                return;
+            }
+            try {
+                host.markMemberAttempted?.(op, winId);
+            } catch (error) {
+                void error;
+            }
+            out.members.push({
+                op,
+                win: winId,
+                out: transferOut,
+                ws: transferWs,
+                disposition: { kind: "already-at-target" },
+                pre: targetRef,
+                post: targetRef,
+                attemptMs,
+            });
+            return;
+        }
+        if (live.out !== sourceOut) {
+            return;
+        }
+        // Cross-output: preflight the whole live modal family
+        // before any spend or call. Every member must read live
+        // and carry an observed fact; a member that still needs
+        // the move must expose a move_to_monitor setter and pass
+        // the per-member fullscreen fence (gaming: never move a
+        // window that newly entered fullscreen after the report,
+        // nor one whose fresh read is unreadable). An absent
+        // setter is a provable no-call, so the send holds
+        // unspent: emitting a refused receipt without a readable
+        // logical preimage (a window first admitted in this
+        // reply, or externally dragged since the last applied
+        // reply) would latch the flight held core-side forever,
+        // because core cannot distinguish that refusal from an
+        // ambiguous outcome. Members then move root first and
+        // the loop stops at the first failure, so a root
+        // refusal or throw moves nobody further.
+        const observedForLive = (liveWin: WindowLike): ObservedWindowFact | undefined => {
+            for (const fact of observedByWin.values()) {
+                let resolved: WindowLike | null = null;
+                try {
+                    resolved = resolveLive(fact.win);
+                } catch (error) {
+                    void error;
+                    resolved = null;
+                }
+                if (resolved === liveWin) {
+                    return fact;
+                }
+            }
+            return undefined;
+        };
+        let family: readonly WindowLike[] | null = null;
+        try {
+            family = host.ownedFamilyOf !== undefined ? host.ownedFamilyOf(win) : [win];
+        } catch (error) {
+            void error;
+            family = null;
+        }
+        if (family === null || !family.includes(win)) {
+            return;
+        }
+        let targetMonitor: number | null = null;
+        try {
+            targetMonitor = host.monitorIndexOfOut(transferOut);
+        } catch (error) {
+            void error;
+            targetMonitor = null;
+        }
+        if (targetMonitor === null) {
+            return;
+        }
+        const preflight: Array<{ memberWin: WindowLike; liveOut: string }> = [];
+        let holdSend = false;
+        for (const memberWin of family) {
+            let memberLive: { out: string; ws: string } | null = null;
+            try {
+                memberLive = host.readLiveMembership(memberWin);
+            } catch (error) {
+                void error;
+                memberLive = null;
+            }
+            if (memberLive === null) {
+                holdSend = true;
+                break;
+            }
+            // A member already on the target monitor needs no
+            // move, so no observed fact or movability is required
+            // of it; a failed live read above still holds.
+            if (memberLive.out !== transferOut) {
+                const memberObserved = memberWin === win ? observed : observedForLive(memberWin);
+                if (memberObserved === undefined) {
+                    holdSend = true;
+                    break;
+                }
+                if (typeof memberWin.move_to_monitor !== "function") {
+                    holdSend = true;
+                    break;
+                }
+                let memberFullscreen: boolean | null = null;
+                try {
+                    memberFullscreen = host.readLiveFullscreen(memberWin);
+                } catch (error) {
+                    void error;
+                    memberFullscreen = null;
+                }
+                if (memberFullscreen === null || (memberFullscreen === true && memberObserved.fullScreen !== true)) {
+                    holdSend = true;
+                    break;
+                }
+            }
+            preflight.push({ memberWin, liveOut: memberLive.out });
+        }
+        if (holdSend) {
+            return;
+        }
+        let attemptMs: string;
+        try {
+            attemptMs = host.nowMs();
+        } catch (error) {
+            void error;
+            return;
+        }
+        // Arm the spend before the first call: a move that
+        // threw may still have executed, and is never repeated.
+        try {
+            host.markMemberAttempted?.(op, winId);
+        } catch (error) {
+            void error;
+        }
+        let ok = true;
+        let threw = false;
+        for (const entry of preflight) {
+            if (entry.liveOut === transferOut) {
+                continue;
+            }
+            try {
+                ok = compatMoveWindowToMonitor(entry.memberWin, targetMonitor) && ok;
+            } catch (error) {
+                void error;
+                threw = true;
+            }
+            if (threw || !ok) {
+                break;
+            }
+        }
+        let postOut: string | null = null;
+        try {
+            postOut = host.readLiveMembership(win)?.out ?? null;
+        } catch (error) {
+            void error;
+            postOut = null;
+        }
+        const postRef: WorldMemberRef | null = postOut === transferOut
+            ? targetRef
+            : postOut === sourceOut
+                ? prevRef
+                : null;
+        if (postOut === transferOut) {
+            try {
+                writeOwnedArrivalFrame(win, winId, observed);
+            } catch (error) {
+                void error;
+            }
+        }
+        out.members.push({
+            op,
+            win: winId,
+            out: transferOut,
+            ws: transferWs,
+            disposition: { kind: "called", setter: setterOf(ok, threw) },
+            pre: prevRef,
+            post: postRef,
+            attemptMs,
+        });
+    };
+
     // Member transfers: feedback exists only on an exact live read.
     // Already-at-target spends without a call; otherwise the target
     // workspace object and monitor must roster-resolve before any
@@ -773,12 +1168,25 @@ export function applyWorldReply(
     // the call with only the exact live post read. Without an exact
     // live read the transfer holds silently (no row).
     for (const transfer of reply.transfers) {
-        // Owned mode actuates membership by visibility + focus
-        // only (stage 5 carry owns native home moves): a native
-        // member write here could move a window to a monitor the
-        // logical home does not name. Hold silently, like an
-        // unresolved native target.
+        // Owned mode settles sends logically (stage 4b-2): the
+        // lane above moves cross-output families to the target
+        // monitor and spends member receipts; a migration
+        // expands to one settled member per committed row. Held
+        // flights hold here exactly as in native mode.
         if (host.ownedMode === true) {
+            if (transfer.kind === "window") {
+                if (transfer.held !== true) {
+                    settleOwnedMemberTransfer(transfer.op, transfer.win, transfer.out, transfer.ws);
+                }
+            } else if (transfer.kind === "migration") {
+                if (transfer.held !== true) {
+                    for (const row of reply.windows) {
+                        if (row.out === transfer.out && row.ws === transfer.ws) {
+                            settleOwnedMemberTransfer(transfer.op, row.win, transfer.out, transfer.ws);
+                        }
+                    }
+                }
+            }
             continue;
         }
         if (transfer.kind !== "window") {

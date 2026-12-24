@@ -2403,6 +2403,21 @@ function runSyncApplyOutcomeDetailed(
             state.ownFocusAdvance = null;
         }
         mergeRetained(state, outcome);
+        // Owned member receipts name their logical preimage
+        // from the last applied reply (the current reply already
+        // commits a mover to its target): publish this reply's
+        // homes only after its apply consumed the previous ones.
+        // Replace, never merge: a reply's rows are the full
+        // managed inventory (core publishes held, minimized and
+        // mover rows explicitly, never silent absence), so a
+        // missing row is a closed window whose stale home must
+        // not survive as a later receipt preimage.
+        if (state.ownedMode === true) {
+            state.replyHomes.clear();
+            for (const row of reply.windows) {
+                state.replyHomes.set(row.win, { out: row.out, ws: row.ws });
+            }
+        }
         if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0 || outcome.focusFeedback !== null) {
             return { result: "apply", outcome, threw: false };
         }

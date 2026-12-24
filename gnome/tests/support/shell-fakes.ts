@@ -963,9 +963,14 @@ export function applyHost(opts: {
     ownedMode?: boolean;
     isSuppressedByUs?: (win: WindowLike) => boolean;
     hideDepartingFamily?: (win: WindowLike) => boolean;
+    grabActive?: () => boolean;
+    memberAttemptedSet?: Set<string>;
+    previousLogicalHome?: (win: string) => { out: string; ws: string } | null;
+    ownedFamilyOf?: (win: WindowLike) => readonly WindowLike[] | null;
 }): ApplyHost {
     let frameSeq = 0;
     const pendingWaylandResizes = new Map<string, PendingWaylandResize>();
+    const memberAttemptedSet = opts.memberAttemptedSet ?? new Set<string>();
     const ids = opts.workspaceIds ?? new WorkspaceLifetimeIds();
     return {
         displayLastUserTime: (): number => 42,
@@ -1038,6 +1043,11 @@ export function applyHost(opts: {
         ...(opts.ownedMode === undefined ? {} : { ownedMode: opts.ownedMode }),
         ...(opts.isSuppressedByUs === undefined ? {} : { isSuppressedByUs: opts.isSuppressedByUs }),
         ...(opts.hideDepartingFamily === undefined ? {} : { hideDepartingFamily: opts.hideDepartingFamily }),
+        ...(opts.grabActive === undefined ? {} : { grabActive: opts.grabActive }),
+        memberAttempted: (op: string, win: string): boolean => memberAttemptedSet.has(`${op}/${win}`),
+        markMemberAttempted: (op: string, win: string): void => { memberAttemptedSet.add(`${op}/${win}`); },
+        ...(opts.previousLogicalHome === undefined ? {} : { previousLogicalHome: opts.previousLogicalHome }),
+        ...(opts.ownedFamilyOf === undefined ? {} : { ownedFamilyOf: opts.ownedFamilyOf }),
         inScope: (winId: string): boolean => {
             if (opts.scope.length === 0) {
                 return true;
