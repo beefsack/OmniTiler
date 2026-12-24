@@ -36,6 +36,14 @@ and decisions (made, deferred, tentative, or open).
 for alignment with them (weighing trade-offs with `docs/principles.md#priorities`,
 keeping the `absolute` parts of Gaming Compatibility non-negotiable).
 
+Check every functional decision (any choice about what the user sees or what a
+command does, including unrecorded ones in the code) against the Tier 1 input
+tilers: COSMIC, Hyprland, i3 and sway, at the tags required by the
+[reference source policy](../../../docs/decisions/reference-and-shortcuts.md#reference-outcome-authority).
+Start from `docs/spec/reference-outcomes.md` and read the local source clones for
+anything it doesn't settle. Report a decision made without this check, or an
+unrecorded departure from a Tier 1 majority, as a finding.
+
 Treat the six lenses below as a high-signal guide rather than a rigid checklist.
 Proportion review depth to risk, skip checks that do not apply to a commit, and
 follow leads into surrounding code, tests, or sibling reference sources whenever
@@ -114,6 +122,9 @@ unrecorded product, contract, or architectural decisions introduced by the code
    every decision across all statuses - confirming sound made decisions or
    flagging revisit triggers/blind spots, advising on deferred and tentative
    decisions, and recommending a concrete choice for every open decision.
+   For each functional decision, state what each Tier 1 tiler does with its
+   source and tag, or that the source doesn't settle it. Name the Vision or
+   principle that supports or conflicts with the recommendation.
 3. Never ratify product policy, contract changes, or active-decision edits on
    the user's behalf.
 

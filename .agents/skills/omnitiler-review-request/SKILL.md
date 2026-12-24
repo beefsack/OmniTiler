@@ -105,6 +105,11 @@ exact `path:line` references so the reviewer can jump straight to the code:
    - **Open user decisions:** Each unresolved question with concrete options,
      trade-offs, and your recommended choice (or explicitly state `None`).
 
+   For every decision, name the Vision or principle it follows and any it strains.
+   For every functional decision, also give what COSMIC, Hyprland, i3 and sway do,
+   with source and tag. If that hasn't been checked, check it before sending the
+   packet.
+
 5. **Verification & Evidence Honesty**
    - Exact commands run, pass/fail/skip counts, and provenance (run directly on
      `HEAD` vs inherited/not re-run).
