@@ -2682,9 +2682,8 @@ fn slots_migration_shown_source_refill_wins_over_seed() {
     seq += 1;
     let _ = accepted(&mut engine, &scene_capture(seq, &scene));
     let _ = actuate_desired_plan(&mut engine, &mut scene, &mut seq);
-    assert_eq!(
+    assert!(
         engine.settled_shared_roster().is_some(),
-        true,
         "baseline settled before migration"
     );
     // Migrate the shown workspace (a_ws on d2) DP -> HDMI.
