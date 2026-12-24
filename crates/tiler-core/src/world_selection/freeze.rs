@@ -93,12 +93,11 @@ impl WorldTransaction<'_> {
         if let Some(focus) = pending.focus.clone()
             && !members.iter().any(|member| member.window == focus)
         {
-            let home = if pending.follow_mover {
-                Some(pending.focus_home.clone())
-            } else {
-                self.staged_homing(&focus)
-            };
-            if let Some(home) = home
+            if pending.follow_mover {
+                if let Some(member) = self.follow_mover_member(pending, windows) {
+                    members.push(member);
+                }
+            } else if let Some(home) = self.staged_homing(&focus)
                 && !self.is_held_window(&focus)
                 && !self.is_excluded_window(&focus)
             {
@@ -125,6 +124,47 @@ impl WorldTransaction<'_> {
             }
         }
         members
+    }
+
+    /// Frozen arrival row for a follow mover (the minted focus target
+    /// relocating to `pending.focus_home`): the retained destination
+    /// home, never the pre-move staged home, with the published row's
+    /// frame if any. Same fail-closed gates as the host snapshot's main
+    /// loop - held, excluded (including own-process), derived
+    /// excluded/own-excluded/hold/hidden, and a missing fact or a
+    /// minimized window never freeze; an unfrozen mover simply holds
+    /// the binding incomplete, never completes it.
+    fn follow_mover_member(
+        &self,
+        pending: &PendingSelection,
+        windows: &[WindowDesire],
+    ) -> Option<FrozenArrivalMember> {
+        let focus = pending.focus.clone()?;
+        if self.is_held_window(&focus) || self.is_excluded_window(&focus) {
+            return None;
+        }
+        let derived = self.derived_for(&focus);
+        if derived.excluded || derived.own_excluded || derived.hold || derived.hidden {
+            return None;
+        }
+        if self
+            .world
+            .staged
+            .facts
+            .get(&focus)
+            .is_none_or(|fact| fact.minimized == Some(true))
+        {
+            return None;
+        }
+        let frame = windows
+            .iter()
+            .find(|row| row.lifetime == focus)
+            .and_then(|row| row.effective_frame);
+        Some(FrozenArrivalMember {
+            window: focus,
+            home: pending.focus_home.clone(),
+            frame,
+        })
     }
 
     /// Freeze the final arrival snapshot plus the active output scopes
@@ -306,6 +346,18 @@ impl WorldTransaction<'_> {
                             frame: row.effective_frame,
                         });
                     }
+                }
+                // A follow mover is in flight: its row carries no shown
+                // visibility target (untouched), so the loop above omits
+                // it, yet the binding owns its destination arrival.
+                // Freeze it at the retained destination under the same
+                // fail-closed gates as the host-owned fallback.
+                if pending.follow_mover
+                    && let Some(focus) = pending.focus.as_ref()
+                    && !members.iter().any(|member| member.window == *focus)
+                    && let Some(member) = self.follow_mover_member(&pending, windows)
+                {
+                    members.push(member);
                 }
             }
             members.sort_by(|a, b| a.window.cmp(&b.window));

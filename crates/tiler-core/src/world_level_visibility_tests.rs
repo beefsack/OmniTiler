@@ -2247,3 +2247,516 @@ fn modal_none_dialog_is_an_ordinary_window() {
     revs_stable(&first, &second, &["w1", "w2"]);
     assert_settled(&engine, "modal None dialog");
 }
+
+fn report2(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    focused: &str,
+) -> WorldReportV4 {
+    let mut report = report(seq, windows, command_seq, command, focused);
+    report.screens.push(screen("out-b", 800));
+    report
+}
+
+fn cross_attempt(
+    op: &str,
+    window: &str,
+    pre_ws: &str,
+    post_ws: &str,
+    accepted: bool,
+) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: post_ws.to_owned(),
+        disposition: if accepted {
+            FrameSetter::Accepted.into()
+        } else {
+            FrameSetter::Refused.into()
+        },
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(pre_ws.to_owned()),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: if accepted {
+                OutputId("out-b".to_owned())
+            } else {
+                OutputId("out-a".to_owned())
+            },
+            workspace: WorkspaceId(if accepted {
+                post_ws.to_owned()
+            } else {
+                pre_ws.to_owned()
+            }),
+        }),
+        attempt_ms: 7,
+    }
+}
+
+#[test]
+fn cross_output_follow_freezes_mover_at_destination_and_spends_there() {
+    let mut engine = engine_with_caps(caps_plain());
+    let boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let home_a = ring_ids(&boot, "out-a")[0].clone();
+    let dest = ring_ids(&boot, "out-b")[0].clone();
+    let sent = accepted(
+        &mut engine,
+        &report2(
+            2,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            Some(2),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(
+            |t| matches!(&t.kind, crate::world_report::TransferKind::Window(w) if w.0 == "w1")
+                && t.target_output.0 == "out-b"
+        ),
+        "cross follow flight: {:?}",
+        sent.transfers
+    );
+    let request = sent.focus_request.as_ref().expect("follow focus request");
+    assert_eq!(request.target.0, "w1");
+    assert_eq!(
+        request.output.0, "out-b",
+        "request slot homes to the destination"
+    );
+    assert_eq!(
+        request.workspace, dest,
+        "request slot homes to the destination workspace"
+    );
+    let after = request.after_shown.as_ref().expect("await-shown envelope");
+    let mover = after
+        .members
+        .iter()
+        .find(|member| member.win.0 == "w1")
+        .expect("mover frozen in the arrival snapshot");
+    assert_eq!(mover.out.0, "out-b");
+    assert_eq!(mover.ws, dest);
+    assert_eq!(
+        mover.frame,
+        row(&sent, "w1").effective_frame,
+        "frozen frame is the published destination frame"
+    );
+    // Arrival settles membership; the request survives while the
+    // facts do not yet prove the frozen frames/foreground.
+    let mut settle = report2(
+        3,
+        vec![sfact("w1", "out-b", 800), sfact("w3", "out-b", 900)],
+        None,
+        None,
+        "w1",
+    );
+    settle.member_attempts = vec![cross_attempt("op-2", "w1", &home_a, &dest, true)];
+    let arrived = accepted(&mut engine, &settle);
+    assert!(
+        !arrived.transfers.iter().any(
+            |t| matches!(&t.kind, crate::world_report::TransferKind::Window(w) if w.0 == "w1")
+        ),
+        "flight retired: {:?}",
+        arrived.transfers
+    );
+    let pending = arrived
+        .focus_request
+        .as_ref()
+        .expect("follow request survives flight retirement");
+    assert_eq!(pending.target.0, "w1");
+    assert_eq!(pending.output.0, "out-b");
+    assert_eq!(pending.workspace, dest);
+    // Proven foreground at the destination at the frozen frames
+    // spends the request.
+    let mut w1 = sfact("w1", "out-b", 800);
+    let mut w3 = sfact("w3", "out-b", 900);
+    for member in &after.members {
+        let frame = member.frame.expect("frozen member frame");
+        match member.win.0.as_str() {
+            "w1" => w1.rect = Some(frame),
+            "w3" => w3.rect = Some(frame),
+            other => panic!("unexpected frozen member {other}"),
+        }
+    }
+    let spent = accepted(&mut engine, &report2(4, vec![w1, w3], None, None, "w1"));
+    assert!(
+        spent.focus_request.is_none(),
+        "request spent on proven destination foreground: {:?}",
+        spent.focus_request
+    );
+}
+
+#[test]
+fn cross_output_follow_target_workspace_not_in_view_freezes_mover_there() {
+    // The destination workspace starts outside the destination view
+    // (away_b); the view is switched to it empty, then a directional
+    // follow send from the source output targets it while it is in
+    // view on neither the mover's source output nor its home ring.
+    let mut engine = engine_with_caps(caps_plain());
+    let boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let view_b = ring_ids(&boot, "out-b")[0].clone();
+    let away_b = ring_ids(&boot, "out-b")[1].clone();
+    assert_ne!(away_b, view_b);
+    let _selected = accepted(
+        &mut engine,
+        &report2(
+            2,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            Some(2),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(away_b.clone()),
+            }),
+            "w1",
+        ),
+    );
+    let sent = accepted(
+        &mut engine,
+        &report2(
+            3,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            Some(3),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    let request = sent.focus_request.as_ref().expect("follow focus request");
+    assert_eq!(request.output.0, "out-b");
+    assert_eq!(request.workspace, away_b);
+    let mover = request
+        .after_shown
+        .as_ref()
+        .expect("await-shown envelope")
+        .members
+        .iter()
+        .find(|member| member.win.0 == "w1")
+        .expect("mover frozen at the away destination");
+    assert_eq!(mover.out.0, "out-b");
+    assert_eq!(mover.ws, away_b);
+}
+
+#[test]
+fn newest_user_focus_supersedes_cross_output_follow_request() {
+    let mut engine = engine_with_caps(caps_plain());
+    let _boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let _sent = accepted(
+        &mut engine,
+        &report2(
+            2,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            Some(2),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    let focused = accepted(
+        &mut engine,
+        &report2(
+            3,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            Some(3),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let request = focused
+        .focus_request
+        .as_ref()
+        .expect("newest focus wins the slot");
+    assert_eq!(
+        request.target.0, "w3",
+        "follow request superseded by newer user focus"
+    );
+}
+
+#[test]
+fn same_output_follow_still_freezes_mover_at_destination() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_plain());
+    let send_report = report(
+        2,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        Some(2),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(away.clone()),
+            follow: true,
+        }),
+        "w1",
+    );
+    let sent = accepted(&mut engine, &send_report);
+    let request = sent
+        .focus_request
+        .as_ref()
+        .expect("same-output follow request");
+    assert_eq!(request.output.0, "out-a");
+    assert_eq!(request.workspace, away);
+    let mover = request
+        .after_shown
+        .as_ref()
+        .expect("await-shown envelope")
+        .members
+        .iter()
+        .find(|member| member.win.0 == "w1")
+        .expect("same-output mover frozen");
+    assert_eq!(mover.out.0, "out-a");
+    assert_eq!(mover.ws, away);
+}
+
+#[test]
+fn cross_output_follow_refused_move_never_spends_at_destination() {
+    let mut engine = engine_with_caps(caps_plain());
+    let boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let home_a = ring_ids(&boot, "out-a")[0].clone();
+    let dest = ring_ids(&boot, "out-b")[0].clone();
+    let _sent = accepted(
+        &mut engine,
+        &report2(
+            2,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            Some(2),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    let mut refused = report2(
+        3,
+        vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+        None,
+        None,
+        "w1",
+    );
+    refused.member_attempts = vec![cross_attempt("op-2", "w1", &home_a, &dest, false)];
+    let settled = accepted(&mut engine, &refused);
+    assert_eq!(
+        row(&settled, "w1").workspace,
+        home_a,
+        "refused mover stays homed at the source"
+    );
+    assert!(
+        !settled.switch_settled.iter().any(|switch| {
+            switch.operation_id == "op-2"
+                && switch.focus == crate::world_report::SwitchFocus::Proven
+        }),
+        "refused move never completes proven: {:?}",
+        settled.switch_settled
+    );
+    let dest_bound = settled.focus_request.as_ref().is_some_and(|request| {
+        request.target.0 == "w1" && request.output.0 == "out-b" && request.workspace == dest
+    });
+    assert!(
+        !dest_bound,
+        "destination-bound follow request spent or held at dest after refusal: {:?}",
+        settled.focus_request
+    );
+}
+
+#[test]
+fn cross_output_follow_minimised_mover_never_freezes_at_destination() {
+    // A minimised mover under state-neutral caps is route-eligible
+    // (the minimised fact does not withhold the route) but the
+    // follow-mover freeze gate fails closed on it: the tenant
+    // freezes, the mover never does, so no arrival snapshot can
+    // claim the mover at the destination.
+    let mut engine = engine_with_caps(caps_both());
+    let _boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let dest = ring_ids(&_boot, "out-b")[0].clone();
+    let mut mover = sfact("w1", "out-a", 0);
+    mover.minimized = Some(true);
+    mover.visibility.visible = Some(false);
+    let sent = accepted(
+        &mut engine,
+        &report2(
+            2,
+            vec![mover, sfact("w3", "out-b", 800)],
+            Some(2),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    let frozen_at_dest =
+        sent.focus_request
+            .as_ref()
+            .and_then(|request| request.after_shown.as_ref())
+            .is_some_and(|after| {
+                after.members.iter().any(|member| {
+                    member.win.0 == "w1" && member.out.0 == "out-b" && member.ws == dest
+                })
+            });
+    assert!(
+        !frozen_at_dest,
+        "minimised mover must fail closed, never freeze at dest: {:?}",
+        sent.focus_request
+    );
+}
+
+#[test]
+fn cross_output_follow_held_mover_never_freezes_at_destination() {
+    // A genuinely held follow mover: classification hold (a null
+    // window_type holds in `classify_window`) in the send report.
+    // The route eligibility gate already withholds the follow
+    // binding for held windows, and `follow_mover_member` fails
+    // closed on the same derived hold if one ever reaches freeze:
+    // either way the mover is never frozen at the destination.
+    let mut engine = engine_with_caps(caps_plain());
+    let boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let dest = ring_ids(&boot, "out-b")[0].clone();
+    let mut held_mover = sfact("w1", "out-a", 0);
+    held_mover.window_type = None;
+    let sent = accepted(
+        &mut engine,
+        &report2(
+            2,
+            vec![held_mover, sfact("w3", "out-b", 800)],
+            Some(2),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    let frozen_at_dest =
+        sent.focus_request
+            .as_ref()
+            .and_then(|request| request.after_shown.as_ref())
+            .is_some_and(|after| {
+                after.members.iter().any(|member| {
+                    member.win.0 == "w1" && member.out.0 == "out-b" && member.ws == dest
+                })
+            });
+    assert!(
+        !frozen_at_dest,
+        "derived-held mover must never freeze at dest: {:?}",
+        sent.focus_request
+    );
+
+    // Same fail-closed outcome for a held-windows row mover (the
+    // row replaces the fact; a duplicate fact row is rejected).
+    let mut engine = engine_with_caps(caps_plain());
+    let boot = accepted(
+        &mut engine,
+        &report2(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let dest = ring_ids(&boot, "out-b")[0].clone();
+    let mut send_report = report2(
+        2,
+        vec![sfact("w3", "out-b", 800)],
+        Some(2),
+        Some(WorldCommand::SendDirectional {
+            window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+            direction: crate::directional::Direction::Right,
+            follow: true,
+        }),
+        "w1",
+    );
+    send_report.held_windows = vec![crate::world_report::HeldWindowRow {
+        window: WindowId("w1".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: crate::world_report::RowDiagnosticKind::Unreadable,
+    }];
+    let sent = accepted(&mut engine, &send_report);
+    let frozen_at_dest =
+        sent.focus_request
+            .as_ref()
+            .and_then(|request| request.after_shown.as_ref())
+            .is_some_and(|after| {
+                after.members.iter().any(|member| {
+                    member.win.0 == "w1" && member.out.0 == "out-b" && member.ws == dest
+                })
+            });
+    assert!(
+        !frozen_at_dest,
+        "held-row mover must never freeze at dest: {:?}",
+        sent.focus_request
+    );
+}
