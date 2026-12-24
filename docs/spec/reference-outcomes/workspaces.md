@@ -1302,10 +1302,10 @@ outcomes stay TBD.
   D; if reconnect preserves L WS2 with no further recorded change, second
   toggle is a no-op. Reconnect never consults/restores history; any observed
   workspace change records normally; R's disconnected history is discarded.
-  The previous-toggle outcomes are implemented offline for the shown-D
-  premise; showing D on L when the focused display disconnects is not
-  implemented yet on KDE's shared roster (User 2026-12-24), and the native
-  journey remains TBD (1.5).
+  Showing D on L when the focused display disconnects is implemented
+  offline on KDE's shared roster (User 2026-12-24), with the previous-toggle
+  outcomes above for the shown-D premise; live KDE proof outstanding, native
+  journey TBD (1.5).
   [Fixtures @ b7a9843](https://github.com/beefsack/OmniTiler/blob/b7a9843/kwin/tests/workspace-previous-relative.test.ts).
 - Then Ours Windows: same selected 1.5 history/scope rule and conditional
   second toggle; pure disconnect/reconnect invalidation tested offline

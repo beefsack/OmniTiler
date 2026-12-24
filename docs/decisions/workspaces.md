@@ -261,21 +261,23 @@
 - Status: shared-roster slots approved, User 2026-11-21; supersedes the 2026-11-11 identity-coupled padding and joint retirement rule on this route only. Implementation and native acceptance pending.
 - Evidence: [earlier lifecycle](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-dynamic-workspaces.md); [proposed slot outcomes](../spec/reference-outcomes/workspaces.md#shared-native-roster-slot-discriminators).
 
-### KDE common-model output disconnection
+### Output disconnection
+<a id="kde-common-model-output-disconnection"></a>
 <a id="kde-aligned-output-disconnection"></a>
 - Decision: The window in use never ends up focused but hidden. On every host, when a display disconnects and its focused window survives, the workspace holding it is shown on a remaining display, and that window keeps focus and stays visible. If the user is working on a remaining display, that display's view and focus do not change. Displaced layouts stay in separate workspaces and are never merged into a remaining layout. Commandless policy views bind as focusless selections under their existing `op-dpv-*` parent, with no invented `cmdSeq` or focus effect, and retire through the common completion; native focus stays untouched. Windows rehomed off the disconnected output are never fresh admissions: no automatic-admission focus effect fires and native focus stays untouched, including when they join an existing survivor workspace.
 - Why: The window in use must never end up focused but hidden. i3 and sway switch the remaining display's view to show it, and of the four T1 tilers only Hyprland leaves the focused window hidden. On the remaining display's view T1 splits 2-2: i3 and sway switch, Hyprland and COSMIC keep it (source reading, not live runs).
 - Assumes / revisit if: Focus continuity deliberately keeps the window in use visible; selection among multiple survivors follows the reconnect rule.
-- Status: active, User 2026-12-24; KDE implementation pending.
+- Status: active, User 2026-12-24; implemented offline; live KDE proof outstanding.
 - Evidence: [physical reconnect/rehome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md#disconnect-rehomed-members-are-not-admissions); earlier 2026-10-18 no-merge/return decision (hotplug origin retention and live probe remained open in the retired [workspace record](https://github.com/beefsack/OmniTiler/blob/480a473e11fd9e0bf66c8d0a0852b6b76def0f0b/docs/changes/kde-aligned-output-workspaces.md)); `world_model.rs` `take_admission_focus`, regression `disconnect_rehomed_members_mint_no_admission_focus`; [R-OUT-06](../spec/reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output).
 
-### KDE common-model output reconnection
+### Output reconnection
+<a id="kde-common-model-output-reconnection"></a>
 <a id="kde-aligned-output-reconnection"></a>
 - Decision: On every host, when a display returns its workspaces go back to it automatically with their then-current contents. A window the user explicitly moved while it was away stays where they put it. No snapshot is restored and individually moved windows are not pulled back. Across overlapping displacement chains, original physical affinity is independent of the current host; an intermediary's return does not reclaim another origin's units. Choose among multiple survivors by nearest disconnect-time geometry, falling back to current primary then output order; never use post-disconnect frame geometry. The returning display shows its returning active workspace, or the one holding the focused window if that is among those returning, with focus retained; remaining displays keep their views and focus without focus stealing. Commandless return-policy views use the same focusless binding under their existing `op-dpv-*` parent, without an invented `cmdSeq` or focus effect, and retire through the common completion with native focus untouched.
 - Same-index reconnect (TD2): displaced units stay separate from the surviving display's same-index units and get their then-current contents back on return. Physical KDE RC proof remains required.
 - Why: Three of the four T1 tilers (sway, Hyprland, COSMIC) return workspaces to a reconnected display; i3 does not (source reading, not live runs).
-- Assumes / revisit if: Reconnect selection never restores prior-view history; observed hotplug changes enter ordinary history. Spatial proximity is a deliberate COSMIC/six-reference deviation, discriminating only with 3+ outputs. No restart-persistent mapping or return guarantee.
-- Status: active, User 2026-12-24; KDE implementation pending.
+- Assumes / revisit if: Reconnect selection never restores prior-view history; observed hotplug changes enter ordinary history. Spatial proximity is a deliberate COSMIC/six-reference deviation, discriminating only with 3+ outputs. No restart-persistent mapping or return guarantee. Open choice, not decided: when the workspace a remaining display was showing goes home on return, that display currently falls back to its first workspace (ring head, existing fallback, same on the independent route), not the one it showed before the disconnect. Reclaim still needs a readable panel identity (existing hold, unchanged).
+- Status: active, User 2026-12-24; implemented offline; live KDE proof outstanding.
 - Evidence: [physical reconnect/rehome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/v4-phase2-kde-physical-reconnect.md), [discriminator](../spec/reference-outcomes.md#kde-dual-output-admission-and-workspace-scope-discriminators).
 
 ### Windows owner, workspace storage and recovery

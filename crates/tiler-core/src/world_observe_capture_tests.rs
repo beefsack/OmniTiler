@@ -16552,13 +16552,14 @@ fn engine_settle_host_shared() -> WorldEngine {
 }
 
 #[test]
-fn host_shared_roster_disconnect_keeps_survivor_view_no_policy_view() {
-    // Shared-roster disconnect (KDE): the focused window is on the
-    // removed display and rehomes to the survivor's existing
-    // non-fresh unit. Pinned (reference-outcomes 2026-11-09): no
-    // `op-dpv-*` policy view is minted and the survivor keeps its
-    // own view - disconnect behaves exactly as before the focused
-    // return policy, in every host mode.
+fn host_shared_roster_disconnect_shows_focused_workspace() {
+    // Shared-roster disconnect: the focused window is on the removed
+    // display's current workspace and rehomes to a distinct displaced
+    // unit on the survivor. The focused window is never hidden: a
+    // focusless `op-dpv-*` policy view shows its displaced workspace
+    // on the survivor (retained-home match; the shared native receipt
+    // names the survivor's own slot logical and never the displaced
+    // unit). Native focus stays untouched: no focus effect is minted.
     let mut engine = engine_settle_host_shared();
     let boot = host_accepted(
         &mut engine,
@@ -16597,35 +16598,58 @@ fn host_shared_roster_disconnect_keeps_survivor_view_no_policy_view() {
             None,
         ),
     );
-    assert!(
-        gone.transfers
-            .iter()
-            .all(|t| !matches!(t.kind, TransferKind::View)),
-        "disconnect mints no policy view on the shared roster: {gone:?}"
+    let displaced_ws = host_home(&engine, "win-b").workspace.0;
+    assert_ne!(
+        displaced_ws, survivor_ws,
+        "win-b keeps its distinct displaced workspace"
     );
+    let ops = host_policy_view_ops(&gone, "out-a", &displaced_ws);
     assert_eq!(
-        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
-        Some(survivor_ws.clone()),
-        "survivor keeps its own view on disconnect"
+        ops.len(),
+        1,
+        "one focusless policy view flight shows the displaced workspace: {gone:?}"
     );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-a".to_owned()))
+        .expect("policy binding on the survivor");
+    assert_eq!(binding.parent_op, ops[0], "binding rides the policy parent");
+    assert!(binding.effect.is_none(), "policy binding is focusless");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&displaced_ws),
+        "survivor's retained view is the focused window's displaced workspace"
+    );
+    assert!(
+        host_hp_for(&gone, "win-b").len() == 1,
+        "displaced member separation flight rides beside the view: {gone:?}"
+    );
+    assert!(gone.focus_request.is_none(), "no admission focus: {gone:?}");
     let row_b = gone
         .windows
         .iter()
         .find(|w| w.lifetime.0 == "win-b")
         .expect("win-b row");
     assert_eq!(row_b.output.0, "out-a", "win-b rehomed to the survivor");
-    assert_ne!(
-        row_b.workspace, survivor_ws,
-        "win-b keeps its distinct displaced workspace"
+    assert_eq!(
+        row_b.workspace, displaced_ws,
+        "win-b row publishes the displaced workspace"
+    );
+    assert!(
+        host_row(&gone, "win-b").visibility.is_none(),
+        "host-owned publishes no per-window hide: {gone:?}"
     );
 }
 
 #[test]
 fn host_shared_roster_return_reclaims_displaced_unit_survivor_view_kept() {
-    // Shared-roster return of the same journey: the displaced unit
-    // rides home to the returned display under its renamed handle
-    // (same physical identity), the focused window returns with it,
-    // and the survivor keeps its own view throughout.
+    // Shared-roster return of the same journey: disconnect showed the
+    // displaced unit on the survivor; on return under its renamed
+    // handle (same physical identity) the unit rides home with the
+    // focused window under a return policy view, and the survivor
+    // shows its own workspace again.
     let mut engine = engine_settle_host_shared();
     let boot = host_accepted(
         &mut engine,
@@ -16674,6 +16698,11 @@ fn host_shared_roster_return_reclaims_displaced_unit_survivor_view_kept() {
                 .map(|state| state.home.workspace.0.clone())
         })
         .expect("win-b home after disconnect");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&displaced_ws),
+        "survivor retained view was the displaced workspace while displaced"
+    );
     // Return under a renamed handle carrying the same physical
     // identity; the returned display re-inits to its first desktop.
     let back = host_accepted(
@@ -16697,10 +16726,20 @@ fn host_shared_roster_return_reclaims_displaced_unit_survivor_view_kept() {
         ),
     );
     // The return rekey homes win-b's members entry onto the returned
-    // handle under the same displaced workspace identity (the
-    // producer journey actuates the move from here; the KWin
-    // disconnect journey covers the published row end to end).
-    let _ = back;
+    // handle under the same displaced workspace identity, with a
+    // focusless return policy view and one member pull-back flight
+    // (the producer journey actuates both from here).
+    let ops = host_policy_view_ops(&back, "out-b2", &displaced_ws);
+    assert_eq!(
+        ops.len(),
+        1,
+        "one focusless policy view flight shows the returning workspace: {back:?}"
+    );
+    assert_eq!(
+        host_hp_for(&back, "win-b").len(),
+        1,
+        "focused member rides home under one policy flight: {back:?}"
+    );
     assert_eq!(
         engine.tx_ro(|tx| {
             tx.world
@@ -16719,6 +16758,566 @@ fn host_shared_roster_return_reclaims_displaced_unit_survivor_view_kept() {
     );
 }
 
+#[test]
+fn host_shared_roster_disconnect_shows_focused_noncurrent_workspace() {
+    // Focused window on the removed display's NON-current native
+    // desktop: the focused window is never hidden, so its displaced
+    // workspace is shown on the survivor exactly as for the current
+    // workspace.
+    let mut engine = engine_settle_host_shared();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let displaced_ws = host_home(&engine, "win-b").workspace.0;
+    assert_eq!(
+        host_policy_view_ops(&gone, "out-a", &displaced_ws).len(),
+        1,
+        "non-current focused workspace is shown: {gone:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&displaced_ws),
+        "survivor's retained view is the non-current displaced workspace"
+    );
+}
+
+#[test]
+fn host_shared_roster_disconnect_shows_focused_empty_survivor() {
+    // Empty survivor: no window on the surviving display at all. The
+    // focused displaced workspace is still shown there.
+    let mut engine = engine_settle_host_shared();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![host_fact("win-b", "out-b", 800, "na2")],
+            "win-b",
+            None,
+        ),
+    );
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![host_fact("win-b", "out-a", 100, "na2")],
+            "win-b",
+            None,
+        ),
+    );
+    let displaced_ws = host_home(&engine, "win-b").workspace.0;
+    assert_eq!(
+        host_policy_view_ops(&gone, "out-a", &displaced_ws).len(),
+        1,
+        "displaced workspace shown on the empty survivor: {gone:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&displaced_ws),
+        "empty survivor's retained view is the displaced workspace"
+    );
+}
+
+#[test]
+fn host_shared_roster_disconnect_shows_focused_survivor_slot_occupied() {
+    // Survivor's same-slot workspace is occupied by its own window:
+    // the focused displaced workspace is still shown, as a unit
+    // distinct from the survivor occupant's workspace (never merged).
+    let mut engine = engine_settle_host_shared();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-c", "out-a", 0, "na2"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let survivor_slot_ws = host_home(&engine, "win-c").workspace.0;
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-c", "out-a", 0, "na2"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let displaced_ws = host_home(&engine, "win-b").workspace.0;
+    assert_ne!(
+        displaced_ws, survivor_slot_ws,
+        "displaced unit stays separate from the occupied survivor slot"
+    );
+    assert_eq!(
+        host_home(&engine, "win-c").workspace.0,
+        survivor_slot_ws,
+        "survivor occupant keeps its workspace"
+    );
+    assert_eq!(
+        host_policy_view_ops(&gone, "out-a", &displaced_ws).len(),
+        1,
+        "displaced workspace shown beside the occupied slot: {gone:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&displaced_ws),
+        "survivor's retained view is the displaced workspace"
+    );
+}
+
+#[test]
+fn host_shared_roster_disconnect_survivor_focused_keeps_view() {
+    // User working on the remaining display: focus is on the
+    // survivor's own window, so disconnect changes neither its view
+    // nor focus; the displaced window lands on a non-shown unit.
+    let mut engine = engine_settle_host_shared();
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-a",
+            None,
+        ),
+    );
+    let survivor_ws = host_row(&boot, "win-a").workspace.clone();
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-a",
+            None,
+        ),
+    );
+    assert!(
+        gone.transfers
+            .iter()
+            .all(|t| !matches!(t.kind, TransferKind::View)),
+        "survivor-focused disconnect mints no policy view: {gone:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(survivor_ws.clone()),
+        "survivor keeps its own view"
+    );
+    let displaced_ws = host_home(&engine, "win-b").workspace.0;
+    assert_ne!(displaced_ws, survivor_ws, "displaced unit is separate");
+}
+
+#[test]
+fn host_shared_roster_disconnect_user_switch_wins_immediately() {
+    // A user desktop switch on the survivor carried in the very
+    // disconnect report supersedes the just-minted shared-route
+    // displacement flight at once, exactly as on the independent
+    // roster: the flight retires and the user's workspace shows.
+    let mut engine = engine_settle_host_shared();
+    let _boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let a2 = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-a")
+        .and_then(|ring| ring.get(1).cloned())
+        .expect("survivor second workspace");
+    let gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na2")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na2"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert!(
+        gone.transfers
+            .iter()
+            .all(|t| !matches!(t.kind, TransferKind::View)),
+        "same-report user switch supersedes the displacement view at once: {gone:?}"
+    );
+    assert_eq!(
+        gone.outputs
+            .iter()
+            .find(|o| o.output.0 == "out-a")
+            .and_then(|o| o.logical_view.clone()),
+        Some(a2.clone()),
+        "survivor.logical_view stays the user's switched-to workspace: {gone:?}"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(a2),
+        "survivor shows the user's workspace"
+    );
+}
+
+#[test]
+fn host_shared_roster_return_focus_elsewhere_pulls_back_without_view() {
+    // Return while focus is on the survivor's window: displaced
+    // members still ride home under member flights, but no return
+    // policy view steals the survivor's (restored) view, and the
+    // survivor shows its own workspace again after the unit leaves.
+    let mut engine = engine_settle_host_shared();
+    let boot = host_accepted(
+        &mut engine,
+        &host_report(
+            1,
+            vec![host_screen("out-a", 0, "a"), host_screen("out-b", 800, "b")],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b", &["na1", "na2"], "na2"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-b", 800, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let survivor_ws = host_row(&boot, "win-a").workspace.clone();
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let displaced_ws = host_home(&engine, "win-b").workspace.0;
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b2", &["na1", "na2"], "na1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-a",
+            None,
+        ),
+    );
+    assert!(
+        host_policy_view_ops(&back, "out-b2", &displaced_ws).is_empty(),
+        "focus elsewhere mints no return policy view: {back:?}"
+    );
+    assert_eq!(
+        host_hp_for(&back, "win-b").len(),
+        1,
+        "member still rides home: {back:?}"
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-b2".to_owned()),
+            workspace: WorkspaceId(displaced_ws),
+        },
+        "displaced member home rides home"
+    );
+    assert_eq!(
+        engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
+        Some(survivor_ws),
+        "survivor shows its own workspace after the unit leaves"
+    );
+}
+
+#[test]
+fn host_displaced_member_native_move_stays_on_return() {
+    // Independent roster: while displaced, the user natively moves
+    // the window onto the survivor's own desktop. The move adopts
+    // the survivor workspace as its home, so return does not pull
+    // it back.
+    let (mut engine, rig) = host_disconnect_rig();
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let _moved = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(rig.a1.clone()),
+        },
+        "native move adopts the survivor workspace"
+    );
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(rig.a1.clone()),
+        },
+        "explicitly moved window stays on the survivor"
+    );
+    assert!(
+        host_hp_for(&back, "win-b").is_empty(),
+        "no pull-back flight for the moved window: {back:?}"
+    );
+    assert!(
+        !engine.world.workspace.displaced.contains_key("out-b"),
+        "displaced record reclaimed on return"
+    );
+}
+
+#[test]
+fn host_displaced_member_send_stays_on_return() {
+    // Independent roster: while displaced, an explicit OmniTiler
+    // send moves the window to the survivor's own workspace and
+    // settles there. Return does not pull it back.
+    let (mut engine, rig) = host_disconnect_rig();
+    // No focused window at disconnect: no displacement policy binding
+    // is pending when the explicit send is issued below.
+    let _gone = host_accepted(
+        &mut engine,
+        &host_report(
+            2,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "nb1"),
+            ],
+            "",
+            None,
+        ),
+    );
+    // External evidence first drops the pending displacement policy
+    // (the compositor kept win-b on a survivor native), adopting the
+    // survivor slot as its home; the explicit send then owns it.
+    let _moved = host_accepted(
+        &mut engine,
+        &host_report(
+            3,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    let sent = host_accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na2"),
+            ],
+            "win-b",
+            Some((
+                11,
+                WorldCommand::Send {
+                    window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+                    target_output: OutputId("out-a".to_owned()),
+                    target_workspace: crate::directional::WorkspaceId(rig.a1.clone()),
+                    follow: false,
+                },
+            )),
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(|t| t.operation_id == "op-11"),
+        "explicit send executes: {sent:?}"
+    );
+    let _arrived = host_accepted(
+        &mut engine,
+        &host_report(
+            5,
+            vec![host_screen("out-a", 0, "a")],
+            vec![host_native("out-a", &["na1", "na2"], "na1")],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(rig.a1.clone()),
+        },
+        "settled send homes on the survivor workspace"
+    );
+    let back = host_accepted(
+        &mut engine,
+        &host_report(
+            6,
+            vec![
+                host_screen("out-a", 0, "a"),
+                host_screen("out-b2", 800, "b"),
+            ],
+            vec![
+                host_native("out-a", &["na1", "na2"], "na1"),
+                host_native("out-b2", &["nb1", "nb2"], "nb1"),
+            ],
+            vec![
+                host_fact("win-a", "out-a", 0, "na1"),
+                host_fact("win-b", "out-a", 100, "na1"),
+            ],
+            "win-b",
+            None,
+        ),
+    );
+    assert_eq!(
+        host_home(&engine, "win-b"),
+        DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(rig.a1.clone()),
+        },
+        "sent window stays on the survivor"
+    );
+    assert!(
+        host_hp_for(&back, "win-b").is_empty(),
+        "no pull-back flight for the sent window: {back:?}"
+    );
+}
 #[test]
 fn host_indep_disconnect_user_switch_in_report_wins_immediately() {
     // Host-owned independent roster, focused window on the removed

@@ -99,7 +99,7 @@ pub struct HostCapabilities {
     pub birth_clear: bool,
     pub native_selector_scope: NativeSelectorScope,
     pub window_suppression: bool,
-    /// Suppression leaves window state untouched (GNOME tiler-owned):
+    /// Suppression leaves window state untouched:
     /// maximised, fullscreen and minimised windows may hide, hides
     /// confirm on owned host-hidden facts, and the apply rule's focus
     /// clear applies. `true` requires `host_owned: false` and
@@ -107,7 +107,7 @@ pub struct HostCapabilities {
     /// ([`Self::state_neutral_suppression_valid`]).
     pub state_neutral_suppression: bool,
     /// Core publishes visibility for every eligible window on every
-    /// publication from its home (GNOME tiler-owned in 0.1): shown iff
+    /// publication from its home: shown iff
     /// its home is its output's current view. `true` requires
     /// `host_owned: false` and `window_suppression: true`
     /// ([`Self::level_triggered_visibility_valid`]).

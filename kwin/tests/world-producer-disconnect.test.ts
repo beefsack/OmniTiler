@@ -85,6 +85,36 @@ function rowByWin(reply: Record<string, unknown>, win: string): Record<string, u
     return found;
 }
 
+async function settleFocusedDisconnect(h: Harness): Promise<{ survivor: string; displaced: string }> {
+    await discover(h);
+    await h.settle();
+    const before = lastDescribeReply(h);
+    const survivor = rowByWin(before, "win-a")["ws"] as string;
+    const displaced = rowByWin(before, "win-c")["ws"] as string;
+    h.removeOutput("out-right");
+    h.runTimers();
+    await h.settle();
+    const removed = lastDescribeReply(h);
+    assert.equal(removed["outcome"] ?? "accepted", "accepted", "disconnect capture accepted");
+    assert.equal(rowByWin(removed, "win-c")["out"], "out-left", "focused window re-homes to the survivor");
+    assert.equal(rowByWin(removed, "win-c")["ws"], displaced, "focused window keeps its displaced workspace");
+    const outputs = removed["outputs"] as Array<Record<string, unknown>>;
+    assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], displaced,
+        "survivor shows the focused window's displaced workspace");
+    return { survivor, displaced };
+}
+
+function returnRight(h: Harness): void {
+    h.returnOutput({ name: "out-right2", geometry: { x: 1000, y: 50, width: 900, height: 700 }, manufacturer: "Acme", model: "Panel-R", serialNumber: "SN-RIGHT-1" });
+    h.runTimers();
+}
+
+function nativeMove(h: Harness, win: string, desktopId: string): void {
+    const ref = winById(h, win);
+    ref.desktops = [deskById(h, desktopId)];
+    for (const handler of [...ref.__signals.desktopsChanged.handlers]) handler();
+    h.runTimers();
+}
 // Test-only handshake-capability seam: runs the genuine entry discovery
 // pump but downgrades the producer handshake's sharedNativeRoster bit in
 // the encoded bytes before the broker binds the engine. The observation/
@@ -135,7 +165,6 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             const nativeBefore = (h.workspace["desktops"] as Array<{ id: string }>).map((d) => d.id);
             const viewsBefore = h.viewWrites.length;
             const current = h.workspace["currentDesktopForScreen"] as (screen: { name: string }) => { id: string };
-            const survivorCurrent = current({ name: "out-left" }).id;
             const beforeA = { ...frameOf(winById(h, "win-a")) };
             const beforeB = { ...frameOf(winById(h, "win-b")) };
             const focusedBefore = h.focused.length;
@@ -222,8 +251,24 @@ describe("world genuine-producer output disconnect and return journeys", () => {
                 "displacement mints no focus request and omits retired effects");
             assert.equal(h.focused.length, focusedBefore, "displacement activates no native window");
             assert.equal(h.activeRef?.internalId, "win-c", "native focus stays on the focused rehomed window");
-            assert.equal(current({ name: "out-left" }).id, survivorCurrent, "the survivor's native current is unchanged");
-            assert.deepEqual(h.viewWrites.slice(viewsBefore), [], "displacement writes no native view");
+            // Focused-window rule (user decision 2026-12-24): the
+            // focused window's workspace is shown on the survivor,
+            // never hidden, with native focus kept on it.
+            assert.equal(current({ name: "out-left" }).id, displacedBacking,
+                "the survivor shows the focused window's displaced workspace");
+            assert.deepEqual(h.viewWrites.slice(viewsBefore), [`out-left->${displacedBacking}`],
+                "displacement switches the survivor view exactly once");
+            // Members are separated onto their own slot before that
+            // view switch: the view step depends on every member step.
+            const switchPlan = plans.find((plan) => (((plan as Record<string, unknown>)["views"] as unknown[]) ?? []).length > 0) as Record<string, unknown> | undefined;
+            assert.ok(switchPlan !== undefined, "displacement publishes a view step");
+            const memberSteps = ((switchPlan["members"] as Array<Record<string, unknown>>) ?? []).map((m) => m["step"]);
+            for (const view of (switchPlan["views"] as Array<Record<string, unknown>>)) {
+                for (const step of memberSteps) {
+                    assert.ok(((view["deps"] as unknown[]) ?? []).includes(step),
+                        `view step ${String(view["step"])} depends on member step ${String(step)}`);
+                }
+            }
             assert.deepEqual(h.outputWrites, [], "displacement drives no output move");
             assert.deepEqual(h.echoWrites, [], "displacement re-homes no echo desktop");
             const memberships = h.wins.map((win) => win.desktops);
@@ -283,6 +328,13 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             h.runTimers();
             await h.settle();
             const removedReply = lastDescribeReply(h);
+            // While the output was away the survivor showed the
+            // focused window's displaced workspace (the 2026-12-24
+            // focused-window rule), not its own.
+            const removedOutputs = removedReply["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(removedOutputs.find((o) => o["out"] === "out-left")?.["view"],
+                rowByWin(removedReply, "win-c")["ws"],
+                "while away, the survivor shows the displaced workspace");
             const callsBefore = h.calls.length;
             const focusedBefore = h.focused.length;
             h.returnOutput({ name: "out-right2", geometry: { x: 1000, y: 50, width: 900, height: 700 }, manufacturer: "Acme", model: "Panel-R", serialNumber: "SN-RIGHT-1" });
@@ -323,8 +375,9 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             appliedMatchesReply(h, reply);
             // The displaced unit reclaims bound, not empty: c/d's
             // then-current unit publishes on the returned output bound to a
-            // live native, and that native is exactly the adapter-written
-            // membership (direct bound write, never an echo re-home).
+            // live native, and that native is exactly the windows' live
+            // membership (KWin's send echo carries them onto the returned
+            // output's current desktop, which the plan assigns the unit).
             const units = reply["workspaces"] as Array<Record<string, unknown>>;
             for (const win of ["win-c", "win-d"]) {
                 const home = rowByWin(reply, win)["ws"] as string;
@@ -338,7 +391,8 @@ describe("world genuine-producer output disconnect and return journeys", () => {
                     `native membership of ${win} matches its reclaimed bind`,
                 );
             }
-            // The survivor retains its own selected logical workspace.
+            // The survivor, restored after showing the displaced unit
+            // while away, retains its own selected logical workspace.
             const outputs = reply["outputs"] as Array<Record<string, unknown>>;
             assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], rowByWin(startup, "win-a")["ws"],
                 "survivor still shows its original logical workspace");
@@ -349,12 +403,16 @@ describe("world genuine-producer output disconnect and return journeys", () => {
             assert.equal(inlineCommandTotal(h), 0, "return sends no inline command");
             assert.equal(inlineReadys(h).length, 0, "return settles no inline outcomes");
             assert.equal("result" in reply, false, "actuator lane omits result");
-            // The adapter drives exactly the home move and nothing else:
-            // one cross-output send per displaced window, no echo re-home,
-            // no view switch. Settled quiescence leaks nothing.
-            assert.deepEqual(h.viewWrites.slice(viewWritesBeforeHotplug), [], "hotplug and return write no native view");
+            // The adapter drives exactly the home move plus the two
+            // survivor view switches the focused-window rule implies:
+            // onto the displaced unit at disconnect, back to its own at
+            // return. Settled quiescence leaks nothing.
+            assert.deepEqual(h.viewWrites.slice(viewWritesBeforeHotplug),
+                ["out-left->ws2", "out-left->ws1"],
+                "survivor switches to the displaced unit, then back at return");
             assert.deepEqual(h.outputWrites, ["win-c->out-right2", "win-d->out-right2"], "return drives exactly the home move");
-            assert.deepEqual(h.echoWrites, [], "return re-homes no echo desktop");
+            assert.deepEqual(h.echoWrites, ["win-c->ws1", "win-d->ws1"],
+                "KWin's send echo carries the displaced windows onto the returned output's current desktop");
             assert.deepEqual(reply["transfers"] ?? [], [], "return leaves no in-flight transfer");
             assert.deepEqual(reply["nativeCreations"] ?? [], [], "return leaves no outstanding creation");
             // Reclaimed members are not fresh admissions: no focus effect
@@ -377,6 +435,221 @@ describe("world genuine-producer output disconnect and return journeys", () => {
         }
     });
 
+    it("shows the focused window's workspace on an empty survivor", async () => {
+        const h = await makeHarness("win-c", ["win-a", "win-b", "win-c", "win-d"], {
+            outputs: OUTPUTS,
+            desktops: ["ws1", "ws2"],
+            currents: { "out-left": "ws1", "out-right": "ws2" },
+            homes: { "win-a": "out-right", "win-b": "out-right", "win-c": "out-right", "win-d": "out-right" },
+            withNativeCreation: true,
+        });
+        try {
+            winById(h, "win-a").desktops = [deskById(h, "ws2")];
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
+            winById(h, "win-c").desktops = [deskById(h, "ws2")];
+            winById(h, "win-d").desktops = [deskById(h, "ws2")];
+            await discover(h);
+            await h.settle();
+            const before = lastDescribeReply(h);
+            assert.equal(before["rosterPlan"], undefined, "bootstrap has settled before unplug");
+            const displaced = rowByWin(before, "win-c")["ws"];
+            const current = h.workspace["currentDesktopForScreen"] as (screen: { name: string }) => { id: string };
+            assert.notEqual(current({ name: "out-left" }).id, "", "survivor selector readable before unplug");
+            const viewsBefore = h.viewWrites.length;
+            const focusedBefore = h.focused.length;
+            h.removeOutput("out-right");
+            h.runTimers();
+            await h.settle();
+            const reply = lastDescribeReply(h);
+            assert.equal(reply["outcome"] ?? "accepted", "accepted", "disconnect capture accepted");
+            for (const win of ["win-a", "win-b", "win-c", "win-d"]) {
+                assert.equal(rowByWin(reply, win)["out"], "out-left", `${win} re-homes to the empty survivor`);
+                assert.equal(rowByWin(reply, win)["ws"], displaced, `${win} keeps the displaced workspace`);
+            }
+            const outputs = reply["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], displaced,
+                "empty survivor shows the focused window's workspace");
+            const ring = reply["workspaces"] as Array<Record<string, unknown>>;
+            const backing = ring.find((row) => row["id"] === displaced)?.["bind"];
+            assert.equal(current({ name: "out-left" }).id, backing,
+                "survivor native current is the displaced backing");
+            // The displaced unit binds the survivor's current slot, so
+            // showing it needs no selector write.
+            assert.deepEqual(h.viewWrites.slice(viewsBefore), [],
+                "empty survivor already shows the slot the displaced unit binds");
+            assert.equal(h.focused.length, focusedBefore, "displacement activates no native window");
+            assert.equal(h.activeRef?.internalId, "win-c", "native focus stays on the focused window");
+            appliedMatchesReply(h, reply);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("keeps a settled native move to the survivor desktop across the return", async () => {
+        const h = await makeTwoOutputHarness("win-c");
+        try {
+            const { survivor, displaced } = await settleFocusedDisconnect(h);
+            nativeMove(h, "win-d", "ws1");
+            await h.settle();
+            const afterMove = lastDescribeReply(h);
+            assert.equal(rowByWin(afterMove, "win-d")["out"], "out-left", "native-moved window stays on the survivor");
+            assert.equal(rowByWin(afterMove, "win-d")["ws"], survivor, "native-moved window adopts the survivor workspace");
+            assert.equal(rowByWin(afterMove, "win-c")["ws"], displaced, "unmoved window keeps the displaced workspace");
+            appliedMatchesReply(h, afterMove);
+            returnRight(h);
+            await h.settle();
+            const reply = lastDescribeReply(h);
+            assert.equal(rowByWin(reply, "win-d")["out"], "out-left", "native-moved window stays on the survivor at return");
+            assert.equal(rowByWin(reply, "win-d")["ws"], survivor, "native-moved window keeps the survivor workspace at return");
+            assert.equal(rowByWin(reply, "win-c")["out"], "out-right2", "unmoved displaced window rides home");
+            assert.equal(rowByWin(reply, "win-c")["ws"], displaced, "unmoved window keeps its unit across the return");
+            appliedMatchesReply(h, reply);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("keeps a settled OmniTiler send to the survivor across the return", async () => {
+        const h = await makeTwoOutputHarness("win-c");
+        try {
+            const { survivor, displaced } = await settleFocusedDisconnect(h);
+            h.activeRef = winById(h, "win-d");
+            h.activeScreen = { name: "out-left" };
+            h.handle.requestWorkspaceMove(1, false);
+            await h.flush();
+            h.runTimers();
+            await h.settle();
+            assert.equal(inlineCommandRecords(h, "send-numbered").length, 1, "send sends exactly one inline command");
+            const afterSend = lastDescribeReply(h);
+            assert.equal(rowByWin(afterSend, "win-d")["out"], "out-left", "sent window stays on the survivor");
+            assert.equal(rowByWin(afterSend, "win-d")["ws"], survivor, "sent window settles on the survivor workspace");
+            assert.equal(rowByWin(afterSend, "win-c")["ws"], displaced, "unsent window keeps the displaced workspace");
+            appliedMatchesReply(h, afterSend);
+            returnRight(h);
+            await h.settle();
+            const reply = lastDescribeReply(h);
+            assert.equal(rowByWin(reply, "win-d")["out"], "out-left", "sent window stays on the survivor at return");
+            assert.equal(rowByWin(reply, "win-d")["ws"], survivor, "sent window keeps the survivor workspace at return");
+            assert.equal(rowByWin(reply, "win-c")["out"], "out-right2", "unsent displaced window rides home");
+            appliedMatchesReply(h, reply);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("keeps a user desktop switch on the survivor after the disconnect settles", async () => {
+        const h = await makeTwoOutputHarness("win-c");
+        try {
+            const { survivor } = await settleFocusedDisconnect(h);
+            const setCurrent = h.workspace["setCurrentDesktopForScreen"] as (desk: unknown, screen: { name: string }) => void;
+            const viewsBefore = h.viewWrites.length;
+            setCurrent(deskById(h, "ws1"), { name: "out-left" });
+            h.runTimers();
+            await h.settle();
+            assert.deepEqual(h.viewWrites.slice(viewsBefore), ["out-left->ws1"],
+                "the user's own switch is the only view write; we never switch back");
+            const after = lastDescribeReply(h);
+            const outputs = after["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], survivor,
+                "survivor shows the user's chosen workspace");
+            appliedMatchesReply(h, after);
+            returnRight(h);
+            await h.settle();
+            const reply = lastDescribeReply(h);
+            assert.equal(rowByWin(reply, "win-c")["out"], "out-right2", "displaced windows still ride home after the user switch");
+            const finalOutputs = reply["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(finalOutputs.find((o) => o["out"] === "out-left")?.["view"], survivor,
+                "survivor still shows the user's workspace after return");
+            appliedMatchesReply(h, reply);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("probes a native move landing while the disconnect roster plan is still pending", async () => {
+        const h = await makeTwoOutputHarness("win-c");
+        try {
+            await discover(h);
+            await h.settle();
+            const before = lastDescribeReply(h);
+            const survivor = rowByWin(before, "win-a")["ws"] as string;
+            const displaced = rowByWin(before, "win-c")["ws"] as string;
+            h.removeOutput("out-right");
+            h.runTimers();
+            await h.flush();
+            nativeMove(h, "win-d", "ws1");
+            await h.settle();
+            const reply = lastDescribeReply(h);
+            // Probe outcome (observed, not a redesign): the move is
+            // honoured - adoption beats the pending plan, win-d settles
+            // on the survivor workspace and win-c keeps the displaced
+            // unit, with no replayed separation write.
+            assert.equal(rowByWin(reply, "win-d")["out"], "out-left", "pending-plan native move stays on the survivor");
+            assert.equal(rowByWin(reply, "win-d")["ws"], survivor, "pending-plan native move adopts the survivor workspace");
+            assert.equal(rowByWin(reply, "win-c")["ws"], displaced, "unmoved window keeps the displaced workspace");
+            assert.deepEqual(winById(h, "win-d").desktops.map((d) => d.id), ["ws1"],
+                "no replayed membership write separates the moved window");
+            appliedMatchesReply(h, reply);
+            returnRight(h);
+            await h.settle();
+            const back = lastDescribeReply(h);
+            assert.equal(rowByWin(back, "win-d")["ws"], survivor, "pending-plan moved window also stays at return");
+            assert.equal(rowByWin(back, "win-c")["out"], "out-right2", "unmoved window rides home after the pending-plan move");
+            appliedMatchesReply(h, back);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("returns a survivor that was showing its second workspace to its ring head (existing fallback)", async () => {
+        const h = await makeHarness("win-c", ["win-a", "win-b", "win-c", "win-d"], {
+            outputs: OUTPUTS,
+            desktops: ["ws1", "ws2", "ws3"],
+            currents: { "out-left": "ws2", "out-right": "ws3" },
+            homes: { "win-a": "out-left", "win-b": "out-left", "win-c": "out-right", "win-d": "out-right" },
+            withNativeCreation: true,
+        });
+        try {
+            winById(h, "win-a").desktops = [deskById(h, "ws1")];
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
+            winById(h, "win-c").desktops = [deskById(h, "ws3")];
+            winById(h, "win-d").desktops = [deskById(h, "ws3")];
+            await discover(h);
+            await h.settle();
+            const before = lastDescribeReply(h);
+            const survivorFirst = rowByWin(before, "win-a")["ws"] as string;
+            const survivorSecond = rowByWin(before, "win-b")["ws"] as string;
+            const displaced = rowByWin(before, "win-c")["ws"] as string;
+            assert.notEqual(survivorFirst, survivorSecond, "survivor holds two occupied workspaces before disconnect");
+            const beforeOutputs = before["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(beforeOutputs.find((o) => o["out"] === "out-left")?.["view"], survivorSecond,
+                "survivor shows its second workspace before disconnect");
+            h.removeOutput("out-right");
+            h.runTimers();
+            await h.settle();
+            const removed = lastDescribeReply(h);
+            const removedOutputs = removed["outputs"] as Array<Record<string, unknown>>;
+            assert.equal(removedOutputs.find((o) => o["out"] === "out-left")?.["view"], displaced,
+                "while away, the survivor shows the focused window's displaced workspace");
+            returnRight(h);
+            await h.settle();
+            const reply = lastDescribeReply(h);
+            assert.equal(rowByWin(reply, "win-c")["out"], "out-right2", "displaced windows ride home");
+            assert.equal(rowByWin(reply, "win-c")["ws"], displaced, "displaced unit keeps its identity");
+            assert.equal(rowByWin(reply, "win-a")["ws"], survivorFirst, "first survivor workspace keeps its windows");
+            assert.equal(rowByWin(reply, "win-b")["ws"], survivorSecond, "second survivor workspace keeps its windows");
+            const outputs = reply["outputs"] as Array<Record<string, unknown>>;
+            // Existing fallback, not a decision: when the reclaimed unit
+            // leaves, the survivor's desired view becomes its ring head.
+            // Whether it should instead restore the workspace it showed
+            // before the disconnect is an open choice.
+            assert.equal(outputs.find((o) => o["out"] === "out-left")?.["view"], survivorFirst,
+                "survivor falls back to its ring head after the return");
+            appliedMatchesReply(h, reply);
+        } finally {
+            await h.stop();
+        }
+    });
     it("disconnects under the independent roster with no duplicate spare (independent variant)", async () => {
         // Same journey as the first test but through the test-only
         // sharedNativeRoster:false seam: the independent roster never

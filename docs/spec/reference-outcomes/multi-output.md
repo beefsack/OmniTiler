@@ -446,8 +446,16 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   legs (i)-(iii) keep a surviving focused window visible on a remaining
   display, or leave a working survivor's view and focus unchanged;
   leg (iv) returns workspaces with then-current contents. Showing the
-  focused workspace on the survivor at disconnect is not implemented
-  yet on KDE; live KDE proof pending.
+  focused workspace on the survivor at disconnect is implemented offline
+  on KDE (shared-roster producer journeys: focused workspace shown on
+  the current leg, return pulls displaced windows home, explicitly
+  moved/sent windows stay; the non-current leg is covered offline in
+  core); live KDE proof outstanding. Open choice, not decided: when the
+  workspace a remaining display was showing goes home, it falls back to
+  that display's first workspace (ring head, existing fallback, same on
+  the independent route), not the one it showed before the disconnect.
+  Reclaim still needs a readable panel identity (existing hold,
+  unchanged).
 - Then Ours Windows: TBD (host topology journey untraced; single
   configured output in this profile). TBD; queued.
 - Variant hook: provisional/TBD (host-topology hook, to discuss;

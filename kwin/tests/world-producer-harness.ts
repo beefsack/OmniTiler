@@ -761,6 +761,13 @@ export async function makeHarness(focusId: string, ids: string[], opts?: { withG
                 ...(spec.model !== undefined ? { model: spec.model } : {}),
                 ...(spec.serialNumber !== undefined ? { serialNumber: spec.serialNumber } : {}),
             });
+            // KWin re-inits the returned screen's selector to the first
+            // desktop (`initialDesktopForNewOutput` in per-output mode),
+            // exactly as the removal comment above describes; the fake
+            // send echo reads this map, so register it here.
+            if (currentByOutput.get(spec.name) === undefined && liveDesktops[0] !== undefined) {
+                currentByOutput.set(spec.name, liveDesktops[0]);
+            }
             harness.fire("screensChanged");
         },
     };

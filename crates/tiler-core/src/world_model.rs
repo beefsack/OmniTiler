@@ -1017,15 +1017,21 @@ impl WorldTransaction<'_> {
         // parent. Operation identities pin the creating revision plus a
         // per-run index: stable across repeated snapshots of the
         // outstanding intent, yet distinct for every cycle. The retained
-        // home (just rekeyed onto the moving workspace above) is a match
-        // beside observed homing on RETURN entries only: on return the
-        // fact still observes the survivor, so observed homing collapses
-        // to the survivor view and never names the returning workspace.
-        // Displacement entries keep the observed-only match exactly:
-        // the retained home there names the just-rekeyed displaced unit
-        // on the survivor, and matching it would switch the survivor's
-        // view to the displaced workspace (pinned against for
-        // non-fresh rehomes on the shared roster).
+        // home (just rekeyed onto the moving workspace above) matches
+        // beside observed homing on displacement and return entries
+        // alike: observed homing can collapse to the hosting output's
+        // existing unit (a shared native receipt names the survivor's
+        // own slot logical, and on return the fact still observes the
+        // survivor), so it never names the moving workspace, while the
+        // retained home does. The focused window is never hidden by a
+        // placement: a fresh unit it homes in is shown on its output.
+        // A focused window already on the hosting output homes in none
+        // of the fresh units, so its view is untouched. A user switch
+        // carried in this same report supersedes a displacement flight
+        // at mint time (the guard below); a switch in a later report
+        // supersedes only once roster settlement proves it, since the
+        // shared route has no same-report view settlement lane. Only
+        // return flights join the same-report hold below.
         let epoch = self.world.state_revision;
         if !staged_focused.is_empty() {
             let active = WindowId(staged_focused.clone());
@@ -1035,17 +1041,35 @@ impl WorldTransaction<'_> {
                 let observed_hit = homing
                     .as_ref()
                     .is_some_and(|home| home.workspace.0 == workspace);
-                let retained_hit = retained.as_ref().is_some_and(|home| {
-                    home.output == output
-                        && home.workspace.0 == workspace
-                        && fresh_return_views.contains(&(output.clone(), workspace.clone()))
-                });
-                if (observed_hit || retained_hit)
+                let retained_hit = retained
+                    .as_ref()
+                    .is_some_and(|home| home.output == output && home.workspace.0 == workspace);
+                let is_return = fresh_return_views.contains(&(output.clone(), workspace.clone()));
+                let return_hit = retained_hit && is_return;
+                // Shared-slot route has no same-report view settlement
+                // lane (settle_views_pre defers to roster settlement), so
+                // a user switch on the hosting output carried in this
+                // very report must win at mint time: when the staged
+                // echo already departed from the hosting output's last
+                // proved view, mint no displacement flight the user has
+                // superseded before it was issued. Return flights keep
+                // their mint (their echo difference predates the flight
+                // by construction).
+                let user_departed = !is_return
+                    && self.connection.shared_roster_slots()
+                    && self
+                        .last_view_logical(&output)
+                        .zip(self.native_echo_for(&output))
+                        .is_some_and(|(proved, echo)| {
+                            echo != proved && self.known_workspace(&output, &echo)
+                        });
+                if !user_departed
+                    && (observed_hit || retained_hit)
                     && self.effective_view(&output).as_deref() != Some(workspace.as_str())
                 {
                     let operation_id = format!("op-dpv-{epoch}-{index}");
                     self.retain_policy_view(&output, &workspace, operation_id.clone());
-                    if retained_hit {
+                    if return_hit {
                         self.scratch.return_policy_view_ops.push(operation_id);
                     }
                 }

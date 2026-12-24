@@ -306,9 +306,8 @@ fn proved_primary_output(caps: &HostCapabilities, report: &WorldReportV4) -> Opt
 /// keeps the home it already had; a raw pinned window never
 /// becomes a member and gets no home here. Its retention lives
 /// in [`snapshot_pinned`] instead: a pinned fact's native
-/// spelling names the active workspace (Mutter
-/// `meta_window_get_workspace()` for on-all windows), so it must
-/// never construct or rewrite a logical home.
+/// spelling names the host's active workspace for on-all windows,
+/// so it must never construct or rewrite a logical home.
 fn snapshot_homes(world: &WorldState) -> BTreeMap<WindowId, DomainKey> {
     let mut homes: BTreeMap<WindowId, DomainKey> = BTreeMap::new();
     for window in world.workspace.members.keys() {

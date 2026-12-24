@@ -697,7 +697,17 @@ impl WorldTransaction<'_> {
             let Some(logical) = baseline.logical(out, &currents[out]) else {
                 return;
             };
-            views.insert(out.clone(), logical.to_owned());
+            // The unit currently shown may have left this output's ring
+            // (a displaced workspace shown here under the
+            // focused-window rule, now reclaimed by its returned
+            // output). Seed the ring head as the desired view so the
+            // plan switches this output away instead of bailing.
+            let seeded = match self.world.workspace.mapping.get(&out.0) {
+                Some(ring) if ring.iter().any(|id| id == logical) => logical.to_owned(),
+                Some(ring) => ring.first().cloned().unwrap_or_else(|| logical.to_owned()),
+                None => return,
+            };
+            views.insert(out.clone(), seeded);
         }
         for transfer in &self.world.settlement.retained {
             if transfer.target.held {

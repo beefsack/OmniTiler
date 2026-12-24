@@ -495,10 +495,11 @@ pub struct WindowFact {
     /// Physical detached native surface membership, exactly `None` for every
     /// non-detached row (including capability-false hosts).
     pub detached_surface: Option<DetachedRef>,
-    /// Native workspace index seeding first-admission homing (GNOME
-    /// switching displays only); `None` on every other host and whenever
-    /// the native index is unreadable. Required nullable on the wire;
-    /// core reads it only as specified for stored homes' sibling lane.
+    /// Native workspace index seeding first-admission homing (only a
+    /// tiler-owned host with window suppression supplies it); `None` on
+    /// every other host and whenever the native index is unreadable.
+    /// Required nullable on the wire; core reads it only as specified
+    /// for stored homes' sibling lane.
     pub home_seed: Option<u32>,
 }
 
