@@ -420,8 +420,16 @@ ring contains only its single static workspace, home proof is exact stable
 window ID plus exact output identity and non-contradictory readable facts
 (`sticky: null` is admissible for an ordinary secondary member; `sticky: true`
 for a non-sticky retained member is contradictory); do not use the primary's
-active-workspace proxy as home proof. Don't infer missing proof from geometry
-or current selection. A live-but-homeless or newly born window, a missing
+active-workspace proxy as home proof. On an output with a mutable native
+roster and `nativeSticky: true`, a window recorded as pinned before the lock,
+with or without a home, is proved by exact stable window ID, exact output,
+`sticky: true` and a readable native workspace. The value of that workspace is
+not compared, because it only reflects the active workspace, and a pinned
+window never anchors a workspace. A retained window with no pin recorded
+before the lock must return `sticky: false` and then pass the ordinal check.
+An unreadable pin, before or after the lock, requires a fresh handshake. Don't
+infer missing proof from geometry or current selection. A live-but-homeless
+window that was not recorded as pinned, a newly born window, a missing
 surviving lifetime, unreadable or contradictory facts, a primary-designation
 or output mismatch, a multi-workspace static ring (for example an unmerged
 former primary), or a home mismatch requires fresh handshake.
