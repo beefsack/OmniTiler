@@ -8,12 +8,16 @@
 // probed API + armed host (owned mode arms it at enable before
 // the sweep; native mode never arms): disarmed + empty ledger
 // returns before listing/marking, dispose() silences late
-// callbacks. Native mode untouched.
+// callbacks. Native mode untouched. The new-window hold
+// (section 5) is the one exception to whole families: it
+// inhibits only the newcomer from window-created until
+// notify::mapped judges its family, bounded by a one-shot
+// 2 s deadline per held window.
 
 import GLib from "gi://GLib";
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowLike } from "gi://Meta";
-import { compatUnsetInputFocus, hasFunction } from "./compat";
+import { compatUnsetInputFocus, hasFunction, readRawHidden } from "./compat";
 import type { OmnitilerLogger } from "./log";
 import { nativeStickyOf, windowMatchesScope, windowTypeFor } from "./observe";
 import { advanceCounter, constNumber, displayTimeNow, type RuntimeState } from "./runtime-state";
@@ -25,6 +29,9 @@ declare const global: { display: DisplayLike };
 const REBIND_DEADLINE_MS = 5000;
 // Bounded per-window sweep drain (section 7).
 const SWEEP_MAX_PER_WINDOW = 64;
+// New-window hold deadline (section 5): one shot per held
+// window, released at mapped or here at the latest.
+const HOLD_DEADLINE_MS = 2000;
 
 export interface VisibilityHost {
     // Fresh roster over every Meta.Window; null/throw = unreadable.
@@ -33,6 +40,10 @@ export interface VisibilityHost {
     clearFocus(): boolean;
     // Managed by OmniTiler (live-set snapshot plus scope).
     isMemberHideable(win: WindowLike): boolean;
+    // Scope read for a just-created window, which is not yet in
+    // the live set: production is scope membership plus not the
+    // grabbed window. Absent reads as in scope (offline hosts).
+    readonly isNewWindowHoldable?: (win: WindowLike) => boolean;
     isArmed(): boolean;
     capabilityTarget(): object | null;
     primaryOnly(): boolean;
@@ -43,6 +54,18 @@ export interface VisibilityHost {
     // phase 2 and fences gate-held applies, so nothing can
     // re-hide after a release (section 7 review B1).
     readonly onRelease?: () => void;
+}
+
+interface HeldEntry {
+    epoch: number;
+    timerId: number | null;
+    // True only when this hold placed the ledger count. A
+    // refusal entry (inhibit failed, or the window was already
+    // foreign-inhibited) holds no count of ours: mapped and
+    // rejudge may only drop it, never uninhibit, and the
+    // deadline shows the whole family instead (section 5).
+    ledgered: boolean;
+    disconnects: Array<() => void>;
 }
 
 interface WindowInfo {
@@ -73,6 +96,13 @@ export class GnomeVisibility {
     private deadlineId: number | null = null;
     private deadlineEpoch = 0;
     private disposed = false;
+    // New-window holds keyed by window object (section 5): the
+    // hold inhibits only the newcomer, so a keyed map - not the
+    // family ledger alone - owns each 2 s timer. Entries leave
+    // on mapped release, deadline, any ledger release of the
+    // window, forget, or disposal (section 7).
+    private readonly held = new Map<WindowLike, HeldEntry>();
+    private heldEpoch = 0;
 
     constructor(host: VisibilityHost) {
         this.host = host;
@@ -97,6 +127,7 @@ export class GnomeVisibility {
         if (this.disposed) {
             return;
         }
+        this.forgetHeld(win);
         const wasLedgered = this.ledger.delete(win);
         if (!wasLedgered && !this.isArmed() && this.ledger.size === 0) {
             return;
@@ -116,6 +147,300 @@ export class GnomeVisibility {
         }
         try { this.host.clearFocus(); } catch (error) { void error; }
         return true;
+    }
+
+    // New-window hold (section 5), entered synchronously from
+    // window-created: inhibit only this window object. Skips
+    // override-redirect surfaces and types already known to be
+    // non-application surfaces; an unreadable type still holds
+    // (the bounded deadline releases whatever core never
+    // homes). Returns true only when a held entry now stands.
+    holdNewWindow(win: WindowLike): boolean {
+        if (this.disposed || !this.available || !this.isArmed()) {
+            return false;
+        }
+        if (win === null || win === undefined || typeof win !== "object") {
+            return false;
+        }
+        if (this.held.has(win) || this.ledger.has(win) || this.dead.has(win)) {
+            return false;
+        }
+        try {
+            if (win.override_redirect === true) {
+                return false;
+            }
+        } catch (error) { void error; }
+        const kind = windowTypeFor(win);
+        if (kind.candidate === false || kind.wantsInput === false) {
+            return false;
+        }
+        try {
+            if (this.host.isNewWindowHoldable?.(win) === false) {
+                return false;
+            }
+        } catch (error) { void error; return false; }
+        let ledgered = false;
+        let focusRefused = false;
+        if (this.readInhibited(win) !== true) {
+            // One hide function for every inhibit (section 5):
+            // a newcomer holding focus is cleared first, then
+            // re-read; still focused means refuse the hold -
+            // a focused window is never inhibited by us.
+            try {
+                if (this.host.getFocusWindow() === win) {
+                    try { this.host.clearFocus(); } catch (error) { void error; }
+                    focusRefused = this.host.getFocusWindow() === win;
+                }
+            } catch (error) {
+                void error;
+                // Unreadable focus read refuses the hold, fail
+                // closed like hideFamilyContaining's readFocus:
+                // never inhibit without proof the newcomer is
+                // unfocused.
+                focusRefused = true;
+            }
+            const outcome = focusRefused ? "failed" : this.inhibitOnce(win);
+            if (outcome === "ok" || outcome === "maybe") {
+                this.ledger.add(win);
+                ledgered = true;
+            } else {
+                this.host.logger.debug("event=visibility-hold-refused");
+            }
+        }
+        const entry: HeldEntry = {
+            epoch: ++this.heldEpoch,
+            timerId: null,
+            ledgered,
+            disconnects: [],
+        };
+        this.held.set(win, entry);
+        this.connectHeldSignals(win, entry);
+        this.armHeldDeadline(win, entry);
+        return true;
+    }
+
+    // Held membership read: pure map read, safe when disposed.
+    isHeldNewcomer(win: WindowLike): boolean {
+        return !this.disposed && this.held.has(win);
+    }
+
+    // Unmanaging/closed: cancel the timer and signals and drop
+    // the entry. The ledger entry itself is forgetWindow's or
+    // releasePass's to drop; a timer cancelled here can never
+    // uninhibit a dying window.
+    forgetHeld(win: WindowLike): void {
+        if (this.disposed) {
+            return;
+        }
+        this.dropHeld(win);
+    }
+
+    // Refusal rejudge (section 5): entered-monitor,
+    // on-all-workspaces and the next capture re-judge a
+    // newcomer that could not be hidden. A shown family drops
+    // the entry (nothing of ours to release, and hidden
+    // relatives were never ours to reveal); anything else
+    // stays held until the deadline. Ledgered entries are
+    // governed by mapped/deadline/family release, not here.
+    rejudgeHeld(win: WindowLike): void {
+        if (this.disposed) {
+            return;
+        }
+        const entry = this.held.get(win);
+        if (entry === undefined || entry.ledgered) {
+            return;
+        }
+        if (this.familyHiddenState(win) === "shown") {
+            this.dropHeld(win);
+        }
+    }
+
+    private connectHeldSignals(win: WindowLike, entry: HeldEntry): void {
+        const onMapped = (): void => {
+            this.noteHeldMapped(win);
+        };
+        const onRejudge = (): void => {
+            this.rejudgeHeld(win);
+        };
+        for (const [signal, callback] of [
+            ["notify::mapped", onMapped],
+            ["notify::on-all-workspaces", onRejudge],
+        ] as const) {
+            try {
+                if (typeof win.connect !== "function") {
+                    continue;
+                }
+                const id = win.connect(signal, callback);
+                if (typeof id === "number" && Number.isSafeInteger(id)) {
+                    entry.disconnects.push((): void => {
+                        try { win.disconnect(id); } catch (error) { void error; }
+                    });
+                }
+            } catch (error) { void error; }
+        }
+    }
+
+    // notify::mapped (fires even while inhibited): keep the
+    // newcomer hidden when its family is hidden - it already
+    // stands in the family ledger from the hold, so the next
+    // family show releases it with its relatives - otherwise
+    // release it. No activate: focus rides the ordinary lane.
+    private noteHeldMapped(win: WindowLike): void {
+        if (this.disposed) {
+            return;
+        }
+        const entry = this.held.get(win);
+        if (entry === undefined) {
+            return;
+        }
+        if (!entry.ledgered) {
+            this.rejudgeHeld(win);
+            return;
+        }
+        // Keep hidden only when the family is proven hidden;
+        // shown or unknown releases (section 5).
+        if (this.familyHiddenState(win) === "hidden") {
+            return;
+        }
+        this.dropHeld(win);
+        try {
+            this.showFamilyContaining(win);
+        } catch (error) { void error; }
+    }
+
+    private armHeldDeadline(win: WindowLike, entry: HeldEntry): void {
+        const epoch = entry.epoch;
+        let id: number | null = null;
+        try {
+            id = GLib.timeout_add(
+                constNumber(GLib.PRIORITY_DEFAULT, 0),
+                HOLD_DEADLINE_MS,
+                (): boolean => {
+                    const current = this.held.get(win);
+                    if (current !== undefined && current.epoch === epoch && !this.disposed) {
+                        current.timerId = null;
+                        this.heldDeadline(win);
+                    }
+                    return false;
+                },
+            );
+        } catch (error) { void error; id = null; }
+        if (typeof id !== "number" || !Number.isSafeInteger(id) || id === 0) {
+            // Timer creation failed: judge now rather than
+            // strand the window held (rebind-arm precedent).
+            this.heldDeadline(win);
+            return;
+        }
+        entry.timerId = id;
+    }
+
+    // The one-shot deadline: release unless the parent chain
+    // is known and hidden, in which case the window stays in
+    // its family ledger. A refusal entry shows the whole
+    // family (section 5, bounded recheck).
+    private heldDeadline(win: WindowLike): void {
+        const entry = this.held.get(win);
+        if (entry === undefined || this.disposed) {
+            return;
+        }
+        entry.timerId = null;
+        const wasLedgered = entry.ledgered && this.ledger.has(win);
+        this.dropHeld(win);
+        if (wasLedgered && this.familyHiddenState(win) === "hidden") {
+            return;
+        }
+        try {
+            this.showFamilyContaining(win);
+        } catch (error) { void error; }
+    }
+
+    private dropHeld(win: WindowLike): void {
+        const entry = this.held.get(win);
+        if (entry === undefined) {
+            return;
+        }
+        this.held.delete(win);
+        entry.epoch += 1;
+        const id = entry.timerId;
+        entry.timerId = null;
+        if (id !== null) {
+            try { GLib.source_remove(id); } catch (error) { void error; }
+        }
+        for (const disconnect of entry.disconnects) {
+            try { disconnect(); } catch (error) { void error; }
+        }
+        entry.disconnects = [];
+    }
+
+    // Section 7 release paths drop every held entry, refusal
+    // ones included, disconnecting signals and cancelling
+    // timers (review F3). Ledger counts themselves release
+    // through releasePass as before.
+    private dropAllHeld(): void {
+        for (const win of [...this.held.keys()]) {
+            this.dropHeld(win);
+        }
+    }
+
+    // Family visibility judge at call time, root-only pin
+    // (section 8): walk the modal chain to its root; the
+    // family is hidden when any ancestor stands in our ledger
+    // or reads raw-hidden unminimized. Unreadable links, a
+    // parent outside the roster, or a cycle read unknown -
+    // callers keep the window held (mapped) or release it
+    // bounded (deadline). The newcomer's own hold count never
+    // counts: only ancestors are walked.
+    private familyHiddenState(win: WindowLike): "hidden" | "shown" | "unknown" {
+        const roster = this.roster();
+        let root: WindowLike | null = null;
+        const ancestors: WindowLike[] = [];
+        const seen = new Set<WindowLike>([win]);
+        let current: WindowLike = win;
+        for (;;) {
+            const kind = windowTypeFor(current);
+            if (kind.candidate === null) {
+                return "unknown";
+            }
+            if (kind.modal !== true) {
+                root = current;
+                break;
+            }
+            let parent: WindowLike | null;
+            try {
+                const read = current.get_transient_for();
+                parent = read === null || read === undefined ? null : read;
+            } catch (error) { void error; return "unknown"; }
+            if (parent === null) {
+                root = current;
+                break;
+            }
+            if (typeof parent !== "object" || seen.has(parent)) {
+                return "unknown";
+            }
+            if (roster !== null && !roster.set.has(parent)) {
+                return "unknown";
+            }
+            seen.add(parent);
+            ancestors.push(parent);
+            current = parent;
+        }
+        if (root === null) {
+            return "unknown";
+        }
+        if (this.rootPinBlocked(root)) {
+            return "shown";
+        }
+        for (const ancestor of ancestors) {
+            if (this.ledger.has(ancestor)) {
+                return "hidden";
+            }
+            let minimized = false;
+            try { minimized = ancestor.minimized === true; } catch (error) { void error; }
+            if (!minimized && readRawHidden(ancestor) === true) {
+                return "hidden";
+            }
+        }
+        return "shown";
     }
 
     // Hide the whole family containing the anchor, computed now:
@@ -302,6 +627,7 @@ export class GnomeVisibility {
     releaseAll(reason: string): void {
         this.fireReleaseHook();
         this.cancelReleaseDeadline();
+        this.dropAllHeld();
         if (this.disposed || !this.available || (this.ledger.size === 0 && !this.isArmed())) {
             return;
         }
@@ -316,6 +642,7 @@ export class GnomeVisibility {
     releaseAllAndSweep(reason: string): void {
         this.fireReleaseHook();
         this.cancelReleaseDeadline();
+        this.dropAllHeld();
         if (this.disposed || !this.available || (this.ledger.size === 0 && !this.isArmed())) {
             return;
         }
@@ -369,6 +696,10 @@ export class GnomeVisibility {
     // The capture loop cancels on first successful fresh capture.
     armReleaseDeadline(): void {
         this.cancelReleaseDeadline();
+        // Held-newcomer 2 s timers keep running through a
+        // rebind (review B1): they release on their own judge
+        // while fenced, and rebind success never re-arms them.
+        // The 5 s release below still releases and cancels all.
         if (this.disposed || !this.available) {
             return;
         }
@@ -410,6 +741,9 @@ export class GnomeVisibility {
     dispose(): void {
         this.disposed = true;
         this.cancelReleaseDeadline();
+        for (const win of [...this.held.keys()]) {
+            this.dropHeld(win);
+        }
     }
 
     // The one release routine. Order from live topology at pass
@@ -448,6 +782,7 @@ export class GnomeVisibility {
                 if (this.ledger.delete(win)) {
                     changed += 1;
                 }
+                this.dropHeld(win);
                 continue;
             }
             if (!drainAll && !this.ledger.has(win)) {
@@ -460,6 +795,7 @@ export class GnomeVisibility {
             const done = drainAll ? this.drainWindow(win) : this.uninhibitOnce(win);
             if (done) {
                 this.ledger.delete(win);
+                this.dropHeld(win);
                 changed += 1;
             } else {
                 ok = false;
@@ -853,6 +1189,17 @@ export function createStateVisibility(state: RuntimeState): GnomeVisibility {
                 return win !== state.grabWindow
                     && state.liveSet.has(win)
                     && (state.scope.length === 0 || windowMatchesScope(win, state.scope));
+            } catch (error) { void error; return false; }
+        },
+        isNewWindowHoldable: (win: WindowLike): boolean => {
+            try {
+                // Just-created windows are not in liveSet yet, so
+                // the hold predicate is scope only: parent, class
+                // and modality may still be unknown on Wayland
+                // here. Section 5 has no grab exception - a
+                // window created during a grab is held like any
+                // other newcomer (review F5).
+                return state.scope.length === 0 || windowMatchesScope(win, state.scope);
             } catch (error) { void error; return false; }
         },
         isArmed: (): boolean => state.visibilityArmed === true,

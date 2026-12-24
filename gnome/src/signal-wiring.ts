@@ -68,9 +68,34 @@ export function wireSignals(state: RuntimeState): void {
     };
     // GJS puts the emitter first. In Mutter 48.0 and 51.1,
     // monitor signals pass an index before the window; creation doesn't.
-    connectSafe(display, "window-created", (_display, win): void => wireFromSignal(win, false), bag);
+    connectSafe(display, "window-created", (_display, win): void => {
+        // New-window hold first (section 5): inhibit the
+        // newcomer synchronously in this dispatch, before the
+        // structural capture it schedules can observe it.
+        // Inert outside armed owned mode.
+        if (!state.disposed && win !== null && win !== undefined && typeof win === "object") {
+            try {
+                state.visibility?.holdNewWindow(win as WindowLike);
+            } catch (error) {
+                void error;
+            }
+        }
+        wireFromSignal(win, false);
+    }, bag);
     for (const signal of ["window-entered-monitor", "window-left-monitor"]) {
-        connectSafe(display, signal, (_display, _monitorIndex, win): void => wireFromSignal(win, true), bag);
+        connectSafe(display, signal, (_display, _monitorIndex, win): void => {
+            // Refused-newcomer rejudge on entering a monitor
+            // (section 5): never releases relatives by itself.
+            if (signal === "window-entered-monitor" && !state.disposed
+                && win !== null && win !== undefined && typeof win === "object") {
+                try {
+                    state.visibility?.rejudgeHeld(win as WindowLike);
+                } catch (error) {
+                    void error;
+                }
+            }
+            wireFromSignal(win, true);
+        }, bag);
     }
     connectSafe(display, "notify::focus-window", (): void => {
         if (!state.disposed) {

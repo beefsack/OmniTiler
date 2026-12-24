@@ -893,6 +893,12 @@ export function buildLiveIndex(state: RuntimeState): readonly WindowLike[] | nul
         state.liveIndex.set(id, win);
         state.liveSet.add(win);
         wireWindow(state, win);
+        // Refused-newcomer rejudge on the next capture
+        // (section 5): a no-op map read for every window that
+        // is not a refused held newcomer.
+        try {
+            state.visibility?.rejudgeHeld(win);
+        } catch (error) { void error; }
     }
     return windows;
 }
@@ -989,6 +995,13 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 // marked window from this instant. The terminal
                 // grab-op-end / focus wake carries the capture.
                 state.unmanagedWindows.add(win);
+                // A held newcomer dying now: cancel its timer
+                // and signals here so the 2 s deadline can
+                // never uninhibit it; the ledger entry drops
+                // on unmanaged via forgetWindow below.
+                try {
+                    state.visibility?.forgetHeld(win);
+                } catch (error) { void error; }
                 if (state.grabWindow === win) {
                     state.grabUnmanaging = true;
                 }

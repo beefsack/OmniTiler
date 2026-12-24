@@ -412,6 +412,8 @@ interface MakeVisOptions {
     primaryIndex?: number | null;
     clearFocusImpl?: (display: VisDisplay) => void;
     listCounter?: { count: number };
+    holdableInScope?: boolean;
+    throwOnFocusRead?: boolean;
 }
 
 function makeVis(display: VisDisplay, opts: MakeVisOptions = {}): { vis: GnomeVisibility; armed: { value: boolean } } {
@@ -423,7 +425,12 @@ function makeVis(display: VisDisplay, opts: MakeVisOptions = {}): { vis: GnomeVi
             }
             return display.list_all_windows();
         },
-        getFocusWindow: (): WindowLike | null => display.get_focus_window(),
+        getFocusWindow: (): WindowLike | null => {
+            if (opts.throwOnFocusRead === true) {
+                throw new Error("focus read refused");
+            }
+            return display.get_focus_window();
+        },
         clearFocus: (): boolean => {
             if (opts.clearFocusImpl) {
                 opts.clearFocusImpl(display);
@@ -434,6 +441,7 @@ function makeVis(display: VisDisplay, opts: MakeVisOptions = {}): { vis: GnomeVi
         },
         isMemberHideable: (win: WindowLike): boolean =>
             opts.hideable ? opts.hideable(win as VisWindow) : true,
+        isNewWindowHoldable: (): boolean => opts.holdableInScope ?? true,
         isArmed: (): boolean => armed.value,
         capabilityTarget: (): object | null => opts.target ?? VisWindow.prototype,
         primaryOnly: (): boolean => opts.primaryOnly ?? false,
@@ -1834,5 +1842,356 @@ describe("visibility release paths through real callers", () => {
         lostClient.reset("settings-generation-mismatch");
         assert.deepEqual(lostReasons, ["settings-generation-mismatch"]);
         lostClient.dispose();
+    });
+});
+
+describe("new-window hold", () => {
+    function fireMapped(win: VisWindow): void {
+        win.fire("notify::mapped", win as never);
+    }
+
+    it("releases a fresh window at mapped with no reply and no activate", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(w), true);
+        assert.equal(w.mappedInhibitCount, 1);
+        assert.equal(vis.isHeldNewcomer(w), true);
+        assertBlockInvariant(display, new Set([w]));
+        fireMapped(w);
+        assert.equal(w.mappedInhibitCount, 0, "mapped released without any capture reply");
+        assert.equal(vis.isHeldNewcomer(w), false);
+        assert.equal(vis.isLedgered(w), false);
+        assert.equal(w.activated, false, "release must not activate the window");
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 0, "the 2 s timer was cancelled on release");
+        assertBlockInvariant(display);
+    });
+
+    it("releases a dialog under a shown parent and keeps focus on the parent", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(d), true);
+        assert.equal(d.mappedInhibitCount, 1);
+        assert.equal(p.mappedInhibitCount, 0);
+        assertBlockInvariant(display, new Set([d]));
+        display.setFocus(p);
+        fireMapped(d);
+        assert.equal(d.mappedInhibitCount, 0);
+        assert.equal(display.focus, p, "focus stays with the shown parent");
+        assert.equal(d.activated, false);
+        __flushGlue();
+        assert.equal(d.mappedInhibitCount, 0);
+    });
+
+    it("keeps a dialog of a hidden parent hidden into its family ledger", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.hideFamilyContaining(p), true);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        assert.equal(vis.holdNewWindow(d), true);
+        assert.equal(d.mappedInhibitCount, 1);
+        fireMapped(d);
+        assert.equal(d.mappedInhibitCount, 1, "hidden family keeps the newcomer hidden");
+        assert.equal(vis.isHeldNewcomer(d), true);
+        assert.equal(vis.showFamilyContaining(p), true);
+        assert.equal(p.mappedInhibitCount + d.mappedInhibitCount, 0, "released with its family");
+        assert.equal(vis.isHeldNewcomer(d), false);
+        __flushGlue();
+        assert.equal(d.mappedInhibitCount, 0);
+    });
+
+    it("deadline releases a window whose mapped never fires", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(w), true);
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 0, "bounded hold released at the deadline");
+        assert.equal(vis.isHeldNewcomer(w), false);
+        assert.equal(vis.isLedgered(w), false);
+    });
+
+    it("deadline keeps a newcomer whose parent is known and hidden", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.hideFamilyContaining(p), true);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        assert.equal(vis.holdNewWindow(d), true);
+        __flushGlue();
+        assert.equal(d.mappedInhibitCount, 1, "stays hidden with its family past the deadline");
+        assert.equal(p.mappedInhibitCount, 1);
+        assert.equal(vis.isHeldNewcomer(d), false, "the hold entry itself expired");
+        assert.equal(vis.showFamilyContaining(p), true);
+        assert.equal(p.mappedInhibitCount + d.mappedInhibitCount, 0);
+    });
+
+    it("judges the root only: a sticky transient of a sticky root releases at mapped", () => {
+        const { display } = fixture();
+        const p = visWin(display, { onAll: true });
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p, onAll: true });
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(d), true);
+        assert.equal(d.mappedInhibitCount, 1);
+        fireMapped(d);
+        assert.equal(d.mappedInhibitCount, 0, "root pin blocked: shown, released");
+        assert.equal(p.mappedInhibitCount, 0);
+    });
+
+    it("skips override-redirect, non-application types, disarmed and out-of-scope windows", () => {
+        const { display } = fixture();
+        const { vis } = makeVis(display);
+        const orWin = visWin(display);
+        orWin.override_redirect = true;
+        assert.equal(vis.holdNewWindow(orWin), false);
+        assert.equal(orWin.mappedInhibitCount, 0);
+        const dock = visWin(display, { type: DOCK });
+        assert.equal(vis.holdNewWindow(dock), false);
+        assert.equal(dock.mappedInhibitCount, 0);
+        const other = visWin(display, { type: 999 });
+        assert.equal(vis.holdNewWindow(other), false);
+        assert.equal(other.mappedInhibitCount, 0);
+        const disarmed = makeVis(display, { armed: false });
+        const w = visWin(display);
+        assert.equal(disarmed.vis.holdNewWindow(w), false);
+        assert.equal(w.mappedInhibitCount, 0);
+        const scoped = makeVis(display, { holdableInScope: false });
+        assert.equal(scoped.vis.holdNewWindow(w), false);
+        assert.equal(w.mappedInhibitCount, 0);
+        assert.equal(vis.isHeldNewcomer(w), false);
+    });
+
+    it("refused newcomer never reveals hidden relatives; deadline shows the family", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.hideFamilyContaining(p), true);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        d.nextInhibitsToThrow = 1;
+        assert.equal(vis.holdNewWindow(d), true, "a refusal entry still bounds the newcomer");
+        assert.equal(d.mappedInhibitCount, 0, "the inhibit was refused");
+        assert.equal(vis.isLedgered(d), false, "no ledger count of ours in a refusal");
+        assert.equal(vis.isHeldNewcomer(d), true);
+        fireMapped(d);
+        assert.equal(p.mappedInhibitCount, 1, "mapped on a refusal reveals no relatives");
+        assert.equal(vis.isHeldNewcomer(d), true);
+        d.fire("notify::on-all-workspaces", d as never);
+        assert.equal(p.mappedInhibitCount, 1, "on-all-workspaces rejudge keeps hidden relatives");
+        vis.rejudgeHeld(d);
+        assert.equal(p.mappedInhibitCount, 1, "capture rejudge keeps hidden relatives");
+        __flushGlue();
+        assert.equal(p.mappedInhibitCount, 0, "the deadline at latest shows the whole family");
+        assert.equal(vis.isHeldNewcomer(d), false);
+    });
+
+    it("refusal rejudge on a shown family drops the entry without uninhibiting", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.hideFamilyContaining(p), true);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        d.nextInhibitsToThrow = 1;
+        assert.equal(vis.holdNewWindow(d), true);
+        assert.equal(vis.showFamilyContaining(p), true);
+        assert.equal(p.mappedInhibitCount, 0);
+        vis.rejudgeHeld(d);
+        assert.equal(vis.isHeldNewcomer(d), false);
+        assert.equal(d.uninhibitCalls, 0, "nothing of ours was inhibited, nothing released");
+        __flushGlue();
+        assert.equal(d.uninhibitCalls, 0);
+    });
+
+    it("foreign-inhibited newcomer is tracked but never counted by us", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        w.mappedInhibitCount = 1; // someone else's hold
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(w), true);
+        assert.equal(w.inhibitCalls, 0, "already inhibited: no second count of ours");
+        assert.equal(vis.isLedgered(w), false);
+        fireMapped(w);
+        assert.equal(w.mappedInhibitCount, 1, "foreign count survives our release");
+        assert.equal(w.uninhibitCalls, 0);
+        assert.equal(vis.isHeldNewcomer(w), false);
+    });
+
+    it("destroyed while held leaves no timer and no uninhibit on the corpse", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(w), true);
+        vis.forgetHeld(w); // unmanaging lane
+        w.gone = true;
+        __flushGlue(); // a live timer would throw reading the corpse
+        assert.equal(w.mappedInhibitCount, 1, "corpses are never uninhibited");
+        vis.forgetWindow(w);
+        assert.equal(vis.isLedgered(w), false);
+    });
+
+    it("holds several windows at once, each on its own mapped and deadline", () => {
+        const { display } = fixture();
+        const a = visWin(display);
+        const b = visWin(display);
+        const c = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(a), true);
+        assert.equal(vis.holdNewWindow(b), true);
+        assert.equal(vis.holdNewWindow(c), true);
+        fireMapped(b);
+        assert.equal(b.mappedInhibitCount, 0);
+        assert.equal(a.mappedInhibitCount + c.mappedInhibitCount, 2);
+        __flushGlue();
+        assert.equal(a.mappedInhibitCount + b.mappedInhibitCount + c.mappedInhibitCount, 0);
+        assert.equal(vis.isHeldNewcomer(a), false);
+        assert.equal(vis.isHeldNewcomer(b), false);
+        assert.equal(vis.isHeldNewcomer(c), false);
+    });
+
+    it("releaseAll and disposal cancel held timers; the rebind path releases through its deadline", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(w), true);
+        vis.releaseAll("test");
+        assert.equal(w.mappedInhibitCount, 0);
+        assert.equal(vis.isHeldNewcomer(w), false);
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 0, "no held timer fired after releaseAll");
+
+        assert.equal(vis.holdNewWindow(w), true);
+        vis.armReleaseDeadline();
+        assert.equal(vis.isHeldNewcomer(w), true, "rebind arming leaves the held timer pending (B1)");
+        assert.equal(w.mappedInhibitCount, 1);
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 0, "rebind deadline path released the hold");
+        assert.equal(vis.isHeldNewcomer(w), false);
+
+        const { vis: vis2 } = makeVis(display);
+        assert.equal(vis2.holdNewWindow(w), true);
+        vis2.dispose();
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 1, "disposal cancels the timer; nothing fires after");
+    });
+
+    it("unknown transient chain releases at mapped: keep only when proven hidden (F2)", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        d.throwOnTransient = true;
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(d), true);
+        fireMapped(d);
+        assert.equal(d.mappedInhibitCount, 0, "unknown is not proven hidden: mapped releases");
+        assert.equal(vis.isHeldNewcomer(d), false);
+        __flushGlue();
+        assert.equal(d.mappedInhibitCount, 0, "the cancelled deadline does not re-fire");
+        // And without mapped, the deadline releases unknown too.
+        const d2 = visWin(display, { type: MODAL_DIALOG, parent: p });
+        d2.throwOnTransient = true;
+        assert.equal(vis.holdNewWindow(d2), true);
+        __flushGlue();
+        assert.equal(d2.mappedInhibitCount, 0, "deadline releases what mapped could not judge");
+    });
+
+    it("hold timer is 2000 ms, distinct from the 5 s rebind deadline, and survives rebind success (B1)", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        const holdTimers = (): number =>
+            gjsFake.glueQueue.filter((entry) => entry.interval === 2000).length;
+        const before = holdTimers();
+        assert.equal(vis.holdNewWindow(w), true);
+        assert.equal(holdTimers(), before + 1, "exactly one new 2000 ms timer");
+        vis.armReleaseDeadline();
+        assert.ok(gjsFake.glueQueue.some((entry) => entry.interval === 5000), "the 5 s rebind timer is distinct");
+        assert.equal(holdTimers(), before + 1, "arming the rebind deadline must not cancel held timers");
+        vis.cancelReleaseDeadline(); // the fresh-capture success point
+        assert.equal(holdTimers(), before + 1, "rebind success leaves the held timer pending, never re-armed");
+        assert.equal(vis.isHeldNewcomer(w), true);
+        assert.equal(w.mappedInhibitCount, 1);
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 0, "the still-pending 2 s timer released it");
+        assert.equal(vis.isHeldNewcomer(w), false);
+    });
+
+    it("releaseAll drops refusal entries with their signals (F3)", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const { vis } = makeVis(display);
+        assert.equal(vis.hideFamilyContaining(p), true);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        d.nextInhibitsToThrow = 1;
+        assert.equal(vis.holdNewWindow(d), true);
+        assert.equal(vis.isHeldNewcomer(d), true);
+        vis.releaseAll("test");
+        assert.equal(p.mappedInhibitCount, 0);
+        assert.equal(vis.isHeldNewcomer(d), false, "refusal entry dropped, not just its timer");
+        assert.equal(vis.hideFamilyContaining(p), true);
+        fireMapped(d);
+        assert.equal(p.mappedInhibitCount, 1, "disconnected mapped watcher cannot act after releaseAll");
+        __flushGlue();
+        assert.equal(p.mappedInhibitCount, 1, "no held timer survived releaseAll");
+        vis.releaseAll("test-end");
+    });
+
+    it("focused newcomer: focus cleared first, then the hold proceeds (F4)", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        display.setFocus(w);
+        assert.equal(vis.holdNewWindow(w), true);
+        assert.equal(display.focus, null, "focus on the newcomer was cleared before inhibiting");
+        assert.equal(w.mappedInhibitCount, 1);
+        assert.equal(vis.isLedgered(w), true);
+        fireMapped(w);
+        assert.equal(w.mappedInhibitCount, 0);
+    });
+
+    it("unreadable focus read refuses the hold fail-closed, no inhibit (F4 residual)", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display, { throwOnFocusRead: true });
+        assert.equal(vis.holdNewWindow(w), true, "a refusal entry still bounds the newcomer");
+        assert.equal(w.inhibitCalls, 0, "inhibit never attempted without proof of unfocus");
+        assert.equal(w.mappedInhibitCount, 0);
+        assert.equal(vis.isLedgered(w), false);
+        assert.equal(vis.isHeldNewcomer(w), true);
+        __flushGlue();
+        assert.equal(w.mappedInhibitCount, 0, "deadline shows the family: nothing of ours to release");
+        assert.equal(w.uninhibitCalls, 0);
+    });
+
+    it("focused newcomer that keeps focus after the clear is refused, never inhibited (F4)", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display, { clearFocusImpl: (): void => undefined });
+        display.setFocus(w);
+        assert.equal(vis.holdNewWindow(w), true, "a refusal entry still bounds the newcomer");
+        assert.equal(w.mappedInhibitCount, 0, "a focused window is never inhibited by the hold");
+        assert.equal(vis.isLedgered(w), false);
+        assert.equal(display.focus, w, "focus was left where the failed clear left it");
+        fireMapped(w);
+        assert.equal(vis.isHeldNewcomer(w), false, "shown-family rejudge drops the refusal entry");
+        assert.equal(w.mappedInhibitCount, 0);
+        assert.equal(w.uninhibitCalls, 0);
+    });
+
+    it("deadline arm failure judges immediately", () => {
+        const { display } = fixture();
+        const w = visWin(display);
+        const { vis } = makeVis(display);
+        __setTimeoutFailure(true);
+        try {
+            assert.equal(vis.holdNewWindow(w), true);
+        } finally {
+            __setTimeoutFailure(false);
+        }
+        assert.equal(w.mappedInhibitCount, 0, "unarmable timer released at once, not stranded");
+        assert.equal(vis.isHeldNewcomer(w), false);
+        __flushGlue();
     });
 });

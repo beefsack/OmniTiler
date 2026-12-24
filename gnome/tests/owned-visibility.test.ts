@@ -1648,3 +1648,644 @@ describe("owned enable failure releases", () => {
         }
     });
 });
+
+describe("owned new-window hold (section 5)", () => {
+    let obsSeq = 5000;
+
+    function spawn(
+        rig: Rig,
+        id: number,
+        opts: { type?: number; parent?: FakeWindow; beforeFire?: (win: FakeWindow) => void } = {},
+    ): FakeWindow {
+        const win = new FakeWindow(
+            id, "App", { x: 400, y: 0, width: 150, height: 150 },
+            rig.display.manager.workspaces[0] as WorkspaceLike,
+        );
+        win.windowType = opts.type ?? 0;
+        if (opts.parent !== undefined) {
+            win.transientForWin = opts.parent as unknown as WindowLike;
+        }
+        opts.beforeFire?.(win);
+        rig.display.windows.push(win);
+        rig.display.fire("window-created", rig.display as never, win as never);
+        return win;
+    }
+
+    function fireMapped(win: FakeWindow): void {
+        win.fire("notify::mapped", win as never);
+    }
+
+    // Make the next inhibit_mapped on this window throw once.
+    function refuseNextInhibit(win: FakeWindow): void {
+        const original = win.inhibit_mapped.bind(win);
+        let strikes = 1;
+        win.inhibit_mapped = (): void => {
+            if (strikes > 0) {
+                strikes -= 1;
+                throw new Error("inhibit refused");
+            }
+            original();
+        };
+    }
+
+    function held(rig: Rig, win: FakeWindow): boolean {
+        return rig.state.visibility?.isHeldNewcomer(win as unknown as WindowLike) === true;
+    }
+
+    // Reverse switch: departing (73) shown, arriving (71) hidden.
+    async function answerReverse(rig: Rig): Promise<void> {
+        const { out, ws } = rig;
+        const obs = String(obsSeq += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", out, ws, false, null),
+                visRow("73", out, ws, true, [0, 300, 200, 200]),
+            ],
+            workspaces: [
+                { id: ws, out, bind: "", scope: { kind: "output", out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [{ out, view: ws, mode: "tiled", hold: "" }],
+            obs,
+            intentDesired: [],
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
+    // Answer the window-created flight with an empty reply so a
+    // later trigger owns a fresh flight (a reply landing on the
+    // creation flight would be stale against the trigger ticket).
+    async function drainCreation(rig: Rig): Promise<void> {
+        for (let round = 0; round < 8; round += 1) {
+            __flushGlue();
+            await flushMicrotasks();
+            if (!hasPendingCapture()) {
+                return;
+            }
+            await acceptCapture();
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+        }
+        assert.equal(hasPendingCapture(), false, "creation flight drained to quiescence");
+    }
+
+    async function settleFull(rig: Rig, extraId: string, extraWin: FakeWindow): Promise<void> {
+        for (let round = 0; round < 6 && hasPendingCapture(); round += 1) {
+            const rows = currentFullRows(rig);
+            assert.ok(rows.windows !== undefined, "full rows carry windows");
+            const rect = extraWin.get_frame_rect();
+            const suppressed = rig.state.visibility?.isLedgered(extraWin as unknown as WindowLike) === true;
+            rows.windows.push(visRow(extraId, rig.out, rig.ws, !suppressed, [rect.x, rect.y, rect.width, rect.height]));
+            await acceptCapture(rows);
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+        }
+        __flushGlue();
+        await flushMicrotasks();
+        assert.equal(hasPendingCapture(), false, "settled to quiescence");
+    }
+
+    it("existing windows at enable are not held", async () => {
+        const rig = await setup();
+        try {
+            assert.equal(held(rig, rig.arrP), false);
+            assert.equal(held(rig, rig.depP), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("fresh window releases at mapped with no reply, then the ordinary lane frames it", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 75);
+            const callsBefore = gjsFake.plannerCalls.length;
+            assert.equal(win.mappedInhibitCount, 1, "inhibited synchronously at window-created");
+            assert.equal(held(rig, win), true);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            fireMapped(win);
+            assert.equal(win.mappedInhibitCount, 0, "mapped released it without any capture reply");
+            assert.equal(held(rig, win), false);
+            assert.equal(win.activated, false, "release never activates");
+            assert.equal(gjsFake.plannerCalls.length, callsBefore, "no planner round was needed for the release");
+            assert.deepEqual(win.moveCalls, [], "no frame before the ordinary lane");
+            await drainCreation(rig);
+            await trigger(rig);
+            const { out, ws } = rig;
+            const obs = String(obsSeq += 1);
+            await acceptCapture({
+                windows: [
+                    visRow("71", out, ws, true, [10, 10, 300, 300]),
+                    visRow("73", out, ws, false, null),
+                    visRow("75", out, ws, true, [11, 12, 150, 150]),
+                ],
+                workspaces: [
+                    { id: ws, out, bind: "", scope: { kind: "output", out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out, view: ws, mode: "tiled", hold: "" }],
+                obs,
+                intentDesired: [],
+            });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(win.moveCalls, [[false, 11, 12, 150, 150]], "framed by the ordinary lane after release");
+            await settleFull(rig, "75", win);
+            const settledCalls = gjsFake.plannerCalls.length;
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, settledCalls, "exact quiescence: no further captures");
+            assert.equal(win.mappedInhibitCount, 0, "the cancelled 2 s timer never fired");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("dialog under a shown parent releases at mapped and focus stays on the parent", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            rig.display.focus = null; // focus arrives after creation, below
+            const dlg = spawn(rig, 76, { type: 4, parent: rig.arrP });
+            assert.equal(dlg.mappedInhibitCount, 1);
+            assert.equal(rig.arrP.mappedInhibitCount, 0, "parent untouched by the hold");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            rig.display.focus = rig.arrP;
+            fireMapped(dlg);
+            assert.equal(dlg.mappedInhibitCount, 0, "shown-parent exception released at mapped");
+            assert.equal(rig.display.focus, rig.arrP, "focus stays with the shown parent");
+            assert.equal(dlg.activated, false);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("dialog of a hidden parent stays hidden, joins the family, and shows on the switch", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const dlg = spawn(rig, 77, { type: 4, parent: rig.depP });
+            assert.equal(dlg.mappedInhibitCount, 1);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            fireMapped(dlg);
+            assert.equal(dlg.mappedInhibitCount, 1, "hidden family keeps the newcomer hidden at mapped");
+            assert.equal(held(rig, dlg), true);
+            // Focus-on-hidden clear rides the real focus lane.
+            rig.display.focus = dlg;
+            rig.display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(rig.display.focus, null, "focus on the held dialog is cleared");
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerReverse(rig);
+            assert.equal(rig.depP.mappedInhibitCount, 0);
+            assert.equal(rig.depD.mappedInhibitCount, 0);
+            assert.equal(dlg.mappedInhibitCount, 0, "shown with its family on the next switch");
+            assert.equal(held(rig, dlg), false);
+            assert.equal(rig.arrP.mappedInhibitCount, 1);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("deadline releases a window whose mapped never fires", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 78);
+            assert.equal(win.mappedInhibitCount, 1);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 0, "released at the 2 s deadline");
+            assert.equal(held(rig, win), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("deadline keeps a newcomer of a known hidden parent hidden with its family", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const dlg = spawn(rig, 79, { type: 4, parent: rig.depP });
+            assert.equal(dlg.mappedInhibitCount, 1);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(dlg.mappedInhibitCount, 1, "known hidden parent: stays hidden past the deadline");
+            assert.equal(held(rig, dlg), false, "the hold entry itself expired into the family");
+            assert.equal(rig.depP.mappedInhibitCount, 1);
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerReverse(rig);
+            assert.equal(dlg.mappedInhibitCount, 0, "released with the family on the switch");
+            assert.equal(rig.depP.mappedInhibitCount, 0);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("mapped before a pending phase 2: released newcomer is picked up when phase 2 recomputes", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const dlg = spawn(rig, 80, { type: 4, parent: rig.arrP });
+            fireMapped(dlg);
+            assert.equal(dlg.mappedInhibitCount, 0, "shown parent (arriving family) released at mapped");
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerTwoPhase(rig, {});
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(dlg.mappedInhibitCount, 0, "arriving family stays shown");
+            await trigger(rig);
+            await answerReverse(rig);
+            assert.equal(dlg.mappedInhibitCount, 1, "picked up into the family when it hides");
+            assert.equal(rig.arrP.mappedInhibitCount, 1);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("mapped during a pending phase 2, released before it lands, is hidden by the recompute", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            // Land in the reverse state first (departing family
+            // shown) so the mid-switch dialog's parent is shown
+            // but about to be hidden by the pending phase 2.
+            await trigger(rig);
+            await answerReverse(rig);
+            await drainFollowup(rig);
+            assert.equal(rig.depP.mappedInhibitCount, 0);
+            assert.equal(rig.arrP.mappedInhibitCount, 1);
+            await trigger(rig);
+            await answerTwoPhase(rig, {});
+            // Phase 1 landed; phase 2 (the redraw-later hide) is
+            // still pending. The dialog opens mid-switch.
+            assert.equal(rig.depP.mappedInhibitCount, 0, "departing family not hidden yet");
+            const dlg = spawn(rig, 81, { type: 4, parent: rig.depP });
+            assert.equal(dlg.mappedInhibitCount, 1, "held at creation");
+            fireMapped(dlg);
+            assert.equal(dlg.mappedInhibitCount, 0, "parent not yet ledger-hidden: released at mapped");
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            // The newcomer's structural ticket cancelled that
+            // pending phase 2 (stale-phase fence); the next
+            // apply recomputes families and picks it up.
+            assert.equal(rig.depP.mappedInhibitCount, 0, "pending phase 2 cancelled by the structural ticket");
+            assert.equal(dlg.mappedInhibitCount, 0);
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerTwoPhase(rig, {});
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(rig.depP.mappedInhibitCount, 1);
+            assert.equal(dlg.mappedInhibitCount, 1, "the recomputing apply hid the newcomer with its family");
+            assert.equal(rig.arrD.mappedInhibitCount, 0);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("mapped after a phase 2 that hid its family leaves the newcomer hidden", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            // Land in the reverse state first so the departing
+            // family starts shown: its later hide can only come
+            // from phase 2 actually running.
+            await trigger(rig);
+            await answerReverse(rig);
+            await drainFollowup(rig);
+            assert.equal(rig.depP.mappedInhibitCount, 0);
+            assert.equal(rig.arrP.mappedInhibitCount, 1);
+            const dlg = spawn(rig, 82, { type: 4, parent: rig.depP });
+            assert.equal(dlg.mappedInhibitCount, 1, "held at creation");
+            assert.equal(held(rig, dlg), true);
+            // Draining the creation flight flushes the glue: the
+            // 2 s deadline fires while the parent is shown and
+            // releases the newcomer (entry gone, family ledger
+            // now governs it on the next apply).
+            await drainCreation(rig);
+            assert.equal(dlg.mappedInhibitCount, 0, "deadline released it under the shown parent");
+            assert.equal(held(rig, dlg), false);
+            await trigger(rig);
+            await answerTwoPhase(rig, {});
+            assert.equal(rig.depP.mappedInhibitCount, 0, "phase 1 alone has not hidden the departing family");
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            // Phase 2 actually ran: depP's hide is observable
+            // here, and its recomputed family includes the
+            // newcomer.
+            assert.equal(rig.depP.mappedInhibitCount, 1, "phase 2 hid the departing parent");
+            assert.equal(rig.depD.mappedInhibitCount, 1);
+            assert.equal(dlg.mappedInhibitCount, 1, "phase 2 hid the newcomer with its family");
+            fireMapped(dlg);
+            assert.equal(dlg.mappedInhibitCount, 1, "mapped after phase 2 cannot release a family-hidden window");
+            assert.equal(rig.depP.mappedInhibitCount, 1);
+            await trigger(rig);
+            await answerReverse(rig);
+            assert.equal(dlg.mappedInhibitCount, 0, "shown with the family on the reverse switch");
+            assert.equal(rig.depP.mappedInhibitCount, 0);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("refused newcomer in a hidden family reveals nothing until its deadline", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const dlg = spawn(rig, 83, {
+                type: 4,
+                parent: rig.depP,
+                beforeFire: (win): void => { refuseNextInhibit(win); },
+            });
+            assert.equal(dlg.mappedInhibitCount, 0, "the inhibit was refused");
+            assert.equal(held(rig, dlg), true, "a refusal entry bounds the newcomer");
+            assert.equal(rig.depP.mappedInhibitCount, 1);
+            fireMapped(dlg);
+            assert.equal(rig.depP.mappedInhibitCount, 1, "mapped revealed no hidden relatives");
+            assert.equal(held(rig, dlg), true);
+            rig.display.fire("window-entered-monitor", rig.display as never, 0 as never, dlg as never);
+            assert.equal(rig.depP.mappedInhibitCount, 1, "entered-monitor rejudge revealed nothing");
+            assert.equal(held(rig, dlg), true);
+            await drainCreation(rig); // its flush fires the 2 s deadline
+            assert.equal(rig.depP.mappedInhibitCount, 0, "the deadline at latest shows the whole family");
+            assert.equal(rig.depD.mappedInhibitCount, 0);
+            assert.equal(held(rig, dlg), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("a section 7 release drops a refusal entry entirely, signals disconnected (F3)", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const dlg = spawn(rig, 97, {
+                type: 4,
+                parent: rig.depP,
+                beforeFire: (win): void => { refuseNextInhibit(win); },
+            });
+            assert.equal(dlg.mappedInhibitCount, 0, "the inhibit was refused");
+            assert.equal(held(rig, dlg), true);
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            assert.equal(held(rig, dlg), false, "release dropped the refusal entry, not just its timer");
+            assert.equal(rig.depP.mappedInhibitCount, 0, "the family released through the same path");
+            assert.equal(rig.depD.mappedInhibitCount, 0);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(rig.depP.mappedInhibitCount, 0, "no held timer survived to resurrect anything");
+            assert.equal(dlg.mappedInhibitCount, 0);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("destroyed while held leaves no timer firing on the corpse", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 84);
+            assert.equal(win.mappedInhibitCount, 1);
+            assert.equal(held(rig, win), true);
+            win.fire("unmanaging");
+            win.fire("unmanaged");
+            assert.equal(held(rig, win), false);
+            win.destroyed = true;
+            __flushGlue(); // a live timer would read/uninhibit the corpse
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 1, "corpses are never uninhibited");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("several windows created at once each settle on their own mapped", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const a = spawn(rig, 85);
+            const b = spawn(rig, 86);
+            const c = spawn(rig, 87, { type: 4, parent: rig.depP });
+            assert.deepEqual([a.mappedInhibitCount, b.mappedInhibitCount, c.mappedInhibitCount], [1, 1, 1]);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            fireMapped(a);
+            assert.equal(a.mappedInhibitCount, 0);
+            assert.equal(b.mappedInhibitCount, 1, "siblings unaffected");
+            assert.equal(c.mappedInhibitCount, 1);
+            fireMapped(c);
+            assert.equal(c.mappedInhibitCount, 1, "hidden-family sibling stays hidden");
+            assert.equal(held(rig, c), true);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(b.mappedInhibitCount, 0, "deadline released the never-mapped sibling");
+            assert.equal(c.mappedInhibitCount, 1, "hidden-parent sibling stays with its family");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("creation during a grab IS held (no grab exception); creation during the overview still holds", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const grabbed = spawn(rig, 88, {
+                beforeFire: (win): void => {
+                    rig.state.grabWindow = win as unknown as WindowLike;
+                },
+            });
+            assert.equal(grabbed.mappedInhibitCount, 1, "section 5 has no grab exception: held like any newcomer");
+            assert.equal(held(rig, grabbed), true);
+            fireMapped(grabbed);
+            assert.equal(grabbed.mappedInhibitCount, 0, "released at mapped under the grab");
+            rig.state.grabWindow = null;
+            overview.visible = true;
+            __fireOverview("shown");
+            const win = spawn(rig, 89);
+            assert.equal(win.mappedInhibitCount, 1, "overview defers captures, not the synchronous hold");
+            fireMapped(win);
+            assert.equal(win.mappedInhibitCount, 0);
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+        } finally {
+            rig.state.grabWindow = null;
+            overview.visible = false;
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("disable releases a held newcomer and its timer never fires after", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 90);
+            assert.equal(win.mappedInhibitCount, 1);
+            rig.ext.disable();
+            assert.equal(win.mappedInhibitCount, 0, "disable released the hold");
+            assert.equal(held(rig, win), false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 0, "nothing fired after disposal");
+        } finally {
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("sleep, broker loss and transport failure each release a held newcomer", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const a = spawn(rig, 91);
+            assert.equal(a.mappedInhibitCount, 1);
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            assert.equal(a.mappedInhibitCount, 0, "sleep released the hold");
+            assert.equal(held(rig, a), false);
+            __flushGlue();
+            assert.equal(a.mappedInhibitCount, 0, "timer cancelled on sleep");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+        const rig2 = await setup();
+        try {
+            await convergeHidden(rig2);
+            const b = spawn(rig2, 92);
+            assert.equal(b.mappedInhibitCount, 1);
+            const notifyLost = (rig2.state.client as unknown as { onSessionLost?: (reason: string) => void }).onSessionLost;
+            notifyLost?.("planner-vanished");
+            assert.equal(b.mappedInhibitCount, 0, "broker loss released the hold");
+            __flushGlue();
+            assert.equal(b.mappedInhibitCount, 0);
+        } finally {
+            rig2.ext.disable();
+            cleanGlobal(rig2.scope);
+        }
+        const rig3 = await setup();
+        try {
+            await convergeHidden(rig3);
+            const c = spawn(rig3, 93);
+            assert.equal(c.mappedInhibitCount, 1);
+            const notifyFail = (rig3.state.client as unknown as { onTransportFailure?: (m: string, k: string) => void }).onTransportFailure;
+            notifyFail?.("DescribeWorld", "timeout");
+            assert.equal(c.mappedInhibitCount, 0, "transport failure released the hold");
+            __flushGlue();
+            assert.equal(c.mappedInhibitCount, 0);
+        } finally {
+            rig3.ext.disable();
+            cleanGlobal(rig3.scope);
+        }
+    });
+
+    it("held timer keeps running through a rebind fence and releases; pre-existing windows are not held", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 94);
+            assert.equal(win.mappedInhibitCount, 1);
+            fenceLocalAuthority(rig.state, "rebind");
+            assert.equal(held(rig, rig.depP), false, "pre-existing windows are never held newcomers");
+            assert.equal(held(rig, win), true, "arming the 5 s deadline leaves the 2 s held timer pending (B1)");
+            assert.equal(win.mappedInhibitCount, 1, "still hidden before any timer runs");
+            assert.equal(rig.depP.mappedInhibitCount, 1);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 0, "released by its own 2 s timer through the fence");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+            assert.equal(held(rig, win), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("rebind success before 2 s leaves the held timer pending; it releases while the ledger stays (B1)", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 96);
+            assert.equal(win.mappedInhibitCount, 1);
+            fenceLocalAuthority(rig.state, "rebind");
+            assert.equal(held(rig, win), true);
+            rig.state.visibility?.cancelReleaseDeadline(); // fresh-capture success point
+            assert.equal(held(rig, win), true, "rebind success never cancels or re-arms the held timer");
+            assert.equal(win.mappedInhibitCount, 1);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 0, "the pending 2 s timer released it");
+            assert.equal(held(rig, win), false);
+            assert.equal(rig.depP.mappedInhibitCount, 1, "the cancelled 5 s deadline released nothing else");
+            assert.equal(rig.depD.mappedInhibitCount, 1);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("disposal cancels the held timer; nothing fires afterwards", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 95);
+            assert.equal(win.mappedInhibitCount, 1);
+            rig.state.visibility?.dispose();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 1, "disposed: the deadline never fires");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("native mode holds nothing at window-created", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(96, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const created = new FakeWindow(97, "App", { x: 200, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+            display.windows.push(created);
+            display.fire("window-created", display as never, created as never);
+            assert.equal(created.mappedInhibitCount, 0, "native mode never inhibits a newcomer");
+            const state = (ext as unknown as { _state: RuntimeState })._state;
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibility?.isHeldNewcomer(created as unknown as WindowLike), false);
+            assert.equal(state.visibility?.isLedgered(created as unknown as WindowLike), false);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+});
