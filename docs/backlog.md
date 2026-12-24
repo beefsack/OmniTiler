@@ -204,6 +204,7 @@ Unprioritised ideas; not scheduled.
 
 <a id="pinned-persistent-workspaces"></a>
 - **Pinned/persistent workspaces** (COSMIC pin, Hyprland `persistent`, niri named workspaces), coordinated with a shared restart store.
+- `[host: all]` **Workspace numbers unique across displays**, as an option for i3/sway familiarity: a number names one workspace wherever it is, alongside the existing whole-workspace moves between displays. Not the current `global-unique` mode, which still numbers each display separately. Needs a Tier 1 check and a design first, including what a display with a single fixed workspace (GNOME `workspaces-only-on-primary`) does: whether that workspace takes a number, and what moving a workspace to or from it means. The pager shows a number wherever that number can be switched to, so a fixed workspace that gains a reachable number shows it.
 - **Gap-drag anchor** for positive gaps (gap zero remains edge-drag).
 - **Windows alternate Game Bar shortcut** experiment for keyboard/mouse players.
 - **Experimental macOS pager bar color** from prominent app-icon color.
