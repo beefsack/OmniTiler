@@ -26,7 +26,7 @@ import type { PagerOutputGeometry } from "./pager-layout";
 import { createNativePresentationPort, type PresentationAdapterPort } from "./presentation";
 import type { ActiveGrabFacts } from "./input";
 import type { ApplyHost } from "./apply";
-import { advanceCounter, displayTimeNow, readMutterBool, readMutterBoolTri, refreshStateAppearance, type RuntimeState } from "./runtime-state";
+import { advanceCounter, displayTimeNow, isHomeSeedEligible, readMutterBool, readMutterBoolTri, refreshStateAppearance, type RuntimeState } from "./runtime-state";
 import type { StaticSecondaryProof } from "./workspace-bindings";
 import type { GnomeAppearance } from "./appearance";
 
@@ -175,6 +175,9 @@ export function shellHost(state: RuntimeState): ShellHost {
         // unchanged.
         isSuppressedByUs: (win: WindowLike): boolean =>
             state.visibility?.isLedgered(win) === true,
+        // First-start seed gate (section 4): only windows that
+        // existed when owned mode armed may seed a home.
+        homeSeedEligible: (win: WindowLike): boolean => isHomeSeedEligible(state, win),
     };
 }
 

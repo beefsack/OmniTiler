@@ -886,3 +886,30 @@ than the `ConstraintClamp` label, which also covers a transient hold.
 
 A real refusal is learned only when a later event causes a retry. A client
 slower than 500 ms can still be misread if a retry arrives before its commit.
+
+### 2026-12-25: Private devkit, owned mode first run
+
+GNOME 51.1, two equal virtual outputs, `--owned-dev`, synthetic input only.
+Screenshots showed end states; nothing here shows whether a flash is visible.
+
+| Check | Result |
+| --- | --- |
+| Switching on one display leaves the other alone | Pass |
+| New windows into a shown or newly switched workspace | Hold releases in ms, not at the 2 s deadline. Unscoped, new Wayland fixture windows then stayed `is_hidden`, untiled, past 15 s before showing (native mode not compared) |
+| Dialog under a hidden parent, unscoped | Wayland and X11 modal stay inhibited past 2 s until the family shows |
+| Sends: stay, other display with and without follow | Right and same-display pass; left sends failed with `inline-commands-failed`, cause unknown |
+| Modal families, Wayland and X11 | Hide, show and send together |
+| Non-modal dialog and app on different workspaces | Sending either moves only that window; no new log lines in 3 s |
+| Minimised window focused again | Unminimised; if hidden meanwhile it stays hidden (activation is stage 5) |
+| Broker SIGKILL, SIGTERM; extension disable | All shown within about 40 ms |
+| Broker SIGSTOP | All shown at about 11 s; after SIGCONT every display is back on workspace 1 |
+| 300 rapid switches, dialogs open, unscoped | No crash, JS errors or stuck window; logs settled. One earlier restore on the right display showed nothing until retried |
+| Window moved by `move_to_monitor`, then switch away and back | **Fail**: stays inhibited; core kept the transfer pending. A real drag or native move key is untested |
+| Output removal and return | Not possible: `ApplyMonitorsConfig` removal crashes the 51.1 devkit |
+
+- Under `--scope-class`, a Wayland window's class is unknown at
+  `window-created`, so the new-window hold never engages. Test the hold
+  unscoped.
+- X11 modality needs `_NET_WM_STATE_MODAL` set before mapping.
+- Without clearing the private keyfile's `wm`, `mutter` and `shell`
+  keybindings and marking the welcome dialog seen, chords silently do nothing.

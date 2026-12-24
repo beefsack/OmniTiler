@@ -167,6 +167,13 @@ export interface ShellHost {
     // deferred-show collector. Absent reads as never suppressed
     // (native mode, offline hosts), keeping native facts identical.
     readonly isSuppressedByUs?: (win: WindowLike) => boolean;
+    // First-start homeSeed eligibility (owned mode, design
+    // section 4): true only for window objects that already
+    // existed when owned mode was armed. Windows created later
+    // ride a null seed and core homes them to the current view.
+    // Absent keeps the offline/test behaviour (every candidate
+    // seeds); production hosts always install the hook.
+    readonly homeSeedEligible?: (win: WindowLike) => boolean;
 }
 
 export interface ObservedWindowFact {
@@ -867,7 +874,10 @@ export function captureObservation(
         // primary-only secondary (no native history there; it
         // joins the current view) and never a sticky window
         // (core would drop the seed anyway). Unreadable index
-        // rides null; core decides adoption.
+        // rides null; core decides adoption. Eligibility is
+        // first-start only: windows created after owned mode was
+        // armed ride null so core homes them to the current view
+        // instead of the always-active native index (section 4).
         let homeSeed: number | null = null;
         if (switchingOutput && alwaysOnAll === false
             && !(primaryOnly && monitorIndex !== primaryMonitorIndex)
@@ -879,6 +889,16 @@ export function captureObservation(
             } catch (error) {
                 void error;
                 homeSeed = null;
+            }
+            if (homeSeed !== null && host.homeSeedEligible !== undefined) {
+                try {
+                    if (host.homeSeedEligible(win) !== true) {
+                        homeSeed = null;
+                    }
+                } catch (error) {
+                    void error;
+                    homeSeed = null;
+                }
             }
         }
         let resizable: boolean | null = null;

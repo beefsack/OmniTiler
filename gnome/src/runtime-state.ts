@@ -587,6 +587,16 @@ export interface RuntimeState {
     // stage 3, which is the structural reason native mode can
     // never hide or sweep a window today.
     visibilityArmed: boolean;
+    // First-start homeSeed eligibility (design section 4):
+    // every window object present when owned mode was armed,
+    // keyed by identity. Membership is not consumed by a
+    // capture - a rejected or retried first capture seeds again,
+    // and a session rebind (clearRetained) keeps the set - so
+    // pre-existing windows keep their seed until the window
+    // dies, while windows created later never enter it and ride
+    // a null seed (core homes them to the current view).
+    homeSeedWindows: WeakSet<WindowLike>;
+    homeSeedSnapshotTaken: boolean;
     // Tiler-owned mode for this enable (resolveOwnedMode at
     // enable: developer switch AND probe). Selects the owned
     // handshake, report shape, arrival arm and the intent
@@ -722,6 +732,8 @@ export function createState(): RuntimeState {
         freshHandshakeRequired: false,
         visibility: null,
         visibilityArmed: false,
+        homeSeedWindows: new WeakSet<WindowLike>(),
+        homeSeedSnapshotTaken: false,
         ownedMode: false,
         intentStore: null,
         intentGate: null,
@@ -740,6 +752,48 @@ export function createState(): RuntimeState {
 // disarmed, so its hide/sweep/release paths stay inert.
 export function armOwnedVisibility(state: RuntimeState): void {
     state.visibilityArmed = state.ownedMode === true;
+    if (state.ownedMode === true) {
+        snapshotHomeSeedWindows(state);
+    }
+}
+
+// Snapshot the window objects present right now as the
+// first-start seed set (once per enable). An unreadable roster
+// leaves the snapshot untaken so the next arm or eligible read
+// retries it; an empty roster is a valid snapshot.
+function snapshotHomeSeedWindows(state: RuntimeState): void {
+    if (state.homeSeedSnapshotTaken) {
+        return;
+    }
+    try {
+        const wins = global.display.list_all_windows();
+        if (!Array.isArray(wins)) {
+            return;
+        }
+        for (const win of wins) {
+            if (win !== null && typeof win === "object") {
+                state.homeSeedWindows.add(win);
+            }
+        }
+        state.homeSeedSnapshotTaken = true;
+    } catch (error) {
+        void error;
+    }
+}
+
+// Seed eligibility read for captureObservation: only objects in
+// the arm-time snapshot seed. Native mode never snapshots, so
+// nothing is eligible there (the native report nulls seeds
+// regardless). Retries the snapshot once if arming could not
+// read the roster.
+export function isHomeSeedEligible(state: RuntimeState, win: WindowLike): boolean {
+    if (state.ownedMode !== true) {
+        return false;
+    }
+    if (!state.homeSeedSnapshotTaken) {
+        snapshotHomeSeedWindows(state);
+    }
+    return state.homeSeedSnapshotTaken && state.homeSeedWindows.has(win);
 }
 
 export function clearRetained(state: RuntimeState): void {

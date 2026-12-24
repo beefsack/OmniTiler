@@ -20,9 +20,12 @@ import { requestBind, runCapture } from "../src/capture-loop";
 import { IntentApplyGate } from "../src/intent-apply-gate";
 import { silentLogger } from "../src/log";
 import { captureObservation } from "../src/observe";
+import { shellHost as stateShellHost } from "../src/shell-host";
 import { buildReport, type RetainedAttempts } from "../src/report";
 import {
     OWNED_DEV_ENV_KEY,
+    armOwnedVisibility,
+    clearRetained,
     createState,
     gnomeCapabilities,
     gnomeIdentity,
@@ -202,6 +205,37 @@ describe("observe seeds and suppression readback", () => {
         const snapshot = captureObservation(shellHost(display), [], readyConfig());
         assert.ok(snapshot !== null);
         assert.equal(snapshot.windows[0]?.homeSeed, null);
+    });
+
+    it("seeds only windows present when owned mode was armed, across captures and rebinds", () => {
+        const manager = new FakeManager(2);
+        const pre = new FakeWindow(73, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [pre], pre);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const state = createState();
+            state.ownedMode = true;
+            state.workspaceGates = [false, true];
+            armOwnedVisibility(state);
+            layoutManager.monitors = [{}];
+            const host = stateShellHost(state);
+            const first = captureObservation(host, [], readyConfig());
+            assert.ok(first !== null);
+            assert.equal(first.windows[0]?.homeSeed, 1, "pre-existing window keeps its first-start seed");
+            const newcomer = new FakeWindow(74, "App", { x: 420, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+            display.windows.push(newcomer);
+            const second = captureObservation(host, [], readyConfig());
+            assert.ok(second !== null);
+            assert.equal(second.windows.find((w) => w.win === "74")?.homeSeed, null, "window created after arming rides no seed");
+            assert.equal(second.windows.find((w) => w.win === "73")?.homeSeed, 1, "a retried capture still seeds the pre-existing window");
+            clearRetained(state);
+            const third = captureObservation(host, [], readyConfig());
+            assert.ok(third !== null);
+            assert.equal(third.windows.find((w) => w.win === "73")?.homeSeed, 1, "seed eligibility survives a session rebind");
+            assert.equal(third.windows.find((w) => w.win === "74")?.homeSeed, null, "newcomer still rides no seed after the rebind");
+        } finally {
+            cleanGlobal(scope);
+        }
     });
 
     it("separates ledger-hidden windows from deferred-show candidates", () => {
