@@ -1812,7 +1812,7 @@ impl TapTileSource {
         #[cfg(any(target_os = "macos", test))]
         let specs = layout_candidate
             .as_ref()
-            .map_or_else(|| &self.specs, |(candidate, _moved)| candidate);
+            .map_or(&self.specs, |(candidate, _moved)| candidate);
         #[cfg(not(any(target_os = "macos", test)))]
         let specs = &self.specs;
         let new_tap = TapSource::create_scoped(specs, true, &self.tx)?;

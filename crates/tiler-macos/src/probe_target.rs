@@ -392,577 +392,6 @@ pub fn mint_nonce() -> Result<String, String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spec_modes() {
-        let s = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert_eq!(s.mode, TargetMode::Normal);
-        let s = ProbeTargetSpec::new("0123456789abcdef", 500, 0, 10).unwrap();
-        assert_eq!(s.mode, TargetMode::Hung);
-        assert!(ProbeTargetSpec::new("short", 0, 0, 10).is_err());
-        assert!(ProbeTargetSpec::new("0123456789abcdef", 0, 0, 0).is_err());
-    }
-
-    #[test]
-    fn fixed_size_is_opt_in_and_reaches_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert!(!plain.fixed_size);
-        assert!(!plain.argv().contains(&"--fixed-size".to_owned()));
-        let fixed = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_fixed_size(true);
-        assert!(fixed.fixed_size);
-        let argv = fixed.argv();
-        assert!(argv.contains(&"--fixed-size".to_owned()));
-        // Flag position is stable: appended after the --seconds value.
-        assert_eq!(argv[argv.len() - 2], "10");
-        assert_eq!(argv[argv.len() - 1], "--fixed-size");
-    }
-
-    #[test]
-    fn defer_window_ms_is_opt_in_and_reaches_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert_eq!(plain.defer_window_ms, 0);
-        assert!(!plain.argv().contains(&"--defer-window-ms".to_owned()));
-        let deferred = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_defer_window_ms(2000);
-        assert_eq!(deferred.defer_window_ms, 2000);
-        let argv = deferred.argv();
-        let flag = argv
-            .iter()
-            .position(|a| a == "--defer-window-ms")
-            .expect("flag present");
-        assert_eq!(argv[flag + 1], "2000");
-    }
-
-    #[test]
-    fn close_window_ms_is_opt_in_and_reaches_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert_eq!(plain.close_window_ms, 0);
-        assert!(!plain.argv().contains(&"--close-window-ms".to_owned()));
-        let closing = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_close_window_ms(9000);
-        assert_eq!(closing.close_window_ms, 9000);
-        let argv = closing.argv();
-        let flag = argv
-            .iter()
-            .position(|a| a == "--close-window-ms")
-            .expect("flag present");
-        assert_eq!(argv[flag + 1], "9000");
-    }
-
-    #[test]
-    fn regular_policy_is_opt_in_and_reaches_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert!(!plain.regular_policy);
-        assert!(!plain.argv().contains(&"--regular-policy".to_owned()));
-        let regular = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_regular_policy(true);
-        assert!(regular.regular_policy);
-        assert!(regular.argv().contains(&"--regular-policy".to_owned()));
-    }
-
-    #[test]
-    fn transient_fixtures_are_opt_in_and_reach_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert_eq!(plain.transient_panel_ms, 0);
-        assert_eq!(plain.transient_sheet_ms, 0);
-        assert!(!plain.argv().contains(&"--transient-panel-ms".to_owned()));
-        assert!(!plain.argv().contains(&"--transient-sheet-ms".to_owned()));
-        let transient = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_transient_panel_ms(4000)
-            .with_transient_sheet_ms(5000);
-        let argv = transient.argv();
-        let panel = argv
-            .iter()
-            .position(|a| a == "--transient-panel-ms")
-            .expect("panel flag present");
-        assert_eq!(argv[panel + 1], "4000");
-        let sheet = argv
-            .iter()
-            .position(|a| a == "--transient-sheet-ms")
-            .expect("sheet flag present");
-        assert_eq!(argv[sheet + 1], "5000");
-    }
-
-    #[test]
-    fn space_join_is_opt_in_and_reaches_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert!(!plain.space_join);
-        assert!(!plain.argv().contains(&"--space-join".to_owned()));
-        let joined = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_space_join(true);
-        assert!(joined.space_join);
-        assert!(joined.argv().contains(&"--space-join".to_owned()));
-    }
-
-    #[test]
-    fn origin_is_opt_in_and_reaches_helper_argv() {
-        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        assert_eq!(plain.origin, None);
-        assert!(!plain.argv().contains(&"--origin".to_owned()));
-        let placed = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
-            .unwrap()
-            .with_origin(1300.0, 200.0);
-        assert_eq!(placed.origin, Some((1300.0, 200.0)));
-        let argv = placed.argv();
-        let flag = argv
-            .iter()
-            .position(|a| a == "--origin")
-            .expect("flag present");
-        assert_eq!(argv[flag + 1], "1300");
-        assert_eq!(argv[flag + 2], "200");
-    }
-
-    #[test]
-    fn invalid_origin_fails_closed_before_spawn() {
-        assert!(validate_origin(f64::NAN, 0.0).is_err());
-        assert!(validate_origin(0.0, f64::INFINITY).is_err());
-        assert!(validate_origin(10.0, 20.0).is_ok());
-        // An invalid stored origin never reaches argv (no silent default
-        // placement) and refuses at the spawn gate before any process starts.
-        let mut spec = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
-        spec.origin = Some((f64::NAN, 0.0));
-        assert!(!spec.argv().contains(&"--origin".to_owned()));
-        assert!(start_helper_process(&spec).is_err());
-    }
-
-    #[test]
-    fn space_join_paths_carry_exact_nonce() {
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let req = space_join_request_path(nonce);
-        let res = space_join_result_path(nonce);
-        assert!(req.file_name().unwrap().to_string_lossy().contains(nonce));
-        assert!(res.file_name().unwrap().to_string_lossy().contains(nonce));
-        assert_ne!(req, res);
-        // Different nonces never collide.
-        assert_ne!(
-            space_join_request_path(nonce),
-            space_join_request_path("ffffffffffffffffffffffffffffffff")
-        );
-    }
-
-    #[test]
-    fn space_join_request_auth_accepts_only_exact_nonce() {
-        let own = "0123456789abcdef0123456789abcdef";
-        let req = "ffffffffffffffffffffffffffffffff";
-        let body = space_join_request_body(own, req).unwrap();
-        assert_eq!(space_join_request_auth(&body, own).unwrap(), req);
-        // Foreign nonce, malformed JSON, and missing/invalid fields refuse.
-        let foreign = space_join_request_body("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", req).unwrap();
-        assert!(space_join_request_auth(&foreign, own).is_err());
-        assert!(space_join_request_auth("not json", own).is_err());
-        assert!(space_join_request_auth("{}", own).is_err());
-        assert!(
-            space_join_request_auth(&serde_json::json!({"nonce": own}).to_string(), own).is_err()
-        );
-        assert!(space_join_request_body("short", req).is_err());
-        assert!(space_join_request_body(own, "short").is_err());
-    }
-
-    #[test]
-    fn space_join_result_round_trips_with_request_id() {
-        let result = SpaceJoinResult {
-            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            request_id: "ffffffffffffffffffffffffffffffff".to_owned(),
-            preimage_bits: 4,
-            restored_bits: 4,
-            restored_verified: true,
-        };
-        let body = serde_json::to_string(&result).unwrap();
-        let back: SpaceJoinResult = serde_json::from_str(&body).unwrap();
-        assert_eq!(result, back);
-    }
-
-    #[test]
-    fn space_join_behavior_sets_only_the_move_bit_and_restores_exact() {
-        // MoveToActiveSpace is 1<<1 per AppKit NSWindow.h and objc2-app-kit.
-        assert_eq!(space_join_behavior_bits(0), 0b10);
-        // Other bits preserved (e.g. Managed 1<<2 stays, Default stays exact).
-        assert_eq!(space_join_behavior_bits(0b100), 0b110);
-        assert_eq!(space_join_behavior_bits(0b101), 0b111);
-        // Restoration is exact equality: a zero-reset is NOT restoration
-        // when the preimage was nonzero, and any drift fails.
-        assert!(space_join_restored_ok(4, 4));
-        assert!(space_join_restored_ok(0, 0));
-        assert!(!space_join_restored_ok(4, 0));
-        assert!(!space_join_restored_ok(4, 6));
-    }
-
-    // Unix-only: reads `/dev/urandom`, which does not exist on Windows.
-    // Windows builds exercise the fail-closed stub path instead.
-    #[cfg(unix)]
-    #[test]
-    fn minted_nonces_validate_and_differ() {
-        let a = mint_nonce().unwrap();
-        let b = mint_nonce().unwrap();
-        assert!(validate_nonce(&a).is_ok());
-        assert!(validate_nonce(&b).is_ok());
-        assert_ne!(a, b, "two CSPRNG nonces must differ");
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn nonce_fails_closed_without_unix_entropy() {
-        assert!(mint_nonce().is_err());
-    }
-
-    #[test]
-    fn session_record_round_trips() {
-        let record = SpawnRecord {
-            pid: 4242,
-            nonce: "0123456789abcdef".to_owned(),
-            helper_path: "/nonexistent/tiler-macos-probe-target".to_owned(),
-        };
-        let json = serde_json::to_string(&record).unwrap();
-        let back: SpawnRecord = serde_json::from_str(&json).unwrap();
-        assert_eq!(record, back);
-        assert_eq!(
-            session_record_path(4242).file_name().unwrap(),
-            "session-4242.json"
-        );
-    }
-
-    #[test]
-    fn record_mismatch_refused_before_live_checks() {
-        // A forged record for an arbitrary PID with the wrong nonce must be
-        // refused on pid/nonce mismatch without needing a live process.
-        let pid = u32::MAX - 4242;
-        let record = SpawnRecord {
-            pid,
-            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            helper_path: "x".to_owned(),
-        };
-        write_stale_record_for_test(&record);
-        let err = load_verified_record(pid, "ffffffffffffffffffffffffffffffff").unwrap_err();
-        assert!(err.contains("mismatch"), "unexpected: {err}");
-        let _ = std::fs::remove_file(session_record_path(pid));
-    }
-
-    #[test]
-    fn unchanged_guard_fails_closed_without_record() {
-        // No record exists: the write-boundary guard refuses before any
-        // comparison, so a missing baseline never authorizes a write.
-        let pid = u32::MAX - 4243;
-        let original = SpawnRecord {
-            pid,
-            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
-            helper_path: "x".to_owned(),
-        };
-        let err = verify_record_unchanged(&original, pid, "0123456789abcdef0123456789abcdef")
-            .unwrap_err();
-        assert!(!err.is_empty());
-    }
-
-    #[test]
-    fn handshake_requires_exact_child_pid_and_nonce() {
-        assert!(
-            check_handshake_identity(
-                crate::BUNDLE_ID,
-                4242,
-                "0123456789abcdef",
-                4242,
-                "0123456789abcdef"
-            )
-            .is_ok()
-        );
-        // Wrong bundle, PID, or nonce each fail closed.
-        assert!(
-            check_handshake_identity(
-                "com.example.other",
-                4242,
-                "0123456789abcdef",
-                4242,
-                "0123456789abcdef"
-            )
-            .is_err()
-        );
-        assert!(
-            check_handshake_identity(
-                crate::BUNDLE_ID,
-                4243,
-                "0123456789abcdef",
-                4242,
-                "0123456789abcdef"
-            )
-            .is_err()
-        );
-        assert!(
-            check_handshake_identity(
-                crate::BUNDLE_ID,
-                4242,
-                "ffffffffffffffff",
-                4242,
-                "0123456789abcdef"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn window_title_round_trips_exact_nonce() {
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let title = probe_window_title(nonce);
-        assert_eq!(title_nonce(Some(&title)), Some(nonce.to_owned()));
-        // Foreign, truncated, or padded titles never parse.
-        assert!(title_nonce(Some("OmniTiler owned probe")).is_none());
-        assert!(title_nonce(Some("some other window")).is_none());
-        assert!(title_nonce(Some("OmniTiler owned probe short")).is_none());
-        assert!(title_nonce(Some(&format!("{title} "))).is_none());
-        assert!(title_nonce(None).is_none());
-    }
-
-    #[test]
-    fn handshake_accepts_bundled_helper_bundle() {
-        // The bundled helper reports the stable helper bundle, not the probe
-        // bundle: both verify with exact PID and nonce.
-        for bundle in [crate::BUNDLE_ID, crate::HELPER_BUNDLE_ID] {
-            assert!(
-                check_handshake_identity(
-                    bundle,
-                    4242,
-                    "0123456789abcdef",
-                    4242,
-                    "0123456789abcdef"
-                )
-                .is_ok(),
-                "{bundle}"
-            );
-        }
-        assert_ne!(crate::BUNDLE_ID, crate::HELPER_BUNDLE_ID);
-    }
-
-    #[test]
-    fn bundled_helper_resolves_beside_the_probe_app_only() {
-        use std::path::Path;
-        // Inside the probe bundle layout: sibling helper `.app` executable.
-        let exe = Path::new("/tmp/target/macos/OmniTilerProbe.app/Contents/MacOS/tiler-macos");
-        assert_eq!(
-            bundled_helper_for_exe(exe),
-            Some(Path::new(
-                "/tmp/target/macos/OmniTilerProbeHelper.app/Contents/MacOS/tiler-macos-probe-target"
-            )
-            .to_owned())
-        );
-        // Outside a bundle layout (plain cargo runs): no bundled helper.
-        assert_eq!(
-            bundled_helper_for_exe(Path::new("/tmp/target/debug/tiler-macos")),
-            None
-        );
-        assert_eq!(
-            bundled_helper_for_exe(Path::new("/tmp/target/macos/tiler-macos")),
-            None
-        );
-        // Wrong leaf names never resolve (fail closed, never guessed).
-        assert_eq!(
-            bundled_helper_for_exe(Path::new("/tmp/X.app/Contents/Resources/tiler-macos")),
-            None
-        );
-        assert_eq!(
-            bundled_helper_for_exe(Path::new("/tmp/X.app/Bundle/tiler-macos")),
-            None
-        );
-    }
-
-    #[test]
-    fn helper_line_queue_is_bounded_with_counted_drops() {
-        // Finite protocol bound: handshake (2 lines) plus snapshots fits
-        // with margin; a full queue drops via try_send (counted) instead of
-        // blocking the helper, and a dropped receiver ends the sender
-        // without killing anything.
-        const { assert!(HELPER_LINE_QUEUE_BOUND >= 128) };
-        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(2);
-        // Handshake on an empty queue never drops.
-        assert!(tx.try_send("identity".to_owned()).is_ok());
-        assert!(tx.try_send("ready".to_owned()).is_ok());
-        // Full queue: non-blocking drop, counted by the caller.
-        let mut drops = 0u64;
-        if tx.try_send("snapshot".to_owned()).is_err() {
-            drops += 1;
-        }
-        assert_eq!(drops, 1);
-        // Handshake lines survive; the drop was the snapshot only.
-        assert_eq!(rx.try_recv().unwrap(), "identity");
-        assert_eq!(rx.try_recv().unwrap(), "ready");
-        // Broken receiver: try_send disconnects promptly (never blocks the
-        // helper, never kills it, no unbounded buffer).
-        drop(rx);
-        assert!(tx.try_send("late".to_owned()).is_err());
-    }
-
-    #[test]
-    fn ls_helper_app_resolves_beside_the_probe_app_only() {
-        use std::path::Path;
-        // Inside the probe bundle layout: sibling helper `.app` dir.
-        let exe = Path::new("/tmp/target/macos/OmniTilerProbe.app/Contents/MacOS/tiler-macos");
-        assert_eq!(
-            helper_app_for_exe(exe),
-            Some(Path::new("/tmp/target/macos/OmniTilerProbeHelper.app").to_owned())
-        );
-        // Outside a bundle layout (plain cargo runs): no helper app.
-        assert_eq!(
-            helper_app_for_exe(Path::new("/tmp/target/debug/tiler-macos")),
-            None
-        );
-        assert_eq!(
-            helper_app_for_exe(Path::new("/tmp/target/macos/tiler-macos")),
-            None
-        );
-        // Wrong leaf names never resolve (fail closed, never guessed).
-        assert_eq!(
-            helper_app_for_exe(Path::new("/tmp/X.app/Contents/Resources/tiler-macos")),
-            None
-        );
-    }
-
-    #[test]
-    fn ls_open_argv_mirrors_the_proven_launch_route() {
-        use std::path::Path;
-        let argv = ls_open_argv(
-            Path::new("/tmp/OmniTilerProbeHelper.app"),
-            Path::new("/tmp/ls-nonce.out"),
-            Path::new("/tmp/ls-nonce.err"),
-            &[
-                "--nonce".to_owned(),
-                "abc".to_owned(),
-                "--seconds".to_owned(),
-                "40".to_owned(),
-            ],
-        );
-        // Fresh LS instance, redirected outputs, bundle path, `--args`, then
-        // the exact helper argv (same shape as scripts/macos-launch.sh).
-        assert_eq!(
-            argv,
-            vec![
-                "-n",
-                "-o",
-                "/tmp/ls-nonce.out",
-                "--stderr",
-                "/tmp/ls-nonce.err",
-                "/tmp/OmniTilerProbeHelper.app",
-                "--args",
-                "--nonce",
-                "abc",
-                "--seconds",
-                "40",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-        );
-    }
-
-    fn ls_output(nonce: &str, pid: u64, bundle: &str, ready: bool) -> String {
-        let mut out = format!(
-            "{}\n",
-            serde_json::json!({"bundle": bundle, "pid": pid, "nonce": nonce})
-        );
-        // Periodic snapshot lines carry none of the handshake keys.
-        out.push_str("{\"key_counts\":{},\"mouse_counts\":{\"left_down\":0,\"left_up\":0}}\n");
-        if ready {
-            out.push_str("{\"ready\":true}\n");
-        }
-        out
-    }
-
-    #[test]
-    fn ls_handshake_parses_identity_plus_ready_around_snapshots() {
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let handshake = parse_ls_handshake(
-            &ls_output(nonce, 4242, crate::HELPER_BUNDLE_ID, true),
-            nonce,
-        )
-        .expect("handshake parses");
-        assert_eq!(handshake.bundle, crate::HELPER_BUNDLE_ID);
-        assert_eq!(handshake.pid, 4242);
-        assert_eq!(handshake.nonce, nonce);
-    }
-
-    #[test]
-    fn ls_handshake_refuses_foreign_bundle_wrong_nonce_and_missing_ready() {
-        let nonce = "0123456789abcdef0123456789abcdef";
-        // Probe-bundle identity never passes the LS path (must be Helper.app).
-        assert!(
-            parse_ls_handshake(&ls_output(nonce, 4242, crate::BUNDLE_ID, true), nonce).is_err()
-        );
-        // Wrong nonce, reserved/own PID, and missing ready each refuse.
-        assert!(
-            parse_ls_handshake(
-                &ls_output(
-                    "ffffffffffffffffffffffffffffffff",
-                    4242,
-                    crate::HELPER_BUNDLE_ID,
-                    true
-                ),
-                nonce
-            )
-            .is_err()
-        );
-        assert!(
-            parse_ls_handshake(&ls_output(nonce, 1, crate::HELPER_BUNDLE_ID, true), nonce).is_err()
-        );
-        assert!(
-            parse_ls_handshake(
-                &ls_output(nonce, 4242, crate::HELPER_BUNDLE_ID, false),
-                nonce
-            )
-            .is_err()
-        );
-        // No identity at all (snapshots only) refuses.
-        assert!(parse_ls_handshake("{\"ready\":true}\n", nonce).is_err());
-        assert!(parse_ls_handshake("", nonce).is_err());
-    }
-
-    #[test]
-    fn ls_handshake_identity_binds_under_helper_scope_with_launch_date() {
-        use crate::dev_selection::TileScope;
-        use crate::native_tile_backend::validate_identity_triple;
-        use crate::scope::AppScope;
-        // The offline shape of the repaired live route: the LS handshake
-        // bundle plus the helper executable plus an ordinary launch date
-        // binds under the explicit helper scope with the UNCHANGED
-        // production gate — and still refuses without the date.
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let handshake = parse_ls_handshake(
-            &ls_output(nonce, 4242, crate::HELPER_BUNDLE_ID, true),
-            nonce,
-        )
-        .expect("handshake parses");
-        let helper_scope = TileScope::Scoped(AppScope {
-            allowed: vec![crate::HELPER_BUNDLE_ID.to_owned()],
-        });
-        let exe =
-            "/tmp/target/macos/OmniTilerProbeHelper.app/Contents/MacOS/tiler-macos-probe-target";
-        let identity = validate_identity_triple(
-            &helper_scope,
-            handshake.pid,
-            Some(&handshake.bundle),
-            Some(exe),
-            Some("launch-1"),
-        )
-        .expect("LS helper triple binds with a launch date");
-        assert_eq!(identity.pid, handshake.pid);
-        assert!(
-            validate_identity_triple(
-                &helper_scope,
-                handshake.pid,
-                Some(&handshake.bundle),
-                Some(exe),
-                None
-            )
-            .is_err()
-        );
-    }
-}
-
 /// Durable spawn record: what `probe-stop` and every owned read/write path
 /// revalidate before signalling or writing. Written at spawn (after the
 /// ready handshake), removed at verified stop. No start-identity token:
@@ -2086,4 +1515,575 @@ pub fn spawn_verified_ls(
         helper_path: helper_exe,
         bundle: handshake.bundle,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_modes() {
+        let s = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert_eq!(s.mode, TargetMode::Normal);
+        let s = ProbeTargetSpec::new("0123456789abcdef", 500, 0, 10).unwrap();
+        assert_eq!(s.mode, TargetMode::Hung);
+        assert!(ProbeTargetSpec::new("short", 0, 0, 10).is_err());
+        assert!(ProbeTargetSpec::new("0123456789abcdef", 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn fixed_size_is_opt_in_and_reaches_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert!(!plain.fixed_size);
+        assert!(!plain.argv().contains(&"--fixed-size".to_owned()));
+        let fixed = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_fixed_size(true);
+        assert!(fixed.fixed_size);
+        let argv = fixed.argv();
+        assert!(argv.contains(&"--fixed-size".to_owned()));
+        // Flag position is stable: appended after the --seconds value.
+        assert_eq!(argv[argv.len() - 2], "10");
+        assert_eq!(argv[argv.len() - 1], "--fixed-size");
+    }
+
+    #[test]
+    fn defer_window_ms_is_opt_in_and_reaches_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert_eq!(plain.defer_window_ms, 0);
+        assert!(!plain.argv().contains(&"--defer-window-ms".to_owned()));
+        let deferred = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_defer_window_ms(2000);
+        assert_eq!(deferred.defer_window_ms, 2000);
+        let argv = deferred.argv();
+        let flag = argv
+            .iter()
+            .position(|a| a == "--defer-window-ms")
+            .expect("flag present");
+        assert_eq!(argv[flag + 1], "2000");
+    }
+
+    #[test]
+    fn close_window_ms_is_opt_in_and_reaches_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert_eq!(plain.close_window_ms, 0);
+        assert!(!plain.argv().contains(&"--close-window-ms".to_owned()));
+        let closing = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_close_window_ms(9000);
+        assert_eq!(closing.close_window_ms, 9000);
+        let argv = closing.argv();
+        let flag = argv
+            .iter()
+            .position(|a| a == "--close-window-ms")
+            .expect("flag present");
+        assert_eq!(argv[flag + 1], "9000");
+    }
+
+    #[test]
+    fn regular_policy_is_opt_in_and_reaches_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert!(!plain.regular_policy);
+        assert!(!plain.argv().contains(&"--regular-policy".to_owned()));
+        let regular = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_regular_policy(true);
+        assert!(regular.regular_policy);
+        assert!(regular.argv().contains(&"--regular-policy".to_owned()));
+    }
+
+    #[test]
+    fn transient_fixtures_are_opt_in_and_reach_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert_eq!(plain.transient_panel_ms, 0);
+        assert_eq!(plain.transient_sheet_ms, 0);
+        assert!(!plain.argv().contains(&"--transient-panel-ms".to_owned()));
+        assert!(!plain.argv().contains(&"--transient-sheet-ms".to_owned()));
+        let transient = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_transient_panel_ms(4000)
+            .with_transient_sheet_ms(5000);
+        let argv = transient.argv();
+        let panel = argv
+            .iter()
+            .position(|a| a == "--transient-panel-ms")
+            .expect("panel flag present");
+        assert_eq!(argv[panel + 1], "4000");
+        let sheet = argv
+            .iter()
+            .position(|a| a == "--transient-sheet-ms")
+            .expect("sheet flag present");
+        assert_eq!(argv[sheet + 1], "5000");
+    }
+
+    #[test]
+    fn space_join_is_opt_in_and_reaches_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert!(!plain.space_join);
+        assert!(!plain.argv().contains(&"--space-join".to_owned()));
+        let joined = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_space_join(true);
+        assert!(joined.space_join);
+        assert!(joined.argv().contains(&"--space-join".to_owned()));
+    }
+
+    #[test]
+    fn origin_is_opt_in_and_reaches_helper_argv() {
+        let plain = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        assert_eq!(plain.origin, None);
+        assert!(!plain.argv().contains(&"--origin".to_owned()));
+        let placed = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10)
+            .unwrap()
+            .with_origin(1300.0, 200.0);
+        assert_eq!(placed.origin, Some((1300.0, 200.0)));
+        let argv = placed.argv();
+        let flag = argv
+            .iter()
+            .position(|a| a == "--origin")
+            .expect("flag present");
+        assert_eq!(argv[flag + 1], "1300");
+        assert_eq!(argv[flag + 2], "200");
+    }
+
+    #[test]
+    fn invalid_origin_fails_closed_before_spawn() {
+        assert!(validate_origin(f64::NAN, 0.0).is_err());
+        assert!(validate_origin(0.0, f64::INFINITY).is_err());
+        assert!(validate_origin(10.0, 20.0).is_ok());
+        // An invalid stored origin never reaches argv (no silent default
+        // placement) and refuses at the spawn gate before any process starts.
+        let mut spec = ProbeTargetSpec::new("0123456789abcdef", 0, 0, 10).unwrap();
+        spec.origin = Some((f64::NAN, 0.0));
+        assert!(!spec.argv().contains(&"--origin".to_owned()));
+        assert!(start_helper_process(&spec).is_err());
+    }
+
+    #[test]
+    fn space_join_paths_carry_exact_nonce() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let req = space_join_request_path(nonce);
+        let res = space_join_result_path(nonce);
+        assert!(req.file_name().unwrap().to_string_lossy().contains(nonce));
+        assert!(res.file_name().unwrap().to_string_lossy().contains(nonce));
+        assert_ne!(req, res);
+        // Different nonces never collide.
+        assert_ne!(
+            space_join_request_path(nonce),
+            space_join_request_path("ffffffffffffffffffffffffffffffff")
+        );
+    }
+
+    #[test]
+    fn space_join_request_auth_accepts_only_exact_nonce() {
+        let own = "0123456789abcdef0123456789abcdef";
+        let req = "ffffffffffffffffffffffffffffffff";
+        let body = space_join_request_body(own, req).unwrap();
+        assert_eq!(space_join_request_auth(&body, own).unwrap(), req);
+        // Foreign nonce, malformed JSON, and missing/invalid fields refuse.
+        let foreign = space_join_request_body("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", req).unwrap();
+        assert!(space_join_request_auth(&foreign, own).is_err());
+        assert!(space_join_request_auth("not json", own).is_err());
+        assert!(space_join_request_auth("{}", own).is_err());
+        assert!(
+            space_join_request_auth(&serde_json::json!({"nonce": own}).to_string(), own).is_err()
+        );
+        assert!(space_join_request_body("short", req).is_err());
+        assert!(space_join_request_body(own, "short").is_err());
+    }
+
+    #[test]
+    fn space_join_result_round_trips_with_request_id() {
+        let result = SpaceJoinResult {
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            request_id: "ffffffffffffffffffffffffffffffff".to_owned(),
+            preimage_bits: 4,
+            restored_bits: 4,
+            restored_verified: true,
+        };
+        let body = serde_json::to_string(&result).unwrap();
+        let back: SpaceJoinResult = serde_json::from_str(&body).unwrap();
+        assert_eq!(result, back);
+    }
+
+    #[test]
+    fn space_join_behavior_sets_only_the_move_bit_and_restores_exact() {
+        // MoveToActiveSpace is 1<<1 per AppKit NSWindow.h and objc2-app-kit.
+        assert_eq!(space_join_behavior_bits(0), 0b10);
+        // Other bits preserved (e.g. Managed 1<<2 stays, Default stays exact).
+        assert_eq!(space_join_behavior_bits(0b100), 0b110);
+        assert_eq!(space_join_behavior_bits(0b101), 0b111);
+        // Restoration is exact equality: a zero-reset is NOT restoration
+        // when the preimage was nonzero, and any drift fails.
+        assert!(space_join_restored_ok(4, 4));
+        assert!(space_join_restored_ok(0, 0));
+        assert!(!space_join_restored_ok(4, 0));
+        assert!(!space_join_restored_ok(4, 6));
+    }
+
+    // Unix-only: reads `/dev/urandom`, which does not exist on Windows.
+    // Windows builds exercise the fail-closed stub path instead.
+    #[cfg(unix)]
+    #[test]
+    fn minted_nonces_validate_and_differ() {
+        let a = mint_nonce().unwrap();
+        let b = mint_nonce().unwrap();
+        assert!(validate_nonce(&a).is_ok());
+        assert!(validate_nonce(&b).is_ok());
+        assert_ne!(a, b, "two CSPRNG nonces must differ");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn nonce_fails_closed_without_unix_entropy() {
+        assert!(mint_nonce().is_err());
+    }
+
+    #[test]
+    fn session_record_round_trips() {
+        let record = SpawnRecord {
+            pid: 4242,
+            nonce: "0123456789abcdef".to_owned(),
+            helper_path: "/nonexistent/tiler-macos-probe-target".to_owned(),
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        let back: SpawnRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(record, back);
+        assert_eq!(
+            session_record_path(4242).file_name().unwrap(),
+            "session-4242.json"
+        );
+    }
+
+    #[test]
+    fn record_mismatch_refused_before_live_checks() {
+        // A forged record for an arbitrary PID with the wrong nonce must be
+        // refused on pid/nonce mismatch without needing a live process.
+        let pid = u32::MAX - 4242;
+        let record = SpawnRecord {
+            pid,
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            helper_path: "x".to_owned(),
+        };
+        write_stale_record_for_test(&record);
+        let err = load_verified_record(pid, "ffffffffffffffffffffffffffffffff").unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected: {err}");
+        let _ = std::fs::remove_file(session_record_path(pid));
+    }
+
+    #[test]
+    fn unchanged_guard_fails_closed_without_record() {
+        // No record exists: the write-boundary guard refuses before any
+        // comparison, so a missing baseline never authorizes a write.
+        let pid = u32::MAX - 4243;
+        let original = SpawnRecord {
+            pid,
+            nonce: "0123456789abcdef0123456789abcdef".to_owned(),
+            helper_path: "x".to_owned(),
+        };
+        let err = verify_record_unchanged(&original, pid, "0123456789abcdef0123456789abcdef")
+            .unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn handshake_requires_exact_child_pid_and_nonce() {
+        assert!(
+            check_handshake_identity(
+                crate::BUNDLE_ID,
+                4242,
+                "0123456789abcdef",
+                4242,
+                "0123456789abcdef"
+            )
+            .is_ok()
+        );
+        // Wrong bundle, PID, or nonce each fail closed.
+        assert!(
+            check_handshake_identity(
+                "com.example.other",
+                4242,
+                "0123456789abcdef",
+                4242,
+                "0123456789abcdef"
+            )
+            .is_err()
+        );
+        assert!(
+            check_handshake_identity(
+                crate::BUNDLE_ID,
+                4243,
+                "0123456789abcdef",
+                4242,
+                "0123456789abcdef"
+            )
+            .is_err()
+        );
+        assert!(
+            check_handshake_identity(
+                crate::BUNDLE_ID,
+                4242,
+                "ffffffffffffffff",
+                4242,
+                "0123456789abcdef"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn window_title_round_trips_exact_nonce() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let title = probe_window_title(nonce);
+        assert_eq!(title_nonce(Some(&title)), Some(nonce.to_owned()));
+        // Foreign, truncated, or padded titles never parse.
+        assert!(title_nonce(Some("OmniTiler owned probe")).is_none());
+        assert!(title_nonce(Some("some other window")).is_none());
+        assert!(title_nonce(Some("OmniTiler owned probe short")).is_none());
+        assert!(title_nonce(Some(&format!("{title} "))).is_none());
+        assert!(title_nonce(None).is_none());
+    }
+
+    #[test]
+    fn handshake_accepts_bundled_helper_bundle() {
+        // The bundled helper reports the stable helper bundle, not the probe
+        // bundle: both verify with exact PID and nonce.
+        for bundle in [crate::BUNDLE_ID, crate::HELPER_BUNDLE_ID] {
+            assert!(
+                check_handshake_identity(
+                    bundle,
+                    4242,
+                    "0123456789abcdef",
+                    4242,
+                    "0123456789abcdef"
+                )
+                .is_ok(),
+                "{bundle}"
+            );
+        }
+        assert_ne!(crate::BUNDLE_ID, crate::HELPER_BUNDLE_ID);
+    }
+
+    #[test]
+    fn bundled_helper_resolves_beside_the_probe_app_only() {
+        use std::path::Path;
+        // Inside the probe bundle layout: sibling helper `.app` executable.
+        let exe = Path::new("/tmp/target/macos/OmniTilerProbe.app/Contents/MacOS/tiler-macos");
+        assert_eq!(
+            bundled_helper_for_exe(exe),
+            Some(Path::new(
+                "/tmp/target/macos/OmniTilerProbeHelper.app/Contents/MacOS/tiler-macos-probe-target"
+            )
+            .to_owned())
+        );
+        // Outside a bundle layout (plain cargo runs): no bundled helper.
+        assert_eq!(
+            bundled_helper_for_exe(Path::new("/tmp/target/debug/tiler-macos")),
+            None
+        );
+        assert_eq!(
+            bundled_helper_for_exe(Path::new("/tmp/target/macos/tiler-macos")),
+            None
+        );
+        // Wrong leaf names never resolve (fail closed, never guessed).
+        assert_eq!(
+            bundled_helper_for_exe(Path::new("/tmp/X.app/Contents/Resources/tiler-macos")),
+            None
+        );
+        assert_eq!(
+            bundled_helper_for_exe(Path::new("/tmp/X.app/Bundle/tiler-macos")),
+            None
+        );
+    }
+
+    #[test]
+    fn helper_line_queue_is_bounded_with_counted_drops() {
+        // Finite protocol bound: handshake (2 lines) plus snapshots fits
+        // with margin; a full queue drops via try_send (counted) instead of
+        // blocking the helper, and a dropped receiver ends the sender
+        // without killing anything.
+        const { assert!(HELPER_LINE_QUEUE_BOUND >= 128) };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(2);
+        // Handshake on an empty queue never drops.
+        assert!(tx.try_send("identity".to_owned()).is_ok());
+        assert!(tx.try_send("ready".to_owned()).is_ok());
+        // Full queue: non-blocking drop, counted by the caller.
+        let mut drops = 0u64;
+        if tx.try_send("snapshot".to_owned()).is_err() {
+            drops += 1;
+        }
+        assert_eq!(drops, 1);
+        // Handshake lines survive; the drop was the snapshot only.
+        assert_eq!(rx.try_recv().unwrap(), "identity");
+        assert_eq!(rx.try_recv().unwrap(), "ready");
+        // Broken receiver: try_send disconnects promptly (never blocks the
+        // helper, never kills it, no unbounded buffer).
+        drop(rx);
+        assert!(tx.try_send("late".to_owned()).is_err());
+    }
+
+    #[test]
+    fn ls_helper_app_resolves_beside_the_probe_app_only() {
+        use std::path::Path;
+        // Inside the probe bundle layout: sibling helper `.app` dir.
+        let exe = Path::new("/tmp/target/macos/OmniTilerProbe.app/Contents/MacOS/tiler-macos");
+        assert_eq!(
+            helper_app_for_exe(exe),
+            Some(Path::new("/tmp/target/macos/OmniTilerProbeHelper.app").to_owned())
+        );
+        // Outside a bundle layout (plain cargo runs): no helper app.
+        assert_eq!(
+            helper_app_for_exe(Path::new("/tmp/target/debug/tiler-macos")),
+            None
+        );
+        assert_eq!(
+            helper_app_for_exe(Path::new("/tmp/target/macos/tiler-macos")),
+            None
+        );
+        // Wrong leaf names never resolve (fail closed, never guessed).
+        assert_eq!(
+            helper_app_for_exe(Path::new("/tmp/X.app/Contents/Resources/tiler-macos")),
+            None
+        );
+    }
+
+    #[test]
+    fn ls_open_argv_mirrors_the_proven_launch_route() {
+        use std::path::Path;
+        let argv = ls_open_argv(
+            Path::new("/tmp/OmniTilerProbeHelper.app"),
+            Path::new("/tmp/ls-nonce.out"),
+            Path::new("/tmp/ls-nonce.err"),
+            &[
+                "--nonce".to_owned(),
+                "abc".to_owned(),
+                "--seconds".to_owned(),
+                "40".to_owned(),
+            ],
+        );
+        // Fresh LS instance, redirected outputs, bundle path, `--args`, then
+        // the exact helper argv (same shape as scripts/macos-launch.sh).
+        assert_eq!(
+            argv,
+            vec![
+                "-n",
+                "-o",
+                "/tmp/ls-nonce.out",
+                "--stderr",
+                "/tmp/ls-nonce.err",
+                "/tmp/OmniTilerProbeHelper.app",
+                "--args",
+                "--nonce",
+                "abc",
+                "--seconds",
+                "40",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    fn ls_output(nonce: &str, pid: u64, bundle: &str, ready: bool) -> String {
+        let mut out = format!(
+            "{}\n",
+            serde_json::json!({"bundle": bundle, "pid": pid, "nonce": nonce})
+        );
+        // Periodic snapshot lines carry none of the handshake keys.
+        out.push_str("{\"key_counts\":{},\"mouse_counts\":{\"left_down\":0,\"left_up\":0}}\n");
+        if ready {
+            out.push_str("{\"ready\":true}\n");
+        }
+        out
+    }
+
+    #[test]
+    fn ls_handshake_parses_identity_plus_ready_around_snapshots() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let handshake = parse_ls_handshake(
+            &ls_output(nonce, 4242, crate::HELPER_BUNDLE_ID, true),
+            nonce,
+        )
+        .expect("handshake parses");
+        assert_eq!(handshake.bundle, crate::HELPER_BUNDLE_ID);
+        assert_eq!(handshake.pid, 4242);
+        assert_eq!(handshake.nonce, nonce);
+    }
+
+    #[test]
+    fn ls_handshake_refuses_foreign_bundle_wrong_nonce_and_missing_ready() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        // Probe-bundle identity never passes the LS path (must be Helper.app).
+        assert!(
+            parse_ls_handshake(&ls_output(nonce, 4242, crate::BUNDLE_ID, true), nonce).is_err()
+        );
+        // Wrong nonce, reserved/own PID, and missing ready each refuse.
+        assert!(
+            parse_ls_handshake(
+                &ls_output(
+                    "ffffffffffffffffffffffffffffffff",
+                    4242,
+                    crate::HELPER_BUNDLE_ID,
+                    true
+                ),
+                nonce
+            )
+            .is_err()
+        );
+        assert!(
+            parse_ls_handshake(&ls_output(nonce, 1, crate::HELPER_BUNDLE_ID, true), nonce).is_err()
+        );
+        assert!(
+            parse_ls_handshake(
+                &ls_output(nonce, 4242, crate::HELPER_BUNDLE_ID, false),
+                nonce
+            )
+            .is_err()
+        );
+        // No identity at all (snapshots only) refuses.
+        assert!(parse_ls_handshake("{\"ready\":true}\n", nonce).is_err());
+        assert!(parse_ls_handshake("", nonce).is_err());
+    }
+
+    #[test]
+    fn ls_handshake_identity_binds_under_helper_scope_with_launch_date() {
+        use crate::dev_selection::TileScope;
+        use crate::native_tile_backend::validate_identity_triple;
+        use crate::scope::AppScope;
+        // The offline shape of the repaired live route: the LS handshake
+        // bundle plus the helper executable plus an ordinary launch date
+        // binds under the explicit helper scope with the UNCHANGED
+        // production gate — and still refuses without the date.
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let handshake = parse_ls_handshake(
+            &ls_output(nonce, 4242, crate::HELPER_BUNDLE_ID, true),
+            nonce,
+        )
+        .expect("handshake parses");
+        let helper_scope = TileScope::Scoped(AppScope {
+            allowed: vec![crate::HELPER_BUNDLE_ID.to_owned()],
+        });
+        let exe =
+            "/tmp/target/macos/OmniTilerProbeHelper.app/Contents/MacOS/tiler-macos-probe-target";
+        let identity = validate_identity_triple(
+            &helper_scope,
+            handshake.pid,
+            Some(&handshake.bundle),
+            Some(exe),
+            Some("launch-1"),
+        )
+        .expect("LS helper triple binds with a launch date");
+        assert_eq!(identity.pid, handshake.pid);
+        assert!(
+            validate_identity_triple(
+                &helper_scope,
+                handshake.pid,
+                Some(&handshake.bundle),
+                Some(exe),
+                None
+            )
+            .is_err()
+        );
+    }
 }

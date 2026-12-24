@@ -874,7 +874,7 @@ pub(crate) fn place_position(
         let hi = ((origin + size) * scales.0)
             .min((origin + size) * scales.1)
             .floor();
-        (hi - lo >= window + 160.0).then(|| (lo + (hi - lo - window) / 2.0) as i32)
+        (hi - lo >= window + 160.0).then_some((lo + (hi - lo - window) / 2.0) as i32)
     };
     Some([
         axis(bounds.x, bounds.w, window.0)?,
