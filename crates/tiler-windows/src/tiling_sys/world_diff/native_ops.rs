@@ -942,7 +942,7 @@ impl NativeOps for FakeNative {
         if self.fail_intent.contains(token) {
             return Err(());
         }
-        self.intent_writes.push((token.to_owned(), data));
+        self.intent_writes.push((token.to_owned(), data.clone()));
         self.intent_storage
             .insert(token.to_owned(), IntentStorage::from_data(data));
         Ok(())

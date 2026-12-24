@@ -1422,11 +1422,11 @@ fn intent_capture_and_baseline_preserve_independent_sticky_and_float() {
     let floating = IntentData::new(Some(true), None);
     rig.state.intent_snapshot.insert(
         win_key(1001, 2001, "proc-1"),
-        IntentStorage::from_data(Some(sticky)),
+        IntentStorage::from_data(Some(sticky.clone())),
     );
     rig.state.intent_snapshot.insert(
         win_key(1002, 2002, "proc-2"),
-        IntentStorage::from_data(Some(floating)),
+        IntentStorage::from_data(Some(floating.clone())),
     );
     let inputs = rig.state.inputs();
     let captured = capture_world(&inputs, Some(&rig.observed), &[], &rig.areas, 1001);
@@ -1451,7 +1451,7 @@ fn intent_reconcile_absent_baseline_absorbs_cached_snapshot() {
     let rig = rig();
     let (mut diff, fresh, mut native) = converted(&rig);
     let data = IntentData::new(Some(true), None);
-    let reply = intent_reply(7, 1, &[("w1", Some(data))]);
+    let reply = intent_reply(7, 1, &[("w1", Some(data.clone()))]);
     let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
     assert!(native.intent_writes.len() == 1, "{stats:?}");
     assert!(!stats.stopped_mid_apply, "{stats:?}");
@@ -1478,20 +1478,20 @@ fn intent_reconcile_caches_equal_read_and_prunes_departed_lifetime() {
     let data = Some(IntentData::new(Some(false), Some(true)));
     native
         .intent_storage
-        .insert("w1".to_owned(), IntentStorage::from_data(data));
+        .insert("w1".to_owned(), IntentStorage::from_data(data.clone()));
     let mut gap = fresh.clone();
     gap.baseline.remove("w1");
 
     let (stats, _, _) = apply(
         &mut diff,
-        &intent_reply(7, 1, &[("w1", data)]),
+        &intent_reply(7, 1, &[("w1", data.clone())]),
         &fresh,
         &mut native,
     );
     assert!(!stats.stopped_mid_apply, "{stats:?}");
     let (stats, _, _) = apply(
         &mut diff,
-        &intent_reply(7, 2, &[("w1", data)]),
+        &intent_reply(7, 2, &[("w1", data.clone())]),
         &gap,
         &mut native,
     );
@@ -1519,7 +1519,7 @@ fn intent_reconcile_absent_baseline_stale_cache_holds_reply() {
     let rig = rig();
     let (mut diff, fresh, mut native) = converted(&rig);
     let data = IntentData::new(Some(true), None);
-    let reply = intent_reply(7, 1, &[("w1", Some(data))]);
+    let reply = intent_reply(7, 1, &[("w1", Some(data.clone()))]);
     let _ = apply(&mut diff, &reply, &fresh, &mut native);
     assert_eq!(native.intent_writes.len(), 1);
 
@@ -1572,7 +1572,7 @@ fn intent_reconcile_success_publishes_every_row() {
     let (mut diff, fresh, mut native) = converted(&rig);
     let float = Some(IntentData::new(Some(true), None));
     let sticky = Some(IntentData::new(None, Some(true)));
-    let reply = intent_reply(7, 1, &[("w1", float), ("w2", sticky)]);
+    let reply = intent_reply(7, 1, &[("w1", float.clone()), ("w2", sticky.clone())]);
     let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
     assert!(!stats.stopped_mid_apply, "{stats:?}");
     assert_eq!(stats.held, 0, "{stats:?}");

@@ -224,7 +224,7 @@ a49d0f26993ee363cbb82af3b8b1ec97fe7727d4179c7c4dcd9215f779c6ec64  test-fixtures/
 13fb679343976ae5638dc4ae5e45ac1aeb81f788ec637e30681e99b4aa36df5b  test-fixtures/world-wire/v4/messages/invalid-identity-overbound.json
 46d6b754f67f04eba2127c5911801b7b2d8b7f3ebaaa72175059c9c4246840b4  test-fixtures/world-wire/v4/messages/invalid-intent-object-not-string.json
 a6f40b667217ca59bceaadcec28f4290b00404083f188c1913cc1268b5ceff15  test-fixtures/world-wire/v4/messages/invalid-intent-outer-null.json
-0b5d0a0349668ff467a708b6f2a815be7510413b41bfaf0919a5415fac8f6b5e  test-fixtures/world-wire/v4/messages/invalid-intent-overbound.json
+662eaa36f65002486d6a7e9e302b50480fe05aca8fa4c1f02ee5b35042a19c9d  test-fixtures/world-wire/v4/messages/invalid-intent-overbound.json
 6ca6c35a0f6ea020e3a287247f6ad3128a4dbcb261cfe028144ea571bc786f52  test-fixtures/world-wire/v4/messages/invalid-json-truncated.txt
 75f0fbdf8e53148bc56e5a4a65400e96f33006c9a193d0fd8f9cb586c40fecb4  test-fixtures/world-wire/v4/messages/invalid-last-write-new-counter.json
 98590eb43dcbac72bfe59248b5ee6a48f3f00ec2b8d9d063a83102a59dbe5dd5  test-fixtures/world-wire/v4/messages/invalid-last-write-setter-token.json

@@ -72,7 +72,10 @@ pub(super) fn reconcile_intent(
             if !ensure_fresh(reply, gate, entry_obs, ops) {
                 return None;
             }
-            if ops.write_intent_storage(&row.win.0, row.data).is_err() {
+            if ops
+                .write_intent_storage(&row.win.0, row.data.clone())
+                .is_err()
+            {
                 return None;
             }
         }
