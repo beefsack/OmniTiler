@@ -16,7 +16,10 @@ use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
 use crate::intent_data::IntentHome;
 use crate::session::DomainKey;
-use crate::workspace_scope::{DisplacedEntry, WorkspaceMode, match_physical_return};
+use crate::workspace_scope::{
+    DisplacedEntry, SurvivorInfo, WorkspaceMode, choose_displaced_destination, connector_proved,
+    match_physical_return, same_physical_panel, tuple_readable, tuples_equal,
+};
 use crate::world_engine::WorldEngine;
 use crate::world_report::{MAX_INTENT_DESIRED, MAX_REPLY_WORKSPACES, OutputIdentity, TransferKind};
 
@@ -424,7 +427,7 @@ impl WorldTransaction<'_> {
                                             ) {
                                                 return None;
                                             }
-                                            self.restored_home_domain(&stored)
+                                            self.restored_home_domain(window, &stored)
                                         },
                                     );
                                 match stored {
@@ -614,7 +617,7 @@ impl WorldTransaction<'_> {
             // a seed where no stored intent exists, so both present
             // means the stored home prepared first).
             let domain = if let Some(home) = self.world.intent.pending_homes.get(&window).cloned() {
-                self.restored_home_domain(&home)
+                self.restored_home_domain(&window, &home)
             } else if self.connection.level_triggered_visibility()
                 && let Some(seed) = self.world.intent.pending_seeds.get(&window).copied()
             {
@@ -628,26 +631,29 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// Resolve a stored home to a live domain: match the display with the
-    /// physical-return rules (ambiguous or missing falls back to the
-    /// current view), then take the ring row at the stored ordinal,
-    /// creating trailing rows up to it within the reply workspace cap.
-    /// Shared mode has no per-output rings, so stored homes never apply
-    /// there.
-    pub(crate) fn restored_home_domain(&mut self, home: &IntentHome) -> Option<DomainKey> {
+    /// Resolve a stored home: physical-return match wins; a display
+    /// with no candidate acts as just unplugged (displaced entry on
+    /// the ordinary-rule survivor, homed to its row there); ambiguous
+    /// present keeps the view fallback. Refusals precede creation.
+    pub(crate) fn restored_home_domain(
+        &mut self,
+        window: &WindowId,
+        home: &IntentHome,
+    ) -> Option<DomainKey> {
         if self.connection.workspace_mode_setting() == WorkspaceMode::Shared {
             return None;
         }
+        let stored = OutputIdentity {
+            manufacturer: home.manufacturer.clone(),
+            model: home.model.clone(),
+            serial: home.serial.clone(),
+            connector: home.connector.clone(),
+        };
         let entry = DisplacedEntry {
             workspaces: Vec::new(),
             owned: Vec::new(),
             dest: String::new(),
-            origin_identity: OutputIdentity {
-                manufacturer: home.manufacturer.clone(),
-                model: home.model.clone(),
-                serial: home.serial.clone(),
-                connector: home.connector.clone(),
-            },
+            origin_identity: stored.clone(),
             origin_tuple_contested: false,
             origin_connector_contested: false,
         };
@@ -658,9 +664,117 @@ impl WorldTransaction<'_> {
             .iter()
             .map(|screen| (screen.output.0.as_str(), &screen.identity))
             .collect();
-        let output = match_physical_return(&entry, &live, &[])?;
-        let output_id = OutputId(output);
-        self.domain_at_ordinal(&output_id, home.ordinal)
+        if let Some(output) = match_physical_return(&entry, &live, &[]) {
+            return self.domain_at_ordinal(&OutputId(output), home.ordinal);
+        }
+        let derived = self.derived_for(window);
+        let candidate_present = live.iter().any(|(_, id)| same_physical_panel(&stored, id));
+        if !self.connection.level_triggered_visibility()
+            || !(tuple_readable(&stored) || connector_proved(&stored))
+            || candidate_present
+            || derived.sticky
+            || derived.excluded
+            || derived.own_excluded
+            || matches!(self.transient_root(window), TransientRoot::Root(root) if root != *window)
+        {
+            return None;
+        }
+        let existing = self
+            .world
+            .workspace
+            .displaced
+            .iter()
+            .find(|(_, record)| same_physical_panel(&record.origin_identity, &stored))
+            .map(|(key, record)| (key.clone(), record.dest.clone(), record.owned.clone()));
+        let dest = match &existing {
+            Some((_, dest, _)) => dest.clone(),
+            None => {
+                let survivors: Vec<SurvivorInfo> = self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .map(|screen| SurvivorInfo {
+                        key: screen.output.0.clone(),
+                        rect: screen.full_rect,
+                    })
+                    .collect();
+                let primary = Self::primary_output_in(&self.world.staged).map(|out| out.0.clone());
+                choose_displaced_destination(&survivors, primary.as_deref(), None)?
+            }
+        };
+        let ordinal = usize::try_from(home.ordinal).ok()?;
+        let mut owned = existing
+            .as_ref()
+            .map_or_else(Vec::new, |(_, _, o)| o.clone());
+        let have = owned.len();
+        if ordinal >= have {
+            let total: usize = self.world.workspace.mapping.values().map(Vec::len).sum();
+            if total + (ordinal + 1 - have) > MAX_REPLY_WORKSPACES {
+                return None;
+            }
+            while owned.len() <= ordinal {
+                owned.push(self.create_trailing_workspace(
+                    &OutputId(dest.clone()),
+                    self.connection.default_tiled(),
+                )?);
+            }
+        }
+        let target = DomainKey {
+            output: OutputId(dest.clone()),
+            workspace: WorkspaceId(owned[ordinal].clone()),
+        };
+        match existing {
+            Some((key, _, _)) => {
+                let record = self.world.workspace.displaced.get_mut(&key)?;
+                record.workspaces.extend(owned[have..].iter().cloned());
+                record.owned = owned;
+            }
+            None => {
+                // Retained facts mirror live screens; displaced too.
+                let facts = &self.world.workspace.output_facts;
+                let displaced = &self.world.workspace.displaced;
+                let tuple_contested = tuple_readable(&stored)
+                    && (facts.values().any(|f| {
+                        tuple_readable(&f.identity) && tuples_equal(&f.identity, &stored)
+                    }) || displaced.values().any(|r| {
+                        tuple_readable(&r.origin_identity)
+                            && tuples_equal(&r.origin_identity, &stored)
+                    }));
+                let connector_contested = connector_proved(&stored)
+                    && (facts.values().any(|f| {
+                        connector_proved(&f.identity) && f.identity.connector == stored.connector
+                    }) || displaced.values().any(|r| {
+                        connector_proved(&r.origin_identity)
+                            && r.origin_identity.connector == stored.connector
+                    }));
+                let mut key = format!(
+                    "\u{1}absent:{}:{}:{}:{}",
+                    stored.manufacturer.as_deref().unwrap_or(""),
+                    stored.model.as_deref().unwrap_or(""),
+                    stored.serial.as_deref().unwrap_or(""),
+                    stored.connector.as_deref().unwrap_or("")
+                );
+                while self.world.workspace.displaced.contains_key(&key)
+                    || self.world.workspace.mapping.contains_key(&key)
+                    || self.world.workspace.output_facts.contains_key(&key)
+                {
+                    key.push('\u{1}');
+                }
+                self.world.workspace.displaced.insert(
+                    key,
+                    DisplacedEntry {
+                        workspaces: owned.clone(),
+                        owned,
+                        dest,
+                        origin_identity: stored.clone(),
+                        origin_tuple_contested: tuple_contested,
+                        origin_connector_contested: connector_contested,
+                    },
+                );
+            }
+        }
+        Some(target)
     }
 
     /// Take the ring row at `ordinal` on one output, creating trailing
@@ -796,6 +910,33 @@ impl WorldTransaction<'_> {
                     .any(|id| id == &home_key.workspace.0)
             });
             if displaced_home {
+                // Repair only home-free save rows (float while displaced).
+                let origin_home = self.world.workspace.displaced.values().find_map(|entry| {
+                    entry
+                        .owned
+                        .iter()
+                        .position(|id| id == &home_key.workspace.0)
+                        .map(|at| (entry.origin_identity.clone(), at))
+                });
+                if let (Some((identity, at)), Some(Some(data))) =
+                    (&origin_home, self.world.intent.intent_desired.get(&window))
+                    && data.home.is_none()
+                    && let Ok(ordinal) = u32::try_from(*at)
+                {
+                    let mut merged = data.clone();
+                    merged.home = Some(IntentHome {
+                        ordinal,
+                        manufacturer: identity.manufacturer.clone(),
+                        model: identity.model.clone(),
+                        serial: identity.serial.clone(),
+                        connector: identity.connector.clone(),
+                    });
+                    self.world
+                        .intent
+                        .intent_desired
+                        .insert(window.clone(), Some(merged));
+                    changed = true;
+                }
                 continue;
             }
             let Some(ordinal) = self

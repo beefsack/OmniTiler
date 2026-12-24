@@ -311,7 +311,7 @@ pub fn choose_displaced_destination(
     survivors.first().map(|first| first.key.clone())
 }
 
-fn tuple_readable(id: &crate::world_report::OutputIdentity) -> bool {
+pub(crate) fn tuple_readable(id: &crate::world_report::OutputIdentity) -> bool {
     id.manufacturer
         .as_deref()
         .is_some_and(|value| !value.is_empty())
@@ -319,19 +319,34 @@ fn tuple_readable(id: &crate::world_report::OutputIdentity) -> bool {
         && id.serial.as_deref().is_some_and(|value| !value.is_empty())
 }
 
-fn connector_proved(id: &crate::world_report::OutputIdentity) -> bool {
+pub(crate) fn connector_proved(id: &crate::world_report::OutputIdentity) -> bool {
     id.connector
         .as_deref()
         .is_some_and(|value| !value.is_empty())
 }
 
-fn tuples_equal(
+pub(crate) fn tuples_equal(
     left: &crate::world_report::OutputIdentity,
     right: &crate::world_report::OutputIdentity,
 ) -> bool {
     left.manufacturer == right.manufacturer
         && left.model == right.model
         && left.serial == right.serial
+}
+
+/// Whether two identity snapshots name the same physical panel under
+/// the return lanes: readable tuples equal, or proved connectors
+/// equal with neither side showing a readable different tuple.
+#[must_use]
+pub(crate) fn same_physical_panel(
+    left: &crate::world_report::OutputIdentity,
+    right: &crate::world_report::OutputIdentity,
+) -> bool {
+    (tuple_readable(left) && tuple_readable(right) && tuples_equal(left, right))
+        || (connector_proved(left)
+            && connector_proved(right)
+            && left.connector == right.connector
+            && (!tuple_readable(left) || !tuple_readable(right) || tuples_equal(left, right)))
 }
 
 /// Physical reconnect match for one displaced origin, or `None` to hold.

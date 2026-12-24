@@ -382,7 +382,7 @@ fn identical_displays_without_serial_are_ambiguous() {
 }
 
 #[test]
-fn missing_display_falls_back_to_view() {
+fn missing_display_homes_on_displaced_row() {
     let gone = identity("Acme", "PanelGone", "serial-gone", "DP-7");
     let mut engine = engine_with_caps(caps_level());
     let boot = accepted(
@@ -397,10 +397,24 @@ fn missing_display_falls_back_to_view() {
         ),
     );
     let ring_a = ring_ids(&boot, "out-a");
+    let home = member_home(&engine, "w1");
+    assert_ne!(
+        home.workspace.0, ring_a[0],
+        "missing display homes on a displaced row, not the current view"
+    );
+    assert!(
+        ring_a.iter().any(|id| id == &home.workspace.0),
+        "displaced row hosted on the survivor ring: {ring_a:?}"
+    );
     assert_eq!(
-        member_home(&engine, "w1").workspace.0,
-        ring_a[0],
-        "missing display falls back to the current view"
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring_a[0]),
+        "survivor view unchanged"
+    );
+    assert_eq!(
+        emitted_home(&boot, "w1").map(|h| (h.ordinal, h.serial.clone())),
+        Some((1, Some("serial-gone".to_owned()))),
+        "stored origin home preserved while displaced"
     );
 }
 
@@ -866,8 +880,8 @@ fn held_seeded(window: &str, output: &str, x: i32, seed: u32) -> WindowFact {
 #[test]
 fn later_stored_record_clears_derived_seed() {
     // Seed derived first (newcomer held this ingest); a stored
-    // record arriving in a later ingest clears it. An unresolvable
-    // stored home joins the current view - never the seed.
+    // record arriving in a later ingest clears it. A missing-display
+    // stored home rides its displaced row - never the seed.
     let mut engine = engine_with_caps(caps_level());
     let _held = accepted(
         &mut engine,
@@ -905,10 +919,14 @@ fn later_stored_record_clears_derived_seed() {
         "later stored home clears the seed"
     );
     let ring = ring_ids(&landed, "out-a");
-    assert_eq!(
+    assert_ne!(
         member_home(&engine, "w1").workspace.0,
         ring[0],
-        "unresolvable stored home joins the current view, never the seed"
+        "missing-display stored home rides its displaced row, never the seed"
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-b").is_some(),
+        "synthetic displaced entry created for the missing panel"
     );
     // Same for a float-only stored record arriving later.
     let mut engine = engine_with_caps(caps_level());
@@ -1541,4 +1559,2009 @@ fn null_seed_joins_current_view() {
     );
     let ring = ring_ids(&boot, "out-a");
     assert_eq!(member_home(&engine, "w1").workspace.0, ring[0]);
+}
+
+fn panel_gone() -> OutputIdentity {
+    identity("Acme", "PanelGone", "serial-gone", "DP-7")
+}
+
+fn panel_c() -> OutputIdentity {
+    identity("Acme", "PanelThree", "serial-c", "DP-3")
+}
+
+fn emitted_home(reply: &crate::world_report::WorldReplyV4, win: &str) -> Option<IntentHome> {
+    reply
+        .intent_desired
+        .iter()
+        .find(|row| row.win.0 == win)
+        .and_then(|row| row.data.as_ref())
+        .and_then(|data| data.home.clone())
+}
+
+fn emitted_data(reply: &crate::world_report::WorldReplyV4, win: &str) -> Option<IntentData> {
+    reply
+        .intent_desired
+        .iter()
+        .find(|row| row.win.0 == win)
+        .and_then(|row| row.data.clone())
+}
+
+fn intent_bytes(reply: &crate::world_report::WorldReplyV4, win: &str) -> Option<String> {
+    emitted_data(reply, win).map(|data| encode_intent_data(&data))
+}
+
+fn member_position(engine: &WorldEngine, win: &str, output: &str) -> usize {
+    let home = member_home(engine, win);
+    assert_eq!(home.output.0, output, "{win} output");
+    engine
+        .world
+        .workspace
+        .mapping
+        .get(output)
+        .expect("output ring")
+        .iter()
+        .position(|id| id == &home.workspace.0)
+        .unwrap_or_else(|| panic!("{win} workspace not in {output} ring"))
+}
+
+/// Displaced entry whose origin panel carries `serial`, if any.
+fn entry_for_serial(
+    engine: &WorldEngine,
+    serial: &str,
+) -> Option<(String, crate::workspace_scope::DisplacedEntry)> {
+    engine
+        .world
+        .workspace
+        .displaced
+        .iter()
+        .find(|(_, entry)| entry.origin_identity.serial.as_deref() == Some(serial))
+        .map(|(key, entry)| (key.clone(), entry.clone()))
+}
+
+fn send_command(win: &str, output: &str, workspace: String) -> WorldCommand {
+    WorldCommand::Send {
+        window: WindowSubject::Window(WindowId(win.to_owned())),
+        target_output: OutputId(output.to_owned()),
+        target_workspace: WorkspaceId(workspace),
+        follow: false,
+    }
+}
+
+fn float_command(win: &str) -> WorldCommand {
+    WorldCommand::Operation(crate::boundary::CoreCommand::ToggleFloat {
+        window: WindowSubject::Window(WindowId(win.to_owned())),
+        float_rect: None,
+    })
+}
+
+fn sticky_command(win: &str, value: bool) -> WorldCommand {
+    WorldCommand::SetSticky {
+        window: WindowSubject::Window(WindowId(win.to_owned())),
+        value,
+    }
+}
+
+#[test]
+fn missing_home_rides_displaced_row_and_reclaims_on_return() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let ring_a = ring_ids(&boot, "out-a");
+    let home = member_home(&engine, "w1");
+    assert_eq!(home.output.0, "out-a");
+    assert_ne!(
+        home.workspace.0, ring_a[0],
+        "homed on its displaced row, not the survivor view"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring_a[0]),
+        "survivor view unchanged"
+    );
+    let (_, entry) = entry_for_serial(&engine, "serial-gone").expect("synthetic entry");
+    assert_eq!(entry.dest, "out-a");
+    assert!(entry.owned.contains(&home.workspace.0));
+    let kept = emitted_home(&boot, "w1").expect("stored home kept");
+    assert_eq!(kept.ordinal, 1);
+    assert_eq!(kept.serial.as_deref(), Some("serial-gone"));
+    assert_eq!(kept.connector.as_deref(), Some("DP-7"));
+
+    let again = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(again.state_revision, boot.state_revision + 1);
+    assert_eq!(intent_bytes(&again, "w1"), intent_bytes(&boot, "w1"));
+    assert_eq!(member_home(&engine, "w1"), home, "still on the guest row");
+
+    // Panel returns on a new handle and connector; tuple lane matches.
+    // Fact still on the survivor, so the return flight path runs.
+    let returned = identity("Acme", "PanelGone", "serial-gone", "DP-9");
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, returned),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+    let position = member_position(&engine, "w1", "out-gone");
+    let home = emitted_home(&back, "w1").expect("home emitted after reclaim");
+    assert_eq!(home.ordinal as usize, position);
+    assert_eq!(home.serial.as_deref(), Some("serial-gone"));
+    assert_eq!(home.connector.as_deref(), Some("DP-9"));
+}
+
+#[test]
+fn missing_home_survives_second_fresh_start() {
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let mut first = engine_with_caps(caps_level());
+    let boot1 = accepted(
+        &mut first,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let records: Vec<IntentRecord> = boot1
+        .intent_desired
+        .iter()
+        .filter_map(|row| {
+            row.data.as_ref().map(|data| IntentRecord {
+                win: row.win.clone(),
+                data: encode_intent_data(data),
+            })
+        })
+        .collect();
+
+    let mut second = engine_with_caps(caps_level());
+    let boot2 = accepted(
+        &mut second,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            records,
+        ),
+    );
+    assert!(
+        entry_for_serial(&second, "serial-gone").is_some(),
+        "entry recreated fresh"
+    );
+    assert_ne!(
+        member_home(&second, "w1").workspace.0,
+        ring_ids(&boot2, "out-a")[0],
+        "homed on the guest row again, not the view"
+    );
+    assert_eq!(
+        intent_bytes(&boot2, "w1"),
+        intent_bytes(&boot1, "w1"),
+        "second fresh start preserves the stored record bytes"
+    );
+
+    let back2 = accepted(
+        &mut second,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-gone", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        emitted_home(&back2, "w1").map(|home| home.ordinal),
+        Some(member_position(&second, "w1", "out-gone") as u32)
+    );
+    assert_eq!(
+        emitted_home(&back2, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+}
+
+#[test]
+fn same_serial_saved_under_two_connectors_shares_one_entry() {
+    let mut engine = engine_with_caps(caps_level());
+    let alt_connector = identity("Acme", "PanelGone", "serial-gone", "DP-9");
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(0, &panel_gone())),
+                stored_record("w2", &home_only(1, &alt_connector)),
+            ],
+        ),
+    );
+    let matching: Vec<_> = engine
+        .world
+        .workspace
+        .displaced
+        .values()
+        .filter(|entry| entry.origin_identity.serial.as_deref() == Some("serial-gone"))
+        .collect();
+    assert_eq!(matching.len(), 1, "one entry for one physical panel");
+    assert_eq!(matching[0].owned.len(), 2, "rows for both ordinals");
+    assert_ne!(
+        member_home(&engine, "w1").workspace,
+        member_home(&engine, "w2").workspace
+    );
+
+    let back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen(
+                    "out-gone",
+                    800,
+                    identity("Acme", "PanelGone", "serial-gone", "DP-3"),
+                ),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(member_home(&engine, "w2").output.0, "out-gone");
+    assert!(
+        member_position(&engine, "w1", "out-gone") < member_position(&engine, "w2", "out-gone")
+    );
+    assert_eq!(
+        emitted_home(&back, "w2").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+}
+
+#[test]
+fn focused_newcomer_on_guest_row_keeps_survivor_view() {
+    // Boot report with a survivor bootstrapped in the same report and
+    // the newcomer focused (report() focuses the first fact): the view
+    // must not jump to the displaced row; the window is hidden there,
+    // exactly as a focused restored home away from the view on a
+    // present display behaves.
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    let ring_a = ring_ids(&boot, "out-a");
+    let home = member_home(&engine, "w1");
+    assert_ne!(home.workspace.0, ring_a[0], "on the guest row");
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&ring_a[0]),
+        "survivor view did not jump to the displaced row"
+    );
+    let row = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "w1")
+        .expect("w1 row");
+    assert_eq!(
+        row.visibility.map(|t| t.shown),
+        Some(false),
+        "focused guest-row window hidden away from view"
+    );
+    assert!(
+        boot.focus_request.is_none(),
+        "no focus request for the hidden guest-row window: {:?}",
+        boot.focus_request
+    );
+}
+
+#[test]
+fn user_send_to_survivor_view_row_drops_origin_home() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let ring_a = ring_ids(&boot, "out-a");
+    let view_row = engine.world.workspace.views["out-a"].clone();
+    assert_eq!(view_row, ring_a[0]);
+    let sent = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            Some(2),
+            Some(send_command("w1", "out-a", view_row)),
+            Vec::new(),
+        ),
+    );
+    let home = emitted_home(&sent, "w1").expect("survivor home emitted after send");
+    assert_eq!(home.serial.as_deref(), Some("serial-a"));
+    assert_eq!(
+        home.ordinal as usize,
+        member_position(&engine, "w1", "out-a")
+    );
+
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-a",
+        "sent window stays"
+    );
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-a".to_owned())
+    );
+}
+
+#[test]
+fn send_onto_guest_row_follows_back_on_reclaim() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let (_, entry) = entry_for_serial(&engine, "serial-gone").expect("synthetic entry");
+    let guest1 = entry.owned[1].clone();
+    assert_eq!(member_home(&engine, "w1").workspace.0, guest1);
+    let placed = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            Some(2),
+            Some(send_command("w1", "out-a", guest1.clone())),
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").workspace.0, guest1);
+    assert_eq!(
+        emitted_home(&placed, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned()),
+        "origin home kept while on the guest row"
+    );
+
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1").workspace.0,
+        guest1,
+        "send followed back"
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(
+        emitted_home(&back, "w1").map(|h| h.ordinal),
+        Some(member_position(&engine, "w1", "out-gone") as u32)
+    );
+}
+
+#[test]
+fn modal_dialog_follows_guest_root_and_reclaims() {
+    let mut dialog = fact("w2", "out-a", 100);
+    dialog.transient = Some(true);
+    dialog.modal = Some(true);
+    dialog.owner = Some(WindowId("w1".to_owned()));
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), dialog.clone()],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(0, &panel_gone())),
+                stored_record("w2", &home_only(3, &panel_gone())),
+            ],
+        ),
+    );
+    assert_eq!(member_home(&engine, "w2"), member_home(&engine, "w1"));
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-a",
+        "root on the guest row hosted on the survivor"
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0), dialog],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w2"),
+        member_home(&engine, "w1"),
+        "rider rode back"
+    );
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+    assert_eq!(
+        emitted_home(&back, "w1").map(|h| h.ordinal),
+        Some(member_position(&engine, "w1", "out-gone") as u32)
+    );
+}
+
+#[test]
+fn sticky_and_modal_newcomers_create_no_entry() {
+    // Sticky newcomer: no entry, stored home consumed.
+    let mut sticky_fact = fact("w1", "out-a", 0);
+    sticky_fact.sticky = Some(true);
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            vec![sticky_fact],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+    assert!(engine.world.intent.pending_homes.is_empty());
+
+    // Modal newcomer under a plain root: follows the root, no entry.
+    let mut dialog = fact("w2", "out-a", 100);
+    dialog.transient = Some(true);
+    dialog.modal = Some(true);
+    dialog.owner = Some(WindowId("w1".to_owned()));
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), dialog],
+            None,
+            None,
+            vec![stored_record("w2", &home_only(2, &panel_gone()))],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+    assert_eq!(
+        member_home(&engine, "w2"),
+        member_home(&engine, "w1"),
+        "dialog follows its plain root"
+    );
+}
+
+#[test]
+fn external_sticky_stays_on_survivor_after_return_and_unstick() {
+    let caps = HostCapabilities {
+        window_suppression: true,
+        level_triggered_visibility: true,
+        maximize: true,
+        native_sticky: true,
+        ..Default::default()
+    };
+    let mut engine = engine_with_caps(caps);
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    let mut sticky_fact = fact("w1", "out-a", 0);
+    sticky_fact.sticky = Some(true);
+    let _stuck = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![sticky_fact.clone()],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_some(),
+        "external sticky flip keeps the entry"
+    );
+    let both = vec![
+        screen("out-a", 0, panel_a()),
+        screen("out-gone", 800, panel_gone()),
+    ];
+    let _returned = accepted(
+        &mut engine,
+        &report(3, both.clone(), vec![sticky_fact], None, None, Vec::new()),
+    );
+    // Sticky members are skipped by the return rekey; the entry is
+    // consumed by the return regardless (ordinary displaced rules).
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "return consumed the entry while sticky"
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-a",
+        "sticky never rides back"
+    );
+    let _unstuck = accepted(
+        &mut engine,
+        &report(
+            4,
+            both,
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    // Observed: the unstick report prunes the sticky member (its
+    // dangling guest home never rekeyed); it does not surface on the
+    // returned display afterwards. Ordinary displaced sticky handling
+    // shares this path.
+    assert!(
+        !engine
+            .world
+            .workspace
+            .members
+            .contains_key(&WindowId("w1".to_owned())),
+        "sticky member does not reappear on the returned display after unstick"
+    );
+}
+
+#[test]
+fn sticky_command_stays_on_survivor_on_return() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    let stuck = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            Some(2),
+            Some(sticky_command("w1", true)),
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        emitted_home(&stuck, "w1"),
+        None,
+        "no home emitted while sticky"
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-a");
+    assert_eq!(
+        emitted_home(&back, "w1"),
+        None,
+        "still sticky: no home emitted"
+    );
+    let unstuck = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            Some(4),
+            Some(sticky_command("w1", false)),
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-a",
+        "stays on the survivor"
+    );
+    assert_eq!(
+        emitted_home(&unstuck, "w1").and_then(|h| h.serial),
+        Some("serial-a".to_owned())
+    );
+}
+
+#[test]
+fn close_on_guest_row_leaves_no_window_on_return() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    let mut closing = report(
+        2,
+        screens_a.clone(),
+        vec![fact("w2", "out-a", 100)],
+        None,
+        None,
+        Vec::new(),
+    );
+    closing.closed = vec![WindowId("w1".to_owned())];
+    let _closed = accepted(&mut engine, &closing);
+    assert!(
+        !engine
+            .world
+            .workspace
+            .members
+            .contains_key(&WindowId("w1".to_owned()))
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        !engine
+            .world
+            .workspace
+            .members
+            .contains_key(&WindowId("w1".to_owned())),
+        "closed window does not resurrect on return"
+    );
+    assert_eq!(emitted_home(&back, "w1"), None);
+}
+
+#[test]
+fn minimise_keeps_guest_home_and_reclaims() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    let guest = member_home(&engine, "w1");
+    let mut minimized = fact("w1", "out-a", 0);
+    minimized.minimized = Some(true);
+    let _mini = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![minimized.clone()],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1"),
+        guest,
+        "minimise keeps the guest home"
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![minimized],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+}
+
+fn records_of(reply: &crate::world_report::WorldReplyV4) -> Vec<IntentRecord> {
+    reply
+        .intent_desired
+        .iter()
+        .filter_map(|row| {
+            row.data.as_ref().map(|data| IntentRecord {
+                win: row.win.clone(),
+                data: encode_intent_data(data),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn float_toggle_while_missing_preserves_through_fresh_start() {
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let toggled = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            Some(2),
+            Some(float_command("w1")),
+            Vec::new(),
+        ),
+    );
+    let kept = emitted_home(&toggled, "w1").expect("home kept after float toggle");
+    assert_eq!(kept.serial.as_deref(), Some("serial-gone"));
+    assert_eq!(kept.ordinal, 1);
+    let records = records_of(&toggled);
+
+    let mut second = engine_with_caps(caps_level());
+    let boot2 = accepted(
+        &mut second,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            records,
+        ),
+    );
+    assert!(
+        entry_for_serial(&second, "serial-gone").is_some(),
+        "entry recreated fresh after float toggle"
+    );
+    assert_eq!(
+        emitted_home(&boot2, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+
+    let back2 = accepted(
+        &mut second,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-gone", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        emitted_home(&back2, "w1").map(|home| home.ordinal),
+        Some(member_position(&second, "w1", "out-gone") as u32)
+    );
+}
+
+#[test]
+fn float_toggle_while_ordinarily_displaced_preserves_through_fresh_start() {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            vec![stored_record("w2", &home_only(1, &panel_b()))],
+        ),
+    );
+    let _unplugged = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-b").is_some());
+    let toggled = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            Some(3),
+            Some(float_command("w2")),
+            Vec::new(),
+        ),
+    );
+    let kept = emitted_home(&toggled, "w2").expect("home kept after float toggle");
+    assert_eq!(kept.serial.as_deref(), Some("serial-b"));
+    assert_eq!(kept.ordinal, 1);
+    let records = records_of(&toggled);
+
+    let mut second = engine_with_caps(caps_level());
+    let boot2 = accepted(
+        &mut second,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            records,
+        ),
+    );
+    assert!(
+        entry_for_serial(&second, "serial-b").is_some(),
+        "entry recreated fresh after ordinary float toggle"
+    );
+    assert_eq!(
+        emitted_home(&boot2, "w2").and_then(|h| h.serial),
+        Some("serial-b".to_owned())
+    );
+
+    let back2 = accepted(
+        &mut second,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-b", 800, panel_b()),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        emitted_home(&back2, "w2").map(|home| home.ordinal),
+        Some(member_position(&second, "w2", "out-b") as u32)
+    );
+}
+
+fn any_transfer_for(reply: &crate::world_report::WorldReplyV4, win: &str) -> bool {
+    reply
+        .transfers
+        .iter()
+        .any(|transfer| format!("{:?}", transfer.kind).contains(&format!("\"{win}\"")))
+}
+
+#[test]
+fn directional_move_in_flight_reclaims_and_lands_on_origin() {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            two_windows(),
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_gone()))],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    let fallback = member_home(&engine, "w1");
+    let moved = accepted(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            two_windows(),
+            Some(2),
+            Some(WorldCommand::MoveDirectional {
+                window: WindowSubject::Window(WindowId("w1".to_owned())),
+                direction: crate::directional::Direction::Right,
+                same_axis: crate::directional::SameAxisMove::GroupWithNeighbor,
+            }),
+            Vec::new(),
+        ),
+    );
+    assert!(
+        any_transfer_for(&moved, "w1"),
+        "pair move minted a window flight: {:?}",
+        moved.transfers
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+
+    let three = vec![
+        screen("out-a", 0, panel_a()),
+        screen("out-b", 800, panel_b()),
+        screen("out-gone", 1600, panel_gone()),
+    ];
+    let _returned = accepted(
+        &mut engine,
+        &report(3, three.clone(), two_windows(), None, None, Vec::new()),
+    );
+    // Observed: reclaim fires over the outstanding flight through the
+    // shared displaced gate (the flight target workspace moves with
+    // the entry, so the landing stays coherent); no flight-hold gate
+    // exists on this path for ordinary displacement either.
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(member_home(&engine, "w1").workspace, fallback.workspace);
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+
+    let _landed = accepted(
+        &mut engine,
+        &report(
+            4,
+            three.clone(),
+            vec![fact("w1", "out-b", 800), fact("w2", "out-b", 900)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-b");
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "landed flight drops the kept home"
+    );
+
+    let _still = accepted(
+        &mut engine,
+        &report(
+            5,
+            three,
+            vec![fact("w1", "out-b", 800), fact("w2", "out-b", 900)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-b",
+        "landed move never reclaims afterwards"
+    );
+}
+
+#[test]
+fn admitted_while_real_displaced_extends_entry_and_co_reclaims() {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            vec![stored_record("w2", &home_only(1, &panel_b()))],
+        ),
+    );
+    let _unplugged = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let (_, before) = entry_for_serial(&engine, "serial-b").expect("real entry");
+    let late = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 900),
+            ],
+            None,
+            None,
+            vec![stored_record("w3", &home_only(3, &panel_b()))],
+        ),
+    );
+    let (_, after) = entry_for_serial(&engine, "serial-b").expect("entry extended");
+    assert!(
+        after.owned.len() > before.owned.len(),
+        "late admission extended the real entry: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        emitted_home(&late, "w3").and_then(|h| h.serial),
+        Some("serial-b".to_owned())
+    );
+
+    let _back = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-b").is_none());
+    assert_eq!(member_home(&engine, "w2").output.0, "out-b");
+    assert_eq!(member_home(&engine, "w3").output.0, "out-b");
+}
+
+#[test]
+fn two_windows_missing_display_return_to_own_ordinals() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(0, &panel_gone())),
+                stored_record("w2", &home_only(1, &panel_gone())),
+            ],
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let p1 = member_position(&engine, "w1", "out-gone");
+    let p2 = member_position(&engine, "w2", "out-gone");
+    assert_ne!(p1, p2, "windows land on distinct rows");
+    assert_eq!(
+        emitted_home(&back, "w1").map(|h| h.ordinal),
+        Some(p1 as u32)
+    );
+    assert_eq!(
+        emitted_home(&back, "w2").map(|h| h.ordinal),
+        Some(p2 as u32)
+    );
+    assert_eq!(
+        emitted_home(&back, "w2").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+}
+
+#[test]
+fn different_display_same_connector_does_not_claim() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let impostor = identity("OtherMaker", "OtherPanel", "serial-other", "DP-7");
+    let _other = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-x", 800, impostor),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_some(),
+        "same connector, different display: no claim"
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-a");
+}
+
+#[test]
+fn return_leave_return_restores_twice() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let both = vec![
+        screen("out-a", 0, panel_a()),
+        screen("out-gone", 800, panel_gone()),
+    ];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    for seq in [2u64, 4] {
+        let _back = accepted(
+            &mut engine,
+            &report(
+                seq,
+                both.clone(),
+                vec![fact("w1", "out-a", 0)],
+                None,
+                None,
+                Vec::new(),
+            ),
+        );
+        assert_eq!(
+            member_home(&engine, "w1").output.0,
+            "out-gone",
+            "seq {seq} return"
+        );
+        assert!(entry_for_serial(&engine, "serial-gone").is_none());
+        let _left = accepted(
+            &mut engine,
+            &report(
+                seq + 1,
+                screens_a.clone(),
+                vec![fact("w1", "out-a", 0)],
+                None,
+                None,
+                Vec::new(),
+            ),
+        );
+        assert_eq!(
+            member_home(&engine, "w1").output.0,
+            "out-a",
+            "seq {} leave",
+            seq + 1
+        );
+    }
+}
+
+#[test]
+fn some_user_moved_others_not_on_return() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(0, &panel_gone())),
+                stored_record("w2", &home_only(1, &panel_gone())),
+            ],
+        ),
+    );
+    let view_a = ring_ids(&boot, "out-a")[0].clone();
+    let _sent = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            Some(2),
+            Some(send_command("w1", "out-a", view_a)),
+            Vec::new(),
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-a",
+        "user-moved stays"
+    );
+    assert_eq!(
+        member_home(&engine, "w2").output.0,
+        "out-gone",
+        "other reclaims"
+    );
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-a".to_owned()),
+        "user-moved stores the survivor home"
+    );
+    assert_eq!(
+        emitted_home(&back, "w2").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+}
+
+#[test]
+fn ambiguous_present_display_is_not_missing_and_overwrites() {
+    let mut engine = engine_with_caps(caps_level());
+    // Same maker/model as the stored home, no serial: present but
+    // ambiguous, so today fallback applies and the survivor-side home
+    // is overwritten (no synthetic entry).
+    let ambiguous = OutputIdentity {
+        serial: None,
+        ..identity("Acme", "PanelGone", "serial-gone", "DP-7")
+    };
+    let reply = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-x", 800, ambiguous),
+            ],
+            vec![fact("w1", "out-x", 800)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "ambiguous present display creates no entry"
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-x");
+    assert_ne!(
+        emitted_home(&reply, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned()),
+        "stored home overwritten by the present-display fallback"
+    );
+}
+
+#[test]
+fn missing_then_ambiguous_holds_then_reclaims() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let ambiguous = OutputIdentity {
+        serial: None,
+        ..identity("Acme", "PanelGone", "serial-gone", "DP-9")
+    };
+    let _amb = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-x", 800, ambiguous),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_some(),
+        "ambiguous return holds the entry"
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-a");
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+}
+
+#[test]
+fn ungated_host_never_creates_entry() {
+    let mut engine = engine_with_caps(caps_plain());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let reply = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.is_empty(),
+        "no entry without levelTriggeredVisibility"
+    );
+    assert!(
+        emitted_home(&reply, "w1").is_none_or(|home| home.serial.as_deref() != Some("serial-gone")),
+        "no missing-display home synced ungated: {:?}",
+        reply.intent_desired
+    );
+    let ring_a = ring_ids(&reply, "out-a");
+    assert_eq!(
+        member_home(&engine, "w1").workspace.0,
+        ring_a[0],
+        "today fallback: survivor view"
+    );
+}
+
+#[test]
+fn fallback_survivor_unplugs_while_missing_then_home_returns() {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    let dest = member_home(&engine, "w1").output.0;
+    assert_ne!(dest, "out-gone");
+    // The fallback survivor unplugs while the home is still missing.
+    let remaining = if dest == "out-a" { "out-b" } else { "out-a" };
+    let remaining_x = if remaining == "out-a" { 0 } else { 800 };
+    let _unplugged = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen(
+                remaining,
+                remaining_x,
+                if remaining == "out-a" {
+                    panel_a()
+                } else {
+                    panel_b()
+                },
+            )],
+            vec![
+                fact("w1", remaining, remaining_x),
+                fact("w2", remaining, remaining_x + 100),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_ne!(
+        member_home(&engine, "w1").output.0,
+        "out-gone",
+        "still displaced while home missing"
+    );
+    let _back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-b", 800, panel_b()),
+                screen("out-gone", 1600, panel_gone()),
+            ],
+            vec![
+                fact("w1", remaining, remaining_x),
+                fact("w2", remaining, remaining_x + 100),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1").output.0,
+        "out-gone",
+        "home reclaim fires after survivor unplug"
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+}
+
+#[test]
+fn fallback_unplug_and_return_then_home_returns() {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let dest = member_home(&engine, "w1").output.0;
+    let other = if dest == "out-a" { "out-b" } else { "out-a" };
+    let other_x = if other == "out-a" { 0 } else { 800 };
+    let other_panel = if other == "out-a" {
+        panel_a()
+    } else {
+        panel_b()
+    };
+    let _unplugged = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen(other, other_x, other_panel.clone())],
+            vec![fact("w1", other, other_x), fact("w2", other, other_x + 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let _returned = accepted(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            vec![fact("w1", other, other_x), fact("w2", other, other_x + 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_ne!(member_home(&engine, "w1").output.0, "out-gone");
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-b", 800, panel_b()),
+                screen("out-gone", 1600, panel_gone()),
+            ],
+            vec![fact("w1", other, other_x), fact("w2", other, other_x + 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(
+        emitted_home(&back, "w1").map(|h| h.ordinal),
+        Some(member_position(&engine, "w1", "out-gone") as u32)
+    );
+}
+
+#[test]
+fn two_missing_displays_both_return() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(1, &panel_gone())),
+                stored_record("w2", &home_only(0, &panel_c())),
+            ],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    assert!(entry_for_serial(&engine, "serial-c").is_some());
+    let back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+                screen("out-c", 1600, panel_c()),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(member_home(&engine, "w2").output.0, "out-c");
+    assert_eq!(
+        emitted_home(&back, "w1").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+    assert_eq!(
+        emitted_home(&back, "w2").and_then(|h| h.serial),
+        Some("serial-c".to_owned())
+    );
+}
+
+#[test]
+fn same_model_different_serials_both_return() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let other = identity("Acme", "PanelGone", "serial-other", "DP-8");
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(1, &panel_gone())),
+                stored_record("w2", &home_only(0, &other)),
+            ],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    assert!(entry_for_serial(&engine, "serial-other").is_some());
+    let _back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+                screen(
+                    "out-other",
+                    1600,
+                    identity("Acme", "PanelGone", "serial-other", "DP-8"),
+                ),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(member_home(&engine, "w2").output.0, "out-other");
+}
+
+#[test]
+fn same_report_real_and_synthetic_returns() {
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-b", 800),
+                fact("w3", "out-a", 100),
+            ],
+            None,
+            None,
+            vec![stored_record("w3", &home_only(1, &panel_gone()))],
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    let _unplugged = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 100),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-b").is_some());
+    assert!(entry_for_serial(&engine, "serial-gone").is_some());
+    let _both = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-b", 800, panel_b()),
+                screen("out-gone", 1600, panel_gone()),
+            ],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-a", 800),
+                fact("w3", "out-a", 100),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(entry_for_serial(&engine, "serial-b").is_none());
+    assert!(entry_for_serial(&engine, "serial-gone").is_none());
+    assert_eq!(member_home(&engine, "w2").output.0, "out-b");
+    assert_eq!(member_home(&engine, "w3").output.0, "out-gone");
+}
+
+#[test]
+fn late_admission_lower_ordinal_joins_synthetic_entry() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(2, &panel_gone()))],
+        ),
+    );
+    let (_, entry) = entry_for_serial(&engine, "serial-gone").expect("entry");
+    let late = accepted(
+        &mut engine,
+        &report(
+            2,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            vec![stored_record("w2", &home_only(0, &panel_gone()))],
+        ),
+    );
+    assert_eq!(member_home(&engine, "w2").workspace.0, entry.owned[0]);
+    assert_eq!(
+        emitted_home(&late, "w2").and_then(|h| h.serial),
+        Some("serial-gone".to_owned())
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(member_home(&engine, "w2").output.0, "out-gone");
+    assert_eq!(
+        emitted_home(&back, "w2").map(|h| h.ordinal),
+        Some(member_position(&engine, "w2", "out-gone") as u32)
+    );
+}
+
+#[test]
+fn unusable_identity_and_overcap_ordinal_keep_view_fallback() {
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let blank = OutputIdentity {
+        manufacturer: None,
+        model: None,
+        serial: None,
+        connector: None,
+    };
+    let reply = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 800)],
+            None,
+            None,
+            vec![
+                stored_record("w1", &home_only(0, &blank)),
+                stored_record("w2", &home_only(2000, &panel_gone())),
+            ],
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "overcap ordinal creates no entry"
+    );
+    let ring_a = ring_ids(&reply, "out-a");
+    assert_eq!(
+        member_home(&engine, "w1").workspace.0,
+        ring_a[0],
+        "unusable: view"
+    );
+    assert_eq!(
+        member_home(&engine, "w2").workspace.0,
+        ring_a[0],
+        "overcap: view"
+    );
+}
+
+#[test]
+fn unreadable_first_fact_survives_to_reclaim() {
+    // F2 probe: the first fact cannot be read (no rect), so homing is
+    // deferred; the kept home must still reclaim when a readable fact
+    // and the display arrive together.
+    let mut engine = engine_with_caps(caps_level());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let mut unreadable = fact("w1", "out-a", 0);
+    unreadable.rect = None;
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![unreadable],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-gone", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(member_home(&engine, "w1").output.0, "out-gone");
+    assert_eq!(
+        emitted_home(&back, "w1").map(|h| h.ordinal),
+        Some(member_position(&engine, "w1", "out-gone") as u32)
+    );
+}
+
+#[test]
+fn primary_only_host_never_creates_entry() {
+    // A real PrimaryOnly host is host-owned; the closed invariant
+    // (level_triggered_visibility_valid) forbids level-triggered
+    // visibility there, so the synthetic branch's first gate rules it
+    // out before any static-survivor question arises.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_selector_scope: crate::connection::NativeSelectorScope::PrimaryOnly,
+            window_suppression: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            crate::connection::RawSettingValue::String("per-output-local".to_owned()),
+        )],
+    )
+    .expect("generation");
+    assert!(!engine.connection.level_triggered_visibility());
+    let screens_a = vec![screen("out-a", 0, panel_a())];
+    let reply = accepted(
+        &mut engine,
+        &report(
+            1,
+            screens_a.clone(),
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            vec![stored_record("w1", &home_only(1, &panel_gone()))],
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "no synthetic entry on a host-owned PrimaryOnly host"
+    );
+    let _ = reply;
+    let _back = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-gone", 800, panel_gone()),
+            ],
+            vec![fact("w1", "out-a", 0)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        entry_for_serial(&engine, "serial-gone").is_none(),
+        "no reclaim without an entry"
+    );
+    assert_ne!(
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId("w1".to_owned()))
+            .map(|state| state.home.output.0.as_str()),
+        Some("out-gone"),
+        "member never reclaimed to the returned display"
+    );
 }
