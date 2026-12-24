@@ -1229,7 +1229,7 @@ fn wrapper_preserves_primary_native_and_held_row_semantics() {
               \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
               \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
               \"suppressionAvailable\":null,\
-              \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}",
+              \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}",
         )
         .expect("row");
         row["nativeWs"] = native;
@@ -1296,6 +1296,7 @@ fn wrapper_preserves_primary_native_and_held_row_semantics() {
         "suppressionAvailable",
         "visibility",
         "detachedSurface",
+        "homeSeed",
     ];
     assert_eq!(&names[..schema_order.len()], &schema_order);
     assert_eq!(names[schema_order.len()..], ["floating"]);
@@ -1555,6 +1556,80 @@ fn detached_current_and_member_round_trip_without_reinterpreting_bare_ids() {
             decode_report_v4_for_host(&encoded, &host).unwrap().report,
             decoded.report
         );
+    }
+}
+
+#[test]
+fn home_seed_required_nullable_round_trip_and_holds() {
+    use serde_json::{Value, json};
+    use tiler_protocol::world_protocol::decode_report_v4_for_host;
+
+    // homeSeed is a required key on every window row: null rides
+    // None, a u32-range integer rides Some, and both spellings
+    // round-trip through the encoder.
+    let host = detached_host(false);
+    let base = fixture_value("report-native");
+    for (seed, expected) in [
+        (Value::Null, None),
+        (json!(0), Some(0)),
+        (json!(3), Some(3)),
+        (json!(4294967295u64), Some(u32::MAX)),
+    ] {
+        let mut value = base.clone();
+        value["windows"][0]["homeSeed"] = seed;
+        let decoded = decode_report_v4_for_host(&value.to_string(), &host).unwrap();
+        assert!(
+            decoded.report.held_windows.is_empty(),
+            "valid homeSeed {expected:?} must not hold"
+        );
+        assert_eq!(decoded.report.windows[0].home_seed, expected);
+        let encoded = encode_report_v4(&decoded).unwrap();
+        assert_eq!(
+            decode_report_v4_for_host(&encoded, &host)
+                .unwrap()
+                .report
+                .windows[0]
+                .home_seed,
+            expected,
+            "homeSeed {expected:?} round-trips"
+        );
+    }
+    // A missing key or a malformed value holds the identifiable row
+    // instead of admitting it.
+    let mut missing = base.clone();
+    missing["windows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("homeSeed");
+    for value in [
+        missing,
+        {
+            let mut value = base.clone();
+            value["windows"][0]["homeSeed"] = json!("3");
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["windows"][0]["homeSeed"] = json!(-1);
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["windows"][0]["homeSeed"] = json!(1.5);
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["windows"][0]["homeSeed"] = json!(4294967296u64);
+            value
+        },
+    ] {
+        let decoded = decode_report_v4_for_host(&value.to_string(), &host).unwrap();
+        assert!(
+            decoded.report.windows.is_empty(),
+            "malformed homeSeed must not admit the row"
+        );
+        assert_eq!(decoded.report.held_windows.len(), 1);
     }
 }
 

@@ -152,13 +152,14 @@ fn staged_save(engine: &WorldEngine, win: &str) -> IntentData {
     // Retained owner: the save persists in `intent_desired` and projects
     // into the published reply; nothing drains. The reply carries the
     // whole retained map, so assert presence, not singularity.
-    let retained = *engine
+    let retained = engine
         .world
         .intent
         .intent_desired
         .get(&WindowId(win.to_owned()))
         .and_then(|e| e.as_ref())
-        .expect("retained desire");
+        .expect("retained desire")
+        .clone();
     let last_reply = engine.last_reply_v4();
     let reply = last_reply.as_ref().expect("published reply");
     let projected = reply
@@ -2151,6 +2152,7 @@ fn sticky_reply_bound_rejects_before_mutation_and_small_retry_wins() {
         staged_window_count: usize,
         retained_publish_footprint: usize,
         intent_desired_count: usize,
+        home_intent_count: usize,
         windows_len: usize,
         held_windows_len: usize,
     }
@@ -2187,6 +2189,7 @@ fn sticky_reply_bound_rejects_before_mutation_and_small_retry_wins() {
                 staged_window_count: facts.staged_window_count,
                 retained_publish_footprint: facts.retained_publish_footprint,
                 intent_desired_count: facts.intent_desired_count,
+                home_intent_count: facts.home_intent_count,
                 windows_len: report.windows.len(),
                 held_windows_len: report.held_windows.len(),
             });
@@ -2255,6 +2258,7 @@ fn sticky_reply_bound_rejects_before_mutation_and_small_retry_wins() {
             staged_window_count: staged,
             retained_publish_footprint: retained,
             intent_desired_count: 0,
+            home_intent_count: 0,
             windows_len: 2,
             held_windows_len: 0,
         })
@@ -2301,6 +2305,7 @@ fn sticky_reply_bound_rejects_before_mutation_and_small_retry_wins() {
             staged_window_count: staged,
             retained_publish_footprint: retained,
             intent_desired_count: 0,
+            home_intent_count: 0,
             windows_len: 1,
             held_windows_len: 0,
         })
@@ -3367,7 +3372,7 @@ fn saved_full_import_latches_and_native_still_refuses_after_prune() {
             .intent
             .intent_desired
             .get(&WindowId("win-new".to_owned()))
-            .and_then(|entry| *entry),
+            .and_then(|entry| entry.clone()),
         Some(IntentData::new(Some(false), Some(false))),
         "freed room retains the import"
     );

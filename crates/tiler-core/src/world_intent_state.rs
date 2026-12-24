@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::WindowId;
-use crate::intent_data::{IntentData, decode_intent_data};
+use crate::intent_data::{IntentData, IntentHome, decode_intent_data};
+use crate::session::DomainKey;
 use crate::world_engine::ExcludedIntent;
 use crate::world_report::{IntentRecord, MAX_INTENT_DESIRED, MAX_INTENT_RECORDS, WindowFact};
 
@@ -12,6 +13,25 @@ use crate::world_report::{IntentRecord, MAX_INTENT_DESIRED, MAX_INTENT_RECORDS, 
 pub(crate) struct IntentState {
     pub(crate) excluded_intent: BTreeMap<WindowId, ExcludedIntent>,
     pub(crate) pending_intent: BTreeMap<WindowId, IntentData>,
+    /// Admitted pending stored homes keyed by window, split from the
+    /// record's `home` lane at ingest. Filled only where the host's
+    /// level-triggered visibility means core assigns homes; elsewhere the
+    /// lane is stripped and never stored. Consumed by member reconcile's
+    /// newcomer placement, then dropped.
+    pub(crate) pending_homes: BTreeMap<WindowId, IntentHome>,
+    /// Stored homes already resolved to live domains before publication
+    /// (rows created up front so the first reply is consistent). Filled
+    /// by the prepare pass for admitted newcomers; consumed by member
+    /// reconcile's newcomer placement. A subset of `pending_homes` keys
+    /// at prepare time and carries no separate ledger charge.
+    pub(crate) prepared_homes: BTreeMap<WindowId, DomainKey>,
+    /// First-admission home seeds (native workspace indices) for
+    /// windows with no stored intent at all, under the same
+    /// level-triggered gate as stored homes. Consumed by member
+    /// reconcile's newcomer placement (through `prepared_homes` when
+    /// the prepare pass resolves them), then dropped; a seed seen for
+    /// an already-homed window is dropped unused.
+    pub(crate) pending_seeds: BTreeMap<WindowId, u32>,
     pub(crate) intent_conflicts: BTreeSet<WindowId>,
     pub(crate) intent_admitted: BTreeSet<WindowId>,
     pub(crate) restored_floats: BTreeSet<WindowId>,
@@ -50,6 +70,9 @@ impl IntentState {
         Self {
             excluded_intent: BTreeMap::new(),
             pending_intent: BTreeMap::new(),
+            pending_homes: BTreeMap::new(),
+            prepared_homes: BTreeMap::new(),
+            pending_seeds: BTreeMap::new(),
             intent_conflicts: BTreeSet::new(),
             intent_admitted: BTreeSet::new(),
             restored_floats: BTreeSet::new(),
@@ -76,6 +99,8 @@ impl IntentState {
     #[must_use]
     pub(crate) fn ledger_used(&self) -> usize {
         self.pending_intent.len()
+            + self.pending_homes.len()
+            + self.pending_seeds.len()
             + self.intent_conflicts.len()
             + self.intent_sticky_blocks.len()
             + self.restored_sticky.len()
@@ -138,6 +163,7 @@ impl IntentState {
         closed_ids: &[WindowId],
         raw_windows: &[WindowFact],
         intent_records: &[IntentRecord],
+        restore_homes: bool,
     ) {
         #[cfg(test)]
         {
@@ -148,6 +174,9 @@ impl IntentState {
         let closed: BTreeSet<&WindowId> = closed_ids.iter().collect();
         for id in closed_ids {
             self.pending_intent.remove(id);
+            self.pending_homes.remove(id);
+            self.prepared_homes.remove(id);
+            self.pending_seeds.remove(id);
             self.intent_conflicts.remove(id);
             self.intent_admitted.remove(id);
             self.restored_floats.remove(id);
@@ -167,6 +196,9 @@ impl IntentState {
         }
         for id in &own_proven {
             self.pending_intent.remove(id);
+            self.pending_homes.remove(id);
+            self.prepared_homes.remove(id);
+            self.pending_seeds.remove(id);
             self.intent_conflicts.remove(id);
             self.restored_floats.remove(id);
             self.restored_sticky.remove(id);
@@ -185,6 +217,7 @@ impl IntentState {
                 .or_default()
                 .insert(record.data.as_str());
         }
+        let recorded: BTreeSet<WindowId> = grouped.keys().map(|win| (*win).clone()).collect();
         for (win, raws) in grouped {
             if self.intent_admitted.contains(win) {
                 continue;
@@ -202,6 +235,9 @@ impl IntentState {
             }
             if raws.len() > 1 {
                 self.pending_intent.remove(win);
+                self.pending_homes.remove(win);
+                self.prepared_homes.remove(win);
+                self.pending_seeds.remove(win);
                 self.drop_saved_as_conflicting(win);
                 if self.ledger_used() < MAX_INTENT_RECORDS {
                     self.intent_conflicts.insert(win.clone());
@@ -213,11 +249,28 @@ impl IntentState {
                 Ok(data) => data,
                 Err(_) => continue,
             };
+            // Split the home lane off the float/sticky record: pending
+            // intent stays home-free exactly as before, and the home is
+            // kept only where this host restores homes. Elsewhere it is
+            // stripped, so stored records stay byte-identical there.
+            let mut decoded = decoded;
+            let stored_home = decoded.home.take();
+            if restore_homes {
+                match stored_home {
+                    Some(home) => {
+                        self.pending_homes.insert(win.clone(), home);
+                    }
+                    None => {
+                        self.pending_homes.remove(win);
+                        self.prepared_homes.remove(win);
+                    }
+                }
+            }
             let decoded_null = decoded.float.is_none() && decoded.sticky_prior.is_none();
             let saved_boundary_conflict = self
                 .intent_desired
                 .get(win)
-                .and_then(|cached| *cached)
+                .and_then(|cached| cached.clone())
                 .is_some_and(|cached| {
                     cached != decoded
                         && (decoded_null
@@ -225,6 +278,9 @@ impl IntentState {
                 });
             if saved_boundary_conflict {
                 self.drop_saved_as_conflicting(win);
+                self.pending_homes.remove(win);
+                self.prepared_homes.remove(win);
+                self.pending_seeds.remove(win);
             }
             if decoded_null {
                 if !saved_boundary_conflict {
@@ -232,7 +288,7 @@ impl IntentState {
                 }
                 continue;
             }
-            match self.pending_intent.get(win).copied() {
+            match self.pending_intent.get(win).cloned() {
                 Some(existing) if existing == decoded => {
                     if !saved_boundary_conflict {
                         self.remember_first_sticky_saved(win, decoded);
@@ -240,6 +296,9 @@ impl IntentState {
                 }
                 Some(_) => {
                     self.pending_intent.remove(win);
+                    self.pending_homes.remove(win);
+                    self.prepared_homes.remove(win);
+                    self.pending_seeds.remove(win);
                     self.drop_saved_as_conflicting(win);
                     if self.ledger_used() < MAX_INTENT_RECORDS {
                         self.intent_conflicts.insert(win.clone());
@@ -247,7 +306,7 @@ impl IntentState {
                 }
                 None => {
                     if self.ledger_used() < MAX_INTENT_RECORDS {
-                        self.pending_intent.insert(win.clone(), decoded);
+                        self.pending_intent.insert(win.clone(), decoded.clone());
                         if !saved_boundary_conflict {
                             self.remember_first_sticky_saved(win, decoded);
                         }
@@ -258,6 +317,54 @@ impl IntentState {
                 }
             }
         }
+        self.derive_pending_seeds(raw_windows, &recorded, &own_proven, restore_homes);
+    }
+
+    /// Derive pending home seeds from this ingest's raw facts: a seed
+    /// is kept only under the stored-homes gate (`restore_homes`) and
+    /// only for a window with no stored intent at all. Any stored
+    /// record counts as intent - a home lane, a float/sticky-only
+    /// record, even a decoded-null one - because the adapter only
+    /// sends records it stored; pending intent, a conflict mark, or a
+    /// retained desired entry from an earlier ingest blocks the seed
+    /// the same way. Stored intent therefore always wins over a seed.
+    fn derive_pending_seeds(
+        &mut self,
+        raw_windows: &[WindowFact],
+        recorded: &BTreeSet<WindowId>,
+        own_proven: &BTreeSet<WindowId>,
+        restore_homes: bool,
+    ) {
+        // A record arriving in a later ingest than a derived seed
+        // clears it: stored intent always wins, whenever it lands.
+        for win in recorded {
+            self.pending_seeds.remove(win);
+        }
+        if !restore_homes {
+            return;
+        }
+        for fact in raw_windows {
+            let Some(seed) = fact.home_seed else {
+                continue;
+            };
+            let win = &fact.window;
+            if fact.sticky == Some(true) {
+                // Sticky windows are never homed and never reach seed
+                // consumption; drop the seed here, as stored homes are
+                // dropped for sticky windows at ingest.
+                continue;
+            }
+            if own_proven.contains(win)
+                || recorded.contains(win)
+                || self.pending_intent.contains_key(win)
+                || self.pending_homes.contains_key(win)
+                || self.intent_conflicts.contains(win)
+                || self.intent_desired.contains_key(win)
+            {
+                continue;
+            }
+            self.pending_seeds.insert(win.clone(), seed);
+        }
     }
 
     pub(crate) fn retain_pre_ready_complete(
@@ -266,6 +373,12 @@ impl IntentState {
         held: &BTreeSet<WindowId>,
     ) {
         self.pending_intent
+            .retain(|id, _| live.contains(id) || held.contains(id));
+        self.pending_homes
+            .retain(|id, _| live.contains(id) || held.contains(id));
+        self.prepared_homes
+            .retain(|id, _| live.contains(id) || held.contains(id));
+        self.pending_seeds
             .retain(|id, _| live.contains(id) || held.contains(id));
         self.intent_conflicts
             .retain(|id| live.contains(id) || held.contains(id));

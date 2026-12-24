@@ -996,6 +996,7 @@ pub(crate) fn fact(window: &str, frame: Option<Rect>) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

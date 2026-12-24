@@ -127,6 +127,7 @@ fn fact(window: &str, output: &str, x: i32, y: i32, native: Option<&str>) -> Win
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

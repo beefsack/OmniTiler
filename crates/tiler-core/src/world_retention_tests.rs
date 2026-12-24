@@ -3095,3 +3095,44 @@ fn retention_retire_clears_last_views() {
 }
 #[allow(dead_code)]
 fn _unused(_disposition: &BatchDisposition) {}
+
+#[test]
+fn resume_refuses_host_owned_false_host() {
+    // G5 is deferred for tiler-owned (hostOwned:false) hosts: no
+    // snapshot is captured (there is no native roster to rebind), so
+    // suspend leaves the engine resume-ineligible and resume refuses
+    // outright. Level-triggered visibility does not change this.
+    let mut capabilities = caps(false);
+    capabilities.host_owned = false;
+    capabilities.level_triggered_visibility = true;
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![fact("win-a", "out-a", 8)],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.retention_status().native_roster,
+        None,
+        "hostOwned:false captures no native roster snapshot"
+    );
+    suspended_engine(&mut engine);
+    assert!(
+        !engine.retention_resume_eligible(),
+        "hostOwned:false suspend is not resume-eligible"
+    );
+    let refused = engine.resume(&ResumeRequest::from_handshake(
+        &handshake("adapter-2", capabilities),
+        1,
+    ));
+    assert_eq!(refused, Err("resume-unavailable"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+}

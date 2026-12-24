@@ -179,7 +179,7 @@ impl WorldTransaction<'_> {
             staged.world.intent.sticky_saved_incomplete = true;
             return;
         }
-        staged.upsert_retained_intent_desire(&window, meta.prior_saved);
+        staged.upsert_retained_intent_desire(&window, meta.prior_saved.clone());
         staged.restage_classification();
         staged.build_staged_domains();
         if staged.staged_homing(&window).as_ref() != Some(&home) {

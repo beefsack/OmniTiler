@@ -192,6 +192,34 @@ describe("world intent store (retained desire controller)", () => {
         }
     });
 
+    it("data bound admits exactly 8192 bytes and refuses 8193 on import", () => {
+        const atBound = makeTransport();
+        {
+            const store = createWorldIntentStore(atBound.transport, true);
+            store.seed("gen-1");
+            const read = atBound.lastCall("ReadFloatIntent");
+            const data = "x".repeat(8192);
+            read.callback(okReply(requestCorrelation(read), [{ win: "win-a", data }]));
+            assert.deepEqual(store.recordsForReport(new Set(["win-a"])), [
+                { win: "win-a", data },
+            ]);
+        }
+        const overBound = makeTransport();
+        {
+            const store = createWorldIntentStore(overBound.transport, true);
+            store.seed("gen-1");
+            const read = overBound.lastCall("ReadFloatIntent");
+            read.callback(okReply(requestCorrelation(read), [
+                { win: "win-a", data: "x".repeat(8193) },
+            ]));
+            assert.deepEqual(
+                store.recordsForReport(new Set(["win-a"])),
+                [],
+                "over-bound data is not imported",
+            );
+        }
+    });
+
     it("late seed import updates durable without overwriting runtime desired", () => {
         const f = makeTransport();
         const store = createWorldIntentStore(f.transport, true);
@@ -279,7 +307,7 @@ describe("world intent store (retained desire controller)", () => {
         // non-string data are skipped; first-wins keeps uniqueness.
         assert.equal(store.setDesired([
             { win: "", data: DATA_A },
-            { win: "win-a", data: "x".repeat(1025) },
+            { win: "win-a", data: "x".repeat(8193) },
             { win: "win-b", data: 42 as unknown as string },
             { win: "win-c", data: DATA_A },
             { win: "win-c", data: DATA_B },

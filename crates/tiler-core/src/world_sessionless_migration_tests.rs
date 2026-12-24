@@ -73,6 +73,7 @@ fn fact_at(window: &str, output: &str, rect: Rect) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

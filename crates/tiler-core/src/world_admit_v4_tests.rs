@@ -775,6 +775,7 @@ fn prebound_reply_refusal_is_atomic_then_same_seq_fits() {
         domain_count: usize,
         staged_window_count: usize,
         intent_desired_count: usize,
+        home_intent_count: usize,
         retained_settlement_count: usize,
     }
 
@@ -813,6 +814,7 @@ fn prebound_reply_refusal_is_atomic_then_same_seq_fits() {
                 domain_count: facts.domain_count,
                 staged_window_count: facts.staged_window_count,
                 intent_desired_count: facts.intent_desired_count,
+                home_intent_count: facts.home_intent_count,
                 retained_settlement_count: facts.retained_settlement_count,
             });
             if self.refuse_preflight.get() {
@@ -867,6 +869,7 @@ fn prebound_reply_refusal_is_atomic_then_same_seq_fits() {
             domain_count: 0,
             staged_window_count: 0,
             intent_desired_count: 0,
+            home_intent_count: 0,
             retained_settlement_count: 0,
         })
     );

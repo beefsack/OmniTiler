@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
+use crate::intent_data::IntentHome;
 use crate::session::DomainKey;
-use crate::workspace_scope::DisplacedEntry;
+use crate::workspace_scope::{DisplacedEntry, WorkspaceMode, match_physical_return};
 use crate::world_engine::WorldEngine;
-use crate::world_report::TransferKind;
+use crate::world_report::{MAX_INTENT_DESIRED, MAX_REPLY_WORKSPACES, OutputIdentity, TransferKind};
 
 /// Root-owner resolution for one staged window's modal transient chain
 /// (contract amendment 2026-12-24): the `owner` link (`transientFor`)
@@ -264,10 +265,16 @@ impl WorldTransaction<'_> {
             .collect();
         for (window, fact) in &self.world.staged.facts.clone() {
             if fact.sticky == Some(true) {
+                self.world.intent.pending_homes.remove(window);
+                self.world.intent.prepared_homes.remove(window);
+                self.world.intent.pending_seeds.remove(window);
                 continue;
             }
             let derived_member = self.derived_for(window);
             if derived_member.excluded || derived_member.own_excluded {
+                self.world.intent.pending_homes.remove(window);
+                self.world.intent.prepared_homes.remove(window);
+                self.world.intent.pending_seeds.remove(window);
                 continue;
             }
             let flight_held = self
@@ -342,6 +349,11 @@ impl WorldTransaction<'_> {
                     .set_fixed_pinned(window, derived_member.retained_tile_pin);
             }
             if let Some(state) = self.world.workspace.members.get_mut(window) {
+                // A retained live home is current truth; any stored home
+                // pending for this window is stale and dropped.
+                self.world.intent.pending_homes.remove(window);
+                self.world.intent.prepared_homes.remove(window);
+                self.world.intent.pending_seeds.remove(window);
                 if flight_held {
                     // Outstanding membership flights shield homing: delayed
                     // arrival stays at the committed target until
@@ -369,13 +381,72 @@ impl WorldTransaction<'_> {
                 state.minimized = derived_member.hidden;
                 state.geometry = fact.rect;
             } else {
-                // Newcomer admission: truthful known receipt wins, else the
+                // Newcomer admission: truthful known receipt wins, else a
+                // stored home restored onto its matched display, else the
                 // screen's effective view (native-free only; never silent
                 // absence). With the capability authoritative, unknown
                 // native membership stays unhomed: newcomers publish no
                 // row and authorize no writes until native evidence
-                // arrives.
-                let home = observed_known.or_else(|| {
+                // arrives. A derived-sticky newcomer or a modal dialog
+                // with a resolvable root never takes its stored home: the
+                // modal pass below homes it to the root instead.
+                let stored_home =
+                    if observed_known.is_none() {
+                        // Prepared domains were resolved (rows created) before
+                        // publication; the sticky/modal exclusions are
+                        // rechecked here against finalized derived state.
+                        let prepared = self.world.intent.prepared_homes.remove(window);
+                        match prepared {
+                            Some(domain) => {
+                                self.world.intent.pending_homes.remove(window);
+                                self.world.intent.pending_seeds.remove(window);
+                                if derived_member.sticky
+                                    || matches!(
+                                        self.transient_root(window),
+                                        TransientRoot::Root(root) if root != *window
+                                    )
+                                {
+                                    None
+                                } else {
+                                    Some(domain)
+                                }
+                            }
+                            None => {
+                                let stored =
+                                    self.world.intent.pending_homes.remove(window).and_then(
+                                        |stored| {
+                                            if derived_member.sticky {
+                                                return None;
+                                            }
+                                            if matches!(
+                                                self.transient_root(window),
+                                                TransientRoot::Root(root) if root != *window
+                                            ) {
+                                                return None;
+                                            }
+                                            self.restored_home_domain(&stored)
+                                        },
+                                    );
+                                match stored {
+                                    Some(domain) => {
+                                        self.world.intent.pending_seeds.remove(window);
+                                        Some(domain)
+                                    }
+                                    // No stored home: a pending first-
+                                    // admission seed homes the newcomer
+                                    // instead (stored intent already won
+                                    // at ingest when present).
+                                    None => self.seeded_newcomer_home(window, fact),
+                                }
+                            }
+                        }
+                    } else {
+                        self.world.intent.pending_homes.remove(window);
+                        self.world.intent.prepared_homes.remove(window);
+                        self.world.intent.pending_seeds.remove(window);
+                        None
+                    };
+                let home = observed_known.or(stored_home).or_else(|| {
                     if self.connection.host_owned_workspace_domains() {
                         None
                     } else {
@@ -399,6 +470,31 @@ impl WorldTransaction<'_> {
                     );
                 }
             }
+        }
+        // Sticky windows staged outside the facts loop (floating scopes)
+        // never take a stored home either: drop theirs here. Raw sticky
+        // facts count too: a sticky fact can stage outside facts/derived.
+        let raw_sticky: BTreeSet<WindowId> = self
+            .world
+            .staged
+            .observation
+            .raw_windows
+            .iter()
+            .filter(|fact| fact.sticky == Some(true))
+            .map(|fact| fact.window.clone())
+            .collect();
+        let sticky_homes: Vec<WindowId> = self
+            .world
+            .intent
+            .pending_homes
+            .keys()
+            .filter(|window| raw_sticky.contains(*window) || self.derived_for(window).sticky)
+            .cloned()
+            .collect();
+        for window in &sticky_homes {
+            self.world.intent.pending_homes.remove(window);
+            self.world.intent.prepared_homes.remove(window);
+            self.world.intent.pending_seeds.remove(window);
         }
         // Modal transient root homing (non-host-owned only, contract
         // amendment 2026-12-24): a modal dialog with a resolvable root
@@ -468,6 +564,301 @@ impl WorldTransaction<'_> {
             });
         }
         self.prune_members_off_live(&live_outputs);
+    }
+
+    /// Resolve admitted newcomers' stored homes to live domains before
+    /// publication, creating any missing ring rows up front so the first
+    /// reply already carries the restored rows and the level-visibility
+    /// hide. Eligibility mirrors reconcile's newcomer placement (known
+    /// receipt wins there, so it is skipped here and never creates rows
+    /// it would not use); reconcile rechecks sticky/modal exclusions
+    /// against finalized state and falls back to late resolution for
+    /// newcomers this pass did not see.
+    pub(crate) fn prepare_stored_homes(&mut self) {
+        if self.world.intent.pending_homes.is_empty() && self.world.intent.pending_seeds.is_empty()
+        {
+            return;
+        }
+        let mut windows: Vec<WindowId> = self.world.intent.pending_homes.keys().cloned().collect();
+        windows.extend(self.world.intent.pending_seeds.keys().cloned());
+        for window in windows {
+            if self.world.workspace.members.contains_key(&window)
+                || self.world.intent.prepared_homes.contains_key(&window)
+            {
+                continue;
+            }
+            let Some(fact) = self.world.staged.facts.get(&window).cloned() else {
+                continue;
+            };
+            if fact.sticky == Some(true) {
+                continue;
+            }
+            let derived = self.derived_for(&window);
+            if derived.sticky || derived.excluded || derived.own_excluded {
+                continue;
+            }
+            if matches!(
+                self.transient_root(&window),
+                TransientRoot::Root(root) if root != window
+            ) {
+                continue;
+            }
+            if let Some(receipt) = self.effective_logical_receipt(&fact)
+                && let Some(output) = fact.output.as_ref()
+                && (self.known_workspace(output, &receipt)
+                    || (derived.floating && self.owning_output(&receipt).is_some()))
+            {
+                continue;
+            }
+            // A stored home always wins over a seed (ingest only keeps
+            // a seed where no stored intent exists, so both present
+            // means the stored home prepared first).
+            let domain = if let Some(home) = self.world.intent.pending_homes.get(&window).cloned() {
+                self.restored_home_domain(&home)
+            } else if self.connection.level_triggered_visibility()
+                && let Some(seed) = self.world.intent.pending_seeds.get(&window).copied()
+            {
+                self.seed_home_domain(&fact, seed)
+            } else {
+                None
+            };
+            if let Some(domain) = domain {
+                self.world.intent.prepared_homes.insert(window, domain);
+            }
+        }
+    }
+
+    /// Resolve a stored home to a live domain: match the display with the
+    /// physical-return rules (ambiguous or missing falls back to the
+    /// current view), then take the ring row at the stored ordinal,
+    /// creating trailing rows up to it within the reply workspace cap.
+    /// Shared mode has no per-output rings, so stored homes never apply
+    /// there.
+    pub(crate) fn restored_home_domain(&mut self, home: &IntentHome) -> Option<DomainKey> {
+        if self.connection.workspace_mode_setting() == WorkspaceMode::Shared {
+            return None;
+        }
+        let entry = DisplacedEntry {
+            workspaces: Vec::new(),
+            owned: Vec::new(),
+            dest: String::new(),
+            origin_identity: OutputIdentity {
+                manufacturer: home.manufacturer.clone(),
+                model: home.model.clone(),
+                serial: home.serial.clone(),
+                connector: home.connector.clone(),
+            },
+            origin_tuple_contested: false,
+            origin_connector_contested: false,
+        };
+        let live: Vec<(&str, &OutputIdentity)> = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| (screen.output.0.as_str(), &screen.identity))
+            .collect();
+        let output = match_physical_return(&entry, &live, &[])?;
+        let output_id = OutputId(output);
+        self.domain_at_ordinal(&output_id, home.ordinal)
+    }
+
+    /// Take the ring row at `ordinal` on one output, creating trailing
+    /// rows up to it within the reply workspace cap. Shared by stored
+    /// homes and home seeds; over-cap resolves to `None` (the caller
+    /// falls back to the current view).
+    pub(crate) fn domain_at_ordinal(
+        &mut self,
+        output_id: &OutputId,
+        ordinal: u32,
+    ) -> Option<DomainKey> {
+        let ordinal = usize::try_from(ordinal).ok()?;
+        // Up-front cap check: if the rows this ordinal needs would
+        // exceed the reply workspace cap, resolve to None before
+        // creating any of them (the caller falls back to the view).
+        let ring_len = self
+            .world
+            .workspace
+            .mapping
+            .get(&output_id.0)
+            .map_or(0, Vec::len);
+        if ordinal >= ring_len {
+            let total: usize = self.world.workspace.mapping.values().map(Vec::len).sum();
+            if total + (ordinal + 1 - ring_len) > MAX_REPLY_WORKSPACES {
+                return None;
+            }
+        }
+        loop {
+            let ring_len = self
+                .world
+                .workspace
+                .mapping
+                .get(&output_id.0)
+                .map_or(0, Vec::len);
+            if ordinal < ring_len {
+                break;
+            }
+            let total: usize = self.world.workspace.mapping.values().map(Vec::len).sum();
+            if total >= MAX_REPLY_WORKSPACES {
+                return None;
+            }
+            self.create_trailing_workspace(output_id, self.connection.default_tiled())?;
+        }
+        let id = self
+            .world
+            .workspace
+            .mapping
+            .get(&output_id.0)?
+            .get(ordinal)?
+            .clone();
+        Some(DomainKey {
+            output: output_id.clone(),
+            workspace: WorkspaceId(id),
+        })
+    }
+
+    /// Resolve one newcomer's pending home seed to a live domain: the
+    /// ring row at the native index on the fact's own output, creating
+    /// rows up to it. Shared mode has no per-output rings. Secondary
+    /// windows under primary-only carry no seed (the producer sends
+    /// null; they have no native history) and join the current view
+    /// through the ordinary fallback.
+    pub(crate) fn seed_home_domain(
+        &mut self,
+        fact: &crate::world_report::WindowFact,
+        seed: u32,
+    ) -> Option<DomainKey> {
+        if self.connection.workspace_mode_setting() == WorkspaceMode::Shared {
+            return None;
+        }
+        let output_id = fact.output.clone()?;
+        self.domain_at_ordinal(&output_id, seed)
+    }
+
+    /// Late seed resolution for a newcomer the prepare pass did not
+    /// see: consume the pending seed under the same gate and the same
+    /// sticky/modal exclusions as stored homes.
+    pub(crate) fn seeded_newcomer_home(
+        &mut self,
+        window: &WindowId,
+        fact: &crate::world_report::WindowFact,
+    ) -> Option<DomainKey> {
+        let seed = self.world.intent.pending_seeds.remove(window)?;
+        if !self.connection.level_triggered_visibility() {
+            return None;
+        }
+        if self.derived_for(window).sticky {
+            return None;
+        }
+        if matches!(
+            self.transient_root(window),
+            TransientRoot::Root(root) if root != *window
+        ) {
+            return None;
+        }
+        self.seed_home_domain(fact, seed)
+    }
+
+    /// Emit stored homes for the level-triggered host (the capability
+    /// that is true only where core assigns homes): merge each member's
+    /// live homing - ring ordinal plus the home screen's panel identity -
+    /// into its retained desire, preserving the float/sticky lanes.
+    /// Idempotent over unchanged state, so revisions stay stable with no
+    /// repeated intent writes. Returns whether any retained desire
+    /// changed, for reply re-projection.
+    pub(crate) fn sync_intent_homes(&mut self) -> bool {
+        if !self.connection.level_triggered_visibility() {
+            return false;
+        }
+        let windows: Vec<WindowId> = self.world.workspace.members.keys().cloned().collect();
+        let mut changed = false;
+        for window in windows {
+            if self.derived_for(&window).sticky {
+                continue;
+            }
+            let Some(home_key) = self.core_homing(&window) else {
+                continue;
+            };
+            // A member homed on a displaced origin's workspace (recorded
+            // homes are rekeyed to the survivor at disconnect, so the
+            // workspace id is the discriminator) emits no home while
+            // reclaim is pending: its stored origin home is preserved
+            // untouched. That includes a member deliberately sent onto
+            // a guest row during the displacement - the send follows
+            // that workspace back on reclaim, and no survivor home is
+            // stored for it meanwhile. Emission resumes once the
+            // origin is reclaimed and the member is homed on a live
+            // row again.
+            let displaced_home = self.world.workspace.displaced.values().any(|entry| {
+                entry
+                    .workspaces
+                    .iter()
+                    .any(|id| id == &home_key.workspace.0)
+            });
+            if displaced_home {
+                continue;
+            }
+            let Some(ordinal) = self
+                .world
+                .workspace
+                .mapping
+                .get(&home_key.output.0)
+                .and_then(|ring| ring.iter().position(|id| id == &home_key.workspace.0))
+                .and_then(|at| u32::try_from(at).ok())
+            else {
+                continue;
+            };
+            let Some(identity) = self
+                .world
+                .staged
+                .screens
+                .iter()
+                .find(|screen| screen.output == home_key.output)
+                .map(|screen| screen.identity.clone())
+            else {
+                continue;
+            };
+            let home = IntentHome {
+                ordinal,
+                manufacturer: identity.manufacturer,
+                model: identity.model,
+                serial: identity.serial,
+                connector: identity.connector,
+            };
+            match self.world.intent.intent_desired.get(&window) {
+                Some(Some(data)) => {
+                    if data.home.as_ref() != Some(&home) {
+                        let mut merged = data.clone();
+                        merged.home = Some(home);
+                        self.world
+                            .intent
+                            .intent_desired
+                            .insert(window.clone(), Some(merged));
+                        changed = true;
+                    }
+                }
+                Some(None) => {
+                    let record = crate::intent_data::IntentData::new(None, None).with_home(home);
+                    self.world
+                        .intent
+                        .intent_desired
+                        .insert(window.clone(), Some(record));
+                    changed = true;
+                }
+                None => {
+                    if self.world.intent.intent_desired.len() < MAX_INTENT_DESIRED {
+                        let record =
+                            crate::intent_data::IntentData::new(None, None).with_home(home);
+                        self.world
+                            .intent
+                            .intent_desired
+                            .insert(window.clone(), Some(record));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// D23 option B: forget the restore slot on the first confirmed

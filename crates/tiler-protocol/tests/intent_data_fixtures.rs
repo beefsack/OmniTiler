@@ -50,7 +50,7 @@ fn positive_intent_records_canonical_roundtrip() {
         let records = envelope["intentRecords"].as_array().expect("intentRecords");
         assert_eq!(records.len(), 1, "{name}");
         let data = records[0]["data"].as_str().expect("record data string");
-        assert_eq!(decode_intent_data(data), Ok(expected), "{name}");
+        assert_eq!(decode_intent_data(data), Ok(expected.clone()), "{name}");
         assert_eq!(encode_intent_data(&expected), data, "{name}");
     }
 }
@@ -67,7 +67,7 @@ fn reply_intent_desired_roundtrip_and_null_clears() {
     assert_eq!(writes.len(), 2);
     let data = writes[0]["data"].as_str().expect("write data string");
     let expected = IntentData::new(Some(true), Some(false));
-    assert_eq!(decode_intent_data(data), Ok(expected));
+    assert_eq!(decode_intent_data(data), Ok(expected.clone()));
     assert_eq!(encode_intent_data(&expected), data);
     // A null write clears the lifetime-bound slot; there is no inner
     // record to decode.
@@ -94,7 +94,7 @@ fn unsupported_inner_version_rejected_as_data_only() {
 
 #[test]
 fn outer_invalid_fixtures_guide_bounds() {
-    // Overbound outer string exceeds the 1024 UTF-8-byte slot bound. The
+    // Overbound outer string exceeds the 8192 UTF-8-byte slot bound. The
     // decoder reports it, and the outer record independently rejects it as
     // a whole-envelope violation: ignoring invalid inner data never admits
     // an overbound or wrong-typed outer `data` field.

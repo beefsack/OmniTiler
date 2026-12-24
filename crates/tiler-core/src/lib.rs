@@ -193,6 +193,8 @@ mod world_global_swap_tests;
 #[cfg(test)]
 mod world_held_presence_tests;
 #[cfg(test)]
+mod world_home_restore_tests;
+#[cfg(test)]
 mod world_intent_restore_tests;
 #[cfg(test)]
 mod world_intent_save_tests;

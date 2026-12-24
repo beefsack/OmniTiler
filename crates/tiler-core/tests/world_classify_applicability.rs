@@ -84,6 +84,7 @@ fn healthy(window: &str) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

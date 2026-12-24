@@ -573,6 +573,7 @@ fn send_to_output_refused_when_target_unknown_source_preserved() {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     };
     let make_report = |seq: u64,
                        screens: Vec<ScreenReport>,

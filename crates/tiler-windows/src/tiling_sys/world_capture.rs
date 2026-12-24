@@ -1031,6 +1031,7 @@ fn window_fact(seed: FactSeed<'_>) -> WindowFact {
             suppression_owned: Some(suppression_owned),
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

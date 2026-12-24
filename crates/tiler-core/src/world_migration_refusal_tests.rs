@@ -105,6 +105,7 @@ fn fact(window: &str, output: &str, x: i32) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 
@@ -2554,6 +2555,7 @@ fn offset_two_output_migration_applies() {
                 suppression_owned: None,
             },
             detached_surface: None,
+            home_seed: None,
         }
     }
     let screens = vec![

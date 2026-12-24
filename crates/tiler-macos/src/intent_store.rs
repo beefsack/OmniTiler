@@ -54,8 +54,9 @@ pub(crate) const STORE_VERSION: u32 = 1;
 pub(crate) const MAX_STORE_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Bound on persisted rows.
 pub(crate) const MAX_STORE_ENTRIES: usize = 10_000;
-/// Bound on one opaque intent data string (UTF-8 bytes).
-pub(crate) const MAX_DATA_BYTES: usize = 1024;
+/// Bound on one opaque intent data string (UTF-8 bytes), sized for the
+/// widest homed record (matches the core inner-record bound).
+pub(crate) const MAX_DATA_BYTES: usize = 8192;
 /// Bound on one bundle identity string (matches metadata text bounds).
 pub(crate) const MAX_BUNDLE_ID_BYTES: usize = 4096;
 /// Canonical window id bound (`"<u32>_<u32>"`).
@@ -1035,10 +1036,22 @@ mod tests {
     #[test]
     fn overbound_store_degrades_and_refuses() {
         let mut fixture = TestStore::new();
-        // Data over the 1024-byte inner bound.
+        // Data exactly at the 8192-byte inner bound applies.
+        let at_bound = "x".repeat(MAX_DATA_BYTES);
+        assert!(
+            fixture
+                .store
+                .apply_changes(BTreeMap::from([(
+                    "4242_8".to_owned(),
+                    Some(entry("4242_8", &at_bound)),
+                )]))
+                .is_ok(),
+            "data at the bound applies"
+        );
+        // Data over the bound refuses.
         let over_data = format!(
             "{{\"v\":1,\"float\":null,\"stickyPrior\":null}}{}",
-            "x".repeat(1100)
+            "x".repeat(MAX_DATA_BYTES)
         );
         let mut bad = entry("4242_7", &over_data);
         bad.data = over_data;

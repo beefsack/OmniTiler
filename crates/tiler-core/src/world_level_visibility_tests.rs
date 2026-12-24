@@ -77,6 +77,7 @@ fn sfact(window: &str, output: &str, x: i32) -> WindowFact {
             suppression_owned: Some(false),
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

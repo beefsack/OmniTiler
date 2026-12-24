@@ -484,7 +484,7 @@ describe("v4 inner report shape", () => {
             "owner", "parent", "role", "appId", "executable", "processId",
             "class", "title", "type", "activationPolicy", "layer", "shellSurface",
             "fullscreenOwner", "fullscreenExitable", "suppressionAvailable",
-            "visibility", "detachedSurface",
+            "visibility", "detachedSurface", "homeSeed",
         ]);
         assert.deepEqual(row["rect"], [8, 9, 800, 600]);
         assert.deepEqual(row["hints"], { minW: 104, minH: 122, maxW: 2147483647, maxH: 2147483647 });
@@ -505,6 +505,7 @@ describe("v4 inner report shape", () => {
         assert.equal(row["suppressionAvailable"], false);
         assert.deepEqual(row["visibility"], { visible: null, suppressionOwned: false });
         assert.equal(row["detachedSurface"], null, "this host declares no detached fullscreen surface");
+        assert.equal(row["homeSeed"], null, "this host sends no home seed");
     });
 
     it("omits nativeWs when membership is not exactly one desktop", () => {

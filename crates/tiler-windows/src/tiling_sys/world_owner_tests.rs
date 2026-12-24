@@ -328,6 +328,7 @@ fn clamped_target_holds_scope_without_transfer() {
                 suppression_owned: None,
             },
             detached_surface: None,
+            home_seed: None,
         }
     }
     let owner = "tiler-windows".to_owned();
@@ -526,6 +527,7 @@ fn tiled_mover_adopts_once_and_floating_mover_half_snaps() {
                 suppression_owned: None,
             },
             detached_surface: None,
+            home_seed: None,
         }
     }
     for floating_source in [false, true] {

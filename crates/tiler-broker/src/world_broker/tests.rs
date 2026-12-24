@@ -81,7 +81,7 @@ fn test_window_json(win: &str) -> String {
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
         \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 

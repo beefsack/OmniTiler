@@ -186,7 +186,7 @@ fn all_six_sticky_bearing_records_ingest_whole_into_pending() {
     for (float, prior, win) in &combos {
         let id = WindowId(win.to_string());
         assert_eq!(
-            engine.world.intent.pending_intent.get(&id).copied(),
+            engine.world.intent.pending_intent.get(&id).cloned(),
             Some(IntentData::new(*float, Some(*prior))),
             "{win}"
         );
@@ -1952,7 +1952,7 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
             .intent
             .intent_desired
             .get(&WindowId("win-a".to_owned()))
-            .and_then(|entry| *entry)
+            .and_then(|entry| entry.clone())
             .expect("origin retained desire");
         assert_eq!(saved_data.sticky_prior, Some(prior));
 
@@ -1983,7 +1983,7 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
             restart_reply.intent_desired,
             vec![crate::world_report::IntentDesire {
                 win: WindowId("win-a".to_owned()),
-                data: Some(saved_data),
+                data: Some(saved_data.clone()),
             }],
             "prior={prior}"
         );
@@ -2054,7 +2054,7 @@ fn sticky_restart_reacquires_native_and_off_restores_prior() {
             proof_reply.intent_desired,
             vec![crate::world_report::IntentDesire {
                 win: WindowId("win-a".to_owned()),
-                data: Some(saved_data),
+                data: Some(saved_data.clone()),
             }],
             "prior={prior}"
         );
@@ -2179,7 +2179,7 @@ fn sticky_restart_refusal_preserves_import_without_retry() {
         restart_reply.intent_desired,
         vec![crate::world_report::IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(saved),
+            data: Some(saved.clone()),
         }],
         "import initializes the retained target"
     );
@@ -2214,7 +2214,7 @@ fn sticky_restart_refusal_preserves_import_without_retry() {
         reply.intent_desired,
         vec![crate::world_report::IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(saved),
+            data: Some(saved.clone()),
         }]
     );
     assert_eq!(
@@ -2259,7 +2259,7 @@ fn sticky_restart_ambiguous_evidence_keeps_import_without_retry() {
         restart_reply.intent_desired,
         vec![crate::world_report::IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(saved),
+            data: Some(saved.clone()),
         }],
         "import initializes the retained target"
     );
@@ -2294,7 +2294,7 @@ fn sticky_restart_ambiguous_evidence_keeps_import_without_retry() {
         reply.intent_desired,
         vec![crate::world_report::IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(saved),
+            data: Some(saved.clone()),
         }],
         "ambiguous retains the import target"
     );
@@ -2331,7 +2331,7 @@ fn sticky_restart_ambiguous_evidence_keeps_import_without_retry() {
         again.intent_desired,
         vec![crate::world_report::IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(saved),
+            data: Some(saved.clone()),
         }],
         "retried proof still projects the retained target"
     );
@@ -2346,7 +2346,7 @@ fn sticky_restart_unknown_holds_then_record_free_recovers() {
         reply.intent_desired,
         vec![crate::world_report::IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(saved),
+            data: Some(saved.clone()),
         }],
         "held import still projects the retained target"
     );

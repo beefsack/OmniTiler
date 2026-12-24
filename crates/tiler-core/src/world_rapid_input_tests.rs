@@ -1124,7 +1124,10 @@ fn implicit_set_sticky(value: bool) -> WorldCommand {
 }
 
 fn float_write_pair(write: &IntentDesire) -> (String, IntentData) {
-    (write.win.0.clone(), (*write.data.as_ref().expect("bytes")))
+    (
+        write.win.0.clone(),
+        write.data.as_ref().expect("bytes").clone(),
+    )
 }
 
 #[test]

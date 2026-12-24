@@ -12016,6 +12016,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -14028,6 +14029,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -14267,6 +14269,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -14593,6 +14596,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -15490,6 +15494,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -15864,6 +15869,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -16207,6 +16213,7 @@ mod tests {
                 fullscreen_exitable: None,
                 suppression_available: None,
                 detached_surface: None,
+                home_seed: None,
                 visibility: tiler_core::world_report::VisibilityFact {
                     visible: Some(true),
                     suppression_owned: None,
@@ -16581,6 +16588,7 @@ mod tests {
             fullscreen_exitable: None,
             suppression_available: None,
             detached_surface: None,
+            home_seed: None,
             visibility: VisibilityFact {
                 visible: Some(true),
                 suppression_owned: None,
@@ -16720,6 +16728,7 @@ mod tests {
             fullscreen_exitable: None,
             suppression_available: None,
             detached_surface: None,
+            home_seed: None,
             visibility: VisibilityFact {
                 visible: Some(true),
                 suppression_owned: None,

@@ -57,7 +57,7 @@ pub(super) fn reconcile_intent(
     persisted: &mut HashMap<String, IntentStorage>,
 ) -> Option<()> {
     for row in &reply.intent_desired {
-        let desired = IntentStorage::from_data(row.data);
+        let desired = IntentStorage::from_data(row.data.clone());
         if !fresh.baseline.contains_key(&row.win.0) {
             if persisted.get(&row.win.0) == Some(&desired) {
                 // A prior proven publish of exactly this storage proves the

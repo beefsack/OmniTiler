@@ -1149,7 +1149,7 @@ fn intent_reply(obs: u64, rev: u64, rows: &[(&str, Option<IntentData>)]) -> Worl
         .iter()
         .map(|(token, data)| IntentDesire {
             win: WindowId((*token).to_owned()),
-            data: *data,
+            data: data.clone(),
         })
         .collect();
     reply

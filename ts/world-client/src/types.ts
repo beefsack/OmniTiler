@@ -486,6 +486,13 @@ export interface WorldArrivalBracket {
     win: string;
     obs: string;
     before: WorldVisibilitySample;
+    // Location arm, matching the wire spelling: the legacy native arm
+    // (absent kind, or kind "native") rides `home`; the output arm
+    // requires kind "output" and rides `out` with home null - an `out`
+    // payload without kind "output" refuses. Existing native producers
+    // never set either field.
+    kind?: "native" | "output";
+    out?: string | null;
     home: { out: string; ws: string } | null;
     frame: [number, number, number, number] | null;
     after: WorldVisibilitySample;

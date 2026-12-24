@@ -190,7 +190,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -631,7 +632,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],

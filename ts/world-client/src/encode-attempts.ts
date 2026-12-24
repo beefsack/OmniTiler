@@ -106,10 +106,11 @@ function encodeV4VisibilitySample(s: WorldVisibilitySample): string | null {
         `"minimized":${minimized},"hostHidden":${hostHidden}}`;
 }
 
-// Canonical v4 arrival-bracket writer (native arm only: KDE is host-owned;
-// a logical arm has no wire spelling here and fails closed). The home
-// rides the native workspace namespace, or null when unreadable; the
-// frame rides the live rect tuple, or null when unreadable.
+// Canonical v4 arrival-bracket writer. The native arm (KDE host-owned)
+// rides the home in the native workspace namespace, or null when
+// unreadable; the output arm (hostOwned:false hosts) rides the observed
+// output, or null when unreadable. Arm and payload contradictions fail
+// closed. The frame rides the live rect tuple, or null when unreadable.
 function encodeV4ArrivalBracket(b: WorldArrivalBracket): string | null {
     if (typeof b !== "object" || b === null || Array.isArray(b)) {
         return null;
@@ -122,20 +123,38 @@ function encodeV4ArrivalBracket(b: WorldArrivalBracket): string | null {
     if (before === null || after === null) {
         return null;
     }
-    let home: string | null = null;
-    if (b.home === null) {
-        home = "null";
+    if (b.kind !== undefined && b.kind !== "native" && b.kind !== "output") {
+        return null;
+    }
+    const hasOut = Object.prototype.hasOwnProperty.call(b, "out");
+    if (hasOut && b.kind !== "output") {
+        return null;
+    }
+    let location: string | null = null;
+    if (b.kind === "output") {
+        if (b.home !== null) {
+            return null;
+        }
+        if (b.out === null) {
+            location = `"kind":"output","out":null`;
+        } else if (typeof b.out === "string" && isOpaqueId(b.out)) {
+            location = `"kind":"output","out":${encodeV4String(b.out)}`;
+        } else {
+            return null;
+        }
+    } else if (b.home === null) {
+        location = `"kind":"native","home":null`;
     } else if (typeof b.home === "object" && isOpaqueId(b.home.out) && isOpaqueId(b.home.ws)) {
-        home = `{"kind":"native","out":${encodeV4String(b.home.out)},"ws":${encodeV4String(b.home.ws)}}`;
+        location = `"kind":"native","home":{"kind":"native","out":${encodeV4String(b.home.out)},"ws":${encodeV4String(b.home.ws)}}`;
     } else {
         return null;
     }
     const frame = encodeV4RectTuple(b.frame);
-    if (home === null || frame === null) {
+    if (frame === null) {
         return null;
     }
     return `{"win":${encodeV4String(b.win)},"obs":${encodeV4String(b.obs)},` +
-        `"before":${before},"kind":"native","home":${home},` +
+        `"before":${before},${location},` +
         `"frame":${frame},"after":${after}}`;
 }
 

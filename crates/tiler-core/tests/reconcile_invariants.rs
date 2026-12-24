@@ -165,6 +165,7 @@ fn synchronous_atomic_revision_and_public_reply_contract() {
                 suppression_owned: None,
             },
             detached_surface: None,
+            home_seed: None,
         }
     }
 

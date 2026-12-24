@@ -774,9 +774,9 @@ fn native_spent_retry_reemits_canonical_save_preserving_prior() {
             set_sticky("win-a", true),
         ),
     );
-    let first_save = first.intent_desired.first().expect("one save").data;
+    let first_save = first.intent_desired.first().expect("one save").data.clone();
     assert_eq!(
-        first_save.expect("bytes"),
+        *first_save.as_ref().expect("bytes"),
         IntentData::new(Some(true), Some(false))
     );
     // Drive the binding to spent/PossiblyExecuted through the real
@@ -827,10 +827,15 @@ fn native_spent_retry_reemits_canonical_save_preserving_prior() {
         retry_settlements[0].disposition,
         crate::world_report::CommandDisposition::Executed(None)
     ));
-    let save = retry.intent_desired.first().expect("retry save").data;
+    let save = retry
+        .intent_desired
+        .first()
+        .expect("retry save")
+        .data
+        .clone();
     assert_eq!(save, first_save, "retry preserves original prior");
     assert_eq!(
-        save.expect("bytes"),
+        *save.as_ref().expect("bytes"),
         IntentData::new(Some(true), Some(false))
     );
     let (_, _, seq) = target_row(&retry, "win-a").expect("reauthorized");
@@ -1313,7 +1318,7 @@ fn native_off_floating_dest_lands_floated_with_tile_base() {
             .intent
             .intent_desired
             .get(&WindowId("win-a".to_owned()))
-            .and_then(|e| *e),
+            .and_then(|e| e.clone()),
         Some(IntentData::new(Some(false), None)),
         "tile base saved"
     );
@@ -1829,7 +1834,7 @@ fn native_off_refused_proven_restores_prior_and_keeps_sticky() {
         reply.intent_desired,
         vec![IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(prior),
+            data: Some(prior.clone()),
         }],
         "rollback restores the exact prior record"
     );
@@ -1948,7 +1953,7 @@ fn native_refused_restores_all_nine_prior_shapes() {
             reply.intent_desired,
             vec![IntentDesire {
                 win: WindowId("win-a".to_owned()),
-                data: Some(prior),
+                data: Some(prior.clone()),
             }],
             "rollback restores exact prior {prior:?}"
         );
@@ -2042,7 +2047,7 @@ fn native_on_refused_restores_prior_ordinary_toggle_float_save() {
         reply.intent_desired,
         vec![IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(prior),
+            data: Some(prior.clone()),
         }]
     );
     assert_eq!(
@@ -2410,7 +2415,7 @@ fn native_rollback_unrelated_newer_command_preserved() {
         .find(|write| write.win == WindowId("win-b".to_owned()))
         .expect("fresh unrelated save emits");
     assert_eq!(
-        fresh.data.as_ref().copied(),
+        fresh.data.as_ref().cloned(),
         Some(IntentData::new(Some(true), Some(false)))
     );
     assert!(
@@ -2616,6 +2621,7 @@ fn native_rollback_reserve_rejects_before_mutation_and_small_retry_rolls_back() 
     struct ObservedPreflight {
         effective_command: Option<WorldCommand>,
         intent_desired_count: usize,
+        home_intent_count: usize,
         domain_count: usize,
         screen_count: usize,
         staged_window_count: usize,
@@ -2651,6 +2657,7 @@ fn native_rollback_reserve_rejects_before_mutation_and_small_retry_rolls_back() 
             *self.observed.borrow_mut() = Some(ObservedPreflight {
                 effective_command: facts.effective_command.cloned(),
                 intent_desired_count: facts.intent_desired_count,
+                home_intent_count: facts.home_intent_count,
                 domain_count: facts.domain_count,
                 screen_count: facts.screen_count,
                 staged_window_count: facts.staged_window_count,
@@ -2737,6 +2744,7 @@ fn native_rollback_reserve_rejects_before_mutation_and_small_retry_rolls_back() 
         Some(ObservedPreflight {
             effective_command: None,
             intent_desired_count: 1,
+            home_intent_count: 0,
             domain_count: logical,
             screen_count: 1,
             staged_window_count: staged,
@@ -2775,6 +2783,7 @@ fn native_rollback_reserve_rejects_before_mutation_and_small_retry_rolls_back() 
         Some(ObservedPreflight {
             effective_command: None,
             intent_desired_count: 1,
+            home_intent_count: 0,
             domain_count: logical,
             screen_count: 1,
             staged_window_count: staged,
@@ -3119,7 +3128,7 @@ fn native_rollback_cap_blocked_retains_proof_without_fencing_sibling() {
             .intent
             .intent_desired
             .get(&win_b)
-            .and_then(|entry| *entry),
+            .and_then(|entry| entry.clone()),
         Some(IntentData::new(Some(true), Some(false)))
     );
     assert_eq!(engine.world.intent.intent_desired.len(), MAX_INTENT_DESIRED);
@@ -3515,7 +3524,7 @@ fn native_toggle_float_overlay_deferred_null_holds_until_false() {
             .intent
             .intent_desired
             .get(&win)
-            .and_then(|e| *e),
+            .and_then(|e| e.clone()),
         Some(IntentData::new(Some(false), None)),
         "requested tile base saved, never rewritten"
     );
@@ -4802,7 +4811,7 @@ fn native_rule_only_off_refused_keeps_marker_and_prior_then_retry_lands() {
         reply.intent_desired,
         vec![IntentDesire {
             win: WindowId("win-a".to_owned()),
-            data: Some(prior),
+            data: Some(prior.clone()),
         }],
         "rollback restores the exact prior record"
     );

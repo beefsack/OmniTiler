@@ -85,7 +85,7 @@ impl WorldTransaction<'_> {
             .intent
             .intent_desired
             .get(window)
-            .and_then(|entry| *entry);
+            .and_then(|entry| entry.clone());
         let mut unknown = false;
         if self.world.intent.intent_conflicts.contains(window) {
             unknown = true;
@@ -219,7 +219,7 @@ impl WorldTransaction<'_> {
             .intent
             .intent_desired
             .get(window)
-            .and_then(|entry| *entry);
+            .and_then(|entry| entry.clone());
         let prior_restored_floats = self.world.intent.restored_floats.contains(window);
         let prior_live_rule_only_sticky = self.world.intent.live_rule_only_sticky.contains(window);
         let prior_float = self.world.is_exception_window_any(window);
@@ -286,7 +286,7 @@ impl WorldTransaction<'_> {
             // Reauthorize preserves the live rule-only marker untouched:
             // the classifier reports no rule origin while sticky
             // dominates, so recapturing here would lose it (S3 D3).
-            self.upsert_retained_intent_desire(window, requested_save);
+            self.upsert_retained_intent_desire(window, requested_save.clone());
             self.mint_native_sticky_on_binding(
                 window,
                 home,
@@ -312,7 +312,7 @@ impl WorldTransaction<'_> {
             .intent
             .intent_desired
             .get(window)
-            .and_then(|entry| *entry)
+            .and_then(|entry| entry.clone())
             .or(Some(IntentData::new(Some(true), Some(snap_float))));
         self.mint_native_sticky_on_binding(
             window,
@@ -399,7 +399,7 @@ impl WorldTransaction<'_> {
                 .restored_sticky
                 .insert(window.clone(), true);
         }
-        self.upsert_retained_intent_desire(window, requested_save);
+        self.upsert_retained_intent_desire(window, requested_save.clone());
         let meta = NativeStickyMeta {
             command_seq: Some(command_seq),
             prior_saved,

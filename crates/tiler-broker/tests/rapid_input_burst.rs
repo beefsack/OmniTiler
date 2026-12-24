@@ -39,7 +39,7 @@ fn window_json(id: &str) -> String {
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}"
+          \"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 
@@ -61,7 +61,7 @@ fn window_json_native(id: &str) -> String {
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}"
+          \"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 
@@ -198,7 +198,7 @@ fn window_json_at(id: &str, x: i32) -> String {
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}"
+          \"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 

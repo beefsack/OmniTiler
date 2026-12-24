@@ -22,6 +22,16 @@ pub const MAX_SWITCH_EVENT_FIXED_BYTES: usize = 254;
 pub const MAX_SWITCH_FAILED_ROW_BYTES: usize = 131;
 pub const MAX_INTENT_DESIRED_DATA_JSON: usize = 49;
 pub const MAX_INTENT_DESIRED_ROW_BYTES: usize = 196;
+/// Widest outer-JSON `data` string for a homed intent record: the
+/// [`MAX_INTENT_DATA_BYTES`](tiler_core::intent_data::MAX_INTENT_DATA_BYTES)
+/// worst inner record (widest bool words, ten-digit ordinal, four
+/// 256-byte identity fields of C0 controls escaping to `\u00xx`) re-escaped
+/// as a JSON string. Pinned against the measured wire row in tests.
+pub const MAX_INTENT_DESIRED_HOME_DATA_JSON: usize = 7318;
+/// Widest wire bytes for one homed `intentDesired` row: 16 fixed bytes
+/// (`{"win":` + `,"data":` + `}`) + a 128-byte opaque window id as a JSON
+/// string (130) + [`MAX_INTENT_DESIRED_HOME_DATA_JSON`].
+pub const MAX_INTENT_DESIRED_HOME_ROW_BYTES: usize = 7464;
 pub const MAX_STATE_ATTEMPT_DIAGNOSTIC_BYTES: usize = 512;
 pub const MAX_TARGET_LANES_PER_WINDOW: usize = 626;
 
@@ -92,8 +102,12 @@ pub fn max_switch_settle_reserve(event_count: usize, failed_total: usize) -> usi
 }
 
 #[must_use]
-pub fn max_intent_desired_bound(count: usize) -> usize {
-    count.saturating_mul(MAX_INTENT_DESIRED_ROW_BYTES)
+pub fn max_intent_desired_bound(count: usize, home_count: usize) -> usize {
+    let home_count = home_count.min(count);
+    count
+        .saturating_sub(home_count)
+        .saturating_mul(MAX_INTENT_DESIRED_ROW_BYTES)
+        .saturating_add(home_count.saturating_mul(MAX_INTENT_DESIRED_HOME_ROW_BYTES))
 }
 
 #[must_use]
@@ -238,7 +252,9 @@ pub fn report_estimate_v4_with_residual(
             + fact.visibility.visible.map_or(4, bool_len)
             + fact.visibility.suppression_owned.map_or(4, bool_len)
             + ",\"detachedSurface\":".len()
-            + fact.detached_surface.as_ref().map_or(4, detached_ref_len);
+            + fact.detached_surface.as_ref().map_or(4, detached_ref_len)
+            + ",\"homeSeed\":".len()
+            + fact.home_seed.map_or(4, |seed| u64_len(u64::from(seed)));
     }
     for id in &report.closed {
         bytes += json_string_len(&id.0) + 1;

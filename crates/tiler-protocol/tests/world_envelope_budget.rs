@@ -98,6 +98,7 @@ fn fact(window: &str, output: &str, x: i32) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 
@@ -310,6 +311,7 @@ fn preflight_toggle_save_bound_crossing_refuses_and_retry_saves() {
         staged_window_count: 0,
         retained_publish_footprint: 0,
         intent_desired_count: 0,
+        home_intent_count: 0,
         operation_slot_count: 0,
         switch_output_count: 0,
         switch_failed_count: 0,
@@ -468,6 +470,7 @@ fn preflight_state_attempt_diagnostic_bound_crossing_refuses_and_retry_accepts()
         staged_window_count: 0,
         retained_publish_footprint: 0,
         intent_desired_count: 0,
+        home_intent_count: 0,
         operation_slot_count: 0,
         switch_output_count: 0,
         switch_failed_count: 0,
@@ -522,7 +525,7 @@ fn preflight_intent_desired_reserve_crossing_refuses_and_retry_accepts() {
     let seeded = accepted(&mut engine, &seed_toggle);
     assert_save_true(&seeded, "win-a");
 
-    let reserve = max_intent_desired_bound(1);
+    let reserve = max_intent_desired_bound(1, 0);
     assert!(reserve > 0);
     let bound_of = |windows: &[WindowFact]| {
         let r = report(3, windows.to_vec());
@@ -560,6 +563,7 @@ fn preflight_intent_desired_reserve_crossing_refuses_and_retry_accepts() {
         staged_window_count: 0,
         retained_publish_footprint: 0,
         intent_desired_count: 0,
+        home_intent_count: 0,
         operation_slot_count: 0,
         switch_output_count: 0,
         switch_failed_count: 0,

@@ -82,7 +82,7 @@ fn raw_win(win: &str, x: i32, desktop: &str) -> String {
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}"
+          \"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 

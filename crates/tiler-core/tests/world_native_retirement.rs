@@ -117,6 +117,7 @@ fn fact_native(window: &str, output: &str, native: Option<&str>) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

@@ -92,6 +92,7 @@ fn fact(window: &str, output: &str, x: i32) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 
@@ -138,6 +139,7 @@ fn fact_rect(window: &str, output: &str, r: Rect) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

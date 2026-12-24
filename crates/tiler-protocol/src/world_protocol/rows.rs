@@ -247,6 +247,7 @@ pub(crate) fn held_window_row(
         "suppressionAvailable",
         "visibility",
         "detachedSurface",
+        "homeSeed",
     ];
     const HINTS_ORDER: &[&str] = &["minW", "minH", "maxW", "maxH"];
     const VISIBILITY_ORDER: &[&str] = &["visible", "suppressionOwned"];

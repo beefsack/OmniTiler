@@ -99,6 +99,7 @@ fn sfact(window: &str, output: &str, x: i32) -> WindowFact {
             suppression_owned: Some(false),
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 
@@ -851,6 +852,107 @@ fn selection_native_arm_bracket_is_refused_before_adoption() {
         .expect("binding");
     assert!(binding.feedback.is_none(), "refused rows latch nothing");
     assert!(!binding.arrival_ready, "refused rows prove nothing");
+}
+
+#[test]
+fn selection_mixed_arm_brackets_refuse_whole_report() {
+    let (mut engine, _home, away) = select_setup();
+    let reply = select(&mut engine, 3, &away);
+    let effect = reply.focus_request.clone().expect("retained focus request");
+    let frame = row(&reply, "w2").effective_frame;
+    // One output-arm bracket is right for this host, but a native-arm
+    // bracket anywhere in the same report refuses the whole report at
+    // the host-arm gate; nothing latches.
+    let output = bracket("w2", "out-a", 5, frame);
+    let native = ArrivalBracket {
+        window: WindowId("w2".to_owned()),
+        obs: 5,
+        before: sample(5, true, true, false, false),
+        location: ArrivalLocation::Native { home: None },
+        frame,
+        after: sample(5, true, true, false, false),
+    };
+    let row = feedback_row(
+        &effect.id,
+        "w2",
+        effect.issued_revision,
+        true,
+        Some("w2"),
+        vec![output, native],
+    );
+    match engine
+        .handle_report(
+            &report(
+                6,
+                vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+                vec![],
+                None,
+                None,
+                vec![row],
+                "",
+            ),
+            &[],
+        )
+        .0
+    {
+        WorldOutcome::Rejected { message, .. } => {
+            assert_eq!(message, "arrival-host-mismatch");
+        }
+        other => panic!("expected host-arm refusal, got {other:?}"),
+    }
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .get(&OutputId("out-a".to_owned()))
+        .expect("binding");
+    assert!(binding.feedback.is_none(), "mixed-arm rows latch nothing");
+    assert!(!binding.arrival_ready, "mixed-arm rows prove nothing");
+}
+
+#[test]
+fn selection_output_arm_bracket_refused_on_host_owned_host() {
+    // Mirror gate, other direction: a host-owned (KDE) host must ride
+    // native-arm brackets; an output-arm bracket refuses admission.
+    let mut engine = engine_with_caps(caps_host_owned());
+    let _boot = accepted(
+        &mut engine,
+        &host_native_report(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            "n0",
+            None,
+            None,
+        ),
+    );
+    let row = feedback_row(
+        "fb-1",
+        "w2",
+        1,
+        true,
+        Some("w2"),
+        vec![bracket("w2", "out-a", 2, None)],
+    );
+    match engine
+        .handle_report(
+            &report(
+                2,
+                vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+                vec![],
+                None,
+                None,
+                vec![row],
+                "",
+            ),
+            &[],
+        )
+        .0
+    {
+        WorldOutcome::Rejected { message, .. } => {
+            assert_eq!(message, "arrival-host-mismatch");
+        }
+        other => panic!("expected host-arm refusal, got {other:?}"),
+    }
 }
 
 #[test]

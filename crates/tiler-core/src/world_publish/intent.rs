@@ -34,7 +34,7 @@ impl WorldTransaction<'_> {
                 .iter()
                 .map(|(win, data)| IntentDesire {
                     win: win.clone(),
-                    data: *data,
+                    data: data.clone(),
                 })
                 .collect();
         }
@@ -76,7 +76,7 @@ impl WorldTransaction<'_> {
             .filter(|(win, _)| in_scope(win))
             .map(|(win, data)| IntentDesire {
                 win: win.clone(),
-                data: *data,
+                data: data.clone(),
             })
             .collect()
     }

@@ -372,6 +372,7 @@ impl WorldTransaction<'_> {
         // winner while later observations stay truthful.
         self.freeze_close_focus(report, issuing_revision, predecessor);
         self.converge_logical_pre();
+        self.prepare_stored_homes();
         self.settle_views_pre();
         self.build_staged_domains();
         let escaped = self.gesture_cancel_esc();
@@ -1151,6 +1152,9 @@ impl WorldTransaction<'_> {
                         .mapping
                         .contains_key(&state.home.output.0))
         });
+        if self.sync_intent_homes() {
+            reply.intent_desired = self.project_intent_desired();
+        }
         self.latch_floating_admissions();
         // Accepted home classifier: finalized membership plus this
         // accepted observation. A member on the exact surface (including a

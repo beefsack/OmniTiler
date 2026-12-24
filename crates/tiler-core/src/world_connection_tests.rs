@@ -779,6 +779,7 @@ fn identity_fact(
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

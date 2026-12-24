@@ -48,7 +48,7 @@ fn v4_win(id: &str, rect: &str) -> String {
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}",
+          \"detachedSurface\":null,\"homeSeed\":null}}",
         x = frame[0],
         y = frame[1],
         w = frame[2],

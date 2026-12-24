@@ -641,6 +641,73 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
         );
     });
 
+    it("encodes output-arm arrival brackets and keeps legacy native spelling", () => {
+        const sample = {
+            obs: "2",
+            lifetimeMatched: true,
+            visible: true,
+            suppressionOwned: false,
+            minimized: false,
+            hostHidden: false,
+        };
+        const feedback = (
+            arrival: NonNullable<WorldReportV4Input["focusFeedbacks"]>,
+        ): WorldReportV4Input => ({
+            ...reportInput(),
+            hostOwned: false,
+            focusFeedbacks: arrival,
+        });
+        const row = (bracket: Record<string, unknown>) => [{
+            id: "fb-out-arm",
+            target: "win-a",
+            rev: "1",
+            disposition: { kind: "called", setter: "accepted" },
+            reason: "",
+            pre: null,
+            post: "win-a",
+            foregroundProven: true,
+            arrival: [bracket],
+            attemptMs: "7",
+        }];
+        const base = {
+            win: "win-a",
+            obs: "2",
+            before: sample,
+            frame: [8, 8, 800, 600],
+            after: sample,
+        };
+        // Output arm (hostOwned:false hosts): rides out, never home.
+        const outputInner = buildWorldReportV4InnerJson(feedback(
+            row({ ...base, kind: "output", out: "out-a", home: null }) as never,
+        ));
+        assert.ok(outputInner !== null, "output-arm bracket encodes");
+        assert.ok(outputInner.includes('"kind":"output","out":"out-a"'));
+        assert.ok(!outputInner.includes('"home":{'), "output arm rides no home payload");
+        const unreadableInner = buildWorldReportV4InnerJson(feedback(
+            row({ ...base, kind: "output", out: null, home: null }) as never,
+        ));
+        assert.ok(unreadableInner !== null);
+        assert.ok(unreadableInner.includes('"kind":"output","out":null'));
+        // Legacy native spelling is byte-identical: kind native + home.
+        const nativeInner = buildWorldReportV4InnerJson(feedback(
+            row({ ...base, home: { out: "out-a", ws: "native-a" } }) as never,
+        ));
+        assert.ok(nativeInner !== null);
+        assert.ok(nativeInner.includes(
+            '"kind":"native","home":{"kind":"native","out":"out-a","ws":"native-a"}',
+        ));
+        // Arm/payload contradictions fail closed.
+        assert.equal(buildWorldReportV4InnerJson(feedback(
+            row({ ...base, kind: "output", out: "out-a", home: { out: "out-a", ws: "native-a" } }) as never,
+        )), null, "output arm with a home payload fails closed");
+        assert.equal(buildWorldReportV4InnerJson(feedback(
+            row({ ...base, kind: "native", out: "out-a", home: null }) as never,
+        )), null, "native arm with an out payload fails closed");
+        assert.equal(buildWorldReportV4InnerJson(feedback(
+            row({ ...base, out: "out-a", home: null }) as never,
+        )), null, "out payload without kind output fails closed");
+    });
+
     it("handshakes, applies settings, and captures a complete report", async () => {
         const transport = BrokerEvalTransport.start();
         try {

@@ -334,6 +334,7 @@ pub(crate) fn decode_fact_v4(
         "suppressionAvailable",
         "visibility",
         "detachedSurface",
+        "homeSeed",
     ];
     let map = as_object(value)?;
     // v4 tolerant envelope: unknown non-retired keys refuse, but missing
@@ -436,6 +437,18 @@ pub(crate) fn decode_fact_v4(
         detached_held |= !detached_allowed || !output_joined || !fullscreen_true || !native_null;
     }
     held |= detached_held;
+    // Lenient home seed: a missing key holds (required-nullable), null
+    // is no seed, one unsigned index is the seed, and every other shape
+    // (signed, fractional, over-u32, wrong type) holds the row.
+    let (home_seed, seed_held) = match map.get("homeSeed") {
+        None => (None, true),
+        Some(serde_json::Value::Null) => (None, false),
+        Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(seed) if value.is_u64() => (Some(seed), false),
+            _ => (None, true),
+        },
+    };
+    held |= seed_held;
     // Retired membership verdicts hold the identifiable row (fail closed).
     held |= RETIRED_WINDOW_KEYS.iter().any(|key| map.contains_key(*key));
     // Wrong-typed value fields hold the identifiable row (same pre-scan
@@ -602,6 +615,7 @@ pub(crate) fn decode_fact_v4(
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     };
     if held {
         // Bad `owner`/`parent` grammar refuses even with a hold cause
@@ -661,6 +675,7 @@ pub(crate) fn decode_fact_v4(
         suppression_available: opt_bool_or_null(map, "suppressionAvailable")?,
         visibility: decode_visibility(map.get("visibility").ok_or_else(malformed)?)?,
         detached_surface,
+        home_seed,
     };
     if let Some(reason) = check_window_structure(&fact, seen_windows) {
         return Err(WorldProtocolError {

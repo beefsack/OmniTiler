@@ -252,6 +252,7 @@ mod tests {
                 suppression_owned: None,
             },
             detached_surface: None,
+            home_seed: None,
         }
     }
 

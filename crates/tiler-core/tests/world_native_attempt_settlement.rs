@@ -160,6 +160,7 @@ fn fact(window: &str, output: &str, x: i32, native: &str) -> tiler_core::world_r
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

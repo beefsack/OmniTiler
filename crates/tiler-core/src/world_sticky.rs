@@ -64,7 +64,7 @@ impl WorldTransaction<'_> {
             .intent
             .pending_intent
             .get(window)
-            .copied()
+            .cloned()
             .filter(|_| !self.world.intent.intent_conflicts.contains(window))
             .filter(|data| data.sticky_prior.is_some())
     }

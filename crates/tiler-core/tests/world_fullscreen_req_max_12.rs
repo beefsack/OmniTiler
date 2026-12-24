@@ -92,6 +92,7 @@ fn host_fact(
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 
@@ -138,6 +139,7 @@ fn native_free_fact(window: &str, output: &str, frame: Rect, fullscreen: bool) -
             suppression_owned: Some(false),
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

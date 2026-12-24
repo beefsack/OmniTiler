@@ -76,6 +76,7 @@ pub(crate) fn fact(window: &str, output: &str, x: i32) -> WindowFact {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

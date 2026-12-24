@@ -205,7 +205,7 @@ fn drag_preview_projection_logs_correlated_decisions() {
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
             \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-            \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+            \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null,\"homeSeed\":null}}"
         )
     };
     let wins = format!("[{},{}]", mk_win("win-a", 0), mk_win("win-b", 400));

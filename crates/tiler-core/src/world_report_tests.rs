@@ -96,6 +96,7 @@ fn test_report() -> WorldReportV4 {
                 suppression_owned: None,
             },
             detached_surface: None,
+            home_seed: None,
         }],
         closed: Vec::new(),
         native: Vec::new(),

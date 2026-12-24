@@ -72,6 +72,7 @@ fn send_refused_when_target_unrepresentable_source_preserved() {
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     };
     let make_report = |seq: u64,
                        screens: Vec<ScreenReport>,

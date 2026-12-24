@@ -100,6 +100,7 @@ fn fact(window: &str, output: &str, frame: Rect) -> tiler_core::world_report::Wi
             suppression_owned: None,
         },
         detached_surface: None,
+        home_seed: None,
     }
 }
 

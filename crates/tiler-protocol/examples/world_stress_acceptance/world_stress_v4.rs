@@ -144,6 +144,7 @@ fn build_report_v4(
             visibility,
             // Correlated visibility verdicts ride the next observation
             detached_surface: None,
+            home_seed: None,
         });
     }
     // Truthful blocked-lane visibility attempts at the observation

@@ -992,6 +992,16 @@ impl WorldTransaction<'_> {
             }
             return None;
         }
+        // Prepared stored-home restore: a newcomer's resolved stored
+        // domain (rows already created before publication) wins over
+        // fresh-placement routing and the view fallback, mirroring
+        // member reconcile's newcomer priority. Known receipts and
+        // retained homes already returned above.
+        if self.core_homing(window).is_none()
+            && let Some(key) = self.world.intent.prepared_homes.get(window).cloned()
+        {
+            return Some(key);
+        }
         if self.core_homing(window).is_none()
             && !self.engine_knows_window(window)
             && self.fresh_placement_armed_for(&crate::world_engine::RawRouting::from_staged(

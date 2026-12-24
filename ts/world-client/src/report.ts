@@ -82,6 +82,10 @@ export interface WorldWindowFact {
     readonly class: string | null;
     readonly title: string | null;
     readonly windowType: string;
+    // Native workspace index seed for first-admission homing (GNOME
+    // switching displays only). Absent or null rides null; every
+    // current producer sends null.
+    readonly homeSeed?: number | null;
 }
 
 export interface WorldNativeFact {
@@ -157,6 +161,11 @@ function encodeV4WindowRow(w: WorldWindowFact, hostOwned: boolean, shown: boolea
     if (!V4_WINDOW_TYPES.has(w.windowType)) {
         return null;
     }
+    const homeSeed = w.homeSeed ?? null;
+    if (homeSeed !== null
+        && (!Number.isInteger(homeSeed) || homeSeed < 0 || homeSeed > 4294967295)) {
+        return null;
+    }
     for (const text of [w.role, w.appId, w.processId, w.class, w.title]) {
         if (text !== null && typeof text !== "string") {
             return null;
@@ -198,7 +207,7 @@ function encodeV4WindowRow(w: WorldWindowFact, hostOwned: boolean, shown: boolea
         `"fullscreenOwner":null,"fullscreenExitable":${encodeV4NullableBool(w.fullScreenable)},` +
         `"suppressionAvailable":false,` +
         `"visibility":{"visible":${encodeV4NullableBool(visible)},"suppressionOwned":false},` +
-        `"detachedSurface":null}`;
+        `"detachedSurface":null,"homeSeed":${homeSeed === null ? "null" : String(homeSeed)}}`;
     return row;
 }
 

@@ -329,6 +329,7 @@ fn build_report_v4(
             visibility,
             // Correlated visibility verdicts ride the next observation
             detached_surface: None,
+            home_seed: None,
         });
     }
     let visibility_attempts = if step.command.is_none() {

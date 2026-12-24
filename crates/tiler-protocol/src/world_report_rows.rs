@@ -319,6 +319,12 @@ pub(crate) fn retained_window_fields(fact: &WindowFact) -> Vec<(String, RawSetti
             "detachedSurface".to_owned(),
             detached_value(&fact.detached_surface),
         ),
+        (
+            "homeSeed".to_owned(),
+            fact.home_seed.map_or(RawSettingValue::Null, |seed| {
+                RawSettingValue::Number(f64::from(seed))
+            }),
+        ),
     ]);
     fields
 }

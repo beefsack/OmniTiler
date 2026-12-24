@@ -39,7 +39,7 @@ export const INTENT_READ_METHOD = "ReadFloatIntent";
 export const INTENT_WRITE_METHOD = "WriteFloatIntent";
 export const INTENT_STORE_TIMEOUT_MS = 2000;
 export const INTENT_MAX_RECORDS = 10000;
-export const INTENT_MAX_DATA_BYTES = 1024;
+export const INTENT_MAX_DATA_BYTES = 8192;
 
 export interface WorldIntentStoreRoute {
     readonly service: string;

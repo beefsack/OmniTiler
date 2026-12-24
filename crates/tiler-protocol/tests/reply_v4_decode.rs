@@ -2395,6 +2395,7 @@ fn v4_bound_and_projection_match_stage5_fixtures_and_serde_oracle_byte_for_byte(
             data: Some(tiler_core::intent_data::IntentData {
                 float: Some(true),
                 sticky_prior: Some(false),
+                home: None,
             }),
         });
     rich.reply

@@ -950,7 +950,7 @@ fn late_oversize_rolls_back_and_reparks_batch_in_order() {
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
         \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-        \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+        \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
     let inner = format!(
         "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":[0,0,1920,1080],\
         \"work\":[0,0,1920,1040],\"complete\":true,\"scale\":1,\
@@ -1073,7 +1073,7 @@ fn defensive_duplicate_reparks_without_installing_broker_state() {
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
         \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-        \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+        \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
     let inner = format!(
         "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":[0,0,1920,1080],\
         \"work\":[0,0,1920,1040],\"complete\":true,\"scale\":1,\
@@ -1224,7 +1224,7 @@ fn unit_p_bound_and_projection_error_classification_vs_oversize() {
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
         \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-        \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+        \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
     let inner = format!(
         "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":[0,0,1920,1080],\
         \"work\":[0,0,1920,1040],\"complete\":true,\"scale\":1,\
@@ -1571,7 +1571,7 @@ fn tray_window_json(win: &str, out: &str, x: i32) -> String {
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
         \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 
@@ -1858,7 +1858,7 @@ fn tray_host_window_json(win: &str, x: i32) -> String {
         \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
         \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
         \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+        \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 

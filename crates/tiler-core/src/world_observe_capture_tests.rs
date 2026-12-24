@@ -259,7 +259,7 @@ fn restage_after_command_mutation_does_not_reingest() {
         .world
         .intent
         .intent_desired
-        .insert(win.clone(), Some(save));
+        .insert(win.clone(), Some(save.clone()));
     // Restaging the same report (still carrying the import row) must
     // not re-add pending, latch a conflict, or disturb the command's
     // saved state.
@@ -372,7 +372,7 @@ fn restage_classification_matches_intake_and_conserves_effective() {
         .world
         .intent
         .intent_desired
-        .insert(win.clone(), Some(save));
+        .insert(win.clone(), Some(save.clone()));
     engine.tx(|tx| tx.restage_classification());
     assert!(
         engine

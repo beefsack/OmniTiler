@@ -129,7 +129,7 @@ fn n5_raw_full(
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}"
+          \"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 

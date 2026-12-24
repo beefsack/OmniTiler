@@ -292,7 +292,10 @@ impl CoreAdmissionGate for ProtocolAdmissionGate<'_> {
             facts.staged_window_count,
             facts.retained_publish_footprint,
         )
-        .saturating_add(max_intent_desired_bound(facts.intent_desired_count))
+        .saturating_add(max_intent_desired_bound(
+            facts.intent_desired_count,
+            facts.home_intent_count,
+        ))
         .saturating_add(max_operation_settle_reserve(facts.operation_slot_count))
         .saturating_add(max_switch_settle_reserve(
             facts.switch_output_count,
@@ -834,9 +837,9 @@ mod tests {
             .expect("three max rows reply counts")
             .saturating_sub(base_bytes);
         assert!(
-            three_delta <= 19 + max_intent_desired_bound(3),
+            three_delta <= 19 + max_intent_desired_bound(3, 0),
             "three max rows {three_delta} must fit section + bound {}",
-            19 + max_intent_desired_bound(3)
+            19 + max_intent_desired_bound(3, 0)
         );
     }
 
@@ -1139,6 +1142,7 @@ mod tests {
             staged_window_count: 0,
             retained_publish_footprint: 0,
             intent_desired_count: 0,
+            home_intent_count: 0,
             operation_slot_count: 0,
             switch_output_count: 0,
             switch_failed_count: 0,
@@ -1219,6 +1223,7 @@ mod tests {
             staged_window_count: 0,
             retained_publish_footprint: 0,
             intent_desired_count: 0,
+            home_intent_count: 0,
             operation_slot_count: 0,
             switch_output_count: 1,
             switch_failed_count: 2,

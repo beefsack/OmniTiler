@@ -6,7 +6,7 @@
 //! never interprets inner JSON or synthesizes floats. Each record binds the
 //! storage-verified live subject (`win`, normalized like the KWin
 //! `normalizeNativeId` utility) to the exact opaque core record (`data`,
-//! `<=1024` UTF-8 bytes). No rects, focus, stacking, history, geometry, or
+//! `<=8192` UTF-8 bytes, sized for the widest homed record). No rects, focus, stacking, history, geometry, or
 //! native writes. The narrow planner-service persistence exception for opaque
 //! intent only.
 //!
@@ -75,8 +75,9 @@ pub(crate) const INTENT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const INTENT_MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// Record cap per snapshot, per world-contract intent arrays (<=10000).
 pub(crate) const MAX_INTENT_RECORDS: usize = 10_000;
-/// Opaque data bound per record: at most 1024 UTF-8 bytes (byte length).
-pub(crate) const MAX_INTENT_DATA_BYTES: usize = 1024;
+/// Opaque data bound per record: at most 8192 UTF-8 bytes (byte length),
+/// matching the core inner-record bound including stored homes.
+pub(crate) const MAX_INTENT_DATA_BYTES: usize = 8192;
 pub(crate) const MAX_CORRELATION_LEN: usize = 128;
 pub(crate) const MAX_MEMBER_ID_LEN: usize = 128;
 pub(crate) const MAX_NAMESPACE_FIELD_LEN: usize = 256;

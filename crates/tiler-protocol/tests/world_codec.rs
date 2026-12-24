@@ -221,7 +221,7 @@ fn fact_json(id: &str, x: i32) -> String {
          \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
          \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
          \"suppressionAvailable\":null,\
-         \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null}}"
+         \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\"detachedSurface\":null,\"homeSeed\":null}}"
     )
 }
 
@@ -246,6 +246,7 @@ fn v4_window(win: &str, out: &str, rect: [i32; 4]) -> serde_json::Value {
         "suppressionAvailable": null,
         "visibility": {"visible": true, "suppressionOwned": null},
         "detachedSurface": null,
+        "homeSeed": null,
     })
 }
 
@@ -1623,7 +1624,7 @@ fn retired_clear_attempts_refuse_and_directional_clear_uses_maximized_false_stat
           \"title\":null,\"type\":\"normal\",\"activationPolicy\":\"regular\",\
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
-          \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+          \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
     let mut value: serde_json::Value = serde_json::from_str(&request_json(
         "adapter-1",
         "gen-1",

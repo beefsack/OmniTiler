@@ -49,6 +49,7 @@ function windowFactOf(row: ObservedWindowFact): WorldWindowFact {
         class: row.appId,
         title: row.title,
         windowType: row.windowType,
+        homeSeed: null,
     };
 }
 

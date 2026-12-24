@@ -27,7 +27,7 @@ fn intent_method_identity_is_exact_and_json_string_shaped() {
     assert_eq!(INTENT_MAX_REQUEST_BYTES, 4 * 1024 * 1024);
     assert_eq!(INTENT_MAX_REPLY_BYTES, 4 * 1024 * 1024);
     assert_eq!(MAX_INTENT_RECORDS, 10_000);
-    assert_eq!(MAX_INTENT_DATA_BYTES, 1024);
+    assert_eq!(MAX_INTENT_DATA_BYTES, 8192);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn private_bus_kwin_owner_roundtrip_persists_opaque_snapshot() {
     assert_eq!(dup["outcome"], "rejected");
     assert_eq!(dup["reason"], "invalid-members");
     // Overbound data rejects without touching disk.
-    let over_data = "x".repeat(1025);
+    let over_data = "x".repeat(8193);
     let over_body = format!(
         r#"{{"v":2,"correlation_id":"intent-rt-over","records":[{{"win":"win-a","data":"{over_data}"}}]}}"#
     );

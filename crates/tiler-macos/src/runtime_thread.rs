@@ -12420,6 +12420,7 @@ mod trailing_join_tests {
                 surface: tiler_core::ids::DetachedSurfaceId::parse(surface)
                     .expect("fullscreen surface id"),
             }),
+            home_seed: None,
         }
     }
 

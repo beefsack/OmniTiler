@@ -109,6 +109,9 @@ pub struct PreflightGateFacts<'a> {
     pub staged_window_count: usize,
     pub retained_publish_footprint: usize,
     pub intent_desired_count: usize,
+    /// Retained desired rows carrying a stored home (subset of
+    /// `intent_desired_count`); sized at the home row bound by gates.
+    pub home_intent_count: usize,
     pub operation_slot_count: usize,
     pub switch_output_count: usize,
     pub switch_failed_count: usize,
@@ -658,6 +661,13 @@ impl WorldEngine {
                 .saturating_add(self.world.staged.held_windows.len()),
             retained_publish_footprint: self.world.retained_publish_footprint(),
             intent_desired_count: self.world.intent.intent_desired.len(),
+            home_intent_count: self
+                .world
+                .intent
+                .intent_desired
+                .values()
+                .filter(|data| data.as_ref().is_some_and(|intent| intent.home.is_some()))
+                .count(),
             operation_slot_count,
             switch_output_count,
             switch_failed_count,
@@ -762,11 +772,13 @@ impl WorldEngine {
                 .application_identity
                 .as_ref()
                 .and_then(|identity| identity.process_id.as_deref());
+            let restore_homes = self.connection.level_triggered_visibility();
             staged_intent.ingest_rows(
                 own_pid,
                 &report.closed,
                 &report.windows,
                 &report.intent_records,
+                restore_homes,
             );
             if report.inventory_complete {
                 let live: BTreeSet<crate::directional::WindowId> = report

@@ -458,7 +458,7 @@ function parseNativeCreationRow(e: unknown): WorldNativeCreation {
 
 
 const MAX_INTENT_DESIRED = 10000;
-const MAX_INTENT_DATA_BYTES = 1024;
+const MAX_INTENT_DATA_BYTES = 8192;
 
 export function parseIntentDesired(value: unknown): WorldIntentDesire[] | null {
     if (!Array.isArray(value) || value.length > MAX_INTENT_DESIRED) {

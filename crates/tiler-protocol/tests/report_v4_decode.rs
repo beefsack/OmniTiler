@@ -211,6 +211,7 @@ const WINDOW_SCHEMA: &[&str] = &[
     "suppressionAvailable",
     "visibility",
     "detachedSurface",
+    "homeSeed",
 ];
 
 #[test]

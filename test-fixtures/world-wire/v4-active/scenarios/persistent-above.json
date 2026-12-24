@@ -193,7 +193,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -363,7 +364,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -549,7 +551,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             },
             {
               "win": "win-full",
@@ -601,7 +604,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -770,7 +774,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -955,7 +960,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -1140,7 +1146,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -1309,7 +1316,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -1494,7 +1502,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -1679,7 +1688,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -1848,7 +1858,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -2021,7 +2032,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -2191,7 +2203,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -2360,7 +2373,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -2529,7 +2543,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -2714,7 +2729,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -2883,7 +2899,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -3164,7 +3181,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],
@@ -3333,7 +3351,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             },
             {
               "win": "win-capacity",
@@ -3385,7 +3404,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [
@@ -3571,7 +3591,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [
@@ -3968,7 +3989,8 @@
                 "visible": true,
                 "suppressionOwned": false
               },
-              "detachedSurface": null
+              "detachedSurface": null,
+              "homeSeed": null
             }
           ],
           "closed": [],

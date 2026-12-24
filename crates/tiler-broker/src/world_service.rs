@@ -1335,6 +1335,7 @@ mod tests {
             "suppressionAvailable": null,
             "visibility": {"visible": true, "suppressionOwned": null},
             "detachedSurface": null,
+            "homeSeed": null,
         })
     }
 
@@ -1675,7 +1676,7 @@ mod tests {
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
             \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-            \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+            \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
         let win_2 = "{\"win\":\"win-2\",\"out\":\"DP-1\",\"rect\":[480,0,480,1040],\
             \"fullscreen\":false,\"maximized\":false,\"sticky\":false,\"minimized\":false,\
             \"hints\":{\"minW\":null,\"minH\":null,\"maxW\":null,\"maxH\":null},\
@@ -1686,7 +1687,7 @@ mod tests {
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
             \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-            \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+            \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
 
         let make_inner = |gesture: bool, native_gesture: &str, cursor: &str, witness: &str| {
             format!(
@@ -2059,7 +2060,7 @@ mod tests {
             \"processId\":\"pid-foreign-1\",\"class\":\"Synthetic\",\"title\":null,\
             \"type\":\"normal\",\"activationPolicy\":\"regular\",\"layer\":0,\"shellSurface\":false,\
             \"fullscreenOwner\":null,\"fullscreenExitable\":null,\"suppressionAvailable\":null,\
-            \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null}";
+            \"visibility\":{\"visible\":true,\"suppressionOwned\":null},\"detachedSurface\":null,\"homeSeed\":null}";
         let plain_inner = format!(
             "{{\"screens\":[{{\"out\":\"DP-1\",\"full\":[0,0,1920,1080],\
             \"work\":[0,0,1920,1040],\"complete\":true,\"scale\":1,\

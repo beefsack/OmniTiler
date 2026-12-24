@@ -30,8 +30,8 @@ use tiler_core::world_report::{
 use tiler_core::world_report_v4_checks::{report_digest_v4, validate_report_v4_reason};
 use tiler_protocol::world_admission::ProtocolAdmissionGate;
 use tiler_protocol::world_admission_sizing::{
-    MAX_INTENT_DESIRED_ROW_BYTES, max_intent_desired_bound, max_intent_save_bound_v4,
-    reply_upper_bound_v4, report_estimate_v4,
+    MAX_INTENT_DESIRED_HOME_ROW_BYTES, MAX_INTENT_DESIRED_ROW_BYTES, max_intent_desired_bound,
+    max_intent_save_bound_v4, reply_upper_bound_v4, report_estimate_v4,
 };
 use tiler_protocol::world_protocol::{
     DecodedReplyV4, WorldOutcome, decode_reply_v4, decode_request, encode_reply_v4,
@@ -244,10 +244,10 @@ fn outer_invalid_rows_refuse_with_fixed_kinds() {
         .expect_err("wrong-typed data refuses");
         assert_eq!(error.kind, "malformed");
     }
-    // The overbound fixture string is 1025 UTF-8 bytes: one past the slot.
+    // The overbound fixture string is 8193 UTF-8 bytes: one past the slot.
     let overbound = nested_record("invalid-intent-overbound");
     let data = overbound["data"].as_str().expect("record data string");
-    assert_eq!(data.len(), 1025);
+    assert_eq!(data.len(), 8193);
     let error =
         decode_request(&envelope(serde_json::json!([overbound]))).expect_err("overbound refuses");
     assert_eq!(error.kind, "snapshot-invalid");
@@ -290,13 +290,13 @@ fn typed_direct_construction_refuses_the_same_outer_bounds() {
         Some("window-id-invalid")
     );
     report.intent_records[0].win = WindowId("win-a".to_owned());
-    report.intent_records[0].data = "x".repeat(1025);
-    assert_eq!(report.intent_records[0].data.len(), 1025);
+    report.intent_records[0].data = "x".repeat(8193);
+    assert_eq!(report.intent_records[0].data.len(), 8193);
     assert_eq!(
         validate_report_v4_reason(&report),
         Some("intent-data-invalid")
     );
-    report.intent_records[0].data = "x".repeat(1024);
+    report.intent_records[0].data = "x".repeat(8192);
     assert_eq!(validate_report_v4_reason(&report), None);
     report.intent_records = (0..10_001)
         .map(|i| IntentRecord {
@@ -309,18 +309,18 @@ fn typed_direct_construction_refuses_the_same_outer_bounds() {
 
 #[test]
 fn outer_string_bound_is_utf8_bytes_not_chars() {
-    // 512 "e-acute" chars are exactly 1024 UTF-8 bytes: admitted.
-    let at_bound = "\u{e9}".repeat(512);
-    assert_eq!(at_bound.len(), 1024);
-    assert_eq!(at_bound.chars().count(), 512);
+    // 4096 "e-acute" chars are exactly 8192 UTF-8 bytes: admitted.
+    let at_bound = "\u{e9}".repeat(4096);
+    assert_eq!(at_bound.len(), 8192);
+    assert_eq!(at_bound.chars().count(), 4096);
     let report = decode_request(&envelope(
         serde_json::json!([{"win": "win-a", "data": at_bound}]),
     ))
-    .expect("1024 bytes admit");
-    assert_eq!(report.intent_records[0].data.len(), 1024);
-    // One more multibyte char is 1026 bytes: refused.
+    .expect("8192 bytes admit");
+    assert_eq!(report.intent_records[0].data.len(), 8192);
+    // One more multibyte char is 8194 bytes: refused.
     let over = format!("{at_bound}\u{e9}");
-    assert_eq!(over.len(), 1026);
+    assert_eq!(over.len(), 8194);
     let error = decode_request(&envelope(
         serde_json::json!([{"win": "win-a", "data": over}]),
     ))
@@ -558,7 +558,7 @@ fn estimates_count_escaped_bytes_and_both_arrays() {
     let writes = vec![
         IntentDesire {
             win: WindowId("w".to_owned()),
-            data: Some(desired_value),
+            data: Some(desired_value.clone()),
         },
         IntentDesire {
             win: WindowId("x".to_owned()),
@@ -740,16 +740,63 @@ fn full_map_exact_and_bound_sizing() {
     empty_reply.intent_desired = Vec::new();
     let empty_wire = reply_wire(&empty_reply);
     let section_bytes = wire.len().saturating_sub(empty_wire.len());
-    assert!(section_bytes <= 1 + max_intent_desired_bound(3));
+    assert!(section_bytes <= 1 + max_intent_desired_bound(3, 0));
     assert_eq!(
-        max_intent_desired_bound(3),
+        max_intent_desired_bound(3, 0),
         3 * MAX_INTENT_DESIRED_ROW_BYTES
+    );
+    assert_eq!(
+        max_intent_desired_bound(3, 3),
+        3 * MAX_INTENT_DESIRED_HOME_ROW_BYTES
+    );
+    assert_eq!(
+        max_intent_desired_bound(3, 99),
+        3 * MAX_INTENT_DESIRED_HOME_ROW_BYTES
     );
     assert!(
         reply_upper_bound_v4(&report, 0, 0, report.screens.len(), 0, 0)
-            .saturating_add(max_intent_desired_bound(3))
+            .saturating_add(max_intent_desired_bound(3, 0))
             >= wire.len(),
         "pre-mutation plus full-map reserve covers the wire"
+    );
+}
+
+#[test]
+fn worst_case_home_row_matches_home_row_bound() {
+    use tiler_core::intent_data::{IntentData, IntentHome, MAX_HOME_IDENTITY_BYTES};
+    // Widest homed row: 128-byte window id, widest bool words, ten-digit
+    // ordinal, and four 256-byte identity fields of C0 controls (escaping
+    // worst case at both JSON layers). The measured single-row wire delta
+    // pins the home row bound exactly.
+    let report = decode_request(&envelope(serde_json::json!([]))).expect("decodes");
+    let mut engine = connected_engine("gen-1", HostCapabilities::default());
+    let mut reply = match eval_report(&mut engine, &report) {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    let field = "\u{1}".repeat(MAX_HOME_IDENTITY_BYTES);
+    let worst = IntentData::new(Some(false), Some(false)).with_home(IntentHome {
+        ordinal: u32::MAX,
+        manufacturer: Some(field.clone()),
+        model: Some(field.clone()),
+        serial: Some(field.clone()),
+        connector: Some(field),
+    });
+    let max_id = "w".repeat(128);
+    reply.intent_desired = vec![IntentDesire {
+        win: WindowId(max_id.clone()),
+        data: Some(worst),
+    }];
+    assert_eq!(validate_intent_desired_reason(&reply.intent_desired), None);
+    let wire = reply_wire(&reply);
+    let mut empty_reply = reply.clone();
+    empty_reply.intent_desired = Vec::new();
+    let empty_wire = reply_wire(&empty_reply);
+    let row_bytes = wire.len().saturating_sub(empty_wire.len());
+    assert_eq!(row_bytes, MAX_INTENT_DESIRED_HOME_ROW_BYTES);
+    assert_eq!(
+        max_intent_desired_bound(1, 1),
+        MAX_INTENT_DESIRED_HOME_ROW_BYTES
     );
 }
 

@@ -6702,6 +6702,7 @@ mod tests {
                 suppression_owned: None,
             },
             detached_surface: Some(crate::runtime_types::detached_ref(out, sid)),
+            home_seed: None,
         }
     }
 

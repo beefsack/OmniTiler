@@ -662,6 +662,7 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
                 suppression_owned: None,
             },
             detached_surface,
+            home_seed: None,
         });
     }
     windows.sort_by(|a, b| a.window.0.cmp(&b.window.0));

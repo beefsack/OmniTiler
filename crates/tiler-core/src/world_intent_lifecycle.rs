@@ -75,9 +75,14 @@ impl WorldTransaction<'_> {
             .application_identity
             .as_ref()
             .and_then(|identity| identity.process_id.as_deref());
-        self.world
-            .intent
-            .ingest_rows(own_pid, closed_ids, raw_windows, intent_records);
+        let restore_homes = self.connection.level_triggered_visibility();
+        self.world.intent.ingest_rows(
+            own_pid,
+            closed_ids,
+            raw_windows,
+            intent_records,
+            restore_homes,
+        );
     }
 
     /// A native pin can inherit a rule-only origin only across an observed
@@ -221,7 +226,7 @@ impl WorldTransaction<'_> {
             .intent
             .pending_intent
             .iter()
-            .map(|(id, data)| (id.clone(), *data))
+            .map(|(id, data)| (id.clone(), data.clone()))
             .collect();
         for (win, data) in pending {
             // Sticky-bearing restores commit only the exact prior into
@@ -384,7 +389,7 @@ impl WorldTransaction<'_> {
                 .intent
                 .pending_intent
                 .get(&win)
-                .copied()
+                .cloned()
                 .and_then(|data| data.sticky_prior)
             {
                 // Pending leaves first so the retained commit holds the

@@ -52,7 +52,7 @@ fn window_json(id: &str, rect: &str, native_ws: Option<&str>) -> String {
           \"layer\":0,\"shellSurface\":false,\"fullscreenOwner\":null,\"fullscreenExitable\":null,\
           \"suppressionAvailable\":null,\
           \"visibility\":{{\"visible\":true,\"suppressionOwned\":null}},\
-          \"detachedSurface\":null}}",
+          \"detachedSurface\":null,\"homeSeed\":null}}",
         x = frame[0],
         y = frame[1],
         w = frame[2],
