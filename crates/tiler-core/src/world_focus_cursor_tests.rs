@@ -641,6 +641,154 @@ fn cursor_refused_nonfocus_never_cancels_pending() {
     assert_eq!(still.id, pending.id);
 }
 
+/// Boot with A on the shown workspace, select the empty spare, admit
+/// B alone there, then select back to A's workspace: the shown
+/// destination for a later stay-send of B.
+fn sole_mover_setup() -> (WorldEngine, String, String) {
+    fn select(workspace: &str) -> WorldCommand {
+        WorldCommand::SelectWorkspace {
+            output: crate::directional::OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        }
+    }
+    let mut engine = engine();
+    let boot = engine
+        .handle_report_v4_for_test(&observe(1, vec![fact("win-a", "out-a", 0)], "win-a"))
+        .expect("admission observes");
+    let ring: Vec<String> = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    assert!(ring.len() >= 2, "same-output send needs a ring: {ring:?}");
+    let shown = boot
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("logical view");
+    let other = ring
+        .iter()
+        .find(|id| *id != &shown)
+        .expect("second workspace")
+        .clone();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            2,
+            vec![fact("win-a", "out-a", 0)],
+            "",
+            Some(10),
+            Some(select(&other)),
+        ),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select spare");
+    run_batched(&mut engine, &observe(3, windows(), "win-b"), &[]);
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(4, windows(), "win-a", Some(12), Some(select(&shown))),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select back");
+    (engine, shown, other)
+}
+
+fn send_b(target: &str, follow: bool) -> WorldCommand {
+    WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+        target_output: crate::directional::OutputId("out-a".to_owned()),
+        target_workspace: crate::directional::WorkspaceId(target.to_owned()),
+        follow,
+    }
+}
+
+/// User 2026-12-25: one batched report focuses B (sole member of its
+/// workspace) and sends it without follow to the already-shown source
+/// workspace. The cancelled pending focus must not publish, the
+/// retained slot must be gone, and the cursor must stop naming B.
+#[test]
+fn batched_focus_then_send_stay_cancels_pending_focus() {
+    let (mut engine, shown, _other) = sole_mover_setup();
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &report(5, windows(), "win-a", Some(20), Some(focus_cmd("win-b"))),
+        &[BatchedCommand::new(21, send_b(&shown, false))],
+    );
+    let send = settlements
+        .iter()
+        .find(|settlement| settlement.seq == 21)
+        .expect("send settles");
+    assert_not_rejected(&send.disposition, "stay-send B");
+    assert_eq!(
+        reply.focus_request, None,
+        "stay-send cancels the batched focus on the moved window"
+    );
+    assert!(
+        engine.tx(|tx| tx.world.focus.pending_focus.is_none()),
+        "retained pending focus is cancelled, not merely withheld"
+    );
+    assert_ne!(
+        engine.tx(|tx| tx.world.focus.logical_focus_cursor.clone()),
+        Some(WindowId("win-b".to_owned())),
+        "logical cursor stops naming the sent-away window"
+    );
+}
+
+/// A refused stay-send of the same window cancels nothing: the batched
+/// focus on B still retains and owns the cursor.
+#[test]
+fn batched_focus_then_refused_send_stay_keeps_pending_focus() {
+    let (mut engine, _shown, other) = sole_mover_setup();
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &report(5, windows(), "win-a", Some(20), Some(focus_cmd("win-b"))),
+        &[BatchedCommand::new(21, send_b(&other, false))],
+    );
+    let send = settlements
+        .iter()
+        .find(|settlement| settlement.seq == 21)
+        .expect("send settles");
+    assert!(
+        matches!(send.disposition, CommandDisposition::Refused(_)),
+        "send to B's own workspace must refuse; got {:?}",
+        send.disposition
+    );
+    let pending = reply
+        .focus_request
+        .clone()
+        .expect("refused send cancels nothing");
+    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        engine.tx(|tx| tx.execution_subject()),
+        Some(WindowId("win-b".to_owned())),
+        "refused send leaves the cursor on B"
+    );
+}
+
+/// Send with follow is unchanged: the batched focus+send-follow of B
+/// still retains a pending focus naming B.
+#[test]
+fn batched_focus_then_send_follow_keeps_pending_focus() {
+    let (mut engine, shown, _other) = sole_mover_setup();
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &report(5, windows(), "win-a", Some(20), Some(focus_cmd("win-b"))),
+        &[BatchedCommand::new(21, send_b(&shown, true))],
+    );
+    let send = settlements
+        .iter()
+        .find(|settlement| settlement.seq == 21)
+        .expect("send settles");
+    assert_not_rejected(&send.disposition, "follow-send B");
+    let pending = reply
+        .focus_request
+        .clone()
+        .expect("send with follow keeps pending focus on B");
+    assert_eq!(pending.target.0, "win-b");
+}
+
 /// Pending B refused by correlated feedback: the cursor resets to the
 /// eligible observed focus (A), never the abandoned target, while
 /// per-workspace history keeps B. The next implicit subject is A.

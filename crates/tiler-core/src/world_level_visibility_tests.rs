@@ -2113,6 +2113,357 @@ fn modal_on_modal_on_app_numbered_send_moves_all_three() {
     assert_settled(&engine, "modal-on-modal numbered send");
 }
 
+fn accepted_batched(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    queued: &[crate::world_report::BatchedCommand],
+) -> (
+    crate::world_report::WorldReplyV4,
+    Vec<crate::world_report::BatchDisposition>,
+) {
+    let issue = crate::world_engine::EventIssue {
+        owner: crate::ids::OwnerId::parse("adapter-1").expect("owner"),
+        correlation: crate::ids::CorrelationId::parse(&report.request_id).expect("correlation"),
+    };
+    match engine.handle_report_v4_batched(report, &issue, queued) {
+        (crate::world_run_v4::V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
+        (other, _) => panic!("expected accepted batch, got {other:?}"),
+    }
+}
+
+fn modal_chain_facts() -> Vec<WindowFact> {
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    vec![sfact("w1", "out-a", 0), w2, w3]
+}
+
+fn assert_chain_batch_cancelled(
+    engine: &mut WorldEngine,
+    reply: &crate::world_report::WorldReplyV4,
+    settlements: &[crate::world_report::BatchDisposition],
+    away: &str,
+    pending_was_on: &str,
+) {
+    for settlement in settlements {
+        assert!(
+            matches!(
+                settlement.disposition,
+                crate::world_report::CommandDisposition::Executed(_)
+            ),
+            "batch command must execute; got {settlement:?}"
+        );
+    }
+    assert_eq!(row(reply, "w1").workspace, away, "root sent away");
+    assert_eq!(
+        reply.focus_request, None,
+        "stay-send cancels pending focus on {pending_was_on} (whole modal chain moves)"
+    );
+    assert!(
+        engine.tx(|tx| tx.world.focus.pending_focus.is_none()),
+        "retained pending focus on {pending_was_on} is cancelled"
+    );
+    assert_ne!(
+        engine.tx(|tx| tx.world.focus.logical_focus_cursor.clone()),
+        Some(WindowId(pending_was_on.to_owned())),
+        "logical cursor stops naming {pending_was_on}"
+    );
+}
+
+/// User 2026-12-25 stay-send cancellation covers the whole modal
+/// chain: sending the deepest dialog swaps the mover to the root, so
+/// a pending focus on the intermediate dialog cancels too.
+#[test]
+fn batched_focus_intermediate_then_send_deepest_dialog_stay_cancels_pending() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let facts = modal_chain_facts();
+    let introduced = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    for window in ["w2", "w3"] {
+        assert_eq!(
+            row(&introduced, window).workspace,
+            home,
+            "{window} homed at root"
+        );
+    }
+    let focus_w2 = WorldCommand::Focus {
+        window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+    };
+    let send_w3_stay = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: WorkspaceId(away.clone()),
+        follow: false,
+    };
+    let (reply, settlements) = accepted_batched(
+        &mut engine,
+        &report(3, facts.clone(), Some(10), Some(focus_w2), "w3"),
+        &[crate::world_report::BatchedCommand::new(11, send_w3_stay)],
+    );
+    assert_chain_batch_cancelled(&mut engine, &reply, &settlements, &away, "w2");
+}
+
+/// Sending the root without follow moves every dialog in its chain,
+/// so a pending focus on the deepest dialog cancels too.
+#[test]
+fn batched_focus_deepest_then_send_root_stay_cancels_pending() {
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let facts = modal_chain_facts();
+    let introduced = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    for window in ["w2", "w3"] {
+        assert_eq!(
+            row(&introduced, window).workspace,
+            home,
+            "{window} homed at root"
+        );
+    }
+    let focus_w3 = WorldCommand::Focus {
+        window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+    };
+    let send_w1_stay = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: WorkspaceId(away.clone()),
+        follow: false,
+    };
+    let (reply, settlements) = accepted_batched(
+        &mut engine,
+        &report(3, facts.clone(), Some(10), Some(focus_w3), "w1"),
+        &[crate::world_report::BatchedCommand::new(11, send_w1_stay)],
+    );
+    assert_chain_batch_cancelled(&mut engine, &reply, &settlements, &away, "w3");
+}
+
+fn ho_fact(window: &str, native: &str, x: i32) -> WindowFact {
+    let mut row = sfact(window, "out-a", x);
+    row.sticky = Some(false);
+    row.suppression_available = Some(true);
+    row.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+    row
+}
+
+fn ho_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    focused: &str,
+    current: &str,
+) -> WorldReportV4 {
+    let natives = ["native-1", "native-2"];
+    let counts: Vec<u32> = natives
+        .iter()
+        .map(|native| {
+            windows
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        &w.native_workspace,
+                        crate::world_report::NativeWorkspaceFact::Value(n)
+                        if n == native
+                    )
+                })
+                .count() as u32
+        })
+        .collect();
+    let mut report = report(seq, windows, command_seq, command, focused);
+    report.native = vec![crate::world_report::NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["native-1".to_owned(), "native-2".to_owned()],
+        current_native: Some(current.to_owned()),
+        occupancy: counts
+            .into_iter()
+            .enumerate()
+            .map(|(i, count)| crate::world_report::NativeOccupancy {
+                native: format!("native-{}", i + 1),
+                count: Some(count),
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }];
+    report
+}
+
+fn host_owned_root_and_dialog() -> (WorldEngine, Vec<WindowFact>, String, String) {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_dynamic_roster: true,
+            native_selector_scope: crate::connection::NativeSelectorScope::AllOutputs,
+            window_suppression: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            crate::connection::RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("host-owned generation");
+    let mut w2 = ho_fact("w2", "native-2", 100);
+    transient(&mut w2, "w1");
+    let facts = vec![ho_fact("w1", "native-1", 0), w2];
+    let boot = accepted(
+        &mut engine,
+        &ho_report(1, facts.clone(), None, None, "w1", "native-1"),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert_eq!(ring.len(), 2, "host-owned boot ring: {ring:?}");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    assert_eq!(row(&boot, "w2").workspace, away, "dialog own home");
+    assert_eq!(row(&boot, "w1").workspace, home, "root stays home");
+    (engine, facts, home, away)
+}
+
+fn assert_pending_survives(
+    engine: &mut WorldEngine,
+    reply: &crate::world_report::WorldReplyV4,
+    settlements: &[crate::world_report::BatchDisposition],
+    expected: &str,
+    context: &str,
+) {
+    for settlement in settlements {
+        assert!(
+            matches!(
+                settlement.disposition,
+                crate::world_report::CommandDisposition::Executed(_)
+            ),
+            "{context}: settlement executed, got {settlement:?}"
+        );
+    }
+    let pending = reply
+        .focus_request
+        .as_ref()
+        .unwrap_or_else(|| panic!("{context}: stay-send kept pending focus on {expected}"));
+    assert_eq!(
+        pending.target,
+        WindowId(expected.to_owned()),
+        "{context}: pending target"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.world.focus.pending_focus.clone().map(|p| p.target)),
+        Some(WindowId(expected.to_owned())),
+        "{context}: retained pending"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.world.focus.logical_focus_cursor.clone()),
+        Some(WindowId(expected.to_owned())),
+        "{context}: cursor still names {expected}"
+    );
+}
+
+#[test]
+fn host_owned_send_dialog_stay_keeps_pending_on_owner() {
+    let (mut engine, facts, home, away) = host_owned_root_and_dialog();
+    // Pending focus on the owner root from an earlier report.
+    let (focused, _) = crate::world_v4_support_tests::accepted_with_settlements(
+        &mut engine,
+        &ho_report(
+            5,
+            facts.clone(),
+            Some(12),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+            }),
+            "w2",
+            "native-2",
+        ),
+    );
+    assert_eq!(
+        focused.focus_request.as_ref().map(|p| p.target.clone()),
+        Some(WindowId("w1".to_owned())),
+        "pending on owner retained before send"
+    );
+    // Send the dialog itself (sole member of away) home without follow.
+    // On a host-owned host it moves alone; the owner did not move, so
+    // its pending focus must survive.
+    let (reply, settlements) = crate::world_v4_support_tests::accepted_with_settlements(
+        &mut engine,
+        &ho_report(
+            6,
+            facts.clone(),
+            Some(13),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(home.clone()),
+                follow: false,
+            }),
+            "w2",
+            "native-2",
+        ),
+    );
+    assert_eq!(row(&reply, "w2").workspace, home, "dialog sent home alone");
+    assert_pending_survives(&mut engine, &reply, &settlements, "w1", "dialog send");
+    let _ = away;
+}
+
+#[test]
+fn host_owned_send_root_stay_keeps_pending_on_dialog() {
+    let (mut engine, facts, _home, away) = host_owned_root_and_dialog();
+    // Pending focus on the dialog from an earlier report.
+    let (focused, _) = crate::world_v4_support_tests::accepted_with_settlements(
+        &mut engine,
+        &ho_report(
+            5,
+            facts.clone(),
+            Some(12),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+            "native-1",
+        ),
+    );
+    assert_eq!(
+        focused.focus_request.as_ref().map(|p| p.target.clone()),
+        Some(WindowId("w2".to_owned())),
+        "pending on dialog retained before send"
+    );
+    // Send the root (sole member of home) away without follow. Core
+    // does not home dialogs with their root on a host-owned host, so
+    // the dialog did not move and its pending focus must survive.
+    let (reply, settlements) = crate::world_v4_support_tests::accepted_with_settlements(
+        &mut engine,
+        &ho_report(
+            6,
+            facts.clone(),
+            Some(13),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(away.clone()),
+                follow: false,
+            }),
+            "w1",
+            "native-1",
+        ),
+    );
+    assert_eq!(row(&reply, "w1").workspace, away, "root sent away");
+    assert_eq!(
+        row(&reply, "w2").workspace,
+        away,
+        "dialog keeps its own home (already away)"
+    );
+    assert_pending_survives(&mut engine, &reply, &settlements, "w2", "root send");
+}
+
 #[test]
 fn modal_on_nonmodal_dialog_on_app_send_moves_only_the_pair() {
     let mut engine = engine_with_caps(caps_level());

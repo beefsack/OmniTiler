@@ -37,6 +37,12 @@ pub(crate) struct TransactionScratch {
     pub(crate) click_output_latched: bool,
     /// Command whose provisional selection was pruned before its focus could publish.
     pub(crate) pruned_selection_command: Option<u64>,
+    /// Windows whose pending focus an accepted send without follow
+    /// cancelled this run (User 2026-12-25). The batch success tail
+    /// consumes the list per command to drop their not-yet-drained
+    /// same-batch focus effects; refusal rollback restores it with the
+    /// pre-command image, so a refused send records nothing.
+    pub(crate) send_cancelled_focus: Vec<WindowId>,
     pub(crate) pending_policy_selections: Vec<PendingSelection>,
     /// Retention-widened return view flights minted this report: the
     /// settlement hold for same-report policy flights applies only to

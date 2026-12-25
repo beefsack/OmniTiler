@@ -437,6 +437,102 @@ impl WorldTransaction<'_> {
                     TransferKind::Window(window) => Some(window.clone()),
                     _ => None,
                 };
+                // User 2026-12-25: an accepted send without follow that
+                // moves a window cancels any pending focus still
+                // targeting it, and the logical cursor stops naming
+                // it. The moved set is the whole modal chain: the
+                // mover, the commanded window and its owner ancestors,
+                // and every staged dialog whose transient root is the
+                // mover, because modal homing moves the chain with its
+                // root. Cancel here, at command acceptance in this Ok
+                // branch: the Err branch cancels nothing and the batch
+                // loop restores the pre-command image on refusal, so
+                // no cancelled focus can survive behind a refused
+                // send. Waiting until the transfer is proved would
+                // leave the stale request publishing (and able to
+                // freeze into roster plans) until then. Same-batch
+                // focus effects not yet drained are dropped by the run
+                // tail from the scratch record.
+                if !retained.target.follow
+                    && let Some(mover) = &mover
+                {
+                    let mut cancelled: BTreeSet<WindowId> = BTreeSet::from([mover.clone()]);
+                    if let Some(commanded) = focus_target {
+                        let mut visited: BTreeSet<WindowId> = BTreeSet::new();
+                        let mut current = commanded.clone();
+                        loop {
+                            if !visited.insert(current.clone()) {
+                                break;
+                            }
+                            cancelled.insert(current.clone());
+                            // The mover itself moved; its owners did
+                            // not (a modal swap already rewrote the
+                            // mover to the root, so ascending past it
+                            // would cancel windows that stayed).
+                            if current == *mover {
+                                break;
+                            }
+                            let Some(fact) = self.world.staged.facts.get(&current) else {
+                                break;
+                            };
+                            if fact.modal != Some(true) {
+                                break;
+                            }
+                            let Some(owner) = fact.owner.clone() else {
+                                break;
+                            };
+                            current = owner;
+                        }
+                    }
+                    // Dialogs homed with the mover move only where
+                    // core homes them (non-host-owned, as in modal
+                    // homing); on a host-owned host they keep their
+                    // own homes and their pending focus survives.
+                    if !self.connection.host_owned_workspace_domains() {
+                        let staged: Vec<WindowId> =
+                            self.world.staged.facts.keys().cloned().collect();
+                        for window in staged {
+                            if let crate::world_members::TransientRoot::Root(root) =
+                                self.transient_root(&window)
+                                && root == *mover
+                            {
+                                cancelled.insert(window);
+                            }
+                        }
+                    }
+                    if self
+                        .world
+                        .focus
+                        .pending_focus
+                        .as_ref()
+                        .is_some_and(|pending| cancelled.contains(&pending.target))
+                    {
+                        self.world.focus.pending_focus = None;
+                    }
+                    if self
+                        .world
+                        .focus
+                        .pending_warp
+                        .as_ref()
+                        .is_some_and(|warp| cancelled.contains(&warp.target))
+                    {
+                        self.world.focus.pending_warp = None;
+                    }
+                    if self
+                        .world
+                        .focus
+                        .logical_focus_cursor
+                        .as_ref()
+                        .is_some_and(|cursor| cancelled.contains(cursor))
+                    {
+                        self.world.focus.logical_focus_cursor = None;
+                    }
+                    self.world
+                        .focus
+                        .batch_command_focus
+                        .retain(|window| !cancelled.contains(window));
+                    self.scratch.send_cancelled_focus.extend(cancelled);
+                }
                 // Follow focus names the commanded window (see above):
                 // a distinct commanded dialog is fenced off when known
                 // minimised, so no focus request on any route names it;

@@ -9,7 +9,9 @@
 //! equality, target loss, or cause-specific safety/refusal settles it.
 //! Re-emission never marks the request attempted in core.
 //! Non-focus commands (including refused ones, in any batch) never cancel
-//! the pending request.
+//! the pending request, with one exception (User 2026-12-25): an accepted
+//! send without follow that moves the pending target cancels it at
+//! acceptance (see `settle_send`); a refused send cancels nothing.
 
 use crate::world_diagnostics::{
     DiagnosticKind, DiagnosticSink, diag_id, emit_trace, reborrow_sink, trace_enabled,

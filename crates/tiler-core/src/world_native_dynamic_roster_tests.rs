@@ -2884,14 +2884,16 @@ fn shared_roster_plan_focus_return_publishes_and_unrelated_publishes() {
 }
 
 #[test]
-fn shared_plan_freeze_withholds_focus_outside_projections() {
+fn shared_batched_focus_send_stay_cancels_pending_focus() {
     use crate::ids::{CorrelationId, OwnerId};
     use crate::world_report::BatchedCommand;
     // F1 production path: one batched report focuses win-b on ws-2 and
     // sends it to ws-1 without follow. The send's same-report plan
-    // prunes ws-2 (projections [ws-1, ws-3]), so the ws-2 grant cannot
-    // resolve through the plan: it must not freeze into plan.focus nor
-    // publish on the reply, while the plan itself still forms.
+    // prunes ws-2 (projections [ws-1, ws-3]). User 2026-12-25: sending
+    // the focused window away without following cancels any focus
+    // still pending for it, so no grant naming ws-2 freezes into
+    // plan.focus or publishes on the reply, the retained slot itself
+    // is gone (not merely withheld), and the plan itself still forms.
     fn obs3(counts: [u32; 3]) -> NativeObservation {
         let mut row = obs("out-a", &["native-1", "native-2", "native-3"], "native-1");
         for (slot, count) in row.occupancy.iter_mut().zip(counts) {
@@ -2977,11 +2979,20 @@ fn shared_plan_freeze_withholds_focus_outside_projections() {
     );
     assert_eq!(
         plan.focus, None,
-        "grant naming the pruned ws-2 is not frozen into the plan"
+        "no focus grant freezes into the plan after the stay-send cancels it"
     );
     assert_eq!(
         reply.focus_request, None,
-        "grant naming the pruned ws-2 is withheld, not published unresolvable"
+        "cancelled stay-send focus publishes no request"
+    );
+    assert!(
+        engine.tx(|tx| tx.world.focus.pending_focus.is_none()),
+        "the retained pending focus itself is cancelled by the stay-send"
+    );
+    assert_ne!(
+        engine.tx(|tx| tx.world.focus.logical_focus_cursor.clone()),
+        Some(WindowId("win-b".to_owned())),
+        "the logical focus cursor stops naming the sent-away window"
     );
 }
 
@@ -4773,4 +4784,116 @@ fn returning_seeding_skips_unknown_sticky_fact() {
         "unknown-sticky fact does not seed the returning slot: {:?}",
         back_reply.workspaces
     );
+}
+#[test]
+fn shared_plan_freeze_withholds_focus_minted_after_stay_send() {
+    use crate::ids::{CorrelationId, OwnerId};
+    use crate::world_report::BatchedCommand;
+    // Reachability for the `freeze_shared_roster_focus` resolvability
+    // guard after the User 2026-12-25 stay-send cancellation: a focus
+    // command issued AFTER the send in the same batch is a newer
+    // decision the cancellation must not touch, but it still mints
+    // against the staged (pre-move) scope ws-2, which the send's plan
+    // prunes. The guard withholds that grant from the plan and the
+    // reply while keeping the retained slot; without it the plan
+    // would freeze an unresolvable grant.
+    fn obs3(counts: [u32; 3]) -> NativeObservation {
+        let mut row = obs("out-a", &["native-1", "native-2", "native-3"], "native-1");
+        for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+            slot.count = Some(count);
+        }
+        row
+    }
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut boot = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![obs3([1, 1, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring = ring_ids(&boot_reply, "out-a");
+    let mut batched = boot.clone();
+    batched.observation_seq = 2;
+    batched.request_seq = 2;
+    batched.request_id = "req-2".to_owned();
+    batched.focused_global = "win-b".to_owned();
+    let issue = crate::world_engine::EventIssue {
+        owner: OwnerId::parse("adapter-1").expect("owner"),
+        correlation: CorrelationId::parse("req-2").expect("correlation"),
+    };
+    let queued = vec![
+        BatchedCommand::new(
+            2,
+            WorldCommand::Send {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(ring[0].clone()),
+                follow: false,
+            },
+        ),
+        BatchedCommand::new(
+            3,
+            WorldCommand::Focus {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            },
+        ),
+    ];
+    let (outcome, settlements) = engine.handle_report_v4_batched(&batched, &issue, &queued);
+    let reply = match outcome {
+        crate::world_run_v4::V4RunOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted batch, got {other:?}"),
+    };
+    assert_eq!(refusal(&settlements, 2), None, "send executes");
+    assert_eq!(refusal(&settlements, 3), None, "focus executes");
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("send creates a same-report shared-roster plan");
+    assert_eq!(
+        plan.projections.get(&OutputId("out-a".to_owned())).cloned(),
+        Some(vec![ring[0].clone(), ring[2].clone()]),
+        "plan prunes ws-2: {:?}",
+        plan.projections
+    );
+    assert_eq!(
+        plan.focus, None,
+        "grant naming the pruned ws-2 is not frozen into the plan"
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "grant naming the pruned ws-2 is withheld, not published unresolvable"
+    );
+    let pending = engine
+        .tx(|tx| tx.world.focus.pending_focus.clone())
+        .expect("post-send focus decision stays retained, not cancelled");
+    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending.workspace, ring[1],
+        "minted against staged ws-2 scope"
+    );
+    assert_eq!(pending.cmd_seq, Some(3));
 }

@@ -1120,6 +1120,29 @@ impl WorldTransaction<'_> {
         {
             self.world.staged.batch_focus_issued = true;
         }
+        // An accepted send without follow under this command cancelled
+        // any pending focus on the moved window (User 2026-12-25):
+        // drop its not-yet-drained same-batch focus effects at this
+        // same FIFO point, so a later focus command in the batch can
+        // still re-decide. The scratch list is consumed per command.
+        let cancelled = std::mem::take(&mut self.scratch.send_cancelled_focus);
+        if !cancelled.is_empty() {
+            effects.retain(|existing| {
+                existing.kind != EffectKind::Focus || !cancelled.contains(&existing.target)
+            });
+            if self
+                .world
+                .focus
+                .logical_focus_cursor
+                .as_ref()
+                .is_some_and(|cursor| cancelled.contains(cursor))
+            {
+                self.world.focus.logical_focus_cursor = None;
+            }
+            self.world.staged.batch_focus_issued = effects
+                .iter()
+                .any(|existing| existing.kind == EffectKind::Focus);
+        }
         dispositions.push(BatchDisposition {
             seq: command_seq,
             disposition,

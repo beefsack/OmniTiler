@@ -800,7 +800,11 @@ impl WorldTransaction<'_> {
     /// (`plan.focus` stays `None`, held back from this reply) while the
     /// plan's steps publish unaffected. Together with the topology
     /// release in `settle_shared_roster` this is one rule: a plan owns
-    /// a focus grant only while it can resolve it.
+    /// a focus grant only while it can resolve it. The guard stays
+    /// reachable after the User 2026-12-25 stay-send cancellation: a
+    /// focus decision minted after such a send in the same batch
+    /// freezes against the staged pre-move scope, which the plan may
+    /// prune (see `shared_plan_freeze_withholds_focus_minted_after_stay_send`).
     pub(crate) fn freeze_shared_roster_focus(&mut self, focus: Option<FocusRequest>) {
         if let Some(pending) = &mut self.world.settlement.shared_roster.pending
             && pending.plan.revision == self.world.staged.revision
