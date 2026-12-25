@@ -1150,3 +1150,116 @@ fn swap_source_unknown_sticky_flags_only_unproven() {
     missing_engine.world.workspace.members.insert(id, state);
     assert!(missing_engine.swap_source_unknown_sticky(&key));
 }
+
+/// Boot win-a/win-b on two outputs, then send win-a right: an
+/// outstanding Window transfer carries win-a to out-b's current
+/// workspace. Returns (win-a home output, home workspace, target
+/// output, target workspace).
+fn send_win_a_right(engine: &mut WorldEngine) -> (String, String, String, String) {
+    let boot = accepted(
+        engine,
+        &two_output_report(
+            1,
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        ),
+    );
+    let home = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("win-a boot row");
+    let (home_out, home_ws) = (home.output.0.clone(), home.workspace.clone());
+    let mut report = two_output_report(
+        2,
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+    );
+    report.focused_global = "win-a".to_owned();
+    report.foreground_known = true;
+    report.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    report.command_seq = Some(2);
+    report.command = Some(WorldCommand::SendDirectional {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+        direction: crate::directional::Direction::Right,
+        follow: false,
+    });
+    let sent = accepted(engine, &report);
+    let transfer = sent
+        .transfers
+        .iter()
+        .find(|transfer| {
+            matches!(&transfer.kind, crate::world_report::TransferKind::Window(w) if w.0 == "win-a")
+        })
+        .expect("send leaves an outstanding window transfer");
+    (
+        home_out,
+        home_ws,
+        transfer.target_output.0.clone(),
+        transfer.target_workspace.clone(),
+    )
+}
+
+#[test]
+fn omitted_on_incomplete_inventory_holds_outstanding_transfer() {
+    // A window with an outstanding transfer that is omitted from an
+    // incomplete inventory (the shape KDE/GNOME/macOS report for an
+    // unreadable window: no fact, no held row, inventory_complete
+    // false) is treated as held: it keeps its retained home and
+    // publishes Hold membership, never Controlled at the transfer
+    // target. Complete-inventory omission is proven departure and
+    // is unchanged.
+    let mut engine = engine();
+    let (_home_out, _home_ws, target_out, target_ws) = send_win_a_right(&mut engine);
+    let mut omitted = two_output_report(3, vec![fact("win-b", "out-b", 800)]);
+    omitted.inventory_complete = false;
+    let reply = accepted(&mut engine, &omitted);
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("omitted window keeps exactly one row");
+    assert!(
+        matches!(row.membership_authority, ScopeAuthority::Hold(_)),
+        "omitted-on-incomplete window publishes Hold membership, got {:?}",
+        row.membership_authority
+    );
+    assert_eq!(row.output.0, target_out);
+    assert_eq!(
+        row.workspace, target_ws,
+        "retained (committed send) home, with Hold membership"
+    );
+}
+
+#[test]
+fn present_window_transfer_not_stalled_by_incomplete_inventory() {
+    // The same incomplete inventory with the transferred window
+    // present (another window omitted) must not stall the ordinary
+    // transfer: the redirect row stays Controlled at the target.
+    let mut engine = engine();
+    let (_home_out, _home_ws, target_out, target_ws) = send_win_a_right(&mut engine);
+    let mut gapped = two_output_report(
+        3,
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+    );
+    gapped.inventory_complete = false;
+    let reply = accepted(&mut engine, &gapped);
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("present transferred window row");
+    assert_eq!(
+        row.membership_authority,
+        ScopeAuthority::Controlled,
+        "present window keeps Controlled membership on an incomplete inventory"
+    );
+    assert_eq!(row.output.0, target_out);
+    assert_eq!(row.workspace, target_ws);
+    assert!(
+        reply.transfers.iter().any(|transfer| {
+            !transfer.held
+                && matches!(&transfer.kind, crate::world_report::TransferKind::Window(w) if w.0 == "win-a")
+        }),
+        "ordinary transfer is not held by the gapped inventory: {:?}",
+        reply.transfers
+    );
+}

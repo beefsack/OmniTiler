@@ -89,10 +89,12 @@ impl WorldTransaction<'_> {
             .any(|held| held.window == *window)
     }
 
-    /// Narrow hold in either form: a staged held row, or a derived
-    /// classification hold from a present derived entry. A missing
-    /// derived entry is not a narrow hold for publication lanes:
-    /// omitted and synthetic carriers keep their lane authority (the
+    /// Narrow hold in any form: a staged held row, a derived
+    /// classification hold from a present derived entry, or omission
+    /// from an incomplete inventory with no staged fact (the shape
+    /// adapters report for one unreadable window: no fact, no held
+    /// row, `inventory_complete: false`). Complete-inventory
+    /// omission keeps lane authority (proven departure; the
     /// fail-closed carrier in `derived_for` still governs
     /// classification consumers). A narrowly held window keeps its
     /// retained home and authorizes no membership control.
@@ -104,6 +106,8 @@ impl WorldTransaction<'_> {
                 .derived
                 .get(window)
                 .is_some_and(|derived| derived.hold)
+            || (!self.world.staged.observation.inventory_complete
+                && !self.world.staged.facts.contains_key(window))
     }
 
     /// Whether one window stages hidden this report: raw minimized or

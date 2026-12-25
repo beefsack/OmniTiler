@@ -388,17 +388,20 @@ impl WorldTransaction<'_> {
             // Only a return bringing owned workspaces back skips the
             // bootstrap mint: an origin that owned none (riders only)
             // would reclaim nothing and stand with an empty ring and
-            // no view, so it bootstraps like any fresh display.
-            let origins: Vec<String> = self
-                .world
-                .workspace
-                .displaced
-                .iter()
-                .filter(|(_, entry)| !entry.owned.is_empty())
-                .map(|(origin, _)| origin.clone())
-                .collect();
+            // no view, so it bootstraps like any fresh display. Match
+            // over every displaced origin first (the reclaim scan's
+            // ambiguity fence sees the same sibling set), then keep
+            // only owned returns.
+            let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
             self.matched_physical_returns(&live_refs, &origins)
                 .into_iter()
+                .filter(|(origin, _)| {
+                    self.world
+                        .workspace
+                        .displaced
+                        .get(origin)
+                        .is_some_and(|entry| !entry.owned.is_empty())
+                })
                 .map(|(_, handle)| handle)
                 .collect()
         };

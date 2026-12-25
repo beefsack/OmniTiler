@@ -447,7 +447,7 @@ impl WorldTransaction<'_> {
                 RosterSlot::Existing(native) => Some(native.as_str()),
                 RosterSlot::Append(_) => None,
             });
-        if baseline_index.is_some() != plan_index.is_some() || baseline_native != plan_native {
+        if baseline_index.is_none() || plan_index.is_none() || baseline_native != plan_native {
             return true;
         }
         plan.views.iter().any(|view| {

@@ -2872,3 +2872,384 @@ fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
         "focus for the returned window is withheld while its workspace is unbound"
     );
 }
+
+/// Five-report variant of the test above: the disconnect plan
+/// settles first (report 3 actuates it), then an unrelated plan
+/// goes pending (report 4: win-c takes the last workspace), then
+/// out-b returns with an explicit focus in the same report
+/// (report 5). The unrelated plan never names win-b or out-b, so
+/// the gate must still withhold the grant while b0 has no native
+/// binding; a grant published here would be spent by the adapter
+/// against an unbound workspace and dropped. Once the unrelated
+/// plan settles (report 6) the retained grant publishes.
+#[test]
+fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
+    use crate::world_roster::{
+        NativeHome, RosterFeedback, RosterReadback, RosterSlot, RosterStepFeedback,
+        RosterStepStatus, SharedRosterPlan,
+    };
+
+    fn obs_counts(output: &str, order: &[&str], counts: &[u32]) -> NativeObservation {
+        let mut row = obs(output, order, "native-1");
+        for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+            slot.count = Some(*count);
+        }
+        row
+    }
+    fn scr(output: &str, x: i32, serial: &str) -> crate::world_report::ScreenReport {
+        let mut row = screen(output, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some(format!("{output}-model"));
+        row.identity.serial = Some(serial.to_owned());
+        row
+    }
+    fn exact_feedback(plan: &SharedRosterPlan, appended_ids: &[&str]) -> RosterFeedback {
+        let mut order = plan.baseline.native_order.clone();
+        let mut appended = std::collections::BTreeMap::new();
+        let mut steps = std::collections::BTreeMap::new();
+        let mut append_iter = appended_ids.iter();
+        for slot in &plan.slots {
+            if let RosterSlot::Append(step) = slot {
+                let native = (*append_iter.next().expect("appended id")).to_owned();
+                let before = order.clone();
+                order.push(native.clone());
+                appended.insert(step.clone(), native);
+                steps.insert(
+                    step.clone(),
+                    RosterStepFeedback {
+                        status: RosterStepStatus::Appended,
+                        before: Some(RosterReadback::Order(before)),
+                        after: Some(RosterReadback::Order(order.clone())),
+                    },
+                );
+            }
+        }
+        let resolve = |slot: &RosterSlot| match slot {
+            RosterSlot::Existing(native) => native.clone(),
+            RosterSlot::Append(step) => appended[step].clone(),
+        };
+        for member in &plan.members {
+            steps.insert(
+                member.step_id.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Applied,
+                    before: Some(RosterReadback::Home(member.before.clone())),
+                    after: Some(RosterReadback::Home(NativeHome {
+                        output: member.output.clone(),
+                        native: resolve(&member.target),
+                    })),
+                },
+            );
+        }
+        for view in &plan.views {
+            steps.insert(
+                view.step_id.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Applied,
+                    before: Some(RosterReadback::Current(view.before.clone())),
+                    after: Some(RosterReadback::Current(resolve(&view.target))),
+                },
+            );
+        }
+        for removal in &plan.removals {
+            let before = order.clone();
+            order.retain(|id| id != &removal.native);
+            steps.insert(
+                removal.step_id.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Applied,
+                    before: Some(RosterReadback::Order(before)),
+                    after: Some(RosterReadback::Order(order.clone())),
+                },
+            );
+        }
+        RosterFeedback {
+            operation_id: plan.operation_id.clone(),
+            generation: plan.generation.clone(),
+            revision: plan.revision,
+            steps,
+        }
+    }
+    fn accepted_feedback(
+        engine: &mut WorldEngine,
+        report: &WorldReportV4,
+        feedback: &RosterFeedback,
+    ) -> WorldReplyV4 {
+        let run = engine
+            .handle_report_with_roster_feedback_and_prepare(
+                report,
+                &[],
+                &crate::world_admit_v4::StructuralCoreAdmissionGate,
+                feedback,
+                |_| Ok::<(), std::convert::Infallible>(()),
+            )
+            .unwrap_or_else(|e| match e {});
+        match run.outcome {
+            WorldOutcome::Accepted(reply) => reply,
+            other => panic!("expected accepted, got {other:?}"),
+        }
+    }
+
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+
+    // Report 1: boot both outputs, one window each on native-1.
+    let mut base = report_full(
+        1,
+        1,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        obs_counts("out-a", &["native-1", "native-2"], &[2, 0]),
+        obs_counts("out-b", &["native-1", "native-2"], &[2, 0]),
+    ];
+    let boot = accepted(&mut engine, &base);
+    let ring_a = ring_ids(&boot, "out-a");
+    let ring_b = ring_ids(&boot, "out-b");
+    assert_eq!(ring_a.len(), 2);
+    assert_eq!(ring_b.len(), 2);
+    assert!(engine.desired_shared_roster_plan().is_none());
+
+    // Report 2: out-b unplugs; win-b reports on the survivor.
+    let mut disc = report_full(
+        2,
+        2,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![obs_counts("out-a", &["native-1", "native-2"], &[2, 0])];
+    let _disc_reply = accepted(&mut engine, &disc);
+    let disc_plan = engine
+        .desired_shared_roster_plan()
+        .expect("disconnect plan pending")
+        .clone();
+    assert!(
+        disc_plan
+            .members
+            .iter()
+            .any(|member| member.window.0 == "win-b"),
+        "disconnect plan moves win-b: {disc_plan:?}"
+    );
+
+    // Report 3: KWin actuates the disconnect plan; it settles.
+    let mut applied = report_full(
+        3,
+        3,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    applied.native = vec![obs_counts(
+        "out-a",
+        &["native-1", "native-2", "native-3"],
+        &[1, 1, 0],
+    )];
+    let _applied_reply = accepted_feedback(
+        &mut engine,
+        &applied,
+        &exact_feedback(&disc_plan, &["native-3"]),
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "disconnect plan settled in report 3"
+    );
+    let settled = engine
+        .settled_shared_roster()
+        .expect("settled roster after report 3");
+    assert_eq!(
+        settled.projections.get(&OutputId("out-a".to_owned())),
+        Some(&vec![
+            ring_a[0].clone(),
+            ring_b[0].clone(),
+            ring_b[1].clone()
+        ]),
+        "settled survivor projection after report 3"
+    );
+
+    // Report 4: win-c opens on native-3 (b1); an unrelated plan
+    // appends native-4 without naming win-b or out-b.
+    let mut opened = report_full(
+        4,
+        4,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+            host_fact("win-c", "out-a", "native-3", 120),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    opened.native = vec![obs_counts(
+        "out-a",
+        &["native-1", "native-2", "native-3"],
+        &[1, 1, 1],
+    )];
+    let _opened_reply = accepted(&mut engine, &opened);
+    let unrelated_plan = engine
+        .desired_shared_roster_plan()
+        .expect("unrelated plan pending after report 4")
+        .clone();
+    assert!(
+        unrelated_plan
+            .members
+            .iter()
+            .all(|member| member.window.0 != "win-b")
+            && unrelated_plan.views.is_empty()
+            && !unrelated_plan
+                .projections
+                .contains_key(&OutputId("out-b".to_owned())),
+        "report 4 plan is unrelated to win-b/out-b: {unrelated_plan:?}"
+    );
+
+    // Report 5: out-b returns, win-b reports on it, and the user
+    // focuses win-b in the same report.
+    let mut ret = report_full(
+        5,
+        5,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-2", 1928),
+            host_fact("win-c", "out-a", "native-3", 120),
+        ],
+        vec![],
+        "win-a",
+        Some(5),
+        Some(WorldCommand::Focus {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+        }),
+    );
+    ret.native = vec![
+        obs_counts("out-a", &["native-1", "native-2", "native-3"], &[1, 1, 1]),
+        obs_counts("out-b", &["native-1", "native-2", "native-3"], &[1, 1, 1]),
+    ];
+    let (reply5, settlements5) = accepted_with_settlements(&mut engine, &ret);
+    assert_eq!(refusal(&settlements5, 5), None);
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "unrelated plan still pending at the return"
+    );
+    let row_b = reply5
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("returned window row");
+    assert_eq!(row_b.output.0, "out-b");
+    assert_eq!(row_b.workspace, ring_b[0]);
+    assert!(
+        reply5
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-b")
+            .all(|row| row.native_binding.is_none()),
+        "return reply binds no native slot on the returning display: {:?}",
+        reply5
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-b")
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reply5.focus_request, None,
+        "focus for win-b is withheld while the unrelated plan pends and b0 is unbound"
+    );
+
+    // Report 6: the topology changed under the unrelated plan
+    // (out-b returned), so the adapter's witness no longer matches
+    // and the append step comes back refused with no write. Core
+    // exits the epoch via refusal recovery and replans from actual
+    // state; the retained grant then publishes against the newly
+    // observed binding.
+    let mut settled_report = ret.clone();
+    settled_report.command_seq = None;
+    settled_report.command = None;
+    settled_report.observation_seq = 6;
+    settled_report.request_seq = 6;
+    settled_report.request_id = "req-6".to_owned();
+    settled_report.native = vec![
+        obs_counts("out-a", &["native-1", "native-2", "native-3"], &[1, 1, 1]),
+        obs_counts("out-b", &["native-1", "native-2", "native-3"], &[1, 1, 1]),
+    ];
+    let append_step = unrelated_plan
+        .slots
+        .iter()
+        .find_map(|slot| match slot {
+            RosterSlot::Append(step) => Some(step.clone()),
+            RosterSlot::Existing(_) => None,
+        })
+        .expect("unrelated plan appends");
+    let refused_order = RosterReadback::Order(vec![
+        "native-1".to_owned(),
+        "native-2".to_owned(),
+        "native-3".to_owned(),
+    ]);
+    let refused = RosterFeedback {
+        operation_id: unrelated_plan.operation_id.clone(),
+        generation: unrelated_plan.generation.clone(),
+        revision: unrelated_plan.revision,
+        steps: std::collections::BTreeMap::from([(
+            append_step,
+            RosterStepFeedback {
+                status: RosterStepStatus::Refused,
+                before: Some(refused_order.clone()),
+                after: Some(refused_order),
+            },
+        )]),
+    };
+    let reply6 = accepted_feedback(&mut engine, &settled_report, &refused);
+    let bound_b0 = reply6
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.id == ring_b[0])
+        .and_then(|row| row.native_binding.clone());
+    assert!(
+        bound_b0.is_some(),
+        "b0 is bound in the publication that carries the focus: {:?}",
+        reply6.workspaces
+    );
+    let request6 = reply6
+        .focus_request
+        .expect("retained focus publishes once the epoch exits");
+    assert_eq!(request6.target, WindowId("win-b".to_owned()));
+    assert_eq!(request6.output.0, "out-b");
+    assert_eq!(request6.workspace, ring_b[0]);
+}

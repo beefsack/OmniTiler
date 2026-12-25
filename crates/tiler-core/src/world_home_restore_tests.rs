@@ -2325,6 +2325,7 @@ fn missing_home_rides_displaced_row_and_reclaims_on_return() {
 /// ends with an empty ring and no view.
 #[test]
 fn returning_display_with_no_owned_workspaces_bootstraps() {
+    let panel_c = identity("Acme", "PanelThree", "serial-c", "DP-3");
     let mut engine = engine_with_caps(caps_level());
     accepted(
         &mut engine,
@@ -2333,35 +2334,119 @@ fn returning_display_with_no_owned_workspaces_bootstraps() {
             vec![
                 screen("out-a", 0, panel_a()),
                 screen("out-b", 800, panel_b()),
+                screen("out-c", 1600, panel_c.clone()),
             ],
-            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w2", "out-b", 800),
+                fact("w3", "out-c", 1600),
+            ],
             None,
             None,
             Vec::new(),
         ),
     );
-    // Disconnect out-b: its units displace onto the survivor.
+    // Disconnect out-a: its units ride on out-b.
     accepted(
         &mut engine,
         &report(
             2,
-            vec![screen("out-a", 0, panel_a())],
-            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            vec![
+                screen("out-b", 800, panel_b()),
+                screen("out-c", 1600, panel_c.clone()),
+            ],
+            vec![
+                fact("w1", "out-b", 800),
+                fact("w2", "out-b", 900),
+                fact("w3", "out-c", 1600),
+            ],
             None,
             None,
             Vec::new(),
         ),
     );
-    // Arrange the riders-only origin: the displaced entry keeps its
-    // hosted workspaces but owns none of them.
-    let entry = engine
+    let (a0, dest_a) = {
+        let entry = engine
+            .world
+            .workspace
+            .displaced
+            .get("out-a")
+            .expect("out-a displaced");
+        (
+            entry.owned.first().cloned().expect("out-a owns a unit"),
+            entry.dest.clone(),
+        )
+    };
+    assert_eq!(dest_a, "out-b", "out-a displaces onto out-b");
+    // Close w2 (complete departure) and show the rider on out-b, so
+    // out-b's own empty workspaces prune over the next reports:
+    // out-b's ring then holds only out-a-owned riders.
+    for seq in [3u64, 4] {
+        accepted(
+            &mut engine,
+            &report(
+                seq,
+                vec![
+                    screen("out-b", 800, panel_b()),
+                    screen("out-c", 1600, panel_c.clone()),
+                ],
+                vec![fact("w1", "out-b", 800), fact("w3", "out-c", 1600)],
+                Some(seq),
+                Some(WorldCommand::SelectWorkspace {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: WorkspaceId(a0.clone()),
+                }),
+                Vec::new(),
+            ),
+        );
+    }
+    {
+        let ring_b = engine
+            .world
+            .workspace
+            .mapping
+            .get("out-b")
+            .expect("out-b ring");
+        let owned_a = engine
+            .world
+            .workspace
+            .displaced
+            .get("out-a")
+            .expect("out-a displaced")
+            .owned
+            .clone();
+        assert!(
+            ring_b.iter().all(|id| owned_a.contains(id)),
+            "out-b ring holds only out-a-owned riders ({ring_b:?} vs owned {owned_a:?})"
+        );
+    }
+    // Disconnect out-b: it hosts only out-a's riders, so the real
+    // displacement records an origin that owns nothing.
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![screen("out-c", 1600, panel_c.clone())],
+            vec![fact("w1", "out-c", 1600), fact("w3", "out-c", 1700)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let entry_b = engine
         .world
         .workspace
         .displaced
-        .get_mut("out-b")
+        .get("out-b")
         .expect("out-b displaced");
-    assert!(!entry.owned.is_empty(), "disconnect owns its units first");
-    entry.owned.clear();
+    assert!(
+        entry_b.owned.is_empty(),
+        "chain displacement leaves out-b owning nothing: {entry_b:?}"
+    );
+    assert!(
+        entry_b.workspaces.contains(&a0),
+        "out-b entry hosts the rider: {entry_b:?}"
+    );
     // Return under a renamed handle carrying out-b's identity, on
     // an incomplete screen row: the synthetic lifecycle skips
     // incomplete outputs too, so only the pre-bootstrap can give
@@ -2371,9 +2456,9 @@ fn returning_display_with_no_owned_workspaces_bootstraps() {
     let back = accepted(
         &mut engine,
         &report(
-            3,
-            vec![screen("out-a", 0, panel_a()), returned],
-            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            6,
+            vec![screen("out-c", 1600, panel_c.clone()), returned],
+            vec![fact("w1", "out-c", 1600), fact("w3", "out-c", 1700)],
             None,
             None,
             Vec::new(),
@@ -2395,6 +2480,261 @@ fn returning_display_with_no_owned_workspaces_bootstraps() {
     assert!(
         view.is_some(),
         "returning display bootstraps a view, never none"
+    );
+}
+
+/// Two indistinguishable panels: out-a owns its units, out-b is
+/// riders-only (its ring hosts only out-x's units, via chain
+/// displacement), both displaced with the identical dup identity.
+/// When one dup panel returns, the reclaim scan sees the sibling
+/// ambiguity and holds, so the returning display must bootstrap
+/// like a fresh display. Pre-filtering the bootstrap match to
+/// owned origins hid the sibling, matched uniquely, skipped the
+/// mint, and left the returning display with an empty ring and
+/// no view.
+#[test]
+fn identical_returning_panel_with_riders_sibling_bootstraps() {
+    let panel_dup = identity("Acme", "PanelDup", "serial-dup", "DP-1");
+    let panel_x = identity("Acme", "PanelX", "serial-x", "DP-9");
+    let panel_c = identity("Acme", "PanelThree", "serial-c", "DP-3");
+    let mut engine = engine_with_caps(caps_level());
+    // Boot out-x, out-b (dup), out-a (dup), out-c.
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                screen("out-x", 0, panel_x.clone()),
+                screen("out-b", 800, panel_dup.clone()),
+                screen("out-a", 1600, panel_dup.clone()),
+                screen("out-c", 2400, panel_c.clone()),
+            ],
+            vec![
+                fact("wx", "out-x", 0),
+                fact("wb", "out-b", 800),
+                fact("wa", "out-a", 1600),
+                fact("wc", "out-c", 2400),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    // Disconnect out-x onto out-b (nearest survivor).
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                screen("out-b", 800, panel_dup.clone()),
+                screen("out-a", 1600, panel_dup.clone()),
+                screen("out-c", 2400, panel_c.clone()),
+            ],
+            vec![
+                fact("wx", "out-b", 800),
+                fact("wb", "out-b", 900),
+                fact("wa", "out-a", 1600),
+                fact("wc", "out-c", 2400),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let (x0, dest_x) = {
+        let entry = engine
+            .world
+            .workspace
+            .displaced
+            .get("out-x")
+            .expect("out-x displaced");
+        (
+            entry.owned.first().cloned().expect("out-x owns a unit"),
+            entry.dest.clone(),
+        )
+    };
+    assert_eq!(dest_x, "out-b", "out-x displaces onto out-b");
+    // Prune out-b's own workspaces: close wb, show the rider.
+    for seq in [3u64, 4] {
+        accepted(
+            &mut engine,
+            &report(
+                seq,
+                vec![
+                    screen("out-b", 800, panel_dup.clone()),
+                    screen("out-a", 1600, panel_dup.clone()),
+                    screen("out-c", 2400, panel_c.clone()),
+                ],
+                vec![
+                    fact("wx", "out-b", 800),
+                    fact("wa", "out-a", 1600),
+                    fact("wc", "out-c", 2400),
+                ],
+                Some(seq),
+                Some(WorldCommand::SelectWorkspace {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: WorkspaceId(x0.clone()),
+                }),
+                Vec::new(),
+            ),
+        );
+    }
+    {
+        let ring_b = engine
+            .world
+            .workspace
+            .mapping
+            .get("out-b")
+            .expect("out-b ring");
+        let owned_x = engine
+            .world
+            .workspace
+            .displaced
+            .get("out-x")
+            .expect("out-x displaced")
+            .owned
+            .clone();
+        assert!(
+            ring_b.iter().all(|id| owned_x.contains(id)),
+            "out-b ring holds only out-x-owned riders ({ring_b:?} vs owned {owned_x:?})"
+        );
+    }
+    // Disconnect out-b: riders-only origin with the dup identity
+    // (snapshot contested by out-a's identical live panel, which
+    // only blocks out-b's own reclaim lanes).
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![
+                screen("out-a", 1600, panel_dup.clone()),
+                screen("out-c", 2400, panel_c.clone()),
+            ],
+            vec![
+                fact("wx", "out-a", 1600),
+                fact("wa", "out-a", 1700),
+                fact("wc", "out-c", 2400),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let entry_b = engine
+        .world
+        .workspace
+        .displaced
+        .get("out-b")
+        .expect("out-b displaced");
+    assert!(
+        entry_b.owned.is_empty() && entry_b.origin_identity == panel_dup,
+        "out-b is the identical riders-only sibling: {entry_b:?}"
+    );
+    // out-b's panel returns with an unreadable identity: no lane
+    // matches its dup origin, so its entry stays displaced while
+    // its fact now reads unknown for later snapshots.
+    accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![
+                screen("out-b", 800, OutputIdentity::unknown()),
+                screen("out-a", 1600, panel_dup.clone()),
+                screen("out-c", 2400, panel_c.clone()),
+            ],
+            vec![
+                fact("wx", "out-a", 1600),
+                fact("wb", "out-b", 800),
+                fact("wa", "out-a", 1700),
+                fact("wc", "out-c", 2400),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "unknown-identity return does not reclaim out-b"
+    );
+    // Disconnect out-a: snapshot sees out-b unknown, so out-a is
+    // uncontested; it owns its units and displaces onto out-b.
+    accepted(
+        &mut engine,
+        &report(
+            7,
+            vec![
+                screen("out-b", 800, OutputIdentity::unknown()),
+                screen("out-c", 2400, panel_c.clone()),
+            ],
+            vec![
+                fact("wx", "out-b", 800),
+                fact("wb", "out-b", 900),
+                fact("wa", "out-b", 1000),
+                fact("wc", "out-c", 2400),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let entry_a = engine
+        .world
+        .workspace
+        .displaced
+        .get("out-a")
+        .expect("out-a displaced");
+    assert!(
+        !entry_a.owned.is_empty()
+            && !entry_a.origin_tuple_contested
+            && !entry_a.origin_connector_contested,
+        "out-a owns units and is uncontested: {entry_a:?}"
+    );
+    // A dup panel returns under a renamed handle on an incomplete
+    // screen row (synthetic lifecycle skips it, so only the
+    // pre-bootstrap can give it a ring and view).
+    let mut returned = screen("out-a2", 1600, panel_dup.clone());
+    returned.complete = false;
+    let back = accepted(
+        &mut engine,
+        &report(
+            8,
+            vec![
+                screen("out-b", 800, OutputIdentity::unknown()),
+                screen("out-c", 2400, panel_c.clone()),
+                returned,
+            ],
+            vec![
+                fact("wx", "out-b", 800),
+                fact("wb", "out-b", 900),
+                fact("wa", "out-b", 1000),
+                fact("wc", "out-c", 2400),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-a"),
+        "ambiguous return holds the reclaim (out-a still displaced)"
+    );
+    assert!(
+        !ring_ids(&back, "out-a2").is_empty(),
+        "ambiguous identical return bootstraps a ring: {:?}",
+        back.workspaces
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let view = back
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a2")
+        .and_then(|row| row.logical_view.clone());
+    assert!(
+        view.is_some(),
+        "ambiguous identical return bootstraps a view"
     );
 }
 
