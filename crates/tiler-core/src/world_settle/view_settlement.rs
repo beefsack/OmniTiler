@@ -544,48 +544,7 @@ impl WorldTransaction<'_> {
             // an observed current.
             self.world.workspace.views.remove(&output.0);
         }
-        // Capture exact focus/warp correlation before the binding drops. No
-        // target/effect strings are cloned: both decisions need only match
-        // against the pending request.
-        let (focus_matches, warp_matches) = {
-            let pending = self.world.focus.pending_focus.as_ref();
-            let focus_matches = pending.is_some_and(|pending| {
-                pending.cause == FocusRequestCause::ExplicitCommand
-                    && (self
-                        .world
-                        .settlement
-                        .retained_selection
-                        .values()
-                        .filter(|binding| binding.parent_op == parent)
-                        .filter_map(|binding| binding.effect.as_ref())
-                        .any(|effect| {
-                            pending.id == effect.id
-                                && pending.target == effect.target
-                                && pending.issued_revision == effect.issued_revision
-                        })
-                        || pending
-                            .after_shown
-                            .as_ref()
-                            .is_some_and(|after| after.op == parent))
-            });
-            // Without a matching focus retirement the pending warp belongs
-            // to an unrelated live focus; only the correlated focus's warp
-            // may retire here.
-            let warp_matches = focus_matches
-                && pending.is_some_and(|pending| {
-                    self.world.focus.pending_warp.as_ref().is_some_and(|warp| {
-                        warp.target == pending.target && warp.revision == pending.issued_revision
-                    })
-                });
-            (focus_matches, warp_matches)
-        };
-        self.retire_superseded_view(output, parent, true);
-        if focus_matches {
-            self.world.focus.pending_focus = None;
-        }
-        if warp_matches {
-            self.world.focus.pending_warp = None;
-        }
+        self.retire_selection_binding(parent, None);
     }
 
     /// Retire stale primary-only static selection/focus intents whose only
@@ -663,50 +622,50 @@ impl WorldTransaction<'_> {
         // evidence retire (with dependent selections) before any view
         // settlement republishes them; incomplete evidence holds.
         self.retire_dynamic_roster_transfers();
-        // Reclaimed policy views: a displacement/return policy view
-        // (op-dpv-*) whose target workspace has been reclaimed off
+        // Reclaimed views: a retained view (policy or explicit
+        // command) whose target workspace is no longer ringed on
         // its target output can never land there (the workspace now
         // rings on its origin output instead), and republishing it
         // stalls shared-roster planning, which bails when a desired
-        // view is not ringed on its output. Drop it, its pending
-        // policy carrier and its frozen selection target here, where
-        // this report's ring is final. Explicit user views
-        // (command views) are not pruned here: supersession and the
-        // vanish lanes own their retirement.
-        let reclaimed: Vec<(OutputId, String)> = self
-            .world
-            .settlement
-            .retained
-            .iter()
-            .filter(|retained| {
-                matches!(retained.target.kind, TransferKind::View)
-                    && (retained.policy || retained.target.operation_id.starts_with("op-dpv-"))
-                    && !self.known_workspace(
-                        &retained.target.target_output,
-                        &retained.target.target_workspace,
-                    )
-            })
-            .map(|retained| {
-                (
-                    retained.target.target_output.clone(),
-                    retained.target.operation_id.clone(),
-                )
-            })
-            .collect();
-        if !reclaimed.is_empty() {
-            let ids: BTreeSet<&str> = reclaimed
-                .iter()
-                .map(|(_, operation_id)| operation_id.as_str())
-                .collect();
-            self.world
+        // view is not ringed on its output. Drop the flight, its
+        // pending policy carrier if any, and its whole frozen
+        // selection binding (with correlated pending focus/warp)
+        // here, where this report's ring is final. Only on complete
+        // evidence: an incomplete inventory or a held screen can
+        // transiently misstate the ring, and dropping a still-valid
+        // view on such evidence is unrecoverable.
+        if self.world.staged.observation.inventory_complete
+            && self.world.staged.held_screens.is_empty()
+        {
+            let reclaimed: Vec<(String, Option<u64>)> = self
+                .world
                 .settlement
                 .retained
-                .retain(|retained| !ids.contains(retained.target.operation_id.as_str()));
-            self.scratch
-                .pending_policy_selections
-                .retain(|pending| !ids.contains(pending.parent_op.as_str()));
-            for (output, parent) in &reclaimed {
-                self.retire_superseded_view(output, parent, false);
+                .iter()
+                .filter(|retained| {
+                    matches!(retained.target.kind, TransferKind::View)
+                        && !self.known_workspace(
+                            &retained.target.target_output,
+                            &retained.target.target_workspace,
+                        )
+                })
+                .map(|retained| (retained.target.operation_id.clone(), retained.command_seq))
+                .collect();
+            if !reclaimed.is_empty() {
+                let ids: BTreeSet<&str> = reclaimed
+                    .iter()
+                    .map(|(operation_id, _)| operation_id.as_str())
+                    .collect();
+                self.world
+                    .settlement
+                    .retained
+                    .retain(|retained| !ids.contains(retained.target.operation_id.as_str()));
+                self.scratch
+                    .pending_policy_selections
+                    .retain(|pending| !ids.contains(pending.parent_op.as_str()));
+                for (parent, command_seq) in &reclaimed {
+                    self.retire_selection_binding(parent, *command_seq);
+                }
             }
         }
         if self.connection.shared_roster_slots() {
@@ -1196,21 +1155,30 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// Retire the follow selection binding issued by one refused member
-    /// transfer. Matching is exact on the issuing parent operation and its
-    /// command sequence; a focusless binding (`effect == None`) or one whose
-    /// effect already retired matches on the parent alone. Every scope and
-    /// per-window target stamped with a retired binding's revision retires
-    /// with it. Newer selections carry their own parent/revision and are
-    /// never revoked, and a mismatched parent leaves all bindings untouched.
-    pub(crate) fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
-        // Capture exact focus/warp correlation before the bindings drop.
-        // A floating-scope follow mints its explicit focus directly with
-        // no retained-selection entry, so retirement cannot depend on a
-        // retired binding revision existing: the pending request also
-        // matches on its shown-operation stamp or its command sequence.
-        // A newer selection carries its own sequence and stamp, so it is
-        // never matched here.
+    /// Retire every frozen selection binding issued by one parent
+    /// operation, whole: the bindings, every scope and per-window
+    /// target stamped with a retired binding's revision, and any
+    /// pending focus/warp correlated with the retired effect (exact
+    /// id/target/revision, the shown-operation stamp, or the command
+    /// sequence when given). Matching is exact on the parent
+    /// operation; with a command sequence, a binding whose effect
+    /// carries a different sequence survives, while a focusless
+    /// binding matches on the parent alone. Returns whether a
+    /// pending focus retired. This is for retiring a whole binding:
+    /// a caller that keeps the view switch and only settles its
+    /// focus effect must not use it.
+    pub(crate) fn retire_selection_binding(
+        &mut self,
+        parent_op: &str,
+        command_seq: Option<u64>,
+    ) -> bool {
+        // Capture exact focus/warp correlation before the bindings
+        // drop. A floating-scope follow mints its explicit focus
+        // directly with no retained-selection entry, so retirement
+        // cannot depend on a retired binding revision existing: the
+        // pending request also matches on its shown-operation stamp
+        // or its command sequence. A newer selection carries its own
+        // sequence and stamp, so it is never matched here.
         let (focus_matches, warp_matches) = {
             let pending = self.world.focus.pending_focus.as_ref();
             let focus_matches = pending.is_some_and(|pending| {
@@ -1233,9 +1201,9 @@ impl WorldTransaction<'_> {
                             .is_some_and(|after| after.op == parent_op)
                         || command_seq.is_some_and(|seq| pending.cmd_seq == Some(seq)))
             });
-            // Without a matching focus retirement the pending warp belongs
-            // to an unrelated live focus; only the correlated focus's warp
-            // may retire here.
+            // Without a matching focus retirement the pending warp
+            // belongs to an unrelated live focus; only the correlated
+            // focus's warp may retire here.
             let warp_matches = focus_matches
                 && pending.is_some_and(|pending| {
                     self.world.focus.pending_warp.as_ref().is_some_and(|warp| {
@@ -1244,6 +1212,47 @@ impl WorldTransaction<'_> {
                 });
             (focus_matches, warp_matches)
         };
+        let mut revs: BTreeSet<u64> = BTreeSet::new();
+        self.world
+            .settlement
+            .retained_selection
+            .retain(|_, binding| {
+                let matched = binding.parent_op == parent_op
+                    && binding.effect.as_ref().is_none_or(|effect| {
+                        command_seq.is_none_or(|seq| effect.command_seq == Some(seq))
+                    });
+                if matched {
+                    revs.insert(binding.rev);
+                }
+                !matched
+            });
+        if focus_matches {
+            self.world.focus.pending_focus = None;
+        }
+        if warp_matches {
+            self.world.focus.pending_warp = None;
+        }
+        if !revs.is_empty() {
+            self.world
+                .settlement
+                .selection_scopes
+                .retain(|_, scope| !revs.contains(&scope.rev));
+            self.world
+                .settlement
+                .selection_targets
+                .retain(|_, target| !revs.contains(&target.rev));
+        }
+        focus_matches
+    }
+
+    /// Retire the follow selection binding issued by one refused member
+    /// transfer. Matching is exact on the issuing parent operation and its
+    /// command sequence; a focusless binding (`effect == None`) or one whose
+    /// effect already retired matches on the parent alone. Every scope and
+    /// per-window target stamped with a retired binding's revision retires
+    /// with it. Newer selections carry their own parent/revision and are
+    /// never revoked, and a mismatched parent leaves all bindings untouched.
+    pub(crate) fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
         let matches_refused_follow = |binding: &RetainedSelection| {
             binding.parent_op == parent_op
                 && binding.effect.as_ref().is_none_or(|effect| {
@@ -1279,36 +1288,10 @@ impl WorldTransaction<'_> {
         {
             self.record_proved_observed_view_and_reconcile_logical(&output, &logical);
         }
-        let mut revs: BTreeSet<u64> = BTreeSet::new();
-        self.world
-            .settlement
-            .retained_selection
-            .retain(|_, binding| {
-                let matched = matches_refused_follow(binding);
-                if matched {
-                    revs.insert(binding.rev);
-                }
-                !matched
-            });
-        if focus_matches {
-            self.world.focus.pending_focus = None;
+        if self.retire_selection_binding(parent_op, command_seq) {
             // With no pending request left, seeding refreshes the logical
             // cursor from the observed foreground subject.
             self.seed_focus_cursor();
         }
-        if warp_matches {
-            self.world.focus.pending_warp = None;
-        }
-        if revs.is_empty() {
-            return;
-        }
-        self.world
-            .settlement
-            .selection_scopes
-            .retain(|_, scope| !revs.contains(&scope.rev));
-        self.world
-            .settlement
-            .selection_targets
-            .retain(|_, target| !revs.contains(&target.rev));
     }
 }

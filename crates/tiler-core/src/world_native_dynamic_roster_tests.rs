@@ -4102,14 +4102,127 @@ fn release_drops_reclaimed_displacement_policy_view_on_return() {
 }
 
 #[test]
-fn release_keeps_explicit_user_view_when_its_workspace_returns() {
-    // B4 contrast: an explicit user select of the displaced
-    // workspace on out-a mints a command view (op-2), not a policy
-    // view. The reclaimed-policy-view prune does not drop explicit
-    // user views in the same case: this one survives the return
-    // (supersession and vanish lanes own its retirement), even
-    // though b0 has left out-a's ring. Only op-dpv policy views
-    // drop when their target workspace is reclaimed.
+fn reclaimed_policy_view_held_until_complete_return_report() {
+    // Finding 3 (first half): the reclaimed-view prune must run only
+    // on a complete report. A return report whose inventory is
+    // incomplete can transiently misstate the ring, so a still-valid
+    // policy view must survive it; the next complete report prunes
+    // it and planning resumes.
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &boot);
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    let disc_reply = accepted(&mut engine, &disc);
+    let policy_op = disc_reply
+        .transfers
+        .iter()
+        .find(|transfer| {
+            matches!(transfer.kind, TransferKind::View)
+                && transfer.operation_id.starts_with("op-dpv-")
+        })
+        .expect("displacement policy view minted at disconnect")
+        .operation_id
+        .clone();
+    // Report 3: out-b returns, but the inventory is incomplete.
+    let mut back = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    back.inventory_complete = false;
+    accepted(&mut engine, &back);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|retained| retained.target.operation_id == policy_op),
+        "incomplete evidence must not prune the still-valid policy view {policy_op}: {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|retained| retained.target.operation_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    // Report 4: the same return, complete. The prune now runs.
+    let mut complete = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    complete.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &complete);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|retained| retained.target.operation_id != policy_op),
+        "complete evidence prunes the reclaimed policy view {policy_op}"
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "planning resumes once the reclaimed policy view drops on complete evidence"
+    );
+}
+
+#[test]
+fn release_drops_explicit_user_view_when_its_workspace_returns() {
+    // Finding 2: an explicit user select (a production
+    // SelectWorkspace command, minting a command view flight, not a
+    // policy view) of the displaced workspace on out-a. When out-b
+    // returns before that flight proves and reclaims the workspace
+    // off out-a, the explicit view can never land there and must
+    // drop exactly like a policy view: keeping it strands
+    // shared-roster planning, which bails when a desired view is
+    // not ringed on its output.
     let mut engine = p5b_engine();
     let mut boot = report_full(
         1,
@@ -4127,6 +4240,9 @@ fn release_keeps_explicit_user_view_when_its_workspace_returns() {
     boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
     let boot_reply = accepted(&mut engine, &boot);
     let ring_b = ring_ids(&boot_reply, "out-b");
+    // Disconnect with win-a (not win-b) focused: no policy view is
+    // minted, win-b's workspace displaces onto out-a, and out-a
+    // keeps showing its own workspace.
     let mut disc = report_full(
         2,
         2,
@@ -4136,67 +4252,222 @@ fn release_keeps_explicit_user_view_when_its_workspace_returns() {
             host_fact("win-b", "out-a", "native-1", 60),
         ],
         vec![],
-        "win-b",
+        "win-a",
         None,
         None,
     );
     disc.native = vec![p5b_obs("out-a", [2, 0])];
     let disc_reply = accepted(&mut engine, &disc);
     assert!(
-        disc_reply.transfers.iter().any(|transfer| {
-            matches!(transfer.kind, TransferKind::View)
-                && transfer.operation_id.starts_with("op-dpv-")
-                && transfer.target_output.0 == "out-a"
-                && transfer.target_workspace == ring_b[0]
+        disc_reply.transfers.iter().all(|transfer| {
+            !(matches!(transfer.kind, TransferKind::View)
+                && transfer.operation_id.starts_with("op-dpv-"))
         }),
-        "precondition: policy view minted at disconnect: {:?}",
+        "precondition: no policy view minted with win-b unfocused: {:?}",
         disc_reply.transfers
     );
-    // The explicit user view rides the constructor explicit selects
-    // use (retain_view_inner: op-<seq> identity, command_seq Some).
-    // Retained directly here because a shared-roster select command
-    // routes through plan views instead of a retained flight; the
-    // constructor supersedes the policy view on out-a latest-wins.
-    engine.tx(|tx| {
-        tx.retain_view_inner(
-            &OutputId("out-a".to_owned()),
-            &ring_b[0],
-            "op-2".to_owned(),
-            Some(2),
-        )
-    });
+    let plan1 = engine
+        .desired_shared_roster_plan()
+        .expect("disconnect plan pending")
+        .clone();
+    // Report 3: KWin actuates the disconnect plan (win-b lands on
+    // native-2, the appended third desktop exists) and it settles
+    // with exact feedback, leaving out-a showing its own workspace
+    // with b0 displaced in its ring and nothing in flight.
+    use crate::world_roster::{
+        NativeHome, RosterFeedback, RosterReadback, RosterSlot, RosterStepFeedback,
+        RosterStepStatus, SharedRosterPlan,
+    };
+    fn exact_feedback(plan: &SharedRosterPlan) -> RosterFeedback {
+        let mut order = plan.baseline.native_order.clone();
+        let mut appended = std::collections::BTreeMap::new();
+        let mut steps = std::collections::BTreeMap::new();
+        for slot in &plan.slots {
+            if let RosterSlot::Append(step) = slot {
+                let before = order.clone();
+                order.push("native-3".to_owned());
+                appended.insert(step.clone(), "native-3".to_owned());
+                steps.insert(
+                    step.clone(),
+                    RosterStepFeedback {
+                        status: RosterStepStatus::Appended,
+                        before: Some(RosterReadback::Order(before)),
+                        after: Some(RosterReadback::Order(order.clone())),
+                    },
+                );
+            }
+        }
+        let resolve = |slot: &RosterSlot| match slot {
+            RosterSlot::Existing(native) => native.clone(),
+            RosterSlot::Append(step) => appended[step].clone(),
+        };
+        for member in &plan.members {
+            steps.insert(
+                member.step_id.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Applied,
+                    before: Some(RosterReadback::Home(member.before.clone())),
+                    after: Some(RosterReadback::Home(NativeHome {
+                        output: member.output.clone(),
+                        native: resolve(&member.target),
+                    })),
+                },
+            );
+        }
+        for view in &plan.views {
+            steps.insert(
+                view.step_id.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Applied,
+                    before: Some(RosterReadback::Current(view.before.clone())),
+                    after: Some(RosterReadback::Current(resolve(&view.target))),
+                },
+            );
+        }
+        for removal in &plan.removals {
+            let before = order.clone();
+            order.retain(|id| id != &removal.native);
+            steps.insert(
+                removal.step_id.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Applied,
+                    before: Some(RosterReadback::Order(before)),
+                    after: Some(RosterReadback::Order(order.clone())),
+                },
+            );
+        }
+        RosterFeedback {
+            operation_id: plan.operation_id.clone(),
+            generation: plan.generation.clone(),
+            revision: plan.revision,
+            steps,
+        }
+    }
+    let mut applied = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    applied.native = vec![p5b_obs3("out-a", [1, 1, 0])];
+    p5b_feedback(&mut engine, &applied, &exact_feedback(&plan1));
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "disconnect plan settled in report 3: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+    // Report 4: the user explicitly selects the displaced workspace
+    // on out-a through the production command route.
+    let mut select = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        Some(4),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(ring_b[0].clone()),
+        }),
+    );
+    select.native = vec![p5b_obs3("out-a", [1, 1, 0])];
+    let (_select_reply, select_settlements) = accepted_with_settlements(&mut engine, &select);
+    assert_eq!(
+        refusal(&select_settlements, 4),
+        None,
+        "explicit select of the displaced workspace is accepted: {select_settlements:?}"
+    );
+    let explicit_op = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|retained| {
+            matches!(retained.target.kind, TransferKind::View)
+                && !retained.policy
+                && retained.command_seq == Some(4)
+                && retained.target.target_output.0 == "out-a"
+                && retained.target.target_workspace == ring_b[0]
+        })
+        .expect("explicit select retains a command view flight")
+        .target
+        .operation_id
+        .clone();
+    assert!(
+        !explicit_op.starts_with("op-dpv-"),
+        "production select mints a command view, not a policy view: {explicit_op}"
+    );
     assert!(
         engine.world.settlement.retained.iter().any(|retained| {
-            retained.target.operation_id == "op-2"
+            retained.target.operation_id == explicit_op
                 && matches!(retained.target.kind, TransferKind::View)
         }),
         "precondition: explicit view retained: {:?}",
         engine.world.settlement.retained
     );
+    // Report 5: out-b returns before the explicit flight proves.
+    // Return convergence reclaims b0 onto out-b, off out-a's ring.
     let mut back = report_full(
-        3,
-        3,
+        5,
+        5,
         vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
         vec![
             host_fact("win-a", "out-a", "native-1", 8),
-            host_fact("win-b", "out-a", "native-1", 60),
+            host_fact("win-b", "out-a", "native-2", 60),
         ],
         vec![],
-        "win-b",
+        "win-a",
         None,
         None,
     );
-    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    back.native = vec![p5b_obs3("out-a", [1, 1, 0]), p5b_obs3("out-b", [1, 1, 0])];
     let back_reply = accepted(&mut engine, &back);
     assert!(
-        back_reply.transfers.iter().any(|transfer| {
-            matches!(transfer.kind, TransferKind::View)
-                && transfer.operation_id == "op-2"
-                && transfer.target_output.0 == "out-a"
-                && transfer.target_workspace == ring_b[0]
-        }),
-        "explicit user view is not pruned with the policy views: {:?}",
+        back_reply
+            .transfers
+            .iter()
+            .all(|transfer| transfer.operation_id != explicit_op),
+        "stranded explicit view must not republish on out-a: {:?}",
         back_reply.transfers
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|retained| retained.target.operation_id != explicit_op),
+        "explicit view drops when its workspace leaves its output"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != explicit_op),
+        "explicit view binding retires with the flight: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "planning continues once the stranded explicit view drops"
+    );
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-b".to_owned(), ring_b[0].clone())),
+        "win-b is home on the returned display"
     );
 }
 
