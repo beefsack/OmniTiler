@@ -466,6 +466,29 @@ impl WorldTransaction<'_> {
         issuing_revision: u64,
         predecessor: Option<u64>,
     ) {
+        // Rapid split-report closes: the pending survivor itself closes
+        // before it ever held native focus. Capture its frozen domain as
+        // the closing origin before retirement drops it as target-closed;
+        // the next survivor is then re-frozen from that same source.
+        let pending_origin = if report.inventory_complete && report.foreground_known {
+            self.world.focus.pending_focus.as_ref().and_then(|pending| {
+                if pending.cause == FocusRequestCause::PositiveClose
+                    && report.closed.contains(&pending.target)
+                {
+                    Some((
+                        pending.target.clone(),
+                        DomainKey {
+                            output: pending.output.clone(),
+                            workspace: WorkspaceId(pending.workspace.clone()),
+                        },
+                    ))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         self.retire_pending_focus(report, predecessor);
         // Incomplete inventory, bare absence, or duplicate silence never
         // qualifies: positive close evidence only.
@@ -482,23 +505,29 @@ impl WorldTransaction<'_> {
         // the last accepted report, never local per-domain session focus:
         // floats are not tiled-linked, other outputs sort first, and an
         // empty first domain must not veto a focused close elsewhere. A
-        // nonempty prior focus was proven known by report validation.
+        // nonempty prior focus was proven known by report validation. The
+        // one exception is a pending positive-close survivor closing in a
+        // split second report: its frozen domain is the origin then.
         let cohort: std::collections::BTreeSet<WindowId> = report.closed.iter().cloned().collect();
-        let prior = self.world.prior_context.prev_focused_global.clone();
-        if prior.is_empty() {
-            return;
-        }
-        let focused_window = WindowId(prior);
-        if !cohort.contains(&focused_window) {
-            return;
-        }
-        // Ordinary float close uses its retained source home: the recency
-        // survivor still comes from the source domain. Members still carry
-        // the pre-reconcile home here; staged homing is post-classification
-        // and already dropped the closed lifetime.
-        let source = match self.core_homing(&focused_window) {
-            Some(source) => source,
-            None => return,
+        let source = if let Some((_target, frozen)) = pending_origin {
+            frozen
+        } else {
+            let prior = self.world.prior_context.prev_focused_global.clone();
+            if prior.is_empty() {
+                return;
+            }
+            let focused_window = WindowId(prior);
+            if !cohort.contains(&focused_window) {
+                return;
+            }
+            // Ordinary float close uses its retained source home: the recency
+            // survivor still comes from the source domain. Members still carry
+            // the pre-reconcile home here; staged homing is post-classification
+            // and already dropped the closed lifetime.
+            match self.core_homing(&focused_window) {
+                Some(source) => source,
+                None => return,
+            }
         };
         // Background close on a non-current workspace/Space reflows only:
         // no activation, no request. The gate only applies where the core
@@ -701,11 +730,12 @@ impl WorldTransaction<'_> {
     /// outside the close cohort, not safety-excluded, and free of the
     /// vetoes publish validation would retire it under (minimised,
     /// host-hidden, fullscreen, sticky, held/hidden/excluded derived
-    /// state, the unexplained fit-excluded game/overlay shape, and a
-    /// maximised ordinary float). Maximised tiled survivors stay
-    /// eligible. Reads retained membership plus the freshly classified
-    /// facts: staged homing and domains are not built until after
-    /// convergence, so they are unavailable at freeze time.
+    /// state, and the unexplained fit-excluded game/overlay shape).
+    /// Maximised survivors, tiled or ordinary floating, stay eligible:
+    /// the approved rule excludes only minimised, fullscreen and sticky.
+    /// Reads retained membership plus the freshly classified facts:
+    /// staged homing and domains are not built until after convergence,
+    /// so they are unavailable at freeze time.
     fn close_survivor_eligible(
         &self,
         window: &WindowId,
@@ -748,9 +778,6 @@ impl WorldTransaction<'_> {
         {
             return false;
         }
-        if derived.floating && (derived.overlay_maximized || fact.maximized == Some(true)) {
-            return false;
-        }
         true
     }
 
@@ -760,6 +787,8 @@ impl WorldTransaction<'_> {
     /// ordinary floating alike. When no recorded focus survives (for
     /// example after a restart, which retains no recency), fall back to
     /// the existing tiled view-return order, then to float exceptions in
+    /// deterministic identity order. On a tiling-off workspace there is
+    /// no layout domain, so the last fallback scans its live members in
     /// deterministic identity order. `None` when nothing eligible
     /// survives: the shown workspace then stays with nothing focused.
     fn close_focus_survivor(
@@ -779,11 +808,24 @@ impl WorldTransaction<'_> {
                 return Some(window);
             }
         }
-        self.world
+        if let Some(window) = self
+            .world
             .layout
             .exception_windows(source)
             .find(|window| self.close_survivor_eligible(window, source, cohort))
-            .cloned()
+        {
+            return Some(window.clone());
+        }
+        if self.world.floating_scopes.contains(source) {
+            return self
+                .world
+                .workspace
+                .members
+                .keys()
+                .find(|window| self.close_survivor_eligible(window, source, cohort))
+                .cloned();
+        }
+        None
     }
 
     /// Use the retained selected view, never the echo-first effective view:
@@ -1445,10 +1487,12 @@ impl WorldTransaction<'_> {
             return;
         }
         // Normative automatic target restrictions: never a sticky target,
-        // and an ordinary float never carries maximized (fullscreen is
-        // already fenced above). The maximized veto rides the float
-        // exception only: a maximized tiled target stays eligible, and
-        // explicit decisions keep their exemption above.
+        // and (outside the positive-close lane) an ordinary float never
+        // carries maximized (fullscreen is already fenced above). The
+        // maximized veto rides the float exception only: a maximized
+        // tiled target stays eligible, explicit decisions keep their
+        // exemption above, and a maximised ordinary float is an eligible
+        // positive-close survivor.
         if self.derived_for(&pending.target).sticky
             || self
                 .world
@@ -1461,7 +1505,8 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
-        if self.derived_for(&pending.target).floating
+        if pending.cause != FocusRequestCause::PositiveClose
+            && self.derived_for(&pending.target).floating
             && (self.derived_for(&pending.target).overlay_maximized
                 || self
                     .world
@@ -1509,11 +1554,17 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
+        // A fullscreen sibling always fences automatic focus. A merely
+        // maximised sibling fences admission/hover newcomers, but never
+        // the positive-close correction: the approved rule excludes
+        // only minimised, fullscreen and sticky survivors.
         let sibling_protected = self.world.staged.domains.iter().any(|domain| {
             domain.key == source
                 && domain.windows.iter().any(|window| {
                     window.window != pending.target
-                        && (window.fullscreen || window.maximized)
+                        && (window.fullscreen
+                            || (window.maximized
+                                && pending.cause != FocusRequestCause::PositiveClose))
                         && self.retained_detached_home(&window.window).is_none()
                 })
         });

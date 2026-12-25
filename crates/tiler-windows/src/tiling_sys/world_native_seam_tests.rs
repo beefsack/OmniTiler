@@ -392,6 +392,7 @@ fn memberless_migration_actuates_views_without_members() {
     // target view must still actuate instead of holding forever.
     let fresh = FreshHost {
         baseline: HashMap::new(),
+        focused_global: String::new(),
         stored_tags: HashMap::new(),
         views: HashMap::new(),
     };

@@ -801,6 +801,7 @@ fn unknown_baseline_holds_transfer_without_supersession() {
         stored_tags.insert("w1".to_owned(), "member-tag-1".to_owned());
         FreshHost {
             baseline,
+            focused_global: String::new(),
             stored_tags,
             views: HashMap::new(),
         }

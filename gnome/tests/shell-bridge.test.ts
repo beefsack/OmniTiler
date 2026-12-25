@@ -939,14 +939,29 @@ describe("apply fences", () => {
         const moved = applyWorldReply(hostMoved, reply, observed, false, "86");
         assert.equal(target.activated, false, "focus moved after the cut is never stolen back");
         assert.deepEqual(moved.focusFeedback?.disposition, { kind: "not-called", reason: "focus-superseded" });
-        // Same-monitor live focus is not the guard's business: the
-        // spend proceeds exactly as before.
+        // A same-monitor move after the cut is also a user click while
+        // the close is in flight: it wins on every display, exactly as
+        // on KDE and macOS.
         target.activated = false;
         const hostSameMonitor = {
             ...applyHost({ windows, focused: "85", scope: [], workspaceIds, liveView: { out: "o0", ws: "w0" } }),
         };
-        applyWorldReply(hostSameMonitor, reply, observed, false, "86");
-        assert.equal(target.activated, true, "same-monitor move does not trigger the guard");
+        const sameMonitor = applyWorldReply(hostSameMonitor, reply, observed, false, "86");
+        assert.equal(target.activated, false, "same-monitor move triggers the guard");
+        assert.deepEqual(sameMonitor.focusFeedback?.disposition, { kind: "not-called", reason: "focus-superseded" });
+        // Null live focus vetoes only when the cut named a fallback:
+        // an empty cut with no live focus is the normal state just
+        // after a close, and the correction proceeds.
+        target.activated = false;
+        const hostNullLive = {
+            ...applyHost({ windows, focused: null, scope: [], workspaceIds, liveView: { out: "o0", ws: "w0" } }),
+        };
+        const nullWithCut = applyWorldReply(hostNullLive, reply, observed, false, "86");
+        assert.equal(target.activated, false, "null live focus with a named cut fallback vetoes");
+        assert.deepEqual(nullWithCut.focusFeedback?.disposition, { kind: "not-called", reason: "focus-superseded" });
+        target.activated = false;
+        applyWorldReply(hostNullLive, reply, observed, false, "");
+        assert.equal(target.activated, true, "empty cut with no live focus spends normally");
         target.activated = false;
         const hostCut = {
             ...applyHost({ windows, focused: "86", scope: [], workspaceIds, liveView: { out: "o0", ws: "w0" } }),

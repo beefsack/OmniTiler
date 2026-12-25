@@ -559,7 +559,25 @@ impl WorldTransaction<'_> {
         self.settle_intent_admissions();
         {
             let observed = &report.focused_global;
-            if self.world.prior_context.prev_focused_global != *observed && !observed.is_empty() {
+            // A host fallback this same report's fresh positive-close
+            // correction rejects is not user focus: recording it would
+            // move it to the newest end of the recency order (and the
+            // workspace slot) and corrupt the next close. It records
+            // only when the user really focuses it in a later report.
+            let correcting_close = self
+                .world
+                .focus
+                .pending_focus
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.cause == crate::world_report::FocusRequestCause::PositiveClose
+                        && pending.issued_revision == issuing_revision
+                        && pending.target.0 != *observed
+                });
+            if !correcting_close
+                && self.world.prior_context.prev_focused_global != *observed
+                && !observed.is_empty()
+            {
                 let _ = self.record_canonical(&WindowId(observed.clone()), &held_scopes, false);
             }
             // Canonical history follows native input independently of the

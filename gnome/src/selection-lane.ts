@@ -605,27 +605,6 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
         let setter: FrameSetter = "refused";
         let post: string | null = null;
         let arrival: WorldArrivalBracket[] = provenArrival;
-        // Cross-monitor move proof for the positive-close guard below:
-        // the live focused window's output, live first, else its cut
-        // fact. Null whenever either read is unavailable, and the
-        // guard then stays out of the way (same-display behaviour).
-        let preOut: string | null = null;
-        if (focusRequest.cause === "positive-close"
-            && typeof ctx.cutFocusedWin === "string"
-            && pre !== null && pre !== ctx.cutFocusedWin) {
-            const preWin = ctx.resolveLive(pre);
-            if (preWin !== null) {
-                try {
-                    preOut = host.readLiveMembership(preWin)?.out ?? null;
-                } catch (error) {
-                    void error;
-                    preOut = null;
-                }
-            }
-            if (preOut === null) {
-                preOut = ctx.observedByWin.get(pre)?.out ?? null;
-            }
-        }
         if (win === null) {
             noCallReason = "focus-identity-stale";
         } else if (observedByWin.get(targetId) === undefined || observedRow === undefined) {
@@ -636,14 +615,15 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             noCallReason = "focus-no-reason";
         } else if (focusRequest.cause === "positive-close"
             && typeof ctx.cutFocusedWin === "string"
-            && pre !== null
-            && pre !== ctx.cutFocusedWin
-            && preOut !== null && preOut !== focusRequest.out) {
-            // Live focus moved after this cut was sent to a window on
-            // another monitor than the target (it is neither the
-            // target nor the cut's own fallback): the user acted
-            // meanwhile, so never steal focus back for the close
-            // correction. Same-monitor moves keep the ordinary spend.
+            && ((pre !== null && pre !== ctx.cutFocusedWin)
+                || (pre === null && ctx.cutFocusedWin !== ""))) {
+            // Live focus moved after this cut was sent (it is neither
+            // the target, handled above, nor the cut's own fallback):
+            // the user acted meanwhile, on any display, so never steal
+            // focus back for the close correction. A null live focus
+            // vetoes only when the cut itself named a fallback; an
+            // empty cut with no live focus is the normal state just
+            // after a close, and the correction proceeds.
             noCallReason = "focus-superseded";
         } else {
             let fullscreen: boolean | null = null;

@@ -187,15 +187,31 @@ pub(crate) fn maybe_push_focus_follows(
         return;
     }
     if let Some(follow) = engine.take_focus_follows(held_scopes) {
-        // The accepted hover advances the execution-time cursor
-        // immediately (best-effort, like every other accepted focus
-        // choice), so a later command in the same batch resolves its
-        // implicit subject from post-hover core state. Only the final
-        // winner publishes.
-        if !engine.record_canonical(&follow.target, held_scopes, false)
-            && engine.world.focus.logical_focus_cursor.as_ref() != Some(&follow.target)
-        {
-            engine.world.focus.logical_focus_cursor = None;
+        // The hover advances the execution-time cursor tentatively so a
+        // later command in the same batch resolves its implicit subject
+        // from post-hover core state, but canonical recording (workspace
+        // slot and close-focus recency) waits for the winner pass: only
+        // the winning candidate is recorded there, so a hover superseded
+        // by an explicit/admission decision in this report never enters
+        // the recency order. The cursor advances only when the target
+        // would record canonically (the old refusal path cleared it):
+        // a staged carrier that is not yet a validated layout member
+        // must not become the implicit subject of a later command.
+        let recordable = !engine.world.staged.excluded.contains(&follow.target)
+            && engine
+                .world
+                .staged
+                .homing
+                .get(&follow.target)
+                .is_some_and(|home| {
+                    !held_scopes.contains(home)
+                        && engine
+                            .world
+                            .layout
+                            .validates_memory_target(home, &follow.target)
+                });
+        if recordable {
+            engine.world.focus.logical_focus_cursor = Some(follow.target.clone());
         }
         effects.push(follow);
     }

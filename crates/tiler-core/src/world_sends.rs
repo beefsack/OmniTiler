@@ -149,12 +149,16 @@ impl WorldTransaction<'_> {
             return false;
         };
         let is_linked = self.world.layout.is_tiled_window(&home, window);
-        let sticky = self
-            .world
-            .staged
-            .facts
-            .get(window)
-            .is_some_and(|fact| fact.sticky == Some(true));
+        // Derived sticky (composed/native intent included) governs, not
+        // the raw fact alone, so a composed-sticky window on a tiling-off
+        // workspace records like a native-sticky one.
+        let sticky = self.derived_for(window).sticky
+            || self
+                .world
+                .staged
+                .facts
+                .get(window)
+                .is_some_and(|fact| fact.sticky == Some(true));
         // Floating-scope (tiling-off) members record only the
         // close-focus recency order: no layout domain exists to validate
         // or advance, so the readable-domain gate is the only staged
