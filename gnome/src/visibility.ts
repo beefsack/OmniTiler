@@ -17,7 +17,7 @@
 import GLib from "gi://GLib";
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowLike } from "gi://Meta";
-import { compatUnsetInputFocus, hasFunction, readRawHidden } from "./compat";
+import { compatUnsetInputFocus, hasFunction, readRawHidden, scheduleBeforeRedraw } from "./compat";
 import type { OmnitilerLogger } from "./log";
 import { nativeStickyOf, windowMatchesScope, windowTypeFor } from "./observe";
 import { advanceCounter, constNumber, displayTimeNow, type RuntimeState } from "./runtime-state";
@@ -67,6 +67,15 @@ interface HeldEntry {
     // deadline shows the whole family instead (section 5).
     ledgered: boolean;
     disconnects: Array<() => void>;
+    // Deferred mapped release (one shot): cancel fn for the
+    // before-redraw/idle callback. Set only between
+    // notify::mapped and the callback running; a family
+    // hide taking the window over cancels just this (via
+    // cancelDeferredRelease), while dropHeld cancels it with
+    // the whole entry. releaseEpoch fences a callback that
+    // still runs after its cancel.
+    releaseCancel: (() => void) | null;
+    releaseEpoch: number;
 }
 
 interface WindowInfo {
@@ -213,6 +222,8 @@ export class GnomeVisibility {
             timerId: null,
             ledgered,
             disconnects: [],
+            releaseCancel: null,
+            releaseEpoch: 0,
         };
         this.held.set(win, entry);
         this.connectHeldSignals(win, entry);
@@ -303,10 +314,58 @@ export class GnomeVisibility {
         if (this.familyHiddenState(win) === "hidden") {
             return;
         }
-        this.dropHeld(win);
+        // Defer the release out of the notify::mapped dispatch:
+        // a synchronous uninhibit here loses the window's first
+        // showing pass on Wayland (the pass runs before the
+        // window settles as showing, and nothing re-queues it,
+        // so the window stays hidden until a later
+        // inhibit/uninhibit cycle). Release before the next
+        // redraw instead (idle fallback), still bounded by the
+        // 2 s deadline; the entry stays until the callback
+        // runs, so a family release taking the window over
+        // first cancels it through dropHeld, and a family
+        // hide cancels just the deferred release.
+        if (entry.releaseCancel !== null) {
+            return;
+        }
+        const epoch = entry.epoch;
+        const releaseEpoch = entry.releaseEpoch;
+        const fire = (): boolean => {
+            const current = this.held.get(win);
+            if (current !== undefined && current.epoch === epoch
+                && current.releaseEpoch === releaseEpoch && !this.disposed) {
+                current.releaseCancel = null;
+                const ledgeredNow = current.ledgered && this.ledger.has(win);
+                this.dropHeld(win);
+                if (!(ledgeredNow && this.familyHiddenState(win) === "hidden")) {
+                    try {
+                        this.showFamilyContaining(win);
+                    } catch (error) { void error; }
+                }
+            }
+            return false;
+        };
         try {
-            this.showFamilyContaining(win);
-        } catch (error) { void error; }
+            entry.releaseCancel = scheduleBeforeRedraw(global.display, fire);
+        } catch (error) { void error; entry.releaseCancel = null; }
+        if (entry.releaseCancel === null) {
+            try {
+                const id = GLib.idle_add(GLib.PRIORITY_DEFAULT, fire);
+                if (typeof id === "number" && Number.isSafeInteger(id) && id !== 0) {
+                    entry.releaseCancel = (): void => {
+                        try { GLib.source_remove(id); } catch (error) { void error; }
+                    };
+                }
+            } catch (error) { void error; }
+        }
+        if (entry.releaseCancel === null) {
+            // Neither redraw nor idle scheduling is available:
+            // release now rather than strand the window held.
+            this.dropHeld(win);
+            try {
+                this.showFamilyContaining(win);
+            } catch (error) { void error; }
+        }
     }
 
     private armHeldDeadline(win: WindowLike, entry: HeldEntry): void {
@@ -355,6 +414,19 @@ export class GnomeVisibility {
         } catch (error) { void error; }
     }
 
+    // Cancel only a pending deferred mapped release: the
+    // entry, its deadline and its signals stay, so a rolled
+    // back family hide neither strands the newcomer ledgered
+    // without its bound nor loses the mapped judge.
+    private cancelDeferredRelease(entry: HeldEntry): void {
+        entry.releaseEpoch += 1;
+        const cancel = entry.releaseCancel;
+        entry.releaseCancel = null;
+        try {
+            cancel?.();
+        } catch (error) { void error; }
+    }
+
     private dropHeld(win: WindowLike): void {
         const entry = this.held.get(win);
         if (entry === undefined) {
@@ -362,6 +434,7 @@ export class GnomeVisibility {
         }
         this.held.delete(win);
         entry.epoch += 1;
+        this.cancelDeferredRelease(entry);
         const id = entry.timerId;
         entry.timerId = null;
         if (id !== null) {
@@ -474,6 +547,16 @@ export class GnomeVisibility {
         const inhibitedNow = new Set<WindowLike>();
         for (const member of members) {
             if (this.dead.has(member) || this.ledger.has(member)) {
+                // Family hide takes over a held newcomer: cancel
+                // only its deferred mapped release so it cannot
+                // show the family back. The hold entry stays: a
+                // landed hide expires it into the ledger at the
+                // deadline as before, and a rolled-back hide
+                // still releases the newcomer there, bounded.
+                const heldEntry = this.held.get(member);
+                if (heldEntry !== undefined) {
+                    this.cancelDeferredRelease(heldEntry);
+                }
                 continue;
             }
             if (this.readInhibited(member) !== false) {

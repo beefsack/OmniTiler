@@ -1766,7 +1766,9 @@ describe("owned new-window hold (section 5)", () => {
             assert.equal(held(rig, win), true);
             assert.deepEqual(rig.display.inhibitViolations, []);
             fireMapped(win);
-            assert.equal(win.mappedInhibitCount, 0, "mapped released it without any capture reply");
+            assert.equal(win.mappedInhibitCount, 1, "mapped release is deferred out of the mapped dispatch");
+            rig.display.modelShowPass();
+            assert.equal(win.mappedInhibitCount, 0, "the redraw release landed it without any capture reply");
             assert.equal(held(rig, win), false);
             assert.equal(win.activated, false, "release never activates");
             assert.equal(gjsFake.plannerCalls.length, callsBefore, "no planner round was needed for the release");
@@ -1814,7 +1816,9 @@ describe("owned new-window hold (section 5)", () => {
             assert.deepEqual(rig.display.inhibitViolations, []);
             rig.display.focus = rig.arrP;
             fireMapped(dlg);
-            assert.equal(dlg.mappedInhibitCount, 0, "shown-parent exception released at mapped");
+            assert.equal(dlg.mappedInhibitCount, 1, "shown-parent release deferred out of the mapped dispatch");
+            rig.display.modelShowPass();
+            assert.equal(dlg.mappedInhibitCount, 0, "shown-parent exception released at the redraw");
             assert.equal(rig.display.focus, rig.arrP, "focus stays with the shown parent");
             assert.equal(dlg.activated, false);
             assert.deepEqual(rig.display.inhibitViolations, []);
@@ -1898,7 +1902,7 @@ describe("owned new-window hold (section 5)", () => {
             await convergeHidden(rig);
             const dlg = spawn(rig, 80, { type: 4, parent: rig.arrP });
             fireMapped(dlg);
-            assert.equal(dlg.mappedInhibitCount, 0, "shown parent (arriving family) released at mapped");
+            assert.equal(dlg.mappedInhibitCount, 1, "shown parent (arriving family): release deferred past mapped");
             await drainCreation(rig);
             await trigger(rig);
             await answerTwoPhase(rig, {});
@@ -1936,7 +1940,7 @@ describe("owned new-window hold (section 5)", () => {
             const dlg = spawn(rig, 81, { type: 4, parent: rig.depP });
             assert.equal(dlg.mappedInhibitCount, 1, "held at creation");
             fireMapped(dlg);
-            assert.equal(dlg.mappedInhibitCount, 0, "parent not yet ledger-hidden: released at mapped");
+            assert.equal(dlg.mappedInhibitCount, 1, "parent not yet ledger-hidden: release deferred past mapped");
             rig.display.modelShowPass();
             await flushMicrotasks();
             // The newcomer's structural ticket cancelled that
@@ -2091,6 +2095,8 @@ describe("owned new-window hold (section 5)", () => {
             assert.deepEqual([a.mappedInhibitCount, b.mappedInhibitCount, c.mappedInhibitCount], [1, 1, 1]);
             assert.deepEqual(rig.display.inhibitViolations, []);
             fireMapped(a);
+            assert.equal(a.mappedInhibitCount, 1, "release deferred past mapped");
+            rig.display.modelShowPass();
             assert.equal(a.mappedInhibitCount, 0);
             assert.equal(b.mappedInhibitCount, 1, "siblings unaffected");
             assert.equal(c.mappedInhibitCount, 1);
@@ -2120,13 +2126,17 @@ describe("owned new-window hold (section 5)", () => {
             assert.equal(grabbed.mappedInhibitCount, 1, "section 5 has no grab exception: held like any newcomer");
             assert.equal(held(rig, grabbed), true);
             fireMapped(grabbed);
-            assert.equal(grabbed.mappedInhibitCount, 0, "released at mapped under the grab");
+            assert.equal(grabbed.mappedInhibitCount, 1, "release deferred past mapped even under the grab");
+            rig.display.modelShowPass();
+            assert.equal(grabbed.mappedInhibitCount, 0, "released at the redraw under the grab");
             rig.state.grabWindow = null;
             overview.visible = true;
             __fireOverview("shown");
             const win = spawn(rig, 89);
             assert.equal(win.mappedInhibitCount, 1, "overview defers captures, not the synchronous hold");
             fireMapped(win);
+            assert.equal(win.mappedInhibitCount, 1, "release deferred past mapped");
+            rig.display.modelShowPass();
             assert.equal(win.mappedInhibitCount, 0);
             overview.visible = false;
             __fireOverview("hidden");

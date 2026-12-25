@@ -367,6 +367,75 @@ describe("owned send settlement", () => {
         }
     });
 
+    it("cross-output send with lagging monitor readback still writes the arrival frame", async () => {
+        const rig = await setup(2);
+        try {
+            await answerBaseline(rig);
+            const before = captureCount();
+            // Wayland lag (seen live): the setter is accepted but
+            // the live monitor readback still reads the source
+            // monitor through this apply. The arrival frame must
+            // still write after the move; without it the move
+            // alone never lands for native Wayland clients.
+            rig.winP.move_to_monitor = (monitor: number): void => {
+                rig.winP.monitorCalls.push(monitor);
+            };
+            rig.winD.move_to_monitor = (monitor: number): void => {
+                rig.winD.monitorCalls.push(monitor);
+            };
+            await trigger(rig);
+            await acceptCapture(crossReply(rig, "op-send-lag"));
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(rig.winP.monitorCalls, [1]);
+            assert.deepEqual(rig.winD.monitorCalls, [1], "modal child moves with its app");
+            assert.deepEqual(rig.winP.moveCalls, [[false, CROSS_FRAME[0], CROSS_FRAME[1], CROSS_FRAME[2], CROSS_FRAME[3]]], "arrival frame written despite lagging readback");
+            const receipt = rig.state.retained.members[0] as { disposition: { kind: string; setter?: string }; post: unknown } | undefined;
+            assert.deepEqual(receipt?.disposition, { kind: "called", setter: "accepted" });
+            assert.deepEqual(receipt?.post, { kind: "logical", out: rig.outA, ws: WS_A }, "honest lagging post readback");
+            // The move lands asynchronously; observation settles.
+            rig.winP.monitor = 1;
+            rig.winD.monitor = 1;
+            await answerPending(rig, settleReply(rig));
+            assert.equal(rig.state.retained.members.length, 0);
+            await assertQuiescent(rig, before + 2);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("lagging readback with a throwing later family member still writes the accepted arrival frame", async () => {
+        const rig = await setup(2);
+        try {
+            await answerBaseline(rig);
+            // Root move accepted but readback lags; the modal
+            // child's move then throws and stops the loop. The
+            // root's own accepted move still earns its arrival
+            // frame; the receipt stays honest about the throw.
+            rig.winP.move_to_monitor = (monitor: number): void => {
+                rig.winP.monitorCalls.push(monitor);
+            };
+            rig.winD.move_to_monitor = (monitor: number): void => {
+                rig.winD.monitorCalls.push(monitor);
+                throw new Error("child monitor move exploded");
+            };
+            await trigger(rig);
+            await acceptCapture(crossReply(rig, "op-send-lag-throw"));
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(rig.winP.monitorCalls, [1]);
+            assert.deepEqual(rig.winD.monitorCalls, [1], "child attempted after the root");
+            assert.deepEqual(rig.winP.moveCalls, [[false, CROSS_FRAME[0], CROSS_FRAME[1], CROSS_FRAME[2], CROSS_FRAME[3]]], "arrival frame written on the root's accepted move despite the later throw");
+            const receipt = rig.state.retained.members[0] as { disposition: { kind: string; setter?: string }; post: unknown } | undefined;
+            assert.deepEqual(receipt?.disposition, { kind: "called", setter: "threw" });
+            assert.deepEqual(receipt?.post, { kind: "logical", out: rig.outA, ws: WS_A }, "honest lagging post readback");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
     it("a throwing move is never repeated on redelivery", async () => {
         const rig = await setup(2);
         try {

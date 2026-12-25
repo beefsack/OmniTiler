@@ -1850,6 +1850,16 @@ describe("new-window hold", () => {
         win.fire("notify::mapped", win as never);
     }
 
+    // Run only the deferred mapped-release idle callbacks, never
+    // the 2 s deadline timers (those are __flushGlue's job).
+    function flushMappedRelease(): void {
+        const due = gjsFake.glueQueue.filter((entry) => entry.kind === "idle");
+        gjsFake.glueQueue = gjsFake.glueQueue.filter((entry) => entry.kind !== "idle");
+        for (const entry of due) {
+            entry.callback();
+        }
+    }
+
     it("releases a fresh window at mapped with no reply and no activate", () => {
         const { display } = fixture();
         const w = visWin(display);
@@ -1859,7 +1869,9 @@ describe("new-window hold", () => {
         assert.equal(vis.isHeldNewcomer(w), true);
         assertBlockInvariant(display, new Set([w]));
         fireMapped(w);
-        assert.equal(w.mappedInhibitCount, 0, "mapped released without any capture reply");
+        assert.equal(w.mappedInhibitCount, 1, "mapped release is deferred out of the mapped dispatch");
+        flushMappedRelease();
+        assert.equal(w.mappedInhibitCount, 0, "redraw release landed without any capture reply");
         assert.equal(vis.isHeldNewcomer(w), false);
         assert.equal(vis.isLedgered(w), false);
         assert.equal(w.activated, false, "release must not activate the window");
@@ -1879,6 +1891,8 @@ describe("new-window hold", () => {
         assertBlockInvariant(display, new Set([d]));
         display.setFocus(p);
         fireMapped(d);
+        assert.equal(d.mappedInhibitCount, 1, "release deferred out of the mapped dispatch");
+        flushMappedRelease();
         assert.equal(d.mappedInhibitCount, 0);
         assert.equal(display.focus, p, "focus stays with the shown parent");
         assert.equal(d.activated, false);
@@ -1930,6 +1944,29 @@ describe("new-window hold", () => {
         assert.equal(p.mappedInhibitCount + d.mappedInhibitCount, 0);
     });
 
+    it("failed family hide takeover keeps the held newcomer deadline-bound", () => {
+        const { display } = fixture();
+        const p = visWin(display);
+        const d = visWin(display, { type: MODAL_DIALOG, parent: p });
+        const e = visWin(display, { type: MODAL_DIALOG, parent: p });
+        const { vis } = makeVis(display);
+        assert.equal(vis.holdNewWindow(d), true);
+        assert.equal(d.mappedInhibitCount, 1);
+        fireMapped(d);
+        assert.equal(d.mappedInhibitCount, 1, "release deferred out of the mapped dispatch");
+        e.nextInhibitsToThrow = 1;
+        assert.equal(vis.hideFamilyContaining(p), false, "sibling inhibit fails: the hide rolls back");
+        assert.equal(p.mappedInhibitCount, 0, "rollback released the root");
+        assert.equal(d.mappedInhibitCount, 1, "newcomer still held after the rollback");
+        assert.equal(vis.isHeldNewcomer(d), true, "takeover cancels only the deferred release, not the hold");
+        flushMappedRelease();
+        assert.equal(d.mappedInhibitCount, 1, "the cancelled deferred release does not fire");
+        __flushGlue();
+        assert.equal(d.mappedInhibitCount, 0, "the 2 s deadline still releases it under the shown family");
+        assert.equal(vis.isHeldNewcomer(d), false);
+        assertBlockInvariant(display);
+    });
+
     it("judges the root only: a sticky transient of a sticky root releases at mapped", () => {
         const { display } = fixture();
         const p = visWin(display, { onAll: true });
@@ -1938,7 +1975,9 @@ describe("new-window hold", () => {
         assert.equal(vis.holdNewWindow(d), true);
         assert.equal(d.mappedInhibitCount, 1);
         fireMapped(d);
-        assert.equal(d.mappedInhibitCount, 0, "root pin blocked: shown, released");
+        assert.equal(d.mappedInhibitCount, 1, "release deferred out of the mapped dispatch");
+        flushMappedRelease();
+        assert.equal(d.mappedInhibitCount, 0, "root pin blocked: shown, released at the redraw");
         assert.equal(p.mappedInhibitCount, 0);
     });
 
@@ -2042,8 +2081,10 @@ describe("new-window hold", () => {
         assert.equal(vis.holdNewWindow(b), true);
         assert.equal(vis.holdNewWindow(c), true);
         fireMapped(b);
+        assert.equal(b.mappedInhibitCount, 1, "release deferred out of the mapped dispatch");
+        flushMappedRelease();
         assert.equal(b.mappedInhibitCount, 0);
-        assert.equal(a.mappedInhibitCount + c.mappedInhibitCount, 2);
+        assert.equal(a.mappedInhibitCount + c.mappedInhibitCount, 2, "siblings still held past the redraw");
         __flushGlue();
         assert.equal(a.mappedInhibitCount + b.mappedInhibitCount + c.mappedInhibitCount, 0);
         assert.equal(vis.isHeldNewcomer(a), false);
@@ -2085,7 +2126,9 @@ describe("new-window hold", () => {
         const { vis } = makeVis(display);
         assert.equal(vis.holdNewWindow(d), true);
         fireMapped(d);
-        assert.equal(d.mappedInhibitCount, 0, "unknown is not proven hidden: mapped releases");
+        assert.equal(d.mappedInhibitCount, 1, "unknown release deferred out of the mapped dispatch");
+        flushMappedRelease();
+        assert.equal(d.mappedInhibitCount, 0, "unknown is not proven hidden: redraw releases");
         assert.equal(vis.isHeldNewcomer(d), false);
         __flushGlue();
         assert.equal(d.mappedInhibitCount, 0, "the cancelled deadline does not re-fire");
@@ -2148,6 +2191,8 @@ describe("new-window hold", () => {
         assert.equal(w.mappedInhibitCount, 1);
         assert.equal(vis.isLedgered(w), true);
         fireMapped(w);
+        assert.equal(w.mappedInhibitCount, 1, "release deferred out of the mapped dispatch");
+        flushMappedRelease();
         assert.equal(w.mappedInhibitCount, 0);
     });
 

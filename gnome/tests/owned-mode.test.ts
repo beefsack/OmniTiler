@@ -238,6 +238,38 @@ describe("observe seeds and suppression readback", () => {
         }
     });
 
+    it("seeds nothing when the arm-time snapshot read fails", () => {
+        const manager = new FakeManager(2);
+        const pre = new FakeWindow(75, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [pre], pre);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const realListAllWindows = display.list_all_windows.bind(display);
+            let rosterReadable = false;
+            display.list_all_windows = (): WindowLike[] => {
+                if (!rosterReadable) {
+                    throw new Error("roster unreadable at arm time");
+                }
+                return realListAllWindows();
+            };
+            const state = createState();
+            state.ownedMode = true;
+            state.workspaceGates = [false, true];
+            armOwnedVisibility(state);
+            rosterReadable = true;
+            const newcomer = new FakeWindow(76, "App", { x: 420, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+            display.windows.push(newcomer);
+            layoutManager.monitors = [{}];
+            const host = stateShellHost(state);
+            const snapshot = captureObservation(host, [], readyConfig());
+            assert.ok(snapshot !== null);
+            assert.equal(snapshot.windows.find((w) => w.win === "75")?.homeSeed, null, "failed arm-time snapshot seeds nothing once the roster is readable again");
+            assert.equal(snapshot.windows.find((w) => w.win === "76")?.homeSeed, null, "window created after the failed arm rides no seed");
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
     it("separates ledger-hidden windows from deferred-show candidates", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(72, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[0] as WorkspaceLike);

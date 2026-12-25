@@ -1115,12 +1115,17 @@ export function applyWorldReply(
         }
         let ok = true;
         let threw = false;
+        let winAccepted = false;
         for (const entry of preflight) {
             if (entry.liveOut === transferOut) {
                 continue;
             }
             try {
-                ok = compatMoveWindowToMonitor(entry.memberWin, targetMonitor) && ok;
+                const accepted = compatMoveWindowToMonitor(entry.memberWin, targetMonitor);
+                if (accepted && entry.memberWin === win) {
+                    winAccepted = true;
+                }
+                ok = accepted && ok;
             } catch (error) {
                 void error;
                 threw = true;
@@ -1141,7 +1146,16 @@ export function applyWorldReply(
             : postOut === sourceOut
                 ? prevRef
                 : null;
-        if (postOut === transferOut) {
+        // Accepted move, lagging readback: Wayland monitor
+        // membership can still read the source monitor right
+        // after move_to_monitor returns (seen live: the move
+        // alone then never lands, while a frame write at the
+        // target rect immediately after it does). Write the
+        // arrival frame on this window's own accepted move,
+        // not only on a landed readback; a later family
+        // member's failure does not revoke it, and the
+        // receipt below still names that failure honestly.
+        if (postOut === transferOut || winAccepted) {
             try {
                 writeOwnedArrivalFrame(win, winId, observed);
             } catch (error) {

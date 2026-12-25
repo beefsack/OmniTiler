@@ -758,13 +758,16 @@ export function armOwnedVisibility(state: RuntimeState): void {
 }
 
 // Snapshot the window objects present right now as the
-// first-start seed set (once per enable). An unreadable roster
-// leaves the snapshot untaken so the next arm or eligible read
-// retries it; an empty roster is a valid snapshot.
+// first-start seed set (once per enable). The attempt is
+// marked taken before the read, so a failed or non-array
+// read leaves the set empty and nothing seeds until the
+// next enable takes a fresh snapshot; an empty roster is
+// a valid snapshot.
 function snapshotHomeSeedWindows(state: RuntimeState): void {
     if (state.homeSeedSnapshotTaken) {
         return;
     }
+    state.homeSeedSnapshotTaken = true;
     try {
         const wins = global.display.list_all_windows();
         if (!Array.isArray(wins)) {
@@ -775,7 +778,6 @@ function snapshotHomeSeedWindows(state: RuntimeState): void {
                 state.homeSeedWindows.add(win);
             }
         }
-        state.homeSeedSnapshotTaken = true;
     } catch (error) {
         void error;
     }
@@ -784,14 +786,11 @@ function snapshotHomeSeedWindows(state: RuntimeState): void {
 // Seed eligibility read for captureObservation: only objects in
 // the arm-time snapshot seed. Native mode never snapshots, so
 // nothing is eligible there (the native report nulls seeds
-// regardless). Retries the snapshot once if arming could not
-// read the roster.
+// regardless). A failed arm-time read leaves the set empty, so
+// nothing is eligible until the next enable.
 export function isHomeSeedEligible(state: RuntimeState, win: WindowLike): boolean {
     if (state.ownedMode !== true) {
         return false;
-    }
-    if (!state.homeSeedSnapshotTaken) {
-        snapshotHomeSeedWindows(state);
     }
     return state.homeSeedSnapshotTaken && state.homeSeedWindows.has(win);
 }

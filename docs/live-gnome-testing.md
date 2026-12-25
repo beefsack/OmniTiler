@@ -895,16 +895,17 @@ Screenshots showed end states; nothing here shows whether a flash is visible.
 | Check | Result |
 | --- | --- |
 | Switching on one display leaves the other alone | Pass |
-| New windows into a shown or newly switched workspace | Hold releases in ms, not at the 2 s deadline. Unscoped, new Wayland fixture windows then stayed `is_hidden`, untiled, past 15 s before showing (native mode not compared) |
+| New windows into a shown or newly switched workspace | Hold releases in ms. First run: unscoped Wayland windows released inside `mapped` never painted; fixed by releasing before the next redraw, rechecked with batch spawns and a GTK app |
 | Dialog under a hidden parent, unscoped | Wayland and X11 modal stay inhibited past 2 s until the family shows |
-| Sends: stay, other display with and without follow | Right and same-display pass; left sends failed with `inline-commands-failed`, cause unknown |
+| Sends: stay, other display with and without follow | First run: left sends failed, because a Wayland window's `move_to_monitor` alone never landed; fixed by writing the arrival frame after any accepted move. Both directions pass for Wayland and X11; left from the leftmost display is refused |
 | Modal families, Wayland and X11 | Hide, show and send together |
 | Non-modal dialog and app on different workspaces | Sending either moves only that window; no new log lines in 3 s |
 | Minimised window focused again | Unminimised; if hidden meanwhile it stays hidden (activation is stage 5) |
 | Broker SIGKILL, SIGTERM; extension disable | All shown within about 40 ms |
-| Broker SIGSTOP | All shown at about 11 s; after SIGCONT every display is back on workspace 1 |
-| 300 rapid switches, dialogs open, unscoped | No crash, JS errors or stuck window; logs settled. One earlier restore on the right display showed nothing until retried |
-| Window moved by `move_to_monitor`, then switch away and back | **Fail**: stays inhibited; core kept the transfer pending. A real drag or native move key is untested |
+| Broker SIGSTOP | All shown when the pending call's deadline expires: about 2 s after a keypress, up to 25 s when idle in the long poll (10 to 17 s seen) |
+| 300 rapid switches, dialogs open, unscoped | No crash, JS errors or stuck window; logs settled. One earlier empty restore is not reproduced or explained |
+| Window moved by `move_to_monitor`, then switch away and back | First run: stayed inhibited, because a stale minimised slot claimed its row; fixed in core, passes, also when then minimised. A real drag or native move key is untested |
+| Focus after switching to a workspace with windows | First run: empty. Fixed in core (including a minimised remembered window); plain, floating and sticky restore, sticky slowly |
 | Output removal and return | Not possible: `ApplyMonitorsConfig` removal crashes the 51.1 devkit |
 
 - Under `--scope-class`, a Wayland window's class is unknown at
@@ -913,3 +914,5 @@ Screenshots showed end states; nothing here shows whether a flash is visible.
 - X11 modality needs `_NET_WM_STATE_MODAL` set before mapping.
 - Without clearing the private keyfile's `wm`, `mutter` and `shell`
   keybindings and marking the welcome dialog seen, chords silently do nothing.
+- Mutter ignores `move_to_monitor` on an already minimised Wayland window; X11
+  honours it.
