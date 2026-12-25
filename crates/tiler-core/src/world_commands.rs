@@ -194,14 +194,13 @@ impl WorldTransaction<'_> {
                 // 2026-12-24, general for non-host-owned hosts): a
                 // window whose suppression we own on a non-current home
                 // selects its workspace first, then takes focus under
-                // the selection authorization. The workspace selection
-                // qualifies for any such window, minimized included
-                // (selection moves the view first; the minimized lane
-                // itself is untouched, no implicit unminimise), but a
-                // known-minimised window is never named by the focus
-                // grant (D9): route eligibility withholds the awaited
-                // grant and pending-focus validation retires any
-                // slot naming it.
+                // the selection authorization. A known-minimised
+                // window refuses there with nothing changed
+                // (User 2026-12-25): core cannot yet ask a host to
+                // unminimise, so it must not select the workspace and
+                // leave the window minimised. Unknown minimised state
+                // keeps this lane; once the host reports the window
+                // unminimised, the same command selects and focuses.
                 if known
                     && !self.connection.host_owned_workspace_domains()
                     && suppression_owned

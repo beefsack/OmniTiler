@@ -827,7 +827,12 @@ continuity and the handling of unresolved native writes.
   (User 2026-12-25). If that window cannot be moved, the send is refused and
   neither moves. Any other window with a parent is an ordinary window with its
   own home, and is sent individually. `focus` on a window with owned suppression
-  selects its workspace. A modal dialog whose root owner is unreadable or
+  selects its workspace. Focusing a minimised window should unminimise it,
+  switch to its workspace and focus it. When the host unminimises the window
+  itself, core receives the focus command after that and handles it normally.
+  Core can't yet ask a host to unminimise a window, so until it can, it refuses
+  the command while the window is still minimised (User 2026-12-25). A modal
+  dialog whose root owner is unreadable or
   unmanaged is not homed from that root, core publishes no controlled hide for
   it, and its family stays shown.
 

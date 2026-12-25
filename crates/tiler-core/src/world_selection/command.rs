@@ -1464,6 +1464,14 @@ impl WorldTransaction<'_> {
     /// (route eligibility decides `awaitShown`). The caller has
     /// already proved known, homed, unheld, owned suppression and a
     /// non-current home on a non-host-owned host.
+    ///
+    /// Known-minimised refusal (User 2026-12-25): while the staged
+    /// fact proves this window minimised (`Some(true)`; unknown
+    /// keeps the lane below), nothing changes - core cannot yet ask
+    /// a host to unminimise, so the command refuses instead of
+    /// selecting the workspace and leaving the window minimised
+    /// there. When the host unminimises the window itself and
+    /// reports it back, the same command takes this lane normally.
     pub(crate) fn focus_owned_suppressed(
         &mut self,
         command_seq: u64,
@@ -1471,6 +1479,18 @@ impl WorldTransaction<'_> {
         home: &DomainKey,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
+        if self
+            .world
+            .staged
+            .facts
+            .get(window)
+            .is_some_and(|fact| fact.minimized == Some(true))
+        {
+            return CommandApplied::Rejected {
+                kind: KIND_FOCUS,
+                message: MSG_FOCUS,
+            };
+        }
         let output = home.output.clone();
         let workspace = home.workspace.0.clone();
         let shared = self.connection.workspace_mode_setting()
@@ -1582,18 +1602,8 @@ impl WorldTransaction<'_> {
             view_plan: BTreeMap::new(),
         });
         // Best-effort memory, same contract as the direct focus lane.
-        // A known-minimised window is never remembered as a focus
-        // candidate (D9): the workspace selection above stands, but
-        // no focus route may later name it while minimised.
-        if !self
-            .world
-            .staged
-            .facts
-            .get(window)
-            .is_some_and(|fact| fact.minimized == Some(true))
-        {
-            let _ = self.record_command_focus(window, held_scopes);
-        }
+        // Known-minimised windows never reach here (refused above).
+        let _ = self.record_command_focus(window, held_scopes);
         let mut effect = OneShotEffect::explicit_focus(command_seq, window.clone(), rev);
         if eligible {
             effect.await_shown = true;

@@ -1353,15 +1353,25 @@ fn broken_root_transient_stays_shown_when_its_root_is_sent_away() {
 }
 
 #[test]
-fn focus_on_minimized_suppression_owned_window_selects_workspace_without_focus() {
-    let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
+fn focus_on_known_minimized_suppression_owned_window_refuses_until_unminimised() {
+    // User 2026-12-25: core cannot yet ask a host to unminimise, so
+    // an explicit `focus` on a window core knows is minimised
+    // (owned suppression, hidden home) refuses with nothing changed:
+    // no selection, no focus grant, no recorded focus. Once the
+    // host reports it unminimised, the same command selects its
+    // workspace and focuses it as normal.
+    let (mut engine, home, away, _boot) = two_window_boot(caps_both());
     let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    assert_eq!(
+        engine.logical_view("out-a").as_deref(),
+        Some(home.as_str()),
+        "setup: w2 sent away without follow, home stays shown"
+    );
     let mut w2 = sfact("w2", "out-a", 100);
     w2.minimized = Some(true);
     w2.visibility.visible = Some(false);
     w2.visibility.suppression_owned = Some(true);
-    let focused = accepted(
-        &mut engine,
+    let (outcome, dispositions) = engine.handle_report(
         &report(
             3,
             vec![sfact("w1", "out-a", 0), w2],
@@ -1371,20 +1381,139 @@ fn focus_on_minimized_suppression_owned_window_selects_workspace_without_focus()
             }),
             "w1",
         ),
+        &[],
     );
-    // D9: no focus request names a window core knows is minimised,
-    // on the explicit route either. The workspace selection still
-    // stands (the owned-suppression lane selects w2's home without
-    // naming w2, and never unminimises it): the next plain
-    // publication level-hides w1 from the departed home.
+    let refused = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply with refused command, got {other:?}"),
+    };
     assert!(
-        focused.focus_request.is_none(),
-        "known-minimised window is never named by a focus request (D9): {focused:?}"
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Refused(_))
+        ),
+        "known-minimised owned-suppression focus must refuse, got {dispositions:?}"
+    );
+    assert!(
+        refused.focus_request.is_none(),
+        "refused focus names no window: {refused:?}"
+    );
+    assert_eq!(
+        engine.logical_view("out-a").as_deref(),
+        Some(home.as_str()),
+        "refused focus selects nothing"
+    );
+    assert_ne!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w2".to_owned())),
+        "refused focus records no focus memory"
     );
     let later = plain(&mut engine, 4, both_facts(), "");
+    assert_eq!(
+        engine.logical_view("out-a").as_deref(),
+        Some(home.as_str()),
+        "refused focus leaves the view unchanged"
+    );
     assert!(
-        !row(&later, "w1").visibility.expect("w1 hides").shown,
-        "focus command still selected the minimised window's workspace"
+        row(&later, "w1")
+            .visibility
+            .map(|v| v.shown)
+            .unwrap_or(true),
+        "w1 stays shown on the unselected-from home: {later:?}"
+    );
+    assert_eq!(row(&later, "w2").workspace, away, "w2 keeps its home");
+
+    // The host unminimises the window itself and reports it back;
+    // the same explicit focus now switches and focuses normally.
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.minimized = Some(false);
+    w2.visibility.visible = Some(false);
+    w2.visibility.suppression_owned = Some(true);
+    let (outcome, dispositions) = engine.handle_report(
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(5),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+        &[],
+    );
+    let focused = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Executed(_))
+        ),
+        "unminimised owned-suppression focus must execute, got {dispositions:?}"
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("unminimised focus is granted after its workspace shows");
+    assert_eq!(effect.target.0, "w2");
+    assert!(effect.after_shown.is_some(), "focus awaits its show");
+    assert_eq!(
+        engine.logical_view("out-a").as_deref(),
+        Some(away.as_str()),
+        "unminimised focus selects w2's workspace"
+    );
+}
+
+#[test]
+fn focus_on_unknown_minimized_suppression_owned_window_keeps_selection_lane() {
+    // Unknown minimised state is not known-minimised: the
+    // owned-suppression lane keeps today's handling (select the
+    // workspace and grant the awaited focus).
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.minimized = None;
+    w2.visibility.visible = Some(false);
+    w2.visibility.suppression_owned = Some(true);
+    let (outcome, dispositions) = engine.handle_report(
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(3),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+        &[],
+    );
+    let focused = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Executed(_))
+        ),
+        "unknown-minimised focus keeps today's lane, got {dispositions:?}"
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("unknown-minimised focus is granted");
+    assert_eq!(effect.target.0, "w2");
+    // Today's handling, kept: route eligibility holds on the unknown
+    // fact, so the grant is not awaited on the show.
+    assert!(
+        effect.after_shown.is_none(),
+        "unknown-minimised focus is not awaited on its show today"
+    );
+    assert_eq!(
+        engine.logical_view("out-a").as_deref(),
+        Some(away.as_str()),
+        "unknown-minimised focus selects w2's workspace"
     );
 }
 
