@@ -2713,3 +2713,162 @@ fn gn4_deleted_flight_target_keeps_ring_head_fallback() {
         "deleted flight target keeps the ring-head fallback (previous={n3}, echo={n4}): {reply:?}"
     );
 }
+
+#[test]
+fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
+    fn obs_n(output: &str, c1: u32, c2: u32) -> NativeObservation {
+        let mut row = obs(output, &["native-1", "native-2"], "native-1");
+        row.occupancy[0].count = Some(c1);
+        row.occupancy[1].count = Some(c2);
+        row
+    }
+    fn scr(output: &str, x: i32, serial: &str) -> crate::world_report::ScreenReport {
+        let mut row = screen(output, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some(format!("{output}-model"));
+        row.identity.serial = Some(serial.to_owned());
+        row
+    }
+    // KDE shape: host-owned shared pager desktops, per-output selector
+    // scope, equal native count on every output.
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut base = report_full(
+        1,
+        1,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![obs_n("out-a", 2, 0), obs_n("out-b", 2, 0)];
+    let boot = accepted(&mut engine, &base);
+    let ring_a = ring_ids(&boot, "out-a");
+    let ring_b = ring_ids(&boot, "out-b");
+    assert_eq!(ring_a.len(), 2);
+    assert_eq!(ring_b.len(), 2);
+    assert!(engine.desired_shared_roster_plan().is_none());
+    // Disconnect out-b: win-b reports on the survivor, its displaced
+    // units join out-a's ring, and a shared-roster plan goes pending
+    // (member step for win-b plus an append slot).
+    let mut disc = report_full(
+        2,
+        2,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![obs_n("out-a", 2, 0)];
+    let disc_reply = accepted(&mut engine, &disc);
+    assert_eq!(
+        ring_ids(&disc_reply, "out-a"),
+        vec![ring_a[0].clone(), ring_b[0].clone(), ring_b[1].clone()],
+        "displaced units join the survivor ring"
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "disconnect leaves a pending shared-roster plan"
+    );
+    // An unrelated explicit focus on the survivor publishes on the
+    // ordinary lane while the plan is pending: never frozen into the
+    // plan, so its readiness can never strand the plan's steps.
+    let mut unrelated = disc.clone();
+    unrelated.observation_seq = 3;
+    unrelated.request_seq = 3;
+    unrelated.request_id = "req-3".to_owned();
+    unrelated.command_seq = Some(3);
+    unrelated.command = Some(WorldCommand::Focus {
+        window: WindowSubject::Window(WindowId("win-a".to_owned())),
+    });
+    let (reply3, settlements3) = accepted_with_settlements(&mut engine, &unrelated);
+    assert_eq!(refusal(&settlements3, 3), None);
+    let request3 = reply3
+        .focus_request
+        .expect("unrelated survivor focus publishes while plan pending");
+    assert_eq!(request3.target, WindowId("win-a".to_owned()));
+    assert_eq!(request3.output.0, "out-a");
+    assert_eq!(request3.workspace, ring_a[0]);
+    assert!(
+        engine
+            .desired_shared_roster_plan()
+            .is_some_and(|plan| plan.focus.is_none()),
+        "unrelated grant is not frozen into the pending plan"
+    );
+    // out-b returns under its physical identity while the disconnect
+    // plan is still pending (no adapter readback has applied it). The
+    // returned window reclaims its unit, but the reply binds no native
+    // slot for that unit, so an explicit focus for it is withheld
+    // unpublished instead of being spent against an unbound workspace.
+    let mut ret = report_full(
+        4,
+        4,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        Some(4),
+        Some(WorldCommand::Focus {
+            window: WindowSubject::Window(WindowId("win-b".to_owned())),
+        }),
+    );
+    ret.native = vec![obs_n("out-a", 2, 0), obs_n("out-b", 2, 0)];
+    let (reply4, settlements4) = accepted_with_settlements(&mut engine, &ret);
+    assert_eq!(refusal(&settlements4, 4), None);
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "disconnect plan still pending at return"
+    );
+    let row_b = reply4
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("returned window row");
+    assert_eq!(row_b.output.0, "out-b");
+    assert_eq!(row_b.workspace, ring_b[0]);
+    assert!(
+        reply4
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-b")
+            .all(|row| row.native_binding.is_none()),
+        "return reply binds no native slot on the returning display: {:?}",
+        reply4
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-b")
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reply4.focus_request, None,
+        "focus for the returned window is withheld while its workspace is unbound"
+    );
+}

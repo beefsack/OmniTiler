@@ -7216,13 +7216,14 @@ fn disconnect_discards_logical_history_and_reconnect_never_restores_it() {
 }
 
 #[test]
-fn tiler_owned_return_history_previous_never_names_deleted_bootstrap_mint() {
-    // Finding 4: on a tiler-owned host the returning handle must not
-    // bootstrap-mint a temporary spare shown at once. When the
-    // active-view pass then supersedes it with the disconnect-time
-    // active workspace, the non-host-owned history prime would record
-    // the mint as the observed previous - a workspace that is not a
-    // returning unit - and SelectPrevious would jump to it.
+fn tiler_owned_return_never_invents_previous_workspace() {
+    // Finding 4 (docs/decisions/workspaces.md): a returning display
+    // gains no made-up previous workspace. On a tiler-owned host the
+    // returning handle must not bootstrap-mint a temporary spare
+    // shown at once; when the active-view pass then supersedes it
+    // with the disconnect-time active workspace, priming history
+    // from that fallback would record a previous the return never
+    // observed - and SelectPrevious would jump to it.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("valid generation");
     let boot = accepted(
         &mut engine,
@@ -7300,7 +7301,7 @@ fn tiler_owned_return_history_previous_never_names_deleted_bootstrap_mint() {
     let back = report(
         4,
         4,
-        vec![screen("out-a", 0), returned],
+        vec![screen("out-a", 0), returned.clone()],
         vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
         vec![],
         vec![],
@@ -7310,6 +7311,11 @@ fn tiler_owned_return_history_previous_never_names_deleted_bootstrap_mint() {
         true,
         false,
     );
+    // Drive convergence only through `converge_logical_pre` (which
+    // owns the bootstrap, the reclaim, the active-view prime and the
+    // mint drop): the later post pass would scrub a dangling
+    // previous against the pruned ring, hiding exactly this
+    // regression at the history seam.
     let observation = WorldEngine::capture_observation_v4(&back);
     engine.tx(|tx| tx.ingest_staged_intent(&observation));
     engine.tx(|tx| tx.stage_facts_v4(&back));
@@ -7337,9 +7343,35 @@ fn tiler_owned_return_history_previous_never_names_deleted_bootstrap_mint() {
     );
     assert_eq!(
         engine.world.workspace.history.previous("out-b2"),
-        Some(initial_b),
-        "previous departs from the returning ring head, never a deleted \
-         temporary bootstrap mint"
+        None,
+        "return primes no previous: it never observed one here"
+    );
+    // The user-visible claim, through a full follow-up report:
+    // SelectPrevious on the returned display stays a no-op.
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            vec![screen("out-a", 0), returned],
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        engine.preview_selection(&WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-b2".to_owned())),
+        }),
+        SelectionResolution::NoEffect {
+            output: OutputId("out-b2".to_owned()),
+        },
+        "return invents no previous workspace for SelectPrevious to jump to"
     );
 }
 

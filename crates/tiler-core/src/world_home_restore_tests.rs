@@ -2318,6 +2318,86 @@ fn missing_home_rides_displaced_row_and_reclaims_on_return() {
     assert_eq!(home.connector.as_deref(), Some("DP-9"));
 }
 
+/// Finding 3: a returning display whose displaced origin owned no
+/// workspaces (riders only) reclaims nothing, so it must still
+/// bootstrap: exactly the displays that own nothing skip the mint,
+/// never the other way round. Without the owned filter the return
+/// ends with an empty ring and no view.
+#[test]
+fn returning_display_with_no_owned_workspaces_bootstraps() {
+    let mut engine = engine_with_caps(caps_level());
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                screen("out-a", 0, panel_a()),
+                screen("out-b", 800, panel_b()),
+            ],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-b", 800)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    // Disconnect out-b: its units displace onto the survivor.
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    // Arrange the riders-only origin: the displaced entry keeps its
+    // hosted workspaces but owns none of them.
+    let entry = engine
+        .world
+        .workspace
+        .displaced
+        .get_mut("out-b")
+        .expect("out-b displaced");
+    assert!(!entry.owned.is_empty(), "disconnect owns its units first");
+    entry.owned.clear();
+    // Return under a renamed handle carrying out-b's identity, on
+    // an incomplete screen row: the synthetic lifecycle skips
+    // incomplete outputs too, so only the pre-bootstrap can give
+    // the returning display a ring and a view.
+    let mut returned = screen("out-b2", 800, panel_b());
+    returned.complete = false;
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![screen("out-a", 0, panel_a()), returned],
+            vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        !ring_ids(&back, "out-b2").is_empty(),
+        "returning display with no owned workspaces bootstraps a ring: {:?}",
+        back.workspaces
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let view = back
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-b2")
+        .and_then(|row| row.logical_view.clone());
+    assert!(
+        view.is_some(),
+        "returning display bootstraps a view, never none"
+    );
+}
+
 #[test]
 fn missing_home_survives_second_fresh_start() {
     let screens_a = vec![screen("out-a", 0, panel_a())];

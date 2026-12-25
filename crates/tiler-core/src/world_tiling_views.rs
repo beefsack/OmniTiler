@@ -261,10 +261,29 @@ impl WorldTransaction<'_> {
         // Host-owned switches keep the proof-gated observed lane
         // (settlement observes on echo/refusal proof); the logical
         // toggle pair is never rotated here on either lane.
+        // History primes only from the retained view: a returning
+        // display has none (its ring head was never shown), so the
+        // effective-view fallback must not fabricate a previous.
+        // Reconnect never restores history (workspaces decision).
+        let retained_departing = self
+            .world
+            .workspace
+            .views
+            .get(&output.0)
+            .filter(|view| {
+                *view != workspace
+                    && self
+                        .world
+                        .workspace
+                        .mapping
+                        .get(&output.0)
+                        .is_some_and(|ring| ring.contains(*view))
+            })
+            .cloned();
         if !self.connection.host_owned_workspace_domains()
             && self.connection.workspace_mode_setting()
                 != crate::workspace_scope::WorkspaceMode::Shared
-            && let Some(departing) = departing.first()
+            && let Some(departing) = retained_departing.as_ref()
         {
             let mut scope = self
                 .world
@@ -276,10 +295,7 @@ impl WorldTransaction<'_> {
             if !scope.iter().any(|id| id == workspace) {
                 scope.push(workspace.to_owned());
             }
-            self.world
-                .workspace
-                .history
-                .prime(&output.0, &departing.workspace.0);
+            self.world.workspace.history.prime(&output.0, departing);
             self.world
                 .workspace
                 .history
@@ -1478,13 +1494,21 @@ impl WorldTransaction<'_> {
                 return None;
             }
             if let Some(row) = by_id.get(window) {
+                // A row whose fact is our own suppression-hidden is
+                // not live-shown: this reply's lanes must re-show it,
+                // so it rides the restored rule (showability gates
+                // the grant) exactly like the non-`by_id` carrier.
+                let restored = self.world.staged.facts.get(window).is_some_and(|fact| {
+                    fact.visibility.visible == Some(false)
+                        && fact.visibility.suppression_owned == Some(true)
+                });
                 return Some(Carrier {
                     fit_excluded: row.fit_excluded,
                     floating: row.floating,
                     fullscreen: row.fullscreen,
                     maximized: row.maximized,
                     sticky: row.sticky,
-                    restored: false,
+                    restored,
                 });
             }
             let fact = self.world.staged.facts.get(window)?;

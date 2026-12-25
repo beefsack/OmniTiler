@@ -233,6 +233,16 @@ impl WorldTransaction<'_> {
             if !self.visibility_safety_gates(window, home, held_scopes) {
                 return false;
             }
+            // Same showability the selection lane publishes: off
+            // state-neutral hosts the window must read explicitly
+            // not minimised and not host-hidden (a DWM-cloaked window
+            // is not what our SW_HIDE suppression shows; unknown
+            // never defaults safe).
+            if !self.connection.state_neutral_suppression()
+                && (fact.minimized != Some(false) || fact.host_hidden != Some(false))
+            {
+                return false;
+            }
             let owned_supported = self.connection.capabilities().is_none_or(|caps| {
                 !caps
                     .unavailable_facts

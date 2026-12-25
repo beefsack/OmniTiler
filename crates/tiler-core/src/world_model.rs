@@ -385,7 +385,18 @@ impl WorldTransaction<'_> {
                 .iter()
                 .map(|screen| (screen.output.0.as_str(), &screen.identity))
                 .collect();
-            let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
+            // Only a return bringing owned workspaces back skips the
+            // bootstrap mint: an origin that owned none (riders only)
+            // would reclaim nothing and stand with an empty ring and
+            // no view, so it bootstraps like any fresh display.
+            let origins: Vec<String> = self
+                .world
+                .workspace
+                .displaced
+                .iter()
+                .filter(|(_, entry)| !entry.owned.is_empty())
+                .map(|(origin, _)| origin.clone())
+                .collect();
             self.matched_physical_returns(&live_refs, &origins)
                 .into_iter()
                 .map(|(_, handle)| handle)

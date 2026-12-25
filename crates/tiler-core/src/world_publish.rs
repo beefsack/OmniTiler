@@ -251,7 +251,7 @@ impl WorldTransaction<'_> {
             }
             // Narrowly held rows keep their retained homes, never a mover
             // row; exclusions never ride transfers.
-            if self.is_held_window(&window) || self.is_excluded_window(&window) {
+            if self.is_narrowly_held_window(&window) || self.is_excluded_window(&window) {
                 continue;
             }
             if self.staged_homing(&window).as_ref() == Some(&key) {
@@ -274,7 +274,7 @@ impl WorldTransaction<'_> {
             }
             for member in &retained.members {
                 // Narrow holds and exclusions never ride mover rows.
-                if self.is_held_window(member) || self.is_excluded_window(member) {
+                if self.is_narrowly_held_window(member) || self.is_excluded_window(member) {
                     continue;
                 }
                 if self.staged_homing(member).as_ref() == Some(&key) {
@@ -319,8 +319,7 @@ impl WorldTransaction<'_> {
                                 TransferKind::Migration => r.members.contains(window),
                                 TransferKind::View => false,
                             }
-                    }) && !self.is_held_window(window)
-                        && !self.is_excluded_window(window)
+                    }) && !self.is_excluded_window(window)
                     {
                         ScopeAuthority::Controlled
                     } else {
@@ -1025,10 +1024,7 @@ impl WorldTransaction<'_> {
                 let command_seq = frame_seq;
                 let membership_authority = if self.style_flight_held(style_held_output, &window) {
                     ScopeAuthority::Hold(HoldReason::Unreadable)
-                } else if in_flight
-                    && !self.is_held_window(&window)
-                    && !self.is_excluded_window(&window)
-                {
+                } else if in_flight && !self.is_excluded_window(&window) {
                     ScopeAuthority::Controlled
                 } else {
                     ScopeAuthority::Untouched
@@ -1385,6 +1381,27 @@ impl WorldTransaction<'_> {
             }
         }
         scopes.sort_by(|a, b| a.scope.cmp(&b.scope));
+        // Central narrow-hold fence: every assembled row passes here, so
+        // a narrowly held window (staged held row or derived hold) can
+        // never leave with Controlled membership, whatever lane emitted
+        // it (minimized slot, hidden fact, sweep, redirect, or
+        // backstop). Floating homes stay Untouched; every other home
+        // holds unreadable, matching the backstop's held treatment.
+        for window in &mut windows {
+            if matches!(window.membership_authority, ScopeAuthority::Controlled)
+                && self.is_narrowly_held_window(&window.lifetime)
+            {
+                let home = DomainKey {
+                    output: window.output.clone(),
+                    workspace: crate::directional::WorkspaceId(window.workspace.clone()),
+                };
+                window.membership_authority = if self.world.floating_scopes.contains(&home) {
+                    ScopeAuthority::Untouched
+                } else {
+                    ScopeAuthority::Hold(HoldReason::Unreadable)
+                };
+            }
+        }
         PublicationRows { scopes, windows }
     }
 }

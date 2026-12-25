@@ -310,7 +310,12 @@ impl IntentState {
                 if let Some(home) = stored_home
                     && !self.pending_homes.contains_key(win)
                 {
-                    if self.ledger_used() < MAX_INTENT_RECORDS {
+                    // A window already carrying its split intent lane
+                    // charges zero net for the home lane, so the cap
+                    // must not drop it (and latch incomplete) here.
+                    if self.ledger_used() < MAX_INTENT_RECORDS
+                        || self.pending_intent.contains_key(win)
+                    {
                         self.pending_homes.insert(win.clone(), home);
                     } else {
                         self.sticky_saved_incomplete = true;

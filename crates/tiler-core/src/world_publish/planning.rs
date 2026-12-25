@@ -52,7 +52,7 @@ impl WorldTransaction<'_> {
         // A narrowly held window's outstanding transfer never claims
         // a row home: the redirect lanes already exclude it, and the
         // backstop must publish it held at its own home instead.
-        if self.is_held_window(window) || self.derived_for(window).hold {
+        if self.is_narrowly_held_window(window) {
             return None;
         }
         for retained in &self.world.settlement.retained {
@@ -191,8 +191,7 @@ impl WorldTransaction<'_> {
                         .contains(&home)
                         .then_some(HoldReason::Unreadable)
                 });
-            let held_window = staged.held_windows.iter().any(|held| held.window == window)
-                || self.derived_for(&window).hold;
+            let held_window = self.is_narrowly_held_window(&window);
             let floating_home = self.world.floating_scopes.contains(&home);
             let unstaged_home = !staged.domains.iter().any(|domain| domain.key == home);
             let scope_hold = scope_hold.or_else(|| {
