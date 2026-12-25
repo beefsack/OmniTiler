@@ -9,7 +9,7 @@
 use crate::world_transaction::WorldTransaction;
 use std::collections::BTreeSet;
 
-use crate::directional::{OutputId, WorkspaceId};
+use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::session::DomainKey;
 use crate::world_presentation::PresentationUnderlay;
 use crate::world_report::{
@@ -305,6 +305,19 @@ impl WorldTransaction<'_> {
         // copies the frozen selection binding (frozen above at the same
         // selection freeze); parent settlement cannot erase the copy.
         self.validate_pending_focus();
+        // A publish-time veto spends the correction unissued: its
+        // skipped host fallback still stood focused, so it records
+        // here rather than waiting for a later quiet report the user
+        // may never send (focus moving first would drop it).
+        if self.world.focus.pending_focus.is_none()
+            && !self.world.staged.observation.focused_global.is_empty()
+        {
+            let observed = WindowId(self.world.staged.observation.focused_global.clone());
+            if self.world.focus.skipped_close_fallback.as_ref() == Some(&observed) {
+                self.world.focus.skipped_close_fallback = None;
+                let _ = self.record_canonical(&observed, held_scopes, false);
+            }
+        }
         self.freeze_focus_after_shown();
         let focus_request = self.pending_focus_request();
         let focus_held = roster_unproved

@@ -4201,6 +4201,221 @@ fn vetoed_close_correction_fallback_records_once_retired() {
 }
 
 #[test]
+fn publish_vetoed_close_correction_records_fallback() {
+    // Recency X,A,S,C with a fullscreen sibling FS: C closes, the
+    // host falls back to X, the correction mints S but publish
+    // validation vetoes it (fullscreen sibling), so no correction is
+    // ever issued. X still stood focused, so it must record at
+    // publish: when the user then switches X -> S and S later
+    // closes, the survivor is X, not A.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut fullscreen = fact("win-fs", "out-a", 400);
+    fullscreen.fullscreen = Some(true);
+    let windows = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+        fact("win-c", "out-a", 300),
+        fullscreen.clone(),
+    ];
+    focus_sequence(
+        &mut engine,
+        1,
+        &windows,
+        &["win-x", "win-a", "win-s", "win-c"],
+    );
+    let first = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![
+                fact("win-x", "out-a", 0),
+                fact("win-a", "out-a", 100),
+                fact("win-s", "out-a", 200),
+                fullscreen,
+            ],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        first.focus_request, None,
+        "fullscreen sibling vetoes the correction at publish"
+    );
+    assert_eq!(
+        engine.world.focus.skipped_close_fallback, None,
+        "the vetoed correction's fallback records at publish, not on a later quiet report"
+    );
+    // The user switches straight from X to S (no quiet X report), then
+    // S genuinely closes with the host landing on A.
+    let survivors = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+    ];
+    accepted(
+        &mut engine,
+        &report(6, survivors.clone(), vec![], "win-s", true, None, None),
+    );
+    let second = accepted(
+        &mut engine,
+        &report(
+            7,
+            vec![fact("win-x", "out-a", 0), fact("win-a", "out-a", 100)],
+            vec!["win-s"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let second_req = second.focus_request.expect("next survivor minted");
+    assert_eq!(
+        second_req.target.0, "win-x",
+        "X stood focused when the correction was vetoed, so it beats A"
+    );
+    assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
+fn closed_skipped_fallback_is_pruned() {
+    // Recency X,A,S,C: C closes, host falls back to X, correction
+    // mints S and X is skipped. X then closes while a stale
+    // focused_global still names it and S stays pending: the skipped
+    // fallback must not survive X's death in lifetime pruning.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+        fact("win-c", "out-a", 300),
+    ];
+    focus_sequence(
+        &mut engine,
+        1,
+        &windows,
+        &["win-x", "win-a", "win-s", "win-c"],
+    );
+    let survivors = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(
+            5,
+            survivors.clone(),
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let first_req = first.focus_request.expect("correction mints S");
+    assert_eq!(first_req.target.0, "win-s");
+    assert_eq!(
+        engine.world.focus.skipped_close_fallback,
+        Some(WindowId("win-x".to_owned())),
+        "fallback skipped while the correction is pending"
+    );
+    accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![fact("win-a", "out-a", 100), fact("win-s", "out-a", 200)],
+            vec!["win-x"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.focus.skipped_close_fallback, None,
+        "a closed skipped fallback is pruned with its lifetime"
+    );
+}
+
+#[test]
+fn evidence_gap_retirement_does_not_record_skipped_fallback() {
+    // Recency X,A,S,C: C closes, host falls back to X, correction
+    // mints S and X is skipped. The next report carries no focus
+    // evidence (events gap), so the correction retires unproven -
+    // not proven unapplied - and X must not record: when S lands
+    // late and then really closes, A is the survivor, not the
+    // never-chosen fallback X.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+        fact("win-c", "out-a", 300),
+    ];
+    focus_sequence(
+        &mut engine,
+        1,
+        &windows,
+        &["win-x", "win-a", "win-s", "win-c"],
+    );
+    let survivors = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(
+            5,
+            survivors.clone(),
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let first_req = first.focus_request.expect("correction mints S");
+    assert_eq!(first_req.target.0, "win-s");
+    let mut gapped = report(6, survivors.clone(), vec![], "win-x", true, None, None);
+    gapped.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: None,
+    });
+    accepted(&mut engine, &gapped);
+    assert_eq!(
+        engine.world.focus.skipped_close_fallback, None,
+        "an evidence-gap retirement drops the fallback unrecorded"
+    );
+    // The correction lands late, then S really closes (host to A):
+    // A already holds focus as the survivor, so nothing mints.
+    accepted(
+        &mut engine,
+        &report(7, survivors.clone(), vec![], "win-s", true, None, None),
+    );
+    let second = accepted(
+        &mut engine,
+        &report(
+            8,
+            vec![fact("win-x", "out-a", 0), fact("win-a", "out-a", 100)],
+            vec!["win-s"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        second.focus_request, None,
+        "the never-chosen fallback X never recorded ahead of A"
+    );
+}
+
+#[test]
 fn maximised_float_is_eligible_close_survivor() {
     // Approved rule excludes only minimised/fullscreen/sticky: a
     // maximised ordinary float is an eligible survivor and wins as MRU.

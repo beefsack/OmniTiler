@@ -62,6 +62,15 @@ impl WorldTransaction<'_> {
                 .focus
                 .focus_recency
                 .retain(|window| recency_live.contains(window));
+            if self
+                .world
+                .focus
+                .skipped_close_fallback
+                .as_ref()
+                .is_some_and(|skipped| !recency_live.contains(skipped))
+            {
+                self.world.focus.skipped_close_fallback = None;
+            }
             self.world
                 .intent
                 .excluded_intent
@@ -168,6 +177,15 @@ impl WorldTransaction<'_> {
                 .focus
                 .focus_recency
                 .retain(|window| !closed.contains(window));
+            if self
+                .world
+                .focus
+                .skipped_close_fallback
+                .as_ref()
+                .is_some_and(|skipped| closed.contains(skipped))
+            {
+                self.world.focus.skipped_close_fallback = None;
+            }
             self.world
                 .intent
                 .excluded_intent

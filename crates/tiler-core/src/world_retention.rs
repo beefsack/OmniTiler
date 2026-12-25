@@ -985,6 +985,7 @@ impl WorldEngine {
             let focus = &mut world.focus;
             focus.pending_focus = None;
             focus.pending_warp = None;
+            focus.skipped_close_fallback = None;
             focus.last_cursor = None;
             focus.prev_cursor = None;
             focus.ffc_last_hover = None;

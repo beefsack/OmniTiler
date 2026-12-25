@@ -168,7 +168,6 @@ impl WorldTransaction<'_> {
         window: &WindowId,
         held_scopes: &BTreeSet<DomainKey>,
         home: &DomainKey,
-        _is_linked: bool,
         sticky: bool,
     ) -> bool {
         let effective = self.canonical_effective(home, sticky);
@@ -218,7 +217,7 @@ impl WorldTransaction<'_> {
         if !is_linked && !sticky && self.world.floating_scopes.contains(&home) {
             return false;
         }
-        self.canonical_gates_pass(window, held_scopes, &home, is_linked, sticky)
+        self.canonical_gates_pass(window, held_scopes, &home, sticky)
     }
 
     /// Shared canonical write for command and observation paths. When
@@ -281,7 +280,7 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = Some(window.clone());
             return true;
         }
-        if !self.canonical_gates_pass(window, held_scopes, &home, is_linked, sticky) {
+        if !self.canonical_gates_pass(window, held_scopes, &home, sticky) {
             return false;
         }
         let effective = self.canonical_effective(&home, sticky);

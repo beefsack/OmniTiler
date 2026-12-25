@@ -1003,6 +1003,7 @@ impl WorldTransaction<'_> {
         let Some(mut pending) = self.world.focus.pending_focus.take() else {
             return;
         };
+        let mut evidence_gap = false;
         let (decision, reason) = if self.world.staged.closes.contains(&pending.target) {
             ("no-call", "target-closed")
         } else if self.world.staged.excluded.contains(&pending.target) {
@@ -1018,6 +1019,10 @@ impl WorldTransaction<'_> {
                 reborrow_sink(&mut diagnostics),
             );
             self.diagnostics = diagnostics;
+            evidence_gap = matches!(
+                &adjudicated,
+                Some(FocusEvidenceVerdict::Superseded("focus-evidence-gap"))
+            );
             match &adjudicated {
                 Some(FocusEvidenceVerdict::Superseded(reason)) => ("no-call", *reason),
                 // A selection without exact call proof waits for the joint
@@ -1080,6 +1085,11 @@ impl WorldTransaction<'_> {
                 decision,
                 reason,
             );
+        }
+        if evidence_gap {
+            // Uncertain, not proven unapplied: the correction may
+            // still land, so its skipped fallback never records.
+            self.world.focus.skipped_close_fallback = None;
         }
         // A settled non-arrival (supersession, target close/exclusion,
         // unproven focus, or a terminal refusal) leaves no resulting focus

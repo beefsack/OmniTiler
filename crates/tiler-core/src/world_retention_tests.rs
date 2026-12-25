@@ -3093,6 +3093,18 @@ fn retention_retire_clears_last_views() {
         "suspend retirement clears pre-lock last views"
     );
 }
+#[test]
+fn retention_retire_clears_skipped_close_fallback() {
+    let mut engine = boot_two_native(caps(false));
+    engine.world.focus.skipped_close_fallback = Some(WindowId("win-a".to_owned()));
+
+    suspended_engine(&mut engine);
+    assert_eq!(
+        engine.world.focus.skipped_close_fallback, None,
+        "suspend retirement clears the skipped close fallback"
+    );
+}
+
 #[allow(dead_code)]
 fn _unused(_disposition: &BatchDisposition) {}
 
