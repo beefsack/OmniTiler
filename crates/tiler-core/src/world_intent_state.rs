@@ -95,11 +95,24 @@ impl IntentState {
     /// the single [`MAX_INTENT_RECORDS`] cap, so every insert branch (and the
     /// sticky-block insert) must gate on this, never on a partial sum. A
     /// pending-to-retained sticky commit removes the pending entry first, so
-    /// it holds the joint count steady.
+    /// it holds the joint count steady. The pending lanes of one stored
+    /// record (intent plus its split home lane) charge once per window,
+    /// not once per lane; seeds are disjoint from both lanes (a stored
+    /// record clears the window's seed at ingest and derivation skips
+    /// windows with pending intent, home, desired, or conflict marks),
+    /// so only a home whose window carries neither lane charges on its
+    /// own.
     #[must_use]
     pub(crate) fn ledger_used(&self) -> usize {
+        let homes_own_lane = self
+            .pending_homes
+            .keys()
+            .filter(|win| {
+                !self.pending_intent.contains_key(*win) && !self.pending_seeds.contains_key(*win)
+            })
+            .count();
         self.pending_intent.len()
-            + self.pending_homes.len()
+            + homes_own_lane
             + self.pending_seeds.len()
             + self.intent_conflicts.len()
             + self.intent_sticky_blocks.len()
@@ -241,6 +254,8 @@ impl IntentState {
                 self.drop_saved_as_conflicting(win);
                 if self.ledger_used() < MAX_INTENT_RECORDS {
                     self.intent_conflicts.insert(win.clone());
+                } else {
+                    self.sticky_saved_incomplete = true;
                 }
                 continue;
             }
@@ -255,24 +270,58 @@ impl IntentState {
             // stripped, so stored records stay byte-identical there.
             let mut decoded = decoded;
             let stored_home = decoded.home.take();
+            // A stored record wins over a derived seed whenever it
+            // lands: clear the seed before any ledger charge below so
+            // the seed never charges alongside its own record.
+            self.pending_seeds.remove(win);
             if restore_homes {
-                match stored_home {
-                    Some(home) => {
-                        self.pending_homes.insert(win.clone(), home);
+                // Conflicting stored homes across reports (the window
+                // still unadmitted): a different stored home conflicts
+                // exactly like a conflicting float/sticky import below.
+                // A present-but-home-free record never conflicts: core
+                // published home-free saved rows for unadmitted windows
+                // and adapters resend durable rows verbatim, so the
+                // first pending (and any prepared) home is kept and no
+                // float/sticky intent drops with the missing lane. The
+                // publication merge re-attaches the kept home.
+                let home_conflict = stored_home.is_some()
+                    && self
+                        .pending_homes
+                        .get(win)
+                        .is_some_and(|existing| stored_home.as_ref() != Some(existing));
+                if home_conflict {
+                    self.pending_intent.remove(win);
+                    self.pending_homes.remove(win);
+                    self.prepared_homes.remove(win);
+                    self.pending_seeds.remove(win);
+                    self.drop_saved_as_conflicting(win);
+                    if self.ledger_used() < MAX_INTENT_RECORDS {
+                        self.intent_conflicts.insert(win.clone());
+                    } else {
+                        self.sticky_saved_incomplete = true;
                     }
-                    None => {
-                        self.pending_homes.remove(win);
-                        self.prepared_homes.remove(win);
+                    continue;
+                }
+                if let Some(home) = stored_home
+                    && !self.pending_homes.contains_key(win)
+                {
+                    if self.ledger_used() < MAX_INTENT_RECORDS {
+                        self.pending_homes.insert(win.clone(), home);
+                    } else {
+                        self.sticky_saved_incomplete = true;
                     }
                 }
             }
             let decoded_null = decoded.float.is_none() && decoded.sticky_prior.is_none();
+            // Boundary compare covers the float/sticky lanes only: the
+            // home lane is placement state, not saved intent, so a
+            // cached home (projection/sync merge) never conflicts it.
             let saved_boundary_conflict = self
                 .intent_desired
                 .get(win)
                 .and_then(|cached| cached.clone())
                 .is_some_and(|cached| {
-                    cached != decoded
+                    (cached.float, cached.sticky_prior) != (decoded.float, decoded.sticky_prior)
                         && (decoded_null
                             || (cached.float.is_none() && cached.sticky_prior.is_none()))
                 });
@@ -302,6 +351,8 @@ impl IntentState {
                     self.drop_saved_as_conflicting(win);
                     if self.ledger_used() < MAX_INTENT_RECORDS {
                         self.intent_conflicts.insert(win.clone());
+                    } else {
+                        self.sticky_saved_incomplete = true;
                     }
                 }
                 None => {
@@ -361,6 +412,9 @@ impl IntentState {
                 || self.intent_conflicts.contains(win)
                 || self.intent_desired.contains_key(win)
             {
+                continue;
+            }
+            if !self.pending_seeds.contains_key(win) && self.ledger_used() >= MAX_INTENT_RECORDS {
                 continue;
             }
             self.pending_seeds.insert(win.clone(), seed);

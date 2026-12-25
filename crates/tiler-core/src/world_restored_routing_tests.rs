@@ -2665,6 +2665,7 @@ fn exec_send_to_output_with_effect(
             &crate::directional::OutputId(target_output.to_owned()),
             target_workspace,
             follow,
+            Some(&crate::directional::WindowId(window.to_owned())),
             &by_id,
             &std::collections::BTreeSet::new(),
         )

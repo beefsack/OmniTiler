@@ -12,10 +12,11 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    ArrivalBracket, ArrivalLocation, FocusDisposition, FocusFeedback, FrameSetter, LastWritePath,
-    MemberAttempt, NativeWorkspaceFact, PresentationRowV4, ScopeAuthority, ScreenReport,
-    VisibilityAttempt, VisibilityFact, VisibilityReason, VisibilitySample, WORLD_CONTRACT_VERSION,
-    WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
+    ArrivalBracket, ArrivalLocation, FocusDisposition, FocusFeedback, FrameSetter, HeldWindowRow,
+    LastWritePath, MemberAttempt, NativeWorkspaceFact, PresentationRowV4, RowDiagnosticKind,
+    ScopeAuthority, ScreenReport, VisibilityAttempt, VisibilityFact, VisibilityReason,
+    VisibilitySample, WORLD_CONTRACT_VERSION, WindowFact, WorkspaceRef, WorldCommand,
+    WorldReportV4,
 };
 use crate::world_v4_support_tests::empty_ingress;
 
@@ -687,6 +688,80 @@ fn state_neutral_selection_relaxes_minimized_fullscreen_maximized_gates() {
 }
 
 #[test]
+fn state_neutral_level_minimized_hold_reason_is_not_minimized() {
+    // Under state-neutral suppression a minimised fact does not
+    // withhold control, so it cannot be the named hold reason when
+    // control is withheld for another cause (here: unknown ownership).
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
+    let _sent = send(
+        &mut engine,
+        2,
+        "w2",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+    );
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.minimized = Some(true);
+    w2.visibility.visible = Some(false);
+    w2.owned = None;
+    let reply = accepted(
+        &mut engine,
+        &report(3, vec![sfact("w1", "out-a", 0), w2], None, None, "w1"),
+    );
+    let member = row(&reply, "w2");
+    assert!(
+        member.visibility.is_some(),
+        "uncontrolled level target still publishes"
+    );
+    assert_eq!(
+        member.visibility_authority,
+        ScopeAuthority::Hold(crate::world_report::HoldReason::Unreadable),
+        "minimisation did not cause the hold under state-neutral suppression"
+    );
+}
+
+#[test]
+fn state_neutral_selection_minimized_hold_reason_is_not_minimized() {
+    // Same causality on the selection lane: unknown ownership
+    // withholds control, so the hold is unreadable, not minimized.
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_neutral());
+    let _sent = send(
+        &mut engine,
+        2,
+        "w2",
+        &away,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+    );
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.minimized = Some(true);
+    w2.visibility.visible = Some(false);
+    w2.owned = None;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(3),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(away.clone()),
+            }),
+            "",
+        ),
+    );
+    let member = row(&reply, "w2");
+    assert!(
+        member.visibility.is_some(),
+        "uncontrolled selection target still publishes"
+    );
+    assert_eq!(
+        member.visibility_authority,
+        ScopeAuthority::Hold(crate::world_report::HoldReason::Unreadable),
+        "minimisation did not cause the hold under state-neutral suppression"
+    );
+}
+
+#[test]
 fn focus_on_suppression_owned_hidden_window_selects_its_workspace_first() {
     let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
     let _sent = send(
@@ -1278,7 +1353,7 @@ fn broken_root_transient_stays_shown_when_its_root_is_sent_away() {
 }
 
 #[test]
-fn focus_on_minimized_suppression_owned_window_selects_first() {
+fn focus_on_minimized_suppression_owned_window_selects_workspace_without_focus() {
     let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
     let _sent = send(&mut engine, 2, "w2", &away, both_facts());
     let mut w2 = sfact("w2", "out-a", 100);
@@ -1297,19 +1372,78 @@ fn focus_on_minimized_suppression_owned_window_selects_first() {
             "w1",
         ),
     );
-    let effect = focused
-        .focus_request
-        .as_ref()
-        .expect("minimized owned-suppression focus is granted");
-    assert_eq!(effect.target.0, "w2");
-    assert!(effect.after_shown.is_some(), "focus awaits its show");
-    let shown = row(&focused, "w2")
-        .visibility
-        .expect("selected home shows the focused window");
-    assert!(shown.shown);
-    // The view really moved: the next plain publication level-hides w1.
+    // D9: no focus request names a window core knows is minimised,
+    // on the explicit route either. The workspace selection still
+    // stands (the owned-suppression lane selects w2's home without
+    // naming w2, and never unminimises it): the next plain
+    // publication level-hides w1 from the departed home.
+    assert!(
+        focused.focus_request.is_none(),
+        "known-minimised window is never named by a focus request (D9): {focused:?}"
+    );
     let later = plain(&mut engine, 4, both_facts(), "");
-    assert!(!row(&later, "w1").visibility.expect("w1 hides").shown);
+    assert!(
+        !row(&later, "w1").visibility.expect("w1 hides").shown,
+        "focus command still selected the minimised window's workspace"
+    );
+}
+
+#[test]
+fn click_route_never_names_minimised_remembered_window() {
+    // D9 invariant, unchanged-view click route: the remembered window
+    // on the current workspace is user-minimised there, so the click
+    // grant must not name it (no sibling is required to exist).
+    let (mut engine, home, _away, _boot) = two_window_boot(caps_both());
+    let _ = plain(&mut engine, 2, both_facts(), "w1");
+    let mut w1 = sfact("w1", "out-a", 0);
+    w1.minimized = Some(true);
+    w1.visibility.visible = Some(false);
+    let clicked = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![w1, sfact("w2", "out-a", 100)],
+            Some(3),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(home),
+            }),
+            "",
+        ),
+    );
+    assert!(
+        clicked.focus_request.as_ref().map(|f| f.target.0.as_str()) != Some("w1"),
+        "click route never names a known-minimised window (D9): {clicked:?}"
+    );
+}
+
+#[test]
+fn send_follow_never_names_minimised_window() {
+    // D9 invariant, send-follow route: following a known-minimised
+    // sent window never publishes a focus request naming it.
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_both());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.minimized = Some(true);
+    w2.visibility.visible = Some(false);
+    let sent = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![sfact("w1", "out-a", 0), w2],
+            Some(2),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(away),
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    assert!(
+        sent.focus_request.as_ref().map(|f| f.target.0.as_str()) != Some("w2"),
+        "send-follow never names a known-minimised window (D9): {sent:?}"
+    );
 }
 
 #[test]
@@ -1735,12 +1869,16 @@ fn modal_dialog_send_with_follow_moves_root_and_dialog() {
         away,
         "root sent away with follow"
     );
-    // Focus may land on the root; GNOME redirects it to the modal.
+    // Follow keeps focus on the dialog the user was in, even though
+    // the transfer subject was the root (decisions review section 2).
     let effect = sent
         .focus_request
         .as_ref()
         .expect("follow grants a focus effect");
-    assert_eq!(effect.target.0, "w1", "follow focus lands on the root");
+    assert_eq!(
+        effect.target.0, "w2",
+        "follow focus stays on the commanded dialog"
+    );
     let (first, second) = proven_settle(
         &mut engine,
         4,
@@ -1765,6 +1903,57 @@ fn modal_dialog_send_with_follow_moves_root_and_dialog() {
     }
     revs_stable(&first, &second, &["w1", "w2"]);
     assert_settled(&engine, "modal follow send");
+}
+
+#[test]
+fn modal_dialog_send_with_follow_never_focuses_minimized_dialog() {
+    // The commanded dialog is minimised: the root still moves, but
+    // no focus request may name the minimised dialog (and follow
+    // does not fall back to naming the blocked root either).
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let facts = modal_facts();
+    let _ = accepted(&mut engine, &report(2, facts.clone(), None, None, ""));
+    let mut minimized_dialog = facts[1].clone();
+    minimized_dialog.minimized = Some(true);
+    minimized_dialog.visibility.visible = Some(false);
+    let minimized_facts = vec![facts[0].clone(), minimized_dialog];
+    let sent = accepted(
+        &mut engine,
+        &report(
+            3,
+            minimized_facts.clone(),
+            Some(3),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(away.clone()),
+                follow: true,
+            }),
+            "w1",
+        ),
+    );
+    assert_eq!(row(&sent, "w1").workspace, away, "root still sent away");
+    assert!(
+        sent.focus_request.is_none(),
+        "follow grants no focus naming the minimised dialog: {:?}",
+        sent.focus_request
+    );
+    let (_first, second) = proven_settle(
+        &mut engine,
+        4,
+        minimized_facts,
+        "",
+        vec![proving_attempt("op-3", "w1", &home, &away)],
+        false,
+    );
+    assert_eq!(row(&second, "w1").workspace, away, "root settled away");
+    assert_settled(&engine, "minimized modal follow send");
 }
 
 #[test]
@@ -2117,7 +2306,10 @@ fn dialog_modal_flip_settles_with_stable_revisions() {
 }
 
 #[test]
-fn broken_modal_chain_send_moves_only_the_sent_window() {
+fn broken_modal_chain_send_is_refused_and_neither_moves() {
+    // A modal cycle resolves to no root: the window it blocks cannot
+    // be moved, so the send is refused and neither window moves
+    // (contract amendment 2026-12-24), never the sent window alone.
     let mut engine = engine_with_caps(caps_level());
     let mut w1 = sfact("w1", "out-a", 0);
     transient(&mut w1, "w2");
@@ -2135,26 +2327,127 @@ fn broken_modal_chain_send_moves_only_the_sent_window() {
             "{window} broken chain publishes no hide"
         );
     }
-    // Sending one side of the cycle moves only that window.
-    let sent = send(&mut engine, 2, "w1", &away, vec![w1.clone(), w2.clone()]);
-    assert_eq!(row(&sent, "w1").workspace, away, "sent window moves");
-    assert_eq!(row(&sent, "w2").workspace, home, "cycle partner stays");
-    let (first, second) = proven_settle(
-        &mut engine,
-        3,
-        vec![w1, w2],
-        "",
-        vec![proving_attempt("op-2", "w1", &home, &away)],
-        false,
+    let send_report = report(
+        2,
+        vec![w1.clone(), w2.clone()],
+        Some(2),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(away.clone()),
+            follow: false,
+        }),
+        "w1",
     );
-    assert_eq!(row(&second, "w1").workspace, away);
-    assert_eq!(row(&second, "w2").workspace, home);
+    let (outcome, dispositions) = engine.handle_report(&send_report, &[]);
+    let sent = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply with refused command, got {other:?}"),
+    };
     assert!(
-        row(&second, "w2").visibility.is_none(),
-        "broken chain stays shown after settling"
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Refused(_))
+        ),
+        "broken-root modal send must refuse, got {dispositions:?}"
     );
-    revs_stable(&first, &second, &["w1", "w2"]);
-    assert_settled(&engine, "broken modal chain send");
+    assert!(sent.transfers.is_empty(), "refused send mints no transfer");
+    assert_eq!(row(&sent, "w1").workspace, home, "sent side never moves");
+    assert_eq!(
+        row(&sent, "w2").workspace,
+        home,
+        "cycle partner never moves"
+    );
+    let later = plain(&mut engine, 3, vec![w1, w2], "");
+    assert_eq!(row(&later, "w1").workspace, home, "cycle stays home");
+    assert_eq!(row(&later, "w2").workspace, home, "cycle stays home");
+    assert_settled(&engine, "broken modal chain refused send");
+}
+
+#[test]
+fn modal_dialog_with_unmanaged_or_held_root_send_is_refused() {
+    // Unmanaged root: the owner is absent from the staged facts, so
+    // the dialog's root cannot be moved and the send is refused.
+    let mut engine = engine_with_caps(caps_level());
+    let mut dialog = sfact("w2", "out-a", 100);
+    transient(&mut dialog, "ghost-owner");
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![sfact("w1", "out-a", 0), dialog.clone()],
+            None,
+            None,
+            "",
+        ),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let send_report = report(
+        2,
+        vec![sfact("w1", "out-a", 0), dialog.clone()],
+        Some(2),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(away.clone()),
+            follow: false,
+        }),
+        "w2",
+    );
+    let (outcome, dispositions) = engine.handle_report(&send_report, &[]);
+    let sent = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply with refused command, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Refused(_))
+        ),
+        "unmanaged-root modal send must refuse, got {dispositions:?}"
+    );
+    assert!(sent.transfers.is_empty(), "refused send mints no transfer");
+    assert_eq!(row(&sent, "w2").workspace, home, "dialog never moves alone");
+
+    // Held root: the owner rides a narrowly held row this report.
+    let facts = modal_facts();
+    let mut held_engine = engine_with_caps(caps_level());
+    let _boot = accepted(&mut held_engine, &report(1, facts.clone(), None, None, ""));
+    let mut held_report = report(
+        2,
+        vec![facts[1].clone()],
+        Some(2),
+        Some(WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: WorkspaceId(away.clone()),
+            follow: false,
+        }),
+        "w2",
+    );
+    held_report.held_windows = vec![HeldWindowRow {
+        window: WindowId("w1".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    let (outcome, dispositions) = held_engine.handle_report(&held_report, &[]);
+    let sent = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted reply with refused command, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            dispositions.first().map(|d| &d.disposition),
+            Some(crate::world_report::CommandDisposition::Refused(_))
+        ),
+        "held-root modal send must refuse, got {dispositions:?}"
+    );
+    assert!(sent.transfers.is_empty(), "refused send mints no transfer");
+    assert_eq!(row(&sent, "w2").workspace, home, "dialog never moves alone");
 }
 
 #[test]
@@ -2170,7 +2463,7 @@ fn host_owned_modal_dialog_is_not_swapped_to_its_root() {
     );
     assert_eq!(
         tx.send_subject(&WindowId("w2".to_owned())),
-        WindowId("w2".to_owned()),
+        Some(WindowId("w2".to_owned())),
         "hostOwned:true keeps the sent window itself"
     );
     assert_eq!(
@@ -2185,7 +2478,7 @@ fn host_owned_modal_dialog_is_not_swapped_to_its_root() {
         crate::world_transaction::WorldTransaction::new(&engine.connection, &[], &mut engine.world);
     assert_eq!(
         tx.send_subject(&WindowId("w2".to_owned())),
-        WindowId("w1".to_owned()),
+        Some(WindowId("w1".to_owned())),
         "hostOwned:false swaps a modal dialog send to its root"
     );
 }
@@ -3407,4 +3700,451 @@ fn sticky_remembered_focus_restores_when_suppression_hidden() {
             "{name} grant targets the sticky remembered member"
         );
     }
+}
+
+fn suppressed(fact: &mut WindowFact) {
+    fact.visibility.visible = Some(false);
+    fact.visibility.suppression_owned = Some(true);
+}
+
+fn release_caps() -> HostCapabilities {
+    HostCapabilities {
+        native_sticky: true,
+        ..caps_level()
+    }
+}
+
+fn sticky_fact(window: &str, output: &str, x: i32, sticky: bool) -> WindowFact {
+    let mut fact = sfact(window, output, x);
+    fact.sticky = Some(sticky);
+    fact
+}
+
+/// Boot under native-sticky caps: sticky-null facts hold there, so
+/// the boot facts carry explicit sticky values.
+fn sticky_two_window_boot() -> (WorldEngine, String, String) {
+    let mut engine = engine_with_caps(release_caps());
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                sticky_fact("w1", "out-a", 0, false),
+                sticky_fact("w2", "out-a", 100, false),
+            ],
+            None,
+            None,
+            "",
+        ),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    (engine, ring[0].clone(), ring[1].clone())
+}
+
+fn sticky_pair() -> Vec<WindowFact> {
+    vec![
+        sticky_fact("w1", "out-a", 0, false),
+        sticky_fact("w2", "out-a", 100, false),
+    ]
+}
+
+#[test]
+fn release_sticky_window_we_hid() {
+    // D2: w2 was hidden by us on the away workspace, then became
+    // native-sticky. The level lane must publish a controlled
+    // shown:true release (the adapters only un-hide on that), with
+    // a revision stable across repeated reports.
+    let (mut engine, _home, away) = sticky_two_window_boot();
+    let _sent = send(&mut engine, 2, "w2", &away, sticky_pair());
+    let mut w2 = sticky_fact("w2", "out-a", 100, true);
+    suppressed(&mut w2);
+    let facts = || vec![sticky_fact("w1", "out-a", 0, false), w2.clone()];
+    let first = plain(&mut engine, 3, facts(), "");
+    let target = row(&first, "w2")
+        .visibility
+        .expect("suppressed-by-us sticky window gets a release target");
+    assert!(target.shown, "release shows the window: {target:?}");
+    assert_eq!(
+        row(&first, "w2").visibility_authority,
+        ScopeAuthority::Controlled,
+        "release is controlled when the actuation gates pass"
+    );
+    let second = plain(&mut engine, 4, facts(), "");
+    assert_eq!(
+        row(&second, "w2").visibility.map(|t| t.revision),
+        Some(target.revision),
+        "release revision is stable while the facts stand"
+    );
+}
+
+#[test]
+fn excluded_window_we_hid_is_rowless_no_release_target() {
+    // D2 rowless sub-case (known gap, not intended behaviour): a
+    // privileged flip drops membership and the publish row entirely,
+    // so no decoration lane can carry a release target for the
+    // window we hid, and the GNOME adapter does not release a hidden
+    // window whose row disappears - the inhibition stands. Closing
+    // this needs adapter-side fail-open (or publish-row synthesis);
+    // pinned here so the gap stays visible instead of silently
+    // stranding. No adapter edit is made by this change.
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_level());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.privileged = Some(true);
+    suppressed(&mut w2);
+    let later = plain(&mut engine, 3, vec![sfact("w1", "out-a", 0), w2], "");
+    assert!(
+        later.windows.iter().all(|row| row.lifetime.0 != "w2"),
+        "privileged window publishes no row to carry a release: {:?}",
+        later
+            .windows
+            .iter()
+            .map(|row| row.lifetime.0.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn native_owned_window_we_hid_is_rowless_no_release_target() {
+    // D2 rowless sub-case (known gap, not intended behaviour):
+    // owned=true also classifies excluded, so the window drops its
+    // row like the privileged case above; the release lane covers
+    // rowed windows only, and the GNOME adapter does not release a
+    // hidden window whose row disappears. Same pinned gap as above.
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_level());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.owned = Some(true);
+    suppressed(&mut w2);
+    let later = plain(&mut engine, 3, vec![sfact("w1", "out-a", 0), w2], "");
+    assert!(
+        later.windows.iter().all(|row| row.lifetime.0 != "w2"),
+        "native-owned window publishes no row to carry a release: {:?}",
+        later
+            .windows
+            .iter()
+            .map(|row| row.lifetime.0.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn release_broken_root_dialog_we_hid() {
+    // D2: a mutual-transient cycle breaks both roots; the member
+    // we hid on the away workspace must be released shown, while
+    // the still-visible partner publishes nothing.
+    let mut engine = engine_with_caps(caps_level());
+    let mut w1 = sfact("w1", "out-a", 0);
+    transient(&mut w1, "w2");
+    let mut w2 = sfact("w2", "out-a", 100);
+    transient(&mut w2, "w1");
+    let pair = || vec![w1.clone(), w2.clone()];
+    let boot = accepted(&mut engine, &report(1, pair(), None, None, ""));
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let away = ring[1].clone();
+    let _sent = send(&mut engine, 2, "w1", &away, pair());
+    let mut dialog = w1.clone();
+    suppressed(&mut dialog);
+    let later = plain(&mut engine, 3, vec![dialog, w2], "");
+    let target = row(&later, "w1")
+        .visibility
+        .expect("suppressed-by-us broken-root dialog gets a release target");
+    assert!(target.shown, "release shows the dialog: {target:?}");
+    assert_eq!(
+        row(&later, "w1").visibility_authority,
+        ScopeAuthority::Controlled,
+    );
+    assert!(
+        row(&later, "w2").visibility.is_none(),
+        "the visible partner was never hidden by us: no target"
+    );
+}
+
+#[test]
+fn release_held_while_inventory_incomplete() {
+    // D2 fail-closed half: with the inventory incomplete the
+    // release target publishes shown:true but only as a Hold, never
+    // a controlled write.
+    let (mut engine, _home, away) = sticky_two_window_boot();
+    let _sent = send(&mut engine, 2, "w2", &away, sticky_pair());
+    let mut w2 = sticky_fact("w2", "out-a", 100, true);
+    suppressed(&mut w2);
+    let mut incomplete = report(
+        3,
+        vec![sticky_fact("w1", "out-a", 0, false), w2],
+        None,
+        None,
+        "",
+    );
+    incomplete.inventory_complete = false;
+    let later = accepted(&mut engine, &incomplete);
+    let target = row(&later, "w2")
+        .visibility
+        .expect("release target still publishes while held");
+    assert!(target.shown, "release shows the window: {target:?}");
+    assert_eq!(
+        row(&later, "w2").visibility_authority,
+        ScopeAuthority::Hold(crate::world_report::HoldReason::IncompleteInventory),
+        "incomplete inventory fails closed, never a controlled write"
+    );
+}
+
+#[test]
+fn no_release_when_suppression_unproven() {
+    // D2 unreadable half: without proof we hid it
+    // (suppression_owned unknown), no target at all publishes for
+    // the ineligible window.
+    let (mut engine, _home, away) = sticky_two_window_boot();
+    let _sent = send(&mut engine, 2, "w2", &away, sticky_pair());
+    let mut w2 = sticky_fact("w2", "out-a", 100, true);
+    w2.visibility.visible = Some(false);
+    w2.visibility.suppression_owned = None;
+    let later = plain(
+        &mut engine,
+        3,
+        vec![sticky_fact("w1", "out-a", 0, false), w2],
+        "",
+    );
+    assert!(
+        row(&later, "w2").visibility.is_none(),
+        "unproven suppression publishes nothing"
+    );
+}
+
+fn caps_windows_like() -> HostCapabilities {
+    // Windows analogue: suppression lane without level-triggered
+    // visibility and without state-neutral suppression.
+    HostCapabilities {
+        window_suppression: true,
+        maximize: true,
+        ..Default::default()
+    }
+}
+
+/// D9: a known-minimised window is never route-eligible, even under
+/// state-neutral suppression (the minimised lane stays untouched; a
+/// window we merely hid is not minimised and stays eligible).
+#[test]
+fn minimized_window_route_ineligible_under_state_neutral() {
+    let (mut engine, home, _away, _boot) = two_window_boot(caps_both());
+    let mut w1 = sfact("w1", "out-a", 0);
+    w1.minimized = Some(true);
+    w1.host_hidden = Some(true);
+    w1.visibility.visible = Some(false);
+    w1.visibility.suppression_owned = Some(true);
+    let _ = plain(&mut engine, 2, vec![w1, sfact("w2", "out-a", 100)], "");
+    let home_key = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(home),
+    };
+    assert!(
+        !engine.tx(|tx| tx.selection_route_eligible(
+            &WindowId("w1".to_owned()),
+            &home_key,
+            &BTreeSet::new()
+        )),
+        "known-minimised window never takes the suppression route"
+    );
+}
+
+/// Item 12b: the remembered window is closed or minimised while the
+/// workspace was suppression-hidden, so every tiled leaf sits in the
+/// minimized slots. The MRU fallback must still find the eligible
+/// sibling instead of completing focusless.
+#[test]
+fn switch_back_focuses_sibling_from_slot_when_remembered_closed_or_minimized() {
+    for name in ["closed", "minimized"] {
+        let (mut engine, _home, _away, _boot) = two_window_boot(caps_both());
+        plain(&mut engine, 2, both_facts(), "w1");
+        let hidden_away = vec![
+            hidden_fact("w1", "out-a", 0),
+            hidden_fact("w2", "out-a", 100),
+        ];
+        accepted(
+            &mut engine,
+            &report(
+                3,
+                hidden_away,
+                Some(3),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 2,
+                }),
+                "",
+            ),
+        );
+        let mut w1h = hidden_fact("w1", "out-a", 0);
+        if name == "minimized" {
+            w1h.minimized = Some(true);
+        }
+        let mut while_away = report(
+            4,
+            match name {
+                "closed" => vec![hidden_fact("w2", "out-a", 100)],
+                _ => vec![w1h, hidden_fact("w2", "out-a", 100)],
+            },
+            None,
+            None,
+            "",
+        );
+        if name == "closed" {
+            while_away.closed = vec![WindowId("w1".to_owned())];
+        }
+        let away_facts = while_away.windows.clone();
+        let _ = accepted(&mut engine, &while_away);
+        let back = accepted(
+            &mut engine,
+            &report(
+                5,
+                away_facts,
+                Some(5),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 1,
+                }),
+                "",
+            ),
+        );
+        let grant = back
+            .focus_request
+            .unwrap_or_else(|| panic!("{name} switch-back grants the sibling"));
+        assert_eq!(
+            grant.target.0, "w2",
+            "{name} remembered window gone: sibling in the slot takes focus"
+        );
+    }
+}
+
+/// Item 12a (Windows caps): a cloaked remembered window whose
+/// suppression availability is unknown will not be shown by this
+/// reply, so focus falls to the eligible sibling the combined
+/// switch reveals.
+#[test]
+fn switch_back_skips_remembered_without_suppression_availability() {
+    let (mut engine, _home, _away, _boot) = two_window_boot(caps_windows_like());
+    plain(&mut engine, 2, both_facts(), "w1");
+    let mut w1h = hidden_fact("w1", "out-a", 0);
+    w1h.suppression_available = None;
+    let facts = || vec![w1h.clone(), hidden_fact("w2", "out-a", 100)];
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            facts(),
+            Some(3),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            facts(),
+            Some(4),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 1,
+            }),
+            "",
+        ),
+    );
+    let grant = back.focus_request.expect("eligible sibling grants focus");
+    assert_eq!(
+        grant.target.0, "w2",
+        "window this reply cannot show never takes focus: {grant:?}"
+    );
+}
+
+/// Item 12a (level caps): a remembered window with an unknown
+/// visibility pair cannot be shown by the level lane this reply, so
+/// focus falls to the eligible sibling.
+#[test]
+fn switch_back_skips_remembered_with_unknown_visibility_pair() {
+    let (mut engine, _home, _away, _boot) = two_window_boot(caps_both());
+    plain(&mut engine, 2, both_facts(), "w1");
+    let mut w1h = hidden_fact("w1", "out-a", 0);
+    w1h.visibility.visible = None;
+    let facts = || vec![w1h.clone(), hidden_fact("w2", "out-a", 100)];
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            facts(),
+            Some(3),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            facts(),
+            Some(4),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 1,
+            }),
+            "",
+        ),
+    );
+    let grant = back.focus_request.expect("eligible sibling grants focus");
+    assert_eq!(
+        grant.target.0, "w2",
+        "window this reply cannot show never takes focus: {grant:?}"
+    );
+}
+
+/// Item 12a regression guard (Windows caps): a plain cloaked
+/// remembered member IS shown by the combined switch in this reply,
+/// so the switch-back grant stays on it.
+#[test]
+fn windows_cloaked_switch_back_grants_remembered_member() {
+    let (mut engine, _home, _away, _boot) = two_window_boot(caps_windows_like());
+    plain(&mut engine, 2, both_facts(), "w1");
+    let facts = || {
+        vec![
+            hidden_fact("w1", "out-a", 0),
+            hidden_fact("w2", "out-a", 100),
+        ]
+    };
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            facts(),
+            Some(3),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            facts(),
+            Some(4),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 1,
+            }),
+            "",
+        ),
+    );
+    let grant = back
+        .focus_request
+        .expect("cloaked remembered member grants focus on switch-back");
+    assert_eq!(grant.target.0, "w1");
 }

@@ -1008,6 +1008,7 @@ impl WorldTransaction<'_> {
         window: &WindowId,
         direction: Direction,
         follow: bool,
+        focus_target: Option<&WindowId>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
@@ -1046,6 +1047,7 @@ impl WorldTransaction<'_> {
             &target_output,
             &current,
             follow,
+            focus_target,
             by_id,
             held_scopes,
         )

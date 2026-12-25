@@ -16562,7 +16562,7 @@ fn focused_return_already_home_level_triggered() {
 }
 
 #[test]
-fn focused_return_no_focus_mints_no_policy_view() {
+fn focused_return_no_focus_restores_disconnect_view() {
     for caps in [caps(), caps_level_return()] {
         let mut engine = engine_with_caps(caps);
         let boot = accepted(
@@ -16605,9 +16605,11 @@ fn focused_return_no_focus_mints_no_policy_view() {
                 focused_return_screens(&["out-a", "out-b"]),
             ),
         );
-        assert!(
-            policy_view_ops(&back, "out-b", &view_b).is_empty(),
-            "no focused window: no policy view on return: {back:?}"
+        assert_eq!(
+            policy_view_ops(&back, "out-b", &view_b).len(),
+            1,
+            "no focused window: the returning display restores its \
+             disconnect-time active view (decisions: output reconnection): {back:?}"
         );
         assert_eq!(row(&back, "w-b").output.0, "out-b", "returned: {back:?}");
         assert_eq!(row(&back, "w-b").workspace, view_b, "returned ws: {back:?}");
@@ -16676,9 +16678,11 @@ fn focused_survivor_keeps_view_and_focus_across_return() {
             focused_return_screens(&["out-a", "out-b"]),
         ),
     );
-    assert!(
-        policy_view_ops(&back, "out-b", &view_b).is_empty(),
-        "survivor focus: no policy view steals the return: {back:?}"
+    assert_eq!(
+        policy_view_ops(&back, "out-b", &view_b).len(),
+        1,
+        "survivor focus: the returning display restores its \
+         disconnect-time active view without stealing survivor focus: {back:?}"
     );
     assert_eq!(
         engine.tx_ro(|tx| tx.effective_view(&OutputId("out-a".to_owned()))),
@@ -16854,9 +16858,10 @@ fn two_displays_returning_together_show_only_the_focused_return() {
         1,
         "focused return shows its workspace: {back:?}"
     );
-    assert!(
-        policy_view_ops(&back, "out-b", &view_b).is_empty(),
-        "unfocused return shows no policy view: {back:?}"
+    assert_eq!(
+        policy_view_ops(&back, "out-b", &view_b).len(),
+        1,
+        "unfocused return restores its disconnect-time active view: {back:?}"
     );
     assert_eq!(row(&back, "w-b").output.0, "out-b", "returned: {back:?}");
     assert_eq!(row(&back, "w-c").output.0, "out-c", "returned: {back:?}");

@@ -232,6 +232,14 @@ pub struct DisplacedEntry {
     pub origin_tuple_contested: bool,
     /// A peer shared the proved connector at displacement.
     pub origin_connector_contested: bool,
+    /// Workspace shown on the origin at displacement, when known.
+    /// Snapshotted from the retained logical view before the origin
+    /// was removed; a returning origin shows this workspace again
+    /// (when still among its owned units) unless the workspace
+    /// holding the focused window returns instead. `None` when the
+    /// origin's view was unknown at displacement, and on synthetic
+    /// entries that never displaced a live origin.
+    pub active_view: Option<String>,
 }
 
 /// Last observed native facts for one output: live geometry when

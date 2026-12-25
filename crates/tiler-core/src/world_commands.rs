@@ -194,9 +194,14 @@ impl WorldTransaction<'_> {
                 // 2026-12-24, general for non-host-owned hosts): a
                 // window whose suppression we own on a non-current home
                 // selects its workspace first, then takes focus under
-                // the selection authorization. Any such window
-                // qualifies, minimized included: selection moves the
-                // view first (the minimized lane itself is untouched).
+                // the selection authorization. The workspace selection
+                // qualifies for any such window, minimized included
+                // (selection moves the view first; the minimized lane
+                // itself is untouched, no implicit unminimise), but a
+                // known-minimised window is never named by the focus
+                // grant (D9): route eligibility withholds the awaited
+                // grant and pending-focus validation retires any
+                // slot naming it.
                 if known
                     && !self.connection.host_owned_workspace_domains()
                     && suppression_owned
@@ -239,7 +244,13 @@ impl WorldTransaction<'_> {
                 target_workspace,
                 follow,
             } => {
-                let window = self.send_subject(window);
+                let commanded = (*window).clone();
+                let Some(window) = self.send_subject(window) else {
+                    return CommandApplied::Rejected {
+                        kind: KIND_SEND_WINDOW,
+                        message: MSG_SEND_WINDOW,
+                    };
+                };
                 self.start_send(
                     issue,
                     command_seq,
@@ -247,6 +258,7 @@ impl WorldTransaction<'_> {
                     target_output,
                     &target_workspace.0,
                     *follow,
+                    Some(&commanded),
                     by_id,
                     held_scopes,
                 )
@@ -445,7 +457,8 @@ impl WorldTransaction<'_> {
                         // source layout; the post-commit staged lookup
                         // misses on the stale observation and the pre-moved
                         // views gate changed false, so capture before swap.
-                        let swap_focus = self.remembered_view_focus(&src_b, held_scopes, by_id);
+                        let swap_focus =
+                            self.remembered_view_focus(&src_b, held_scopes, by_id, true);
                         if self
                             .world
                             .layout
@@ -762,7 +775,13 @@ impl WorldTransaction<'_> {
                 delta,
                 follow,
             } => {
-                let window = self.send_subject(window);
+                let commanded = (*window).clone();
+                let Some(window) = self.send_subject(window) else {
+                    return CommandApplied::Rejected {
+                        kind: KIND_SEND_WINDOW,
+                        message: MSG_SEND_WINDOW,
+                    };
+                };
                 let Some(source_row) = by_id.get(&window) else {
                     return CommandApplied::Rejected {
                         kind: KIND_SEND_WINDOW,
@@ -804,6 +823,7 @@ impl WorldTransaction<'_> {
                     &source,
                     &target_workspace,
                     *follow,
+                    Some(&commanded),
                     by_id,
                     held_scopes,
                 )
@@ -814,7 +834,13 @@ impl WorldTransaction<'_> {
                 index,
                 follow,
             } => {
-                let window = self.send_subject(window);
+                let commanded = (*window).clone();
+                let Some(window) = self.send_subject(window) else {
+                    return CommandApplied::Rejected {
+                        kind: KIND_SEND_WINDOW,
+                        message: MSG_SEND_WINDOW,
+                    };
+                };
                 // D5.2(e) clarification (User 2026-12-21): for 0.1, only
                 // implicit CurrentFocus/HomeThenAction numbered follow sends
                 // (1..=9) from a proved static secondary to an existing
@@ -833,6 +859,7 @@ impl WorldTransaction<'_> {
                         &primary,
                         &target,
                         *follow,
+                        Some(&commanded),
                         by_id,
                         held_scopes,
                     );
@@ -856,6 +883,7 @@ impl WorldTransaction<'_> {
                     &output,
                     *index,
                     *follow,
+                    Some(&commanded),
                     by_id,
                     held_scopes,
                 )
@@ -901,13 +929,20 @@ impl WorldTransaction<'_> {
                 direction,
                 follow,
             } => {
-                let window = self.send_subject(window);
+                let commanded = (*window).clone();
+                let Some(window) = self.send_subject(window) else {
+                    return CommandApplied::Rejected {
+                        kind: KIND_SEND_WINDOW,
+                        message: MSG_SEND_WINDOW,
+                    };
+                };
                 self.send_directional(
                     issue,
                     command_seq,
                     &window,
                     *direction,
                     *follow,
+                    Some(&commanded),
                     by_id,
                     held_scopes,
                 )
@@ -998,139 +1033,6 @@ impl WorldTransaction<'_> {
                 window: WindowSubject::CurrentFocus,
             } => unreachable!("current-focus commands resolve before dispatch"),
         }
-    }
-
-    /// Owned-suppression focus selection (contract amendment
-    /// 2026-12-24): move the logical view(s) to the target window's
-    /// home and grant one pending selection carrying this window as
-    /// the focus target, mirroring the routed explicit-select shape
-    /// (route eligibility decides `awaitShown`). The caller has
-    /// already proved known, homed, unheld, owned suppression and a
-    /// non-current home on a non-host-owned host.
-    fn focus_owned_suppressed(
-        &mut self,
-        command_seq: u64,
-        window: &WindowId,
-        home: &DomainKey,
-        held_scopes: &BTreeSet<DomainKey>,
-    ) -> CommandApplied {
-        let output = home.output.clone();
-        let workspace = home.workspace.0.clone();
-        let shared = self.connection.workspace_mode_setting()
-            == crate::workspace_scope::WorkspaceMode::Shared;
-        let affected: Vec<OutputId> = if shared {
-            let mut live: Vec<String> = self
-                .world
-                .staged
-                .screens
-                .iter()
-                .map(|screen| screen.output.0.clone())
-                .collect();
-            live.sort();
-            live.into_iter().map(OutputId).collect()
-        } else {
-            vec![output.clone()]
-        };
-        if affected.is_empty() {
-            return CommandApplied::Rejected {
-                kind: KIND_FOCUS,
-                message: MSG_FOCUS,
-            };
-        }
-        let departing: Vec<DomainKey> = affected
-            .iter()
-            .filter_map(|out| {
-                self.logical_command_view(out)
-                    .filter(|view| *view != workspace)
-                    .map(|view| DomainKey {
-                        output: out.clone(),
-                        workspace: crate::directional::WorkspaceId(view),
-                    })
-            })
-            .collect();
-        self.note_command(command_seq);
-        // Latest intent wins on the affected outputs, exactly like a
-        // routed explicit select.
-        self.prune_selection_for_outputs(&affected);
-        // Core views move immediately (logical authority) with the
-        // execution-time history rotation, atomically with the grant.
-        if shared {
-            for out in &affected {
-                self.world
-                    .workspace
-                    .views
-                    .insert(out.0.clone(), workspace.clone());
-            }
-            if let Some(departing) = departing.first() {
-                let canonical = self
-                    .world
-                    .workspace
-                    .mapping
-                    .get(&output.0)
-                    .cloned()
-                    .unwrap_or_default();
-                self.world.workspace.history.record_shared_logical_change(
-                    &departing.workspace.0,
-                    &workspace,
-                    &canonical,
-                );
-            }
-        } else if let Some(departing) = departing.first() {
-            let ring = self
-                .world
-                .workspace
-                .mapping
-                .get(&output.0)
-                .cloned()
-                .unwrap_or_default();
-            self.world.workspace.history.record_logical_change(
-                &output.0,
-                &departing.workspace.0,
-                &workspace,
-                &ring,
-            );
-            self.world
-                .workspace
-                .views
-                .insert(output.0.clone(), workspace.clone());
-        }
-        // The retained view flight mirrors a routed explicit select on
-        // the target output; publication suppresses native view writes
-        // on this non-host-owned route.
-        self.retain_view_inner(
-            &output,
-            &workspace,
-            format!("op-{command_seq}"),
-            Some(command_seq),
-        );
-        let eligible = self.selection_route_eligible(window, home, held_scopes);
-        let rev = self.world.state_revision + 1;
-        self.scratch.pending_selection = Some(crate::world_selection::PendingSelection {
-            command_seq: Some(command_seq),
-            parent_op: format!("op-{command_seq}"),
-            focus: eligible.then(|| window.clone()),
-            focus_home: home.clone(),
-            selected: affected
-                .iter()
-                .map(|out| DomainKey {
-                    output: out.clone(),
-                    workspace: crate::directional::WorkspaceId(workspace.clone()),
-                })
-                .collect(),
-            departing,
-            affected_outputs: affected,
-            rev,
-            obs: self.world.staged.observation.observation_seq,
-            follow_mover: false,
-            view_plan: BTreeMap::new(),
-        });
-        // Best-effort memory, same contract as the direct focus lane.
-        let _ = self.record_command_focus(window, held_scopes);
-        let mut effect = OneShotEffect::explicit_focus(command_seq, window.clone(), rev);
-        if eligible {
-            effect.await_shown = true;
-        }
-        CommandApplied::Effect(effect)
     }
 
     /// Maximize toggle: the focused subject only, over staged homing

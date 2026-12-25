@@ -147,6 +147,49 @@ impl WorldLayout {
         self.domain(key).map_or(0, |domain| domain.exceptions.len())
     }
 
+    /// Minimized-slot windows in view-return MRU order: the slot
+    /// holding the remembered leaf first, then slots named by the
+    /// focus stack and focus history newest-first, then every
+    /// remaining slot in window-id order. A suppression-hidden
+    /// domain holds its leaves only as slots, so this is the slot
+    /// analogue of [`Self::view_return_candidates`].
+    #[must_use]
+    pub(crate) fn view_return_slot_candidates(&self, key: &DomainKey) -> Vec<WindowId> {
+        let Some(domain) = self.domain(key) else {
+            return Vec::new();
+        };
+        let window_for_leaf = |leaf: &NodeId| {
+            domain
+                .minimized_slots
+                .iter()
+                .find(|(_, slot)| &slot.leaf == leaf)
+                .map(|(window, _)| window.clone())
+        };
+        let mut out: Vec<WindowId> = Vec::new();
+        let mut push_leaf = |leaf: &NodeId| {
+            if let Some(window) = window_for_leaf(leaf)
+                && !out.contains(&window)
+            {
+                out.push(window);
+            }
+        };
+        if let Some(leaf) = &domain.last_active {
+            push_leaf(leaf);
+        }
+        for leaf in domain.focus_stack.iter().rev() {
+            push_leaf(leaf);
+        }
+        for leaf in domain.focus_history.iter().rev() {
+            push_leaf(leaf);
+        }
+        for window in domain.minimized_slots.keys() {
+            if !out.contains(window) {
+                out.push(window.clone());
+            }
+        }
+        out
+    }
+
     /// Retained minimize-slot count for one domain.
     #[must_use]
     pub(crate) fn minimized_count(&self, key: &DomainKey) -> usize {
@@ -346,6 +389,28 @@ impl WorldLayout {
             if domain.leaves.contains_key(window) {
                 domain.fixed_tile_override.insert(window.clone());
             }
+        }
+    }
+
+    /// Test-only slot installer mirroring [`Self::restore_slot_snapshot`]:
+    /// places a restore slot directly so publish-guard tests can build
+    /// multi-slot states no production path reaches after the source
+    /// prune.
+    #[cfg(test)]
+    pub(crate) fn install_minimized_slot(
+        &mut self,
+        key: &DomainKey,
+        window: &WindowId,
+        slot: crate::session::MinimizedSlot,
+    ) {
+        if let Some(domain) = self.domains.get_mut(key) {
+            domain.minimized_slots.insert(
+                window.clone(),
+                super::state::DomainRestoreSlot {
+                    leaf: slot.leaf,
+                    tree: slot.tree,
+                },
+            );
         }
     }
 

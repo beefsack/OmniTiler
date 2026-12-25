@@ -330,11 +330,42 @@ impl WorldTransaction<'_> {
         })
     }
 
+    /// The workspace an output showed immediately before `departed`,
+    /// for return-time restoration: when a policy view flight to
+    /// `departed` is still unproved (no echo has settled it yet, as
+    /// on a rapid disconnect/return), the observed baseline still
+    /// names that pre-switch workspace and wins over the older
+    /// observed previous; otherwise the observed previous stands.
+    /// The candidate must still be ringed on this output.
+    pub(crate) fn history_restore_candidate(&self, output: &str, departed: &str) -> Option<String> {
+        let ring = self.world.workspace.mapping.get(output)?;
+        let flight_to_departed = self.world.settlement.retained.iter().any(|retained| {
+            matches!(
+                retained.target.kind,
+                crate::world_report::TransferKind::View
+            ) && retained.target.target_output.0 == output
+                && retained.target.target_workspace == departed
+        });
+        if flight_to_departed
+            && let Some(baseline) = self.world.workspace.history.baseline(output)
+            && baseline != departed
+            && ring.contains(&baseline)
+        {
+            return Some(baseline);
+        }
+        self.world
+            .workspace
+            .history
+            .previous(output)
+            .filter(|previous| ring.contains(previous))
+    }
+
     /// Fallback when the retained view left the ring: the known native
     /// echo if it names a ringed logical and no flight owns the output,
-    /// else the observed previous view when it is still ringed and the
-    /// departed view still lives on another output (a reclaim on
-    /// return), else the ring head. Deletion and prune leave the
+    /// else the pre-departure workspace from
+    /// [`Self::history_restore_candidate`] when the departed view
+    /// still lives on another output (a reclaim on return), else the
+    /// ring head. Deletion and prune leave the
     /// departed id in no ring and keep the head fallback. Without an
     /// owning flight, the head path needs an unknown echo (legacy
     /// behavior); a known echo matches the shown view. Shared mode
@@ -357,25 +388,14 @@ impl WorldTransaction<'_> {
                 return Some(echo);
             }
         }
-        if let Some(previous) = self.world.workspace.history.previous(output)
+        if let Some(departed) = self.world.workspace.views.get(output).cloned()
             && self
                 .world
                 .workspace
                 .mapping
-                .get(output)
-                .is_some_and(|ring| ring.contains(&previous))
-            && self
-                .world
-                .workspace
-                .views
-                .get(output)
-                .is_some_and(|departed| {
-                    self.world
-                        .workspace
-                        .mapping
-                        .iter()
-                        .any(|(other, ring)| other != output && ring.contains(departed))
-                })
+                .iter()
+                .any(|(other, ring)| other != output && ring.contains(&departed))
+            && let Some(previous) = self.history_restore_candidate(output, &departed)
         {
             return Some(previous);
         }
@@ -384,6 +404,101 @@ impl WorldTransaction<'_> {
             .mapping
             .get(output)
             .and_then(|ring| ring.first().cloned())
+    }
+
+    /// Sole bootstrap mint on a returning handle's ring, if any: the
+    /// per-output bootstrap mints a fresh trailing workspace (shown at
+    /// once) for a handle whose ring was removed at displacement,
+    /// before the reclaim pushes its owned units. That sole row is a
+    /// trailing spare, not a returning unit; left at the head it
+    /// survives view sanity as the shown workspace ahead of every
+    /// owned unit when no policy flight supersedes it (gone
+    /// disconnect-time active workspace). Shared-roster-slots hosts
+    /// keep their settlement-owned mint untouched.
+    pub(crate) fn return_bootstrap_mint(
+        &self,
+        live_handle: &str,
+        owned: &[String],
+    ) -> Option<String> {
+        if owned.is_empty() || self.connection.shared_roster_slots() {
+            return None;
+        }
+        let slot = self.world.workspace.mapping.get(live_handle)?;
+        if slot.len() != 1 || owned.contains(&slot[0]) {
+            return None;
+        }
+        let sole = slot[0].clone();
+        let homed = self
+            .world
+            .workspace
+            .members
+            .values()
+            .any(|state| state.home.output.0 == live_handle && state.home.workspace.0 == sole)
+            || self
+                .world
+                .staged
+                .homing
+                .values()
+                .any(|key| key.output.0 == live_handle && key.workspace.0 == sole);
+        (!homed).then_some(sole)
+    }
+
+    /// Drop return bootstrap mints from their rings at view sanity,
+    /// before trailing lifecycle: policy flights this report already
+    /// minted against the mint as departing view, and keeping the
+    /// spare would demote the owned trailing spare to dissolvable
+    /// padding. A mint still shown (no flight superseded it) loses
+    /// its view too, so sanity falls back to the returning ring's
+    /// first unit.
+    pub(crate) fn drop_return_bootstrap_mints(&mut self, mints: &[(String, String)]) {
+        for (output, mint) in mints {
+            if let Some(ring) = self.world.workspace.mapping.get_mut(output) {
+                ring.retain(|id| id != mint);
+            }
+            if self.world.workspace.views.get(output) == Some(mint) {
+                self.world.workspace.views.remove(output);
+            }
+        }
+    }
+
+    /// Returning-display active view: a returning display shows the
+    /// workspace it showed when unplugged, unless the focused policy
+    /// owns its view (the workspace holding the focused window wins,
+    /// whether or not a flight was minted) or a command view flight
+    /// in this report already targets the output. The remembered
+    /// workspace was collected at matched return only when still
+    /// among the origin's owned units, so a gone or rider active
+    /// view falls through to the ordinary view-sanity fallback
+    /// instead.
+    pub(crate) fn apply_return_active_views(
+        &mut self,
+        fresh_active_views: Vec<(crate::directional::OutputId, String)>,
+        focused_hit_outputs: &[crate::directional::OutputId],
+        epoch: u64,
+    ) {
+        for (index, (output, workspace)) in fresh_active_views.into_iter().enumerate() {
+            if focused_hit_outputs.contains(&output) {
+                continue;
+            }
+            // A command selection dispatched in this report owns
+            // the output's view. (A retained View flight from an
+            // earlier report must not block the mint: the policy
+            // retention supersedes it, exactly like the focused
+            // pass.)
+            let command_owns = self
+                .scratch
+                .pending_selection
+                .as_ref()
+                .is_some_and(|pending| pending.affected_outputs.contains(&output));
+            if command_owns {
+                continue;
+            }
+            if self.effective_view(&output).as_deref() != Some(workspace.as_str()) {
+                let operation_id = format!("op-dpv-{epoch}-a{index}");
+                self.retain_policy_view(&output, &workspace, operation_id.clone());
+                self.scratch.return_policy_view_ops.push(operation_id);
+            }
+        }
     }
 
     // Idle adoption runs before the view settlement pass. A fresh exact

@@ -656,6 +656,7 @@ impl WorldTransaction<'_> {
             origin_identity: stored.clone(),
             origin_tuple_contested: false,
             origin_connector_contested: false,
+            active_view: None,
         };
         let live: Vec<(&str, &OutputIdentity)> = self
             .world
@@ -770,6 +771,7 @@ impl WorldTransaction<'_> {
                         origin_identity: stored.clone(),
                         origin_tuple_contested: tuple_contested,
                         origin_connector_contested: connector_contested,
+                        active_view: None,
                     },
                 );
             }
@@ -918,24 +920,49 @@ impl WorldTransaction<'_> {
                         .position(|id| id == &home_key.workspace.0)
                         .map(|at| (entry.origin_identity.clone(), at))
                 });
-                if let (Some((identity, at)), Some(Some(data))) =
-                    (&origin_home, self.world.intent.intent_desired.get(&window))
-                    && data.home.is_none()
+                if let Some((identity, at)) = &origin_home
                     && let Ok(ordinal) = u32::try_from(*at)
                 {
-                    let mut merged = data.clone();
-                    merged.home = Some(IntentHome {
-                        ordinal,
-                        manufacturer: identity.manufacturer.clone(),
-                        model: identity.model.clone(),
-                        serial: identity.serial.clone(),
-                        connector: identity.connector.clone(),
-                    });
-                    self.world
-                        .intent
-                        .intent_desired
-                        .insert(window.clone(), Some(merged));
-                    changed = true;
+                    match self.world.intent.intent_desired.get(&window) {
+                        Some(Some(data)) if data.home.is_none() => {
+                            let mut merged = data.clone();
+                            merged.home = Some(IntentHome {
+                                ordinal,
+                                manufacturer: identity.manufacturer.clone(),
+                                model: identity.model.clone(),
+                                serial: identity.serial.clone(),
+                                connector: identity.connector.clone(),
+                            });
+                            self.world
+                                .intent
+                                .intent_desired
+                                .insert(window.clone(), Some(merged));
+                            changed = true;
+                        }
+                        Some(None) => {
+                            // An intent clear while displaced (e.g. an
+                            // unstick upsert) must not publish a delete
+                            // that erases the stored origin home before
+                            // the display returns: repair the clear row
+                            // to a home-only record carrying that home,
+                            // like the live lane's clear repair below.
+                            let record = crate::intent_data::IntentData::new(None, None).with_home(
+                                IntentHome {
+                                    ordinal,
+                                    manufacturer: identity.manufacturer.clone(),
+                                    model: identity.model.clone(),
+                                    serial: identity.serial.clone(),
+                                    connector: identity.connector.clone(),
+                                },
+                            );
+                            self.world
+                                .intent
+                                .intent_desired
+                                .insert(window.clone(), Some(record));
+                            changed = true;
+                        }
+                        _ => {}
+                    }
                 }
                 continue;
             }
@@ -1006,10 +1033,16 @@ impl WorldTransaction<'_> {
     /// per-window minimized rehome (receipt-proven staged home differs
     /// from a retained slot home). The same confirmed-rehome cleanup
     /// covers a live tiled/excepted external rehome: a window present
-    /// tiled or excepted at its receipt-proven destination retains no
+    /// tiled or excepted at its proven destination retains no
     /// restore slot on any other domain (the pair-convergence stale-slot
     /// invariant), so a later close cannot resurrect the source slot as
-    /// a minimized row. Unknown receipts, held/excluded/hidden derived
+    /// a minimized row. Host-owned proof is the native receipt; on
+    /// tiler-owned hosts (no receipt vocabulary) the live branch proves
+    /// the destination by staged homing plus a post-sweep leaf or
+    /// exception retained there, and the minimized branch by the core
+    /// home reconcile adopted from the reported physical output, both
+    /// under complete inventory, a complete destination screen, and no
+    /// window/migration/gesture flight. Unknown receipts, held/excluded/hidden derived
     /// rows, in-flight window transfers, migrations, displaced sources,
     /// and closes never confirm; rightful minimized slots (the window
     /// itself not live tiled/excepted) stay untouched. Applied
@@ -1044,25 +1077,89 @@ impl WorldTransaction<'_> {
             let Some(output) = fact.output.clone() else {
                 continue;
             };
-            let Some(receipt) = self.effective_logical_receipt(fact) else {
-                continue;
+            let dest = if self.connection.host_owned_workspace_domains() {
+                let Some(receipt) = self.effective_logical_receipt(fact) else {
+                    continue;
+                };
+                if !self.known_workspace(&output, &receipt) {
+                    continue;
+                }
+                let Some(dest) = self.world.staged.homing.get(window) else {
+                    continue;
+                };
+                if dest.output != output || dest.workspace.0 != receipt {
+                    continue;
+                }
+                dest.clone()
+            } else {
+                // Tiler-owned proof: the reported physical output must
+                // sit on a complete screen this report, and no open
+                // gesture may shield the homing read. Live windows prove
+                // the destination with staged homing plus the leaf or
+                // exception the sweep retained there; minimised windows
+                // prove it with the core home reconcile adopted from that
+                // physical output (their staged hidden homing is the
+                // same retained home, possibly one restage behind).
+                if self
+                    .world
+                    .gesture
+                    .retained
+                    .as_ref()
+                    .is_some_and(|session| session.window == *window)
+                {
+                    continue;
+                }
+                if !self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .any(|screen| screen.output == output && screen.complete)
+                {
+                    continue;
+                }
+                let dest = if fact.minimized == Some(true) {
+                    let Some(core) = self.core_homing(window) else {
+                        continue;
+                    };
+                    core
+                } else {
+                    let Some(staged) = self.world.staged.homing.get(window) else {
+                        continue;
+                    };
+                    if !self.world.layout.is_tiled_window(staged, window)
+                        && !self.world.layout.is_exception(staged, window)
+                    {
+                        continue;
+                    }
+                    staged.clone()
+                };
+                if dest.output != output || !self.known_workspace(&dest.output, &dest.workspace.0) {
+                    continue;
+                }
+                // Minimised destination must already hold its own
+                // restore slot (stored by this pass's sweep where the
+                // destination domain is readable and unheld) before
+                // any source slot is forgotten: a held or unreadable
+                // destination stores nothing, and an already-minimised
+                // move stores no destination slot, so the source slot
+                // stays restorable until the window is live at the
+                // destination (leaf proof above) or a destination
+                // slot exists.
+                if fact.minimized == Some(true)
+                    && !self.world.layout.has_minimized_slot(&dest, window)
+                {
+                    continue;
+                }
+                dest
             };
-            if !self.known_workspace(&output, &receipt) {
-                continue;
-            }
-            let Some(dest) = self.world.staged.homing.get(window) else {
-                continue;
-            };
-            if dest.output != output || dest.workspace.0 != receipt {
-                continue;
-            }
             if self.world.settlement.retained.iter().any(
                 |retained| matches!(&retained.target.kind, TransferKind::Window(w) if w == window),
             ) {
                 continue;
             }
             for key in self.world.layout.domain_keys() {
-                if key == *dest {
+                if key == dest {
                     continue;
                 }
                 if self.world.workspace.displaced.contains_key(&key.output.0) {

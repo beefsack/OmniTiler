@@ -12,6 +12,31 @@ use crate::directional::WindowId;
 use crate::world_report::{CommandResult, IntentDesire, WorldCommand};
 
 impl WorldTransaction<'_> {
+    /// Publication merge for the home lane: a saved row for a window
+    /// whose stored home is still pending must never publish
+    /// home-free - adapters persist published rows verbatim and
+    /// resend them, and a home-free resend is indistinguishable from
+    /// a vanished home. Attach the pending stored home.
+    fn with_pending_home(
+        &self,
+        win: &WindowId,
+        data: &Option<crate::intent_data::IntentData>,
+    ) -> Option<crate::intent_data::IntentData> {
+        let Some(data) = data else {
+            return None;
+        };
+        if data.home.is_some() {
+            return Some(data.clone());
+        }
+        // Stored pending homes only: seed-derived prepared homes are
+        // core-assigned placement, never stored bytes, and must not
+        // rewrite the saved row (host-owned rows stay byte-identical).
+        let Some(home) = self.world.intent.pending_homes.get(win) else {
+            return Some(data.clone());
+        };
+        Some(data.clone().with_home(home.clone()))
+    }
+
     /// Retained intent projection: the live retained lifetime scope of the
     /// `intent_desired` map, sorted by window, including explicit null
     /// clears. Missing rows carry no authority and never appear.
@@ -34,7 +59,7 @@ impl WorldTransaction<'_> {
                 .iter()
                 .map(|(win, data)| IntentDesire {
                     win: win.clone(),
-                    data: data.clone(),
+                    data: self.with_pending_home(win, data),
                 })
                 .collect();
         }
@@ -76,7 +101,7 @@ impl WorldTransaction<'_> {
             .filter(|(win, _)| in_scope(win))
             .map(|(win, data)| IntentDesire {
                 win: win.clone(),
-                data: data.clone(),
+                data: self.with_pending_home(win, data),
             })
             .collect()
     }

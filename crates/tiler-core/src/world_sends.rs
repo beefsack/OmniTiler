@@ -218,17 +218,19 @@ impl WorldTransaction<'_> {
     }
     /// Send subject for the four window-send commands (contract
     /// amendment 2026-12-24): on a non-host-owned host, a modal dialog
-    /// whose chain resolves to a root sends that root instead; broken
-    /// chains and every other window send themselves. Host-owned
-    /// hosts never swap.
-    pub(crate) fn send_subject(&self, window: &WindowId) -> WindowId {
+    /// whose chain resolves to a root sends that root instead; every
+    /// other window sends itself. A broken chain (cycle, or a held,
+    /// excluded, or unmanaged owner) resolves to no movable root:
+    /// `None`, and the send is refused so neither window moves.
+    /// Host-owned hosts never swap.
+    pub(crate) fn send_subject(&self, window: &WindowId) -> Option<WindowId> {
         if self.connection.host_owned_workspace_domains() {
-            return window.clone();
+            return Some(window.clone());
         }
         match self.transient_root(window) {
-            crate::world_members::TransientRoot::Root(root) => root,
-            crate::world_members::TransientRoot::NotTransient
-            | crate::world_members::TransientRoot::Broken => window.clone(),
+            crate::world_members::TransientRoot::Root(root) => Some(root),
+            crate::world_members::TransientRoot::NotTransient => Some(window.clone()),
+            crate::world_members::TransientRoot::Broken => None,
         }
     }
 
@@ -244,6 +246,7 @@ impl WorldTransaction<'_> {
         target_output: &OutputId,
         target_workspace: &str,
         follow: bool,
+        focus_target: Option<&WindowId>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
@@ -258,7 +261,7 @@ impl WorldTransaction<'_> {
             by_id,
             held_scopes,
         );
-        self.settle_send(command_seq, operation_id, result, held_scopes)
+        self.settle_send(command_seq, operation_id, result, focus_target, held_scopes)
     }
 
     /// Cross-output window-send path for direction-only sends
@@ -275,6 +278,7 @@ impl WorldTransaction<'_> {
         target_output: &OutputId,
         target_workspace: &str,
         follow: bool,
+        focus_target: Option<&WindowId>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
@@ -289,12 +293,16 @@ impl WorldTransaction<'_> {
             by_id,
             held_scopes,
         );
-        self.settle_send(command_seq, operation_id, result, held_scopes)
+        self.settle_send(command_seq, operation_id, result, focus_target, held_scopes)
     }
 
     /// Settle one executed send: retain the transfer under its stable
     /// operation identity (consuming the command sequence), then emit the
-    /// one-shot focus outcome. Follow focuses the mover; stay focuses the
+    /// one-shot focus outcome. Follow focuses the commanded window
+    /// (`focus_target`, which differs from the mover only when a modal
+    /// dialog's send swapped the transfer subject to its root: focus
+    /// stays on the dialog, never naming it when it is known
+    /// minimised); stay focuses the
     /// source MRU survivor (`None` when the source is left empty, so no
     /// effect rather than a guessed fallback). Follow additionally binds
     /// the common frozen selection binding for the destination (same
@@ -310,6 +318,7 @@ impl WorldTransaction<'_> {
         command_seq: u64,
         operation_id: String,
         result: Result<(RetainedTransfer, Option<WindowId>), (&'static str, &'static str)>,
+        focus_target: Option<&WindowId>,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
         match result {
@@ -332,6 +341,32 @@ impl WorldTransaction<'_> {
                     };
                     self.commit_send_member(window, &target);
                 }
+                let mover = match &retained.target.kind {
+                    TransferKind::Window(window) => Some(window.clone()),
+                    _ => None,
+                };
+                // Follow focus names the commanded window (see above):
+                // a distinct commanded dialog is fenced off when known
+                // minimised, so no focus request on any route names it;
+                // the mover-as-target case keeps its legacy outcome
+                // verbatim. Pending-focus validation retires any later
+                // slot naming a minimised window as a backstop.
+                let commanded_focus = if retained.target.follow {
+                    focus_target.cloned().filter(|target| {
+                        mover.as_ref() == Some(target)
+                            || !self
+                                .world
+                                .staged
+                                .facts
+                                .get(target)
+                                .is_some_and(|fact| fact.minimized == Some(true))
+                    })
+                } else {
+                    None
+                };
+                let focus_fenced = retained.target.follow
+                    && focus_target.is_some_and(|target| mover.as_ref() != Some(target))
+                    && commanded_focus.is_none();
                 // Follow always retains logical view semantics (like an
                 // ordinary selection, which moves views before focus
                 // eligibility): the core view moves immediately under
@@ -478,10 +513,12 @@ impl WorldTransaction<'_> {
                     self.replace_detached_cursor_guards(&affected, false);
                     let floating = self.world.floating_scopes.contains(&source_key)
                         || self.world.floating_scopes.contains(&target_key);
+                    let focus_window = commanded_focus.clone().unwrap_or_else(|| window.clone());
                     let eligible = !floating
-                        && (self.selection_route_eligible(&window, &target_key, held_scopes)
+                        && !focus_fenced
+                        && (self.selection_route_eligible(&focus_window, &target_key, held_scopes)
                             || self.host_selection_route_eligible(
-                                &window,
+                                &focus_window,
                                 &target_key,
                                 held_scopes,
                             ));
@@ -500,7 +537,7 @@ impl WorldTransaction<'_> {
                             Some(crate::world_selection::PendingSelection {
                                 command_seq: Some(command_seq),
                                 parent_op: format!("op-{command_seq}"),
-                                focus: Some(window.clone()),
+                                focus: Some(focus_window.clone()),
                                 focus_home: target_key,
                                 selected,
                                 departing,
@@ -512,12 +549,18 @@ impl WorldTransaction<'_> {
                             });
                         self.note_command(command_seq);
                         self.world.settlement.retained.push(retained);
-                        let mut effect = OneShotEffect::explicit_focus(command_seq, window, rev);
+                        let mut effect =
+                            OneShotEffect::explicit_focus(command_seq, focus_window, rev);
                         effect.await_shown = true;
                         return CommandApplied::Effect(effect);
                     }
                 }
                 self.note_command(command_seq);
+                let focus = if focus_fenced {
+                    None
+                } else {
+                    commanded_focus.or(focus)
+                };
                 self.world.settlement.retained.push(retained);
                 match focus {
                     Some(target) => CommandApplied::Effect(OneShotEffect::explicit_focus(
@@ -1192,6 +1235,7 @@ impl WorldTransaction<'_> {
         output: &OutputId,
         index: u8,
         follow: bool,
+        focus_target: Option<&WindowId>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
@@ -1432,7 +1476,7 @@ impl WorldTransaction<'_> {
             by_id,
             held_scopes,
         );
-        self.settle_send(command_seq, operation_id, result, held_scopes)
+        self.settle_send(command_seq, operation_id, result, focus_target, held_scopes)
     }
 }
 

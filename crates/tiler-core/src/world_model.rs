@@ -499,7 +499,12 @@ impl WorldTransaction<'_> {
         // discards while the one shared history persists.
         let mut fresh_views: Vec<(OutputId, String)> = Vec::new();
         let mut fresh_return_views: Vec<(OutputId, String)> = Vec::new();
+        let mut fresh_active_views: Vec<(OutputId, String)> = Vec::new();
         let mut fresh_members: Vec<(WindowId, DomainKey, DomainKey)> = Vec::new();
+        // Sole bootstrap mints rotated behind reclaimed units: their
+        // shown view drops at sanity only when no focused/active
+        // policy flight superseded it this report.
+        let mut bootstrap_mints: Vec<(String, String)> = Vec::new();
         if !shared {
             // Returns first: a live panel whose physical reconnect identity
             // matches a displaced origin's disconnect-time snapshot reclaims
@@ -520,6 +525,7 @@ impl WorldTransaction<'_> {
                 .collect();
             let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
             let matched = self.matched_physical_returns(&live_refs, &origins);
+            // (bootstrap_mints lives beside fresh_views above)
             // Pre-rekey member homes: the scan below must read where
             // members lived before this report's return rekeys them onto
             // the live handle, otherwise every home already names the
@@ -543,16 +549,28 @@ impl WorldTransaction<'_> {
                     self.take_workspace_from_all(id, &live_handle);
                 }
                 {
+                    // Sole bootstrap mint (see `return_bootstrap_mint`):
+                    // rotate it behind the owned units for now so the
+                    // focused/active passes read it as the departing
+                    // view; sanity drops it from the ring below.
+                    let sole_mint = self.return_bootstrap_mint(&live_handle, &owned);
                     let slot = self
                         .world
                         .workspace
                         .mapping
                         .entry(live_handle.clone())
                         .or_default();
+                    if sole_mint.is_some() {
+                        slot.clear();
+                    }
                     for id in &owned {
                         if !slot.iter().any(|kept| kept == id) {
                             slot.push(id.clone());
                         }
+                    }
+                    if let Some(mint) = sole_mint {
+                        slot.push(mint.clone());
+                        bootstrap_mints.push((live_handle.clone(), mint));
                     }
                 }
                 for id in &owned {
@@ -596,6 +614,19 @@ impl WorldTransaction<'_> {
                 for id in &owned {
                     fresh_views.push((origin_id.clone(), id.clone()));
                     fresh_return_views.push((origin_id.clone(), id.clone()));
+                }
+                // The workspace this origin showed when unplugged
+                // returns with it unless a later focused return or a
+                // command flight owns the view instead (decided at
+                // the active pass below). An active view outside the
+                // owned subset (a rider from an earlier origin in a
+                // displacement chain) never qualifies here.
+                if let Some(active) = entry
+                    .active_view
+                    .as_ref()
+                    .filter(|active| owned.contains(active))
+                {
+                    fresh_active_views.push((origin_id.clone(), active.clone()));
                 }
                 // Members homed away from the origin (pre-rekey view) ride
                 // one policy transfer each back home. Staged admitted
@@ -941,6 +972,17 @@ impl WorldTransaction<'_> {
                             connector,
                         )
                     });
+                // Snapshot the origin's shown workspace before its
+                // view record is removed below. A re-displacement of
+                // an already-displaced origin keeps the first
+                // snapshot, exactly like its panel identity above.
+                let active_view = self
+                    .world
+                    .workspace
+                    .displaced
+                    .get(&origin)
+                    .map(|record| record.active_view.clone())
+                    .unwrap_or_else(|| self.world.workspace.views.get(&origin).cloned());
                 self.world.workspace.displaced.insert(
                     origin.clone(),
                     DisplacedEntry {
@@ -969,6 +1011,7 @@ impl WorldTransaction<'_> {
                         origin_identity: identity,
                         origin_tuple_contested: tuple_contested,
                         origin_connector_contested: connector_contested,
+                        active_view,
                     },
                 );
                 // Chain refresh: earlier records whose units rode along on
@@ -1033,6 +1076,7 @@ impl WorldTransaction<'_> {
         // shared route has no same-report view settlement lane. Only
         // return flights join the same-report hold below.
         let epoch = self.world.state_revision;
+        let mut focused_hit_outputs: Vec<OutputId> = Vec::new();
         if !staged_focused.is_empty() {
             let active = WindowId(staged_focused.clone());
             let homing = self.logical_homing(&active);
@@ -1046,6 +1090,9 @@ impl WorldTransaction<'_> {
                     .is_some_and(|home| home.output == output && home.workspace.0 == workspace);
                 let is_return = fresh_return_views.contains(&(output.clone(), workspace.clone()));
                 let return_hit = retained_hit && is_return;
+                if observed_hit || retained_hit {
+                    focused_hit_outputs.push(output.clone());
+                }
                 // Shared-slot route has no same-report view settlement
                 // lane (settle_views_pre defers to roster settlement), so
                 // a user switch on the hosting output carried in this
@@ -1075,6 +1122,9 @@ impl WorldTransaction<'_> {
                 }
             }
         }
+        // Returning-display active view (see
+        // `apply_return_active_views` in the native lookup module).
+        self.apply_return_active_views(fresh_active_views, &focused_hit_outputs, epoch);
         // Policy member transfers: one stable membership-only intent per
         // affected member.
         for (index, (window, target, source)) in fresh_members.into_iter().enumerate() {
@@ -1139,6 +1189,9 @@ impl WorldTransaction<'_> {
         for key in ringed {
             self.world.workspace.tiling.entry(key).or_insert(seed);
         }
+        // Return bootstrap mints leave the ring here, before trailing
+        // lifecycle (see `drop_return_bootstrap_mints`).
+        self.drop_return_bootstrap_mints(&bootstrap_mints);
         // View sanity: invalid views use the known-echo fallback.
         for output in &live {
             let valid = self.world.workspace.views.get(output).is_some_and(|view| {

@@ -304,6 +304,47 @@ fn duplicate_guards_and_cross_category_permissions() {
 }
 
 #[test]
+fn duplicate_slots_with_live_leaf_prune_before_disjoint_check() {
+    // Item 10 pair-level: the same window carries a restore slot in
+    // both domains while live tiled in the target. Both slots are
+    // stale by definition (a live leaf needs no restore), so assembly
+    // prunes them instead of failing canonical-pair-duplicate-state.
+    let (s_desc, t_desc) = pair_domains_directional();
+    let s_key = s_desc.key();
+    let t_key = t_desc.key();
+    let slot = |leaf: &str| DomainRestoreSlot {
+        leaf: NodeId(leaf.to_owned()),
+        tree: Node::Leaf {
+            id: NodeId(leaf.to_owned()),
+        },
+    };
+    let mut world = WorldLayout::new();
+    let mut s = single_leaf_domain("s1", "l-1", 1, 0);
+    s.minimized_slots
+        .insert(WindowId("t1".to_owned()), slot("m-1"));
+    let mut t = single_leaf_domain("t1", "l-2", 1, 0);
+    t.minimized_slots
+        .insert(WindowId("t1".to_owned()), slot("m-2"));
+    world.domains.insert(s_key, s);
+    world.domains.insert(t_key, t);
+    let pair = world
+        .assemble_directional_pair(&s_desc, &t_desc)
+        .expect("stale duplicate slots prune before the disjoint check");
+    assert!(
+        !pair
+            .source
+            .minimized_slots
+            .contains_key(&WindowId("t1".to_owned()))
+    );
+    assert!(
+        !pair
+            .target
+            .minimized_slots
+            .contains_key(&WindowId("t1".to_owned()))
+    );
+}
+
+#[test]
 fn error_priorities_and_adjacency_modes() {
     let (s_desc, t_desc) = pair_domains_directional();
     let mut world = WorldLayout::new();

@@ -758,6 +758,74 @@ fn displaced_origin_home_is_preserved_in_stored_record() {
 }
 
 #[test]
+fn intent_clear_while_displaced_preserves_stored_home() {
+    // Clearing intent (e.g. unsticking a rule-only float) while the
+    // window waits on a displaced row must not erase its stored
+    // origin home: the displaced branch repairs the clear row back
+    // to a home-only record instead of publishing the delete.
+    let mut engine = engine_with_caps(caps_level());
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            two_windows(),
+            None,
+            None,
+            vec![stored_record("w1", &home_only(0, &panel_b()))],
+        ),
+    );
+    let boot_home = boot
+        .intent_desired
+        .iter()
+        .find(|row| row.win.0 == "w1")
+        .and_then(|row| row.data.as_ref())
+        .and_then(|data| data.home.clone())
+        .expect("boot emits w1 home");
+    assert_eq!(boot_home.serial.as_deref(), Some("serial-b"));
+    let survivor_screens = vec![screen("out-a", 0, panel_a())];
+    let survivor_windows = vec![fact("w1", "out-a", 0), fact("w2", "out-a", 100)];
+    let _displaced = accepted(
+        &mut engine,
+        &report(
+            2,
+            survivor_screens.clone(),
+            survivor_windows.clone(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    // The intent clear an unstick upserts for this window.
+    engine
+        .world
+        .intent
+        .intent_desired
+        .insert(WindowId("w1".to_owned()), None);
+    let after = accepted(
+        &mut engine,
+        &report(
+            3,
+            survivor_screens,
+            survivor_windows,
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let row = after
+        .intent_desired
+        .iter()
+        .find(|row| row.win.0 == "w1")
+        .expect("displaced clear must not publish a delete for w1");
+    assert_eq!(
+        row.data.as_ref().and_then(|data| data.home.clone()),
+        Some(boot_home),
+        "stored origin home survives the intent clear while displaced"
+    );
+}
+
+#[test]
 fn send_onto_guest_row_keeps_origin_home_until_reclaim_then_emits() {
     // Displacement pending: a deliberate send onto the guest row does
     // not store a survivor home; the origin home is preserved. After
@@ -1244,6 +1312,536 @@ fn held_newcomer_keeps_stored_home_until_admission() {
         member_home(&engine, "w1").workspace.0,
         ring[1],
         "stored home applies on admission"
+    );
+}
+
+#[test]
+fn ledger_counts_paired_intent_and_home_lanes_once() {
+    // One stored record split across the intent and home lanes is one
+    // ledger charge per window, not one per lane.
+    let mut engine = engine_with_caps(caps_level());
+    let win = WindowId("w1".to_owned());
+    engine
+        .world
+        .intent
+        .pending_intent
+        .insert(win.clone(), IntentData::new(Some(true), None));
+    engine.world.intent.pending_homes.insert(
+        win.clone(),
+        IntentHome {
+            ordinal: 0,
+            manufacturer: Some("Acme".to_owned()),
+            model: Some("PanelOne".to_owned()),
+            serial: Some("serial-a".to_owned()),
+            connector: Some("DP-1".to_owned()),
+        },
+    );
+    engine
+        .world
+        .intent
+        .pending_seeds
+        .insert(WindowId("w2".to_owned()), 0);
+    assert_eq!(
+        engine.world.intent.ledger_used(),
+        2,
+        "paired intent+home lanes count once; the seed window counts once"
+    );
+}
+
+#[test]
+fn stored_home_conflict_across_reports_marks_conflict_and_drops_pending() {
+    // A held (unadmitted) newcomer first stored with home H1 and then
+    // reported with a different home H2: the second home conflicts
+    // like a conflicting float/sticky import - conflict mark, pending
+    // state dropped - instead of silently overwriting H1.
+    let mut engine = engine_with_caps(caps_level());
+    let held_with_home = |seq: u64, home: IntentData| {
+        let mut held_report = report(
+            seq,
+            vec![screen("out-a", 0, panel_a())],
+            Vec::new(),
+            None,
+            None,
+            vec![stored_record("w1", &home)],
+        );
+        held_report.held_windows = vec![HeldWindowRow {
+            window: WindowId("w1".to_owned()),
+            ordinal: 0,
+            output: Some(OutputId("out-a".to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::InvalidFact,
+        }];
+        held_report
+    };
+    let _first = accepted(&mut engine, &held_with_home(1, home_only(1, &panel_a())));
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_homes
+            .get(&WindowId("w1".to_owned()))
+            .map(|home| home.ordinal),
+        Some(1),
+        "first stored home is pending while held"
+    );
+    let _second = accepted(&mut engine, &held_with_home(2, home_only(0, &panel_a())));
+    assert!(
+        engine
+            .world
+            .intent
+            .intent_conflicts
+            .contains(&WindowId("w1".to_owned())),
+        "conflicting stored home across reports marks a conflict"
+    );
+    assert!(
+        !engine
+            .world
+            .intent
+            .pending_homes
+            .contains_key(&WindowId("w1".to_owned())),
+        "conflicting home drops the pending home"
+    );
+    assert!(
+        !engine
+            .world
+            .intent
+            .intent_desired
+            .contains_key(&WindowId("w1".to_owned())),
+        "conflicting home drops the cached saved prior"
+    );
+}
+
+#[test]
+fn stored_home_ingest_respects_intent_ledger_cap() {
+    // With the joint ledger full, a further stored home is not
+    // admitted past the cap (and the fail-closed latch trips).
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    for i in 0..crate::world_report::MAX_INTENT_RECORDS {
+        engine.world.intent.pending_intent.insert(
+            WindowId(format!("win-fill-{i:05}")),
+            IntentData::new(Some(false), None),
+        );
+    }
+    let mut held_report = report(
+        2,
+        vec![screen("out-a", 0, panel_a())],
+        Vec::new(),
+        None,
+        None,
+        vec![stored_record("w1", &home_only(0, &panel_a()))],
+    );
+    held_report.held_windows = vec![HeldWindowRow {
+        window: WindowId("w1".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    held_report.inventory_complete = false;
+    let _reply = accepted(&mut engine, &held_report);
+    assert!(
+        !engine
+            .world
+            .intent
+            .pending_homes
+            .contains_key(&WindowId("w1".to_owned())),
+        "stored home past the ledger cap is not stored"
+    );
+    assert!(
+        engine.world.intent.ledger_used() <= crate::world_report::MAX_INTENT_RECORDS,
+        "ledger never exceeds the cap: {}",
+        engine.world.intent.ledger_used()
+    );
+    assert!(
+        engine.world.intent.sticky_saved_incomplete,
+        "cap drop latches fail-closed"
+    );
+}
+
+fn held_w1_report(seq: u64, records: Vec<IntentRecord>) -> WorldReportV4 {
+    let mut held_report = report(
+        seq,
+        vec![screen("out-a", 0, panel_a())],
+        Vec::new(),
+        None,
+        None,
+        records,
+    );
+    held_report.held_windows = vec![HeldWindowRow {
+        window: WindowId("w1".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    held_report
+}
+
+fn reply_row<'a>(
+    reply: &'a crate::world_report::WorldReplyV4,
+    window: &str,
+) -> &'a crate::world_report::IntentDesire {
+    reply
+        .intent_desired
+        .iter()
+        .find(|row| row.win.0 == window)
+        .unwrap_or_else(|| panic!("reply carries a {window} intent row"))
+}
+
+#[test]
+fn feedback_home_only_published_row_roundtrip_keeps_home() {
+    // B1: the reply's own intent row for a held newcomer must carry
+    // the pending home; feeding that row back as the next stored
+    // record (adapter durable verbatim) must not lose or conflict it.
+    let mut engine = engine_with_caps(caps_level());
+    let first = accepted(
+        &mut engine,
+        &held_w1_report(1, vec![stored_record("w1", &home_only(1, &panel_a()))]),
+    );
+    let row_data = reply_row(&first, "w1")
+        .data
+        .clone()
+        .expect("held newcomer publishes a saved row");
+    assert_eq!(
+        row_data.home.as_ref().map(|home| home.ordinal),
+        Some(1),
+        "published row carries the pending home, never home-free"
+    );
+    let second = accepted(
+        &mut engine,
+        &held_w1_report(2, vec![stored_record("w1", &row_data)]),
+    );
+    let win = WindowId("w1".to_owned());
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_homes
+            .get(&win)
+            .map(|home| home.ordinal),
+        Some(1),
+        "feedback row keeps the pending home"
+    );
+    assert!(
+        !engine.world.intent.intent_conflicts.contains(&win),
+        "feedback row is not a conflict"
+    );
+    assert_eq!(
+        reply_row(&second, "w1")
+            .data
+            .as_ref()
+            .and_then(|data| data.home.as_ref())
+            .map(|home| home.ordinal),
+        Some(1),
+        "second reply still publishes the home"
+    );
+}
+
+#[test]
+fn feedback_float_and_home_published_row_roundtrip_keeps_both() {
+    // B1 float-carrying variant: the feedback loop must not drop
+    // float intent or the home when the reply's own row comes back.
+    let mut engine = engine_with_caps(caps_level());
+    let float_home = IntentData::new(Some(true), None).with_home(IntentHome {
+        ordinal: 1,
+        manufacturer: Some("Acme".to_owned()),
+        model: Some("PanelOne".to_owned()),
+        serial: Some("serial-a".to_owned()),
+        connector: Some("DP-1".to_owned()),
+    });
+    let first = accepted(
+        &mut engine,
+        &held_w1_report(1, vec![stored_record("w1", &float_home)]),
+    );
+    let row_data = reply_row(&first, "w1")
+        .data
+        .clone()
+        .expect("held newcomer publishes a saved row");
+    assert_eq!(row_data.float, Some(true), "published row carries float");
+    assert_eq!(
+        row_data.home.as_ref().map(|home| home.ordinal),
+        Some(1),
+        "published row carries the pending home"
+    );
+    let second = accepted(
+        &mut engine,
+        &held_w1_report(2, vec![stored_record("w1", &row_data)]),
+    );
+    let win = WindowId("w1".to_owned());
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_intent
+            .get(&win)
+            .and_then(|data| data.float),
+        Some(true),
+        "feedback row keeps pending float intent"
+    );
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_homes
+            .get(&win)
+            .map(|home| home.ordinal),
+        Some(1),
+        "feedback row keeps the pending home"
+    );
+    assert!(
+        !engine.world.intent.intent_conflicts.contains(&win),
+        "feedback row is not a conflict"
+    );
+    let second_data = reply_row(&second, "w1")
+        .data
+        .clone()
+        .expect("second reply keeps the saved row");
+    assert_eq!(second_data.float, Some(true), "second reply keeps float");
+    assert_eq!(
+        second_data.home.as_ref().map(|home| home.ordinal),
+        Some(1),
+        "second reply keeps the home"
+    );
+}
+
+#[test]
+fn present_home_free_record_keeps_first_home_and_float() {
+    // B1 poisoned-store variant: a present-but-home-free record (the
+    // shape pre-fix core itself published) is not a conflict and
+    // drops nothing; the kept home is re-attached at publication.
+    let mut engine = engine_with_caps(caps_level());
+    let float_home = IntentData::new(Some(true), None).with_home(IntentHome {
+        ordinal: 1,
+        manufacturer: Some("Acme".to_owned()),
+        model: Some("PanelOne".to_owned()),
+        serial: Some("serial-a".to_owned()),
+        connector: Some("DP-1".to_owned()),
+    });
+    let _first = accepted(
+        &mut engine,
+        &held_w1_report(1, vec![stored_record("w1", &float_home)]),
+    );
+    let second = accepted(
+        &mut engine,
+        &held_w1_report(
+            2,
+            vec![stored_record("w1", &IntentData::new(Some(true), None))],
+        ),
+    );
+    let win = WindowId("w1".to_owned());
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_homes
+            .get(&win)
+            .map(|home| home.ordinal),
+        Some(1),
+        "home-free record keeps the first pending home"
+    );
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_intent
+            .get(&win)
+            .and_then(|data| data.float),
+        Some(true),
+        "home-free record keeps pending float intent"
+    );
+    assert!(
+        !engine.world.intent.intent_conflicts.contains(&win),
+        "home-free record is not a conflict"
+    );
+    assert_eq!(
+        reply_row(&second, "w1")
+            .data
+            .as_ref()
+            .and_then(|data| data.home.as_ref())
+            .map(|home| home.ordinal),
+        Some(1),
+        "publication re-attaches the kept home"
+    );
+}
+
+#[test]
+fn home_free_record_after_prepare_keeps_prepared_home() {
+    // B1 after-prepare variant: a fact-carrying held newcomer whose
+    // home the prepare pass already resolved keeps both the pending
+    // and prepared home when a home-free record lands.
+    let mut engine = engine_with_caps(caps_level());
+    let float_home = IntentData::new(Some(true), None).with_home(IntentHome {
+        ordinal: 1,
+        manufacturer: Some("Acme".to_owned()),
+        model: Some("PanelOne".to_owned()),
+        serial: Some("serial-a".to_owned()),
+        connector: Some("DP-1".to_owned()),
+    });
+    // Seed the post-prepare state directly (pending home plus its
+    // resolved prepared domain, as the prepare pass leaves them for
+    // a newcomer whose placement deferred): no organic report shape
+    // holds that state across reports, since prepare and placement
+    // otherwise run in the same pass.
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    let win = WindowId("w1".to_owned());
+    engine
+        .world
+        .intent
+        .pending_homes
+        .insert(win.clone(), float_home.home.clone().expect("seed home"));
+    let prepared = domain_key("out-a", &ring[0]);
+    engine
+        .world
+        .intent
+        .prepared_homes
+        .insert(win.clone(), prepared.clone());
+    let mut second_report = held_w1_report(
+        2,
+        vec![stored_record("w1", &IntentData::new(Some(true), None))],
+    );
+    second_report.inventory_complete = false;
+    let _second = accepted(&mut engine, &second_report);
+    assert_eq!(
+        engine
+            .world
+            .intent
+            .pending_homes
+            .get(&win)
+            .map(|home| home.ordinal),
+        Some(1),
+        "home-free record after prepare keeps the pending home"
+    );
+    assert_eq!(
+        engine.world.intent.prepared_homes.get(&win),
+        Some(&prepared),
+        "home-free record after prepare keeps the prepared home"
+    );
+    assert!(
+        !engine.world.intent.intent_conflicts.contains(&win),
+        "home-free record after prepare is not a conflict"
+    );
+}
+
+#[test]
+fn home_conflict_at_ledger_cap_latches_incomplete() {
+    // At the ledger cap a conflicting second home still drops the
+    // pending state fail-closed: no conflict mark past the cap and
+    // the incomplete latch stands.
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    for i in 0..crate::world_report::MAX_INTENT_RECORDS {
+        engine.world.intent.pending_intent.insert(
+            WindowId(format!("win-fill-{i:05}")),
+            IntentData::new(Some(false), None),
+        );
+    }
+    engine.world.intent.pending_homes.insert(
+        WindowId("w1".to_owned()),
+        IntentHome {
+            ordinal: 1,
+            manufacturer: Some("Acme".to_owned()),
+            model: Some("PanelOne".to_owned()),
+            serial: Some("serial-a".to_owned()),
+            connector: Some("DP-1".to_owned()),
+        },
+    );
+    let mut held_report = held_w1_report(2, vec![stored_record("w1", &home_only(0, &panel_a()))]);
+    held_report.inventory_complete = false;
+    let _reply = accepted(&mut engine, &held_report);
+    let win = WindowId("w1".to_owned());
+    assert!(
+        !engine.world.intent.pending_homes.contains_key(&win),
+        "conflicting home drops pending state at the cap"
+    );
+    assert!(
+        !engine.world.intent.intent_conflicts.contains(&win),
+        "no conflict mark past the ledger cap"
+    );
+    assert!(
+        engine.world.intent.sticky_saved_incomplete,
+        "cap conflict latches incomplete fail-closed"
+    );
+}
+
+#[test]
+fn pending_seed_ingest_respects_intent_ledger_cap() {
+    // With the joint ledger full, a derived home seed for a window
+    // with no stored intent is not stored past the cap.
+    let mut engine = engine_with_caps(caps_level());
+    let _boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, panel_a())],
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    for i in 0..crate::world_report::MAX_INTENT_RECORDS {
+        engine.world.intent.pending_intent.insert(
+            WindowId(format!("win-fill-{i:05}")),
+            IntentData::new(Some(false), None),
+        );
+    }
+    let mut seeded_report = report(
+        2,
+        vec![screen("out-a", 0, panel_a())],
+        vec![held_seeded("w1", "out-a", 0, 1)],
+        None,
+        None,
+        Vec::new(),
+    );
+    seeded_report.inventory_complete = false;
+    let _reply = accepted(&mut engine, &seeded_report);
+    assert!(
+        !engine
+            .world
+            .intent
+            .pending_seeds
+            .contains_key(&WindowId("w1".to_owned())),
+        "seed past the ledger cap is not stored"
+    );
+    assert!(
+        engine.world.intent.ledger_used() <= crate::world_report::MAX_INTENT_RECORDS,
+        "ledger never exceeds the cap: {}",
+        engine.world.intent.ledger_used()
     );
 }
 
@@ -4346,5 +4944,880 @@ fn native_drag_waiting_window_on_synthetic_entry_treated_as_user_move() {
         emitted_home(&back2, "w1").and_then(|h| h.serial),
         Some("serial-a".to_owned()),
         "new home stored"
+    );
+}
+fn displayed_view(engine: &WorldEngine, output: &str) -> Option<String> {
+    engine.world.workspace.views.get(output).cloned()
+}
+
+/// Two-display tiler-owned boot driven until out-a shows its second
+/// workspace and out-b shows its second workspace: w1 on a1, w1b on
+/// a2 (shown, via its stored home so the row stays occupied), w2 on
+/// b1, w2b on b2 (shown). Returns the engine and `(a1, a2, b1, b2)`.
+fn boot_two_displays_second_views() -> (WorldEngine, String, String, String, String) {
+    let mut engine = engine_with_caps(caps_level());
+    let windows = || {
+        vec![
+            fact("w1", "out-a", 0),
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ]
+    };
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows(),
+            None,
+            None,
+            vec![
+                stored_record("w1b", &home_only(1, &panel_a())),
+                stored_record("w2b", &home_only(1, &panel_b())),
+            ],
+        ),
+    );
+    let ring_a = ring_ids(&boot, "out-a");
+    let ring_b = ring_ids(&boot, "out-b");
+    assert!(ring_a.len() >= 2, "out-a ring plus spare: {ring_a:?}");
+    assert!(ring_b.len() >= 2, "out-b ring plus spare: {ring_b:?}");
+    let (a1, a2) = (ring_a[0].clone(), ring_a[1].clone());
+    let (b1, b2) = (ring_b[0].clone(), ring_b[1].clone());
+    assert_eq!(
+        member_home(&engine, "w1b").workspace.0,
+        a2,
+        "w1b homed on a2 from its stored record"
+    );
+    assert_eq!(
+        member_home(&engine, "w2b").workspace.0,
+        b2,
+        "w2b homed on b2 from its stored record"
+    );
+    let _sel_a = accepted(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows(),
+            Some(2),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(a2.clone()),
+            }),
+            Vec::new(),
+        ),
+    );
+    let _sel_b = accepted(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            windows(),
+            Some(3),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: WorkspaceId(b2.clone()),
+            }),
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-a").as_deref(),
+        Some(a2.as_str()),
+        "precondition: out-a shows its second workspace"
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-b").as_deref(),
+        Some(b2.as_str()),
+        "precondition: out-b shows its second workspace"
+    );
+    (engine, a1, a2, b1, b2)
+}
+
+#[test]
+fn tiler_owned_return_restores_survivor_pre_displacement_view() {
+    // D1 on a tiler-owned host: out-b unplugs while its focused
+    // window w2 is shown on out-a under a policy view, and returns
+    // in the very next report (no settle report in between). The
+    // survivor must show a2 again, the workspace it showed most
+    // recently before the disconnect switch, not its ring head a1.
+    let (mut engine, _a1, a2, b1, _b2) = boot_two_displays_second_views();
+    let gone = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w2", "out-a", 800),
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "out-b displaced at disconnect: {gone:?}"
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-a").as_deref(),
+        Some(b1.as_str()),
+        "focused displaced workspace shown on the survivor while away"
+    );
+    assert!(
+        ring_ids(&gone, "out-a").iter().any(|id| id == a2.as_str()),
+        "a2 stays ringed (occupied by w1b) while displaced: {:?}",
+        ring_ids(&gone, "out-a")
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            vec![
+                fact("w2", "out-a", 800),
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-a").as_deref(),
+        Some(a2.as_str()),
+        "survivor shows its pre-displacement workspace again on return: {back:?}"
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-b").as_deref(),
+        Some(b1.as_str()),
+        "returning display shows the focused window's workspace"
+    );
+}
+
+#[test]
+fn tiler_owned_return_shows_disconnect_time_active_workspace() {
+    // D7 on a tiler-owned host: out-b was showing b2 when unplugged
+    // and focus stayed on the survivor, so on return out-b shows
+    // b2 again, not its first workspace b1.
+    let (mut engine, _a1, a2, _b1, b2) = boot_two_displays_second_views();
+    let _gone = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-a", 800),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "out-b displaced at disconnect"
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-a").as_deref(),
+        Some(a2.as_str()),
+        "survivor view untouched while focus stayed there"
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-a", 800),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-b").as_deref(),
+        Some(b2.as_str()),
+        "returning display shows the workspace it showed when unplugged: {back:?}"
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-a").as_deref(),
+        Some(a2.as_str()),
+        "survivor view unchanged by the return"
+    );
+}
+
+#[test]
+fn tiler_owned_return_focused_workspace_overrides_active() {
+    // D7 focused override: out-b was showing b2 when unplugged,
+    // but the focused window w2 homes on returning b1, so the
+    // returning display shows b1 with focus retained there.
+    let (mut engine, _a1, _a2, b1, _b2) = boot_two_displays_second_views();
+    let _gone = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-a", 800),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            vec![
+                fact("w2", "out-a", 800),
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-b").as_deref(),
+        Some(b1.as_str()),
+        "focused returning workspace wins over the disconnect-time active one: {back:?}"
+    );
+}
+
+fn minimized_fact(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut fact = fact(window, output, x);
+    fact.minimized = Some(true);
+    fact.host_hidden = Some(true);
+    fact.visibility = VisibilityFact {
+        visible: Some(false),
+        suppression_owned: Some(false),
+    };
+    fact
+}
+
+fn domain_key(output: &str, workspace: &str) -> DomainKey {
+    DomainKey {
+        output: OutputId(output.to_owned()),
+        workspace: WorkspaceId(workspace.to_owned()),
+    }
+}
+
+#[test]
+fn external_move_then_minimize_prunes_stale_slot_and_send_succeeds() {
+    // Item 10 on a non-host-owned (tiler-owned) host: w1 is sent onto
+    // a2 (out-a's shown workspace) and minimises there (restore slot
+    // on a2, beside w1b's live leaf so the domain stays retained),
+    // reappears live on out-b (a confirmed rehome the host-owned
+    // prune lane cannot see), then minimises on out-b (rightful slot
+    // on b2). The stale a2 slot must be pruned at its source: left in
+    // place, the duplicate w1 slots on a2/b2 fail the pair disjoint
+    // check (canonical-pair-duplicate-state) when w2b is sent from b2
+    // to out-a's shown workspace a2. (An explicit cross-output
+    // `Send` cannot reproduce this: it assembles the pair but then
+    // refuses cross-output at the scope check, so the final send is
+    // directional, the cross-output pair route.)
+    // The report helper focuses the first fact, and a send's subject
+    // must be the source domain's focused window, so each send report
+    // below puts its subject first.
+    let (mut engine, _a1, a2, _b1, b2) = boot_two_displays_second_views();
+    let others = |w1: WindowFact| {
+        vec![
+            w1,
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ]
+    };
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            others(fact("w1", "out-a", 0)),
+            Some(4),
+            Some(WorldCommand::Send {
+                window: WindowSubject::Window(WindowId("w1".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(a2.clone()),
+                follow: false,
+            }),
+            Vec::new(),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            others(minimized_fact("w1", "out-a", 0)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            others(fact("w1", "out-b", 1000)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let minimized = others(minimized_fact("w1", "out-b", 1000));
+    let _ = accepted(
+        &mut engine,
+        &report(7, two_screens(), minimized.clone(), None, None, Vec::new()),
+    );
+    let w1 = WindowId("w1".to_owned());
+    assert!(
+        engine
+            .world
+            .layout
+            .has_minimized_slot(&domain_key("out-b", &b2), &w1),
+        "rightful slot on b2 stays"
+    );
+    assert!(
+        !engine
+            .world
+            .layout
+            .has_minimized_slot(&domain_key("out-a", &a2), &w1),
+        "stale slot on a2 pruned at source after the confirmed rehome"
+    );
+    let sent = accepted(
+        &mut engine,
+        &report(
+            8,
+            two_screens(),
+            vec![
+                fact("w2b", "out-b", 900),
+                minimized_fact("w1", "out-b", 1000),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-b", 800),
+            ],
+            Some(8),
+            Some(WorldCommand::SendDirectional {
+                window: WindowSubject::Window(WindowId("w2b".to_owned())),
+                direction: crate::directional::Direction::Left,
+                follow: false,
+            }),
+            Vec::new(),
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(|transfer| matches!(
+            &transfer.kind,
+            crate::world_report::TransferKind::Window(w) if w.0 == "w2b"
+        )),
+        "directional send between the formerly duplicated domains succeeds: {sent:?}"
+    );
+}
+
+#[test]
+fn minimized_move_into_held_destination_keeps_source_slot() {
+    // Item 10 prune guard: w1b (homed on a2 from its stored record,
+    // no send flight outstanding to shield adoption) minimises on
+    // out-a (restore slot on a2), then the minimized lifetime reads
+    // on out-b while out-b's screen is held and no slot exists at
+    // the destination. The confirmed rehome prune must not forget
+    // the source slot while the destination holds no slot; the slot
+    // is forgotten only once the window is live at the destination
+    // (leaf proof, same pass). Exactly one row for w1b publishes
+    // throughout (item 11).
+    let (mut engine, _a1, a2, _b1, b2) = boot_two_displays_second_views();
+    let others = |w1b: WindowFact| {
+        vec![
+            fact("w1", "out-a", 0),
+            w1b,
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ]
+    };
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            others(minimized_fact("w1b", "out-a", 50)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let w1 = WindowId("w1b".to_owned());
+    let a2_key = domain_key("out-a", &a2);
+    let b2_key = domain_key("out-b", &b2);
+    assert!(
+        engine.world.layout.has_minimized_slot(&a2_key, &w1),
+        "minimize stores the source slot on a2"
+    );
+    let mut held_b = report(
+        5,
+        vec![screen("out-a", 0, panel_a())],
+        others(minimized_fact("w1b", "out-b", 1000)),
+        None,
+        None,
+        Vec::new(),
+    );
+    held_b.held_screens = vec![crate::world_report::HeldScreenRow {
+        output: OutputId("out-b".to_owned()),
+        ordinal: 1,
+        diagnostic: crate::world_report::RowDiagnostic {
+            scope: crate::world_report::AuthorityScope::Output(OutputId("out-b".to_owned())),
+            row: crate::world_report::RowDiagnosticLane::Screen,
+            id: Some("out-b".to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }];
+    let held_reply = accepted(&mut engine, &held_b);
+    assert!(
+        engine.world.layout.has_minimized_slot(&a2_key, &w1),
+        "held destination with no slot keeps the source slot restorable"
+    );
+    assert_eq!(
+        held_reply
+            .windows
+            .iter()
+            .filter(|row| row.lifetime.0 == "w1b")
+            .count(),
+        1,
+        "exactly one w1b row publishes into the held destination"
+    );
+    // Two readable minimized reports at the destination: adoption
+    // restages the core home to out-b, but no slot is ever stored
+    // there for an already-minimized move, so the source slot must
+    // survive both (the guard), not just the held report.
+    for seq in [6, 7] {
+        let _ = accepted(
+            &mut engine,
+            &report(
+                seq,
+                two_screens(),
+                others(minimized_fact("w1b", "out-b", 1000)),
+                None,
+                None,
+                Vec::new(),
+            ),
+        );
+        assert!(
+            !engine.world.layout.has_minimized_slot(&b2_key, &w1),
+            "no destination slot is fabricated for a minimized move"
+        );
+        assert!(
+            engine.world.layout.has_minimized_slot(&a2_key, &w1),
+            "source slot survives while the destination holds no slot (seq {seq})"
+        );
+    }
+    let _ = accepted(
+        &mut engine,
+        &report(
+            8,
+            two_screens(),
+            others(fact("w1b", "out-b", 1000)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert!(
+        !engine.world.layout.has_minimized_slot(&a2_key, &w1),
+        "live at the destination, the prune forgets the source slot"
+    );
+}
+
+#[test]
+fn visible_move_into_held_scope_keeps_exactly_one_row() {
+    // Item 11a: w1 moves visibly into a held (incomplete-screen) scope
+    // on out-b. The old domain stores a slot; the held target has no
+    // layout entry for w1. Exactly one row must publish, homed at the
+    // held target.
+    let (mut engine, _a1, _a2, _b1, b2) = boot_two_displays_second_views();
+    let mut screens = two_screens();
+    screens[1].complete = false;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            screens,
+            vec![
+                fact("w1", "out-b", 1000),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-b", 800),
+                fact("w2b", "out-b", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let rows: Vec<_> = reply
+        .windows
+        .iter()
+        .filter(|row| row.lifetime.0 == "w1")
+        .collect();
+    assert_eq!(rows.len(), 1, "w1 keeps exactly one row: {rows:?}");
+    assert_eq!(rows[0].output.0, "out-b");
+    assert_eq!(rows[0].workspace, b2);
+}
+
+#[test]
+fn absent_fact_with_moved_home_keeps_exactly_one_row() {
+    // Item 11b: w1 minimises on a1 (slot there), then is observed
+    // minimised on out-b so its home moves to b2 (no layout entry
+    // there), then its fact goes absent in an incomplete inventory.
+    // The slot row must still publish exactly once, at the moved home.
+    let (mut engine, _a1, _a2, _b1, b2) = boot_two_displays_second_views();
+    let boot_facts = |w1: WindowFact| {
+        vec![
+            w1,
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ]
+    };
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            boot_facts(minimized_fact("w1", "out-a", 0)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            boot_facts(minimized_fact("w1", "out-b", 1000)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        member_home(&engine, "w1"),
+        domain_key("out-b", &b2),
+        "precondition: home moved to b2"
+    );
+    let mut gap = report(
+        6,
+        two_screens(),
+        vec![
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ],
+        None,
+        None,
+        Vec::new(),
+    );
+    gap.inventory_complete = false;
+    let reply = accepted(&mut engine, &gap);
+    let rows: Vec<_> = reply
+        .windows
+        .iter()
+        .filter(|row| row.lifetime.0 == "w1")
+        .collect();
+    assert_eq!(rows.len(), 1, "w1 keeps exactly one row: {rows:?}");
+    assert_eq!(rows[0].output.0, "out-b");
+    assert_eq!(rows[0].workspace, b2);
+}
+
+#[test]
+fn two_stale_slots_without_homing_keep_exactly_one_row() {
+    // Item 11b variant: two slots remain and neither staged nor core
+    // homing exists (member gone, fact absent). The publish guard must
+    // not drop every row: exactly one row survives.
+    let (mut engine, a1, _a2, _b1, b2) = boot_two_displays_second_views();
+    let others = |w1: WindowFact| {
+        vec![
+            w1,
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ]
+    };
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            others(minimized_fact("w1", "out-a", 0)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            others(fact("w1", "out-b", 1000)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            others(minimized_fact("w1", "out-b", 1000)),
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let w1 = WindowId("w1".to_owned());
+    // The second slot is forced: the item-10 source prune may already
+    // have removed the stale a1 slot, but the publish guard must hold
+    // for any two-slot state however reached.
+    let _ = a1;
+    if !engine
+        .world
+        .layout
+        .has_minimized_slot(&domain_key("out-a", &_a2), &w1)
+    {
+        let snapshot = engine
+            .world
+            .layout
+            .restore_slot_snapshot(&domain_key("out-b", &b2), &w1)
+            .expect("b2 slot present");
+        engine
+            .world
+            .layout
+            .install_minimized_slot(&domain_key("out-a", &_a2), &w1, snapshot);
+    }
+    assert!(
+        engine
+            .world
+            .layout
+            .has_minimized_slot(&domain_key("out-a", &_a2), &w1)
+            && engine
+                .world
+                .layout
+                .has_minimized_slot(&domain_key("out-b", &b2), &w1),
+        "precondition: both slots present"
+    );
+    engine.world.workspace.members.remove(&w1);
+    let mut gap = report(
+        7,
+        two_screens(),
+        vec![
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            fact("w2b", "out-b", 900),
+        ],
+        None,
+        None,
+        Vec::new(),
+    );
+    gap.inventory_complete = false;
+    let reply = accepted(&mut engine, &gap);
+    let rows: Vec<_> = reply
+        .windows
+        .iter()
+        .filter(|row| row.lifetime.0 == "w1")
+        .collect();
+    assert_eq!(rows.len(), 1, "w1 keeps exactly one row: {rows:?}");
+}
+
+#[test]
+fn mid_migration_slot_at_held_target_keeps_row_at_target() {
+    // Item 11c: the session relocation moved w2b's restore slot to the
+    // migration target (out-a, b2) while homing still reads the source
+    // (out-b, b2), and the incomplete inventory holds both migration
+    // endpoints. The row must publish once at the target under Hold,
+    // never at the source.
+    use crate::world_report::{TransferKind, TransferTarget};
+    use crate::world_settlement_state::RetainedTransfer;
+
+    let (mut engine, _a1, _a2, _b1, b2) = boot_two_displays_second_views();
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-b", 800),
+                minimized_fact("w2b", "out-b", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let source = domain_key("out-b", &b2);
+    let target = domain_key("out-a", &b2);
+    assert!(
+        engine.tx(|tx| tx.relocate_session_for_move(&source, &target)),
+        "precondition: session relocated to the target"
+    );
+    engine
+        .world
+        .workspace
+        .mapping
+        .entry("out-a".to_owned())
+        .or_default()
+        .push(b2.clone());
+    engine.world.settlement.retained.push(RetainedTransfer {
+        target: TransferTarget {
+            operation_id: "op-mig-test".to_owned(),
+            kind: TransferKind::Migration,
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: b2.clone(),
+            follow: false,
+            held: false,
+        },
+        command_seq: Some(99),
+        policy: false,
+        source_output: OutputId("out-b".to_owned()),
+        source_workspace: b2.clone(),
+        members: vec![WindowId("w2b".to_owned())],
+        migration_refill: None,
+        migration_parent_op: None,
+        migration_initial_empty: false,
+        migration_source_index: None,
+        migration_source_view: None,
+        migration_target_view: None,
+        migration_terminal: None,
+        migration_selection_rev: None,
+        pending_member: None,
+        member_predecessors: Vec::new(),
+        predecessor_overflowed: false,
+        pending_members: std::collections::BTreeMap::new(),
+        pending_view: None,
+        detached_destination: None,
+    });
+    let mut gap = report(
+        5,
+        two_screens(),
+        vec![
+            fact("w1", "out-a", 0),
+            fact("w1b", "out-a", 50),
+            fact("w2", "out-b", 800),
+            minimized_fact("w2b", "out-b", 900),
+        ],
+        None,
+        None,
+        Vec::new(),
+    );
+    gap.inventory_complete = false;
+    let reply = accepted(&mut engine, &gap);
+    let rows: Vec<_> = reply
+        .windows
+        .iter()
+        .filter(|row| row.lifetime.0 == "w2b")
+        .collect();
+    assert_eq!(rows.len(), 1, "w2b keeps exactly one row: {rows:?}");
+    assert_eq!(rows[0].output.0, "out-a");
+    assert_eq!(rows[0].workspace, b2);
+    assert!(
+        matches!(
+            rows[0].membership_authority,
+            crate::world_report::ScopeAuthority::Hold(_)
+        ),
+        "held target carries Hold membership: {rows:?}"
+    );
+}
+
+#[test]
+fn tiler_owned_return_gone_active_workspace_falls_back_to_first() {
+    // D7 follow-up: out-b was showing b2 when unplugged, but b2 is no
+    // longer among out-b's owned units at return (the shrink a chained
+    // reclaim performs when another origin takes a unit back). The
+    // returning display falls back to its first workspace instead of
+    // resurrecting the gone active workspace.
+    let (mut engine, _a1, _a2, b1, b2) = boot_two_displays_second_views();
+    let _gone = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![screen("out-a", 0, panel_a())],
+            vec![
+                fact("w1", "out-a", 0),
+                fact("w1b", "out-a", 50),
+                fact("w2", "out-a", 800),
+                fact("w2b", "out-a", 900),
+            ],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let entry = engine
+        .world
+        .workspace
+        .displaced
+        .get_mut("out-b")
+        .expect("out-b displaced at disconnect");
+    assert_eq!(
+        entry.active_view.as_deref(),
+        Some(b2.as_str()),
+        "precondition: disconnect-time active workspace is b2"
+    );
+    entry.owned.retain(|id| id != b2.as_str());
+    entry.workspaces.retain(|id| id != b2.as_str());
+    assert!(
+        !entry.owned.iter().any(|id| id == b2.as_str()),
+        "precondition: b2 no longer owned at return"
+    );
+    let settled = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![screen("out-a", 0, panel_a())],
+            vec![fact("w1", "out-a", 0), fact("w1b", "out-a", 50)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    let _ = settled;
+    let back = accepted(
+        &mut engine,
+        &report(
+            7,
+            two_screens(),
+            vec![fact("w1", "out-a", 0), fact("w1b", "out-a", 50)],
+            None,
+            None,
+            Vec::new(),
+        ),
+    );
+    assert_eq!(
+        displayed_view(&engine, "out-b").as_deref(),
+        Some(b1.as_str()),
+        "gone disconnect-time workspace falls back to the first: {back:?}"
     );
 }

@@ -48,6 +48,7 @@
 mod command;
 mod feedback;
 mod freeze;
+mod level_gate;
 mod terminal;
 mod types;
 mod view;

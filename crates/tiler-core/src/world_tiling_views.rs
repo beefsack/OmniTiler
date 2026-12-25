@@ -252,6 +252,39 @@ impl WorldTransaction<'_> {
             })
             .into_iter()
             .collect();
+        // Non-host-owned policy switches enter observed history at
+        // mint: there is no native echo to prove them later, and
+        // the retained logical view is itself the shown view, so
+        // the departing workspace becomes the output's observed
+        // previous immediately. A later return reclaims the target
+        // and restores the departing workspace from this entry.
+        // Host-owned switches keep the proof-gated observed lane
+        // (settlement observes on echo/refusal proof); the logical
+        // toggle pair is never rotated here on either lane.
+        if !self.connection.host_owned_workspace_domains()
+            && self.connection.workspace_mode_setting()
+                != crate::workspace_scope::WorkspaceMode::Shared
+            && let Some(departing) = departing.first()
+        {
+            let mut scope = self
+                .world
+                .workspace
+                .mapping
+                .get(&output.0)
+                .cloned()
+                .unwrap_or_default();
+            if !scope.iter().any(|id| id == workspace) {
+                scope.push(workspace.to_owned());
+            }
+            self.world
+                .workspace
+                .history
+                .prime(&output.0, &departing.workspace.0);
+            self.world
+                .workspace
+                .history
+                .observe(&output.0, workspace, &scope);
+        }
         self.retain_view_inner(output, workspace, operation_id.clone(), None);
         let home = DomainKey {
             output: output.clone(),
@@ -501,7 +534,7 @@ impl WorldTransaction<'_> {
         if held_scopes.contains(&target) {
             return CommandApplied::NoEffect;
         }
-        match self.remembered_view_focus(&target, held_scopes, by_id) {
+        match self.remembered_view_focus(&target, held_scopes, by_id, false) {
             Some(window) => {
                 let _ = self.record_command_focus(&window, held_scopes);
                 CommandApplied::Effect(OneShotEffect::explicit_focus(
@@ -1133,7 +1166,7 @@ impl WorldTransaction<'_> {
         let resolved = if detached_any {
             None
         } else {
-            self.remembered_view_focus(&target_key, held_scopes, by_id)
+            self.remembered_view_focus(&target_key, held_scopes, by_id, true)
         };
         // Exact coherent return with no focus change mints no focus: when
         // the staged native current already names the target workspace
@@ -1379,10 +1412,20 @@ impl WorldTransaction<'_> {
     /// canonical last-active identity first (tile/float/sticky, most
     /// recent wins), then the tiled MRU fallback over the target domain's
     /// view-return candidates (remembered leaf, else MRU recency, else
-    /// layout order). Canonical misses fall through when absent,
-    /// ineligible (unstaged, held, unexplained fit-excluded, or homed
-    /// away), or pruned. Tiled fallback keeps the existing ineligibility
-    /// (sticky, floating, unexplained fit-excluded, unstaged). `None`
+    /// layout order), then the domain's minimized slots in MRU order
+    /// (a suppression-hidden workspace holds every leaf solely in its
+    /// slots). Canonical misses fall through when absent,
+    /// ineligible (unstaged, held, unexplained fit-excluded, homed
+    /// away, or not showable by this reply), or pruned. Tiled fallback
+    /// keeps the existing ineligibility
+    /// (sticky, floating, unexplained fit-excluded, unstaged).
+    /// `switches_view` names whether this reply itself switches the
+    /// target view (main selection and swap routes) as opposed to an
+    /// unchanged-view click: only a switching reply can show a
+    /// suppression-restored member through the combined-switch lane,
+    /// and the level lane shows one only when its home is (becoming)
+    /// the current view. Live members ride their Engine row and are
+    /// already shown. `None`
     /// preserves every valid no-focus state and every gate (including
     /// held scopes) without inventing a fallback.
     pub(crate) fn remembered_view_focus(
@@ -1390,6 +1433,7 @@ impl WorldTransaction<'_> {
         target: &DomainKey,
         held_scopes: &BTreeSet<DomainKey>,
         by_id: &BTreeMap<&WindowId, &EngineWindow>,
+        switches_view: bool,
     ) -> Option<WindowId> {
         if held_scopes.contains(target) {
             return None;
@@ -1419,8 +1463,20 @@ impl WorldTransaction<'_> {
             fullscreen: bool,
             maximized: bool,
             sticky: bool,
+            restored: bool,
         }
         let carrier = |window: &WindowId| -> Option<Carrier> {
+            // D9: no route names a window core knows is minimised,
+            // live rows included (a minimised fact wins over staging).
+            if self
+                .world
+                .staged
+                .facts
+                .get(window)
+                .is_some_and(|fact| fact.minimized == Some(true))
+            {
+                return None;
+            }
             if let Some(row) = by_id.get(window) {
                 return Some(Carrier {
                     fit_excluded: row.fit_excluded,
@@ -1428,6 +1484,7 @@ impl WorldTransaction<'_> {
                     fullscreen: row.fullscreen,
                     maximized: row.maximized,
                     sticky: row.sticky,
+                    restored: false,
                 });
             }
             let fact = self.world.staged.facts.get(window)?;
@@ -1448,6 +1505,7 @@ impl WorldTransaction<'_> {
                 fullscreen: derived.overlay_fullscreen,
                 maximized: derived.overlay_maximized,
                 sticky: derived.sticky,
+                restored: true,
             })
         };
         if let Some(window) = self.world.focus.last_active_window.get(target).cloned() {
@@ -1465,11 +1523,19 @@ impl WorldTransaction<'_> {
                 if held_scopes.contains(homing) {
                     return false;
                 }
-                if row.sticky {
+                let homed = if row.sticky {
                     homing.output == target.output
                 } else {
                     homing == target
-                }
+                };
+                homed
+                    && (!row.restored
+                        || self.remembered_focus_showable(
+                            &window,
+                            homing,
+                            held_scopes,
+                            switches_view,
+                        ))
             });
             if eligible {
                 return Some(window);
@@ -1502,6 +1568,48 @@ impl WorldTransaction<'_> {
                 continue;
             }
             if row.fit_excluded && !row.fullscreen && !row.maximized {
+                continue;
+            }
+            if row.restored
+                && !self.remembered_focus_showable(&window, target, held_scopes, switches_view)
+            {
+                continue;
+            }
+            return Some(window);
+        }
+        // Suppression-hidden fallback (item 12b): while the workspace
+        // was hidden by us, the sweep moved every tiled leaf into the
+        // domain's minimized slots, so the linked-leaf walk above
+        // finds nothing. Walk the slots MRU-first; a genuinely
+        // user-minimised window (known-minimised fact, or no carrier)
+        // never qualifies, and restored members must be showable by
+        // this reply exactly as in the canonical lane.
+        for window in self.world.layout.view_return_slot_candidates(target) {
+            if by_id.contains_key(&window) {
+                continue;
+            }
+            if self
+                .world
+                .staged
+                .facts
+                .get(&window)
+                .is_some_and(|fact| fact.minimized == Some(true))
+            {
+                continue;
+            }
+            let Some(row) = carrier(&window) else {
+                continue;
+            };
+            if self.world.staged.homing.get(&window) != Some(target) {
+                continue;
+            }
+            if row.sticky || row.floating {
+                continue;
+            }
+            if row.fit_excluded && !row.fullscreen && !row.maximized {
+                continue;
+            }
+            if !self.remembered_focus_showable(&window, target, held_scopes, switches_view) {
                 continue;
             }
             return Some(window);

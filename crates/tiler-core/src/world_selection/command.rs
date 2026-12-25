@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::{OutputId, WindowId};
 use crate::session::DomainKey;
+use crate::world_commands::CommandApplied;
+use crate::world_engine::{KIND_FOCUS, MSG_FOCUS};
 use crate::world_report::{
-    FocusRequestCause, HoldReason, ScopeAuthority, TransferKind, VisibilityTarget, WindowDesire,
+    FocusRequestCause, HoldReason, OneShotEffect, ScopeAuthority, TransferKind, VisibilityTarget,
+    WindowDesire,
 };
 use crate::world_transaction::WorldTransaction;
 
@@ -55,6 +58,9 @@ impl WorldTransaction<'_> {
             return false;
         }
         if fact.visibility.visible.is_none() || fact.visibility.suppression_owned.is_none() {
+            return false;
+        }
+        if fact.minimized == Some(true) {
             return false;
         }
         let owned_supported = self.connection.capabilities().is_none_or(|caps| {
@@ -913,12 +919,13 @@ impl WorldTransaction<'_> {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::GestureBarrier);
             } else if !self.world.staged.observation.inventory_complete {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::IncompleteInventory);
-            } else if self
-                .world
-                .staged
-                .facts
-                .get(&window)
-                .is_some_and(|fact| fact.minimized == Some(true))
+            } else if !state_neutral
+                && self
+                    .world
+                    .staged
+                    .facts
+                    .get(&window)
+                    .is_some_and(|fact| fact.minimized == Some(true))
             {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::Minimized);
             } else if let Some(reason) = self.world.hold_reasons.get(&entry.home).copied() {
@@ -1069,11 +1076,6 @@ impl WorldTransaction<'_> {
         {
             return;
         }
-        let caps_ok = self
-            .connection
-            .capabilities()
-            .is_some_and(|caps| caps.window_suppression);
-        let state_neutral = self.connection.state_neutral_suppression();
         for desire in windows.iter_mut() {
             let window = desire.lifetime.clone();
             let Some(home) = self.staged_homing(&window) else {
@@ -1082,34 +1084,29 @@ impl WorldTransaction<'_> {
             if desire.output != home.output || desire.workspace != home.workspace.0 {
                 continue;
             }
-            let Some(fact) = self.world.staged.facts.get(&window).cloned() else {
+            // Shared level gate: unreadable facts (missing fact,
+            // suppression unavailable, unknown visibility pair or
+            // current view) publish nothing. Ineligibility reasons
+            // (native-owned, broken transient root, sticky root
+            // subject, excluded) divert to the release lane below
+            // instead of simply skipping the row.
+            let Some(decision) = self.level_lane_decision(&window, &home, held_scopes) else {
                 continue;
             };
-            if fact.suppression_available != Some(true) {
+            // Release lane: a window our own suppression still hides
+            // that became ineligible must not strand hidden - no lane
+            // would ever show it again, and the adapters only un-hide
+            // on a controlled shown:true target. Publish shown:true
+            // through the same stamping and actuation gates below;
+            // the ineligibility reason itself never blocks the
+            // cleanup, but every safety gate still can (then a Hold,
+            // fail-closed). Unproven suppression, a visible window,
+            // or a row another lane already targeted publishes
+            // nothing here.
+            if decision.ineligible && (desire.visibility.is_some() || !decision.release_ready) {
                 continue;
             }
-            if fact.visibility.visible.is_none() || fact.visibility.suppression_owned.is_none() {
-                continue;
-            }
-            if fact.owned == Some(true) {
-                continue;
-            }
-            let sticky_subject = match self.transient_root(&window) {
-                crate::world_members::TransientRoot::Broken => continue,
-                crate::world_members::TransientRoot::Root(root) => root,
-                crate::world_members::TransientRoot::NotTransient => window.clone(),
-            };
-            if self.derived_for(&sticky_subject).sticky {
-                continue;
-            }
-            let derived = self.derived_for(&window);
-            if self.is_excluded_window(&window) || derived.excluded || derived.own_excluded {
-                continue;
-            }
-            let Some(current_view) = self.effective_view(&home.output) else {
-                continue;
-            };
-            let shown = current_view == home.workspace.0;
+            let shown = decision.ineligible || decision.shown_now;
             // Unified revision authority: propose the selection
             // lane's already-published revision (this round's
             // selection target, else the retained entry's stamped
@@ -1145,50 +1142,7 @@ impl WorldTransaction<'_> {
                 revision,
                 fallback: false,
             };
-            let domain_readable = self
-                .world
-                .staged
-                .domains
-                .iter()
-                .any(|domain| domain.key == home && domain.readable);
-            let mut controlled = caps_ok
-                && self.world.staged.observation.inventory_complete
-                && !self.world.staged.gesture_barrier
-                && !held_scopes.contains(&home)
-                && !self.is_held_window(&window)
-                && domain_readable
-                && (self.world.engine_knows_window_any(&window)
-                    || self.world.workspace.members.contains_key(&window));
-            let owned_supported = self.connection.capabilities().is_none_or(|caps| {
-                !caps
-                    .unavailable_facts
-                    .contains(&crate::connection::FactName::Owned)
-            });
-            if owned_supported && fact.owned.is_none() {
-                controlled = false;
-            }
-            if !state_neutral {
-                if fact.minimized != Some(false)
-                    || fact.host_hidden != Some(false)
-                    || fact.fullscreen != Some(false)
-                {
-                    controlled = false;
-                }
-                let maximize_supported = self
-                    .connection
-                    .capabilities()
-                    .is_some_and(|caps| caps.maximize);
-                if maximize_supported && fact.maximized != Some(false) {
-                    controlled = false;
-                }
-            }
-            if derived.hold
-                || (!state_neutral
-                    && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized))
-            {
-                controlled = false;
-            }
-            if controlled {
+            if decision.controlled {
                 desire.visibility = Some(target);
                 desire.visibility_authority = ScopeAuthority::Controlled;
                 continue;
@@ -1198,7 +1152,7 @@ impl WorldTransaction<'_> {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::GestureBarrier);
             } else if !self.world.staged.observation.inventory_complete {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::IncompleteInventory);
-            } else if fact.minimized == Some(true) {
+            } else if decision.minimized_known {
                 desire.visibility_authority = ScopeAuthority::Hold(HoldReason::Minimized);
             } else if let Some(reason) = self.world.hold_reasons.get(&home).copied() {
                 desire.visibility_authority = ScopeAuthority::Hold(reason);
@@ -1522,5 +1476,151 @@ impl WorldTransaction<'_> {
                         .is_none_or(|homed| homed == &entry.home)
                 });
         }
+    }
+}
+
+impl WorldTransaction<'_> {
+    /// Owned-suppression focus selection (contract amendment
+    /// 2026-12-24): move the logical view(s) to the target window's
+    /// home and grant one pending selection carrying this window as
+    /// the focus target, mirroring the routed explicit-select shape
+    /// (route eligibility decides `awaitShown`). The caller has
+    /// already proved known, homed, unheld, owned suppression and a
+    /// non-current home on a non-host-owned host.
+    pub(crate) fn focus_owned_suppressed(
+        &mut self,
+        command_seq: u64,
+        window: &WindowId,
+        home: &DomainKey,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> CommandApplied {
+        let output = home.output.clone();
+        let workspace = home.workspace.0.clone();
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
+        let affected: Vec<OutputId> = if shared {
+            let mut live: Vec<String> = self
+                .world
+                .staged
+                .screens
+                .iter()
+                .map(|screen| screen.output.0.clone())
+                .collect();
+            live.sort();
+            live.into_iter().map(OutputId).collect()
+        } else {
+            vec![output.clone()]
+        };
+        if affected.is_empty() {
+            return CommandApplied::Rejected {
+                kind: KIND_FOCUS,
+                message: MSG_FOCUS,
+            };
+        }
+        let departing: Vec<DomainKey> = affected
+            .iter()
+            .filter_map(|out| {
+                self.logical_command_view(out)
+                    .filter(|view| *view != workspace)
+                    .map(|view| DomainKey {
+                        output: out.clone(),
+                        workspace: crate::directional::WorkspaceId(view),
+                    })
+            })
+            .collect();
+        self.note_command(command_seq);
+        // Latest intent wins on the affected outputs, exactly like a
+        // routed explicit select.
+        self.prune_selection_for_outputs(&affected);
+        // Core views move immediately (logical authority) with the
+        // execution-time history rotation, atomically with the grant.
+        if shared {
+            for out in &affected {
+                self.world
+                    .workspace
+                    .views
+                    .insert(out.0.clone(), workspace.clone());
+            }
+            if let Some(departing) = departing.first() {
+                let canonical = self
+                    .world
+                    .workspace
+                    .mapping
+                    .get(&output.0)
+                    .cloned()
+                    .unwrap_or_default();
+                self.world.workspace.history.record_shared_logical_change(
+                    &departing.workspace.0,
+                    &workspace,
+                    &canonical,
+                );
+            }
+        } else if let Some(departing) = departing.first() {
+            let ring = self
+                .world
+                .workspace
+                .mapping
+                .get(&output.0)
+                .cloned()
+                .unwrap_or_default();
+            self.world.workspace.history.record_logical_change(
+                &output.0,
+                &departing.workspace.0,
+                &workspace,
+                &ring,
+            );
+            self.world
+                .workspace
+                .views
+                .insert(output.0.clone(), workspace.clone());
+        }
+        // The retained view flight mirrors a routed explicit select on
+        // the target output; publication suppresses native view writes
+        // on this non-host-owned route.
+        self.retain_view_inner(
+            &output,
+            &workspace,
+            format!("op-{command_seq}"),
+            Some(command_seq),
+        );
+        let eligible = self.selection_route_eligible(window, home, held_scopes);
+        let rev = self.world.state_revision + 1;
+        self.scratch.pending_selection = Some(crate::world_selection::PendingSelection {
+            command_seq: Some(command_seq),
+            parent_op: format!("op-{command_seq}"),
+            focus: eligible.then(|| window.clone()),
+            focus_home: home.clone(),
+            selected: affected
+                .iter()
+                .map(|out| DomainKey {
+                    output: out.clone(),
+                    workspace: crate::directional::WorkspaceId(workspace.clone()),
+                })
+                .collect(),
+            departing,
+            affected_outputs: affected,
+            rev,
+            obs: self.world.staged.observation.observation_seq,
+            follow_mover: false,
+            view_plan: BTreeMap::new(),
+        });
+        // Best-effort memory, same contract as the direct focus lane.
+        // A known-minimised window is never remembered as a focus
+        // candidate (D9): the workspace selection above stands, but
+        // no focus route may later name it while minimised.
+        if !self
+            .world
+            .staged
+            .facts
+            .get(window)
+            .is_some_and(|fact| fact.minimized == Some(true))
+        {
+            let _ = self.record_command_focus(window, held_scopes);
+        }
+        let mut effect = OneShotEffect::explicit_focus(command_seq, window.clone(), rev);
+        if eligible {
+            effect.await_shown = true;
+        }
+        CommandApplied::Effect(effect)
     }
 }

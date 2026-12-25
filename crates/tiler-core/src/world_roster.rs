@@ -700,19 +700,16 @@ impl WorldTransaction<'_> {
             // The unit currently shown may have left this output's ring
             // (a displaced workspace shown here under the
             // focused-window rule, now reclaimed by its returned
-            // output). Seed the observed previous view when it is
-            // still ringed (what this output showed before the
-            // displaced unit), else the ring head, as the desired
-            // view so the plan switches this output away instead of
-            // bailing.
+            // output). Seed the pre-departure view (what this output
+            // showed before the displaced unit, from the still
+            // unproved policy flight's baseline or the observed
+            // previous) when it is still ringed, else the ring head,
+            // as the desired view so the plan switches this output
+            // away instead of bailing.
             let seeded = match self.world.workspace.mapping.get(&out.0) {
                 Some(ring) if ring.iter().any(|id| id == logical) => logical.to_owned(),
                 Some(ring) => self
-                    .world
-                    .workspace
-                    .history
-                    .previous(&out.0)
-                    .filter(|previous| ring.contains(previous))
+                    .history_restore_candidate(&out.0, logical)
                     .or_else(|| ring.first().cloned())
                     .unwrap_or_else(|| logical.to_owned()),
                 None => return,

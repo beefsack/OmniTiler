@@ -1319,6 +1319,23 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
+        // No focus request on any route names a window core knows is
+        // minimised (D9): explicit grants included. The workspace
+        // selection that carried the grant still stands (views and the
+        // retained selection are separate state); only the naming of
+        // the minimised window is retired, never an implicit
+        // unminimise.
+        if self
+            .world
+            .staged
+            .facts
+            .get(&pending.target)
+            .is_some_and(|fact| fact.minimized == Some(true))
+        {
+            self.world.focus.pending_focus = None;
+            self.world.focus.logical_focus_cursor = self.observed_focus_subject();
+            return;
+        }
         // Explicit decisions carry their own view/arrival authority through
         // the existing selection dependency, never through this automatic
         // predicate: only target loss, exclusion, and the report-order

@@ -457,12 +457,6 @@ impl WorldLayout {
             return Err(PairAssemblyFailure::DomainMismatch);
         }
 
-        if let Some(target_orig) = target_orig
-            && !domains_disjoint(source_orig, target_orig)
-        {
-            return Err(PairAssemblyFailure::DuplicateState);
-        }
-
         let pair_revision = source_orig
             .accepted_revision
             .max(target_orig.map(|t| t.accepted_revision).unwrap_or(0));
@@ -475,6 +469,23 @@ impl WorldLayout {
                 source_orig.outer_gap,
             )
         });
+
+        // Drop minimized slots for any window present tiled or excepted
+        // anywhere in the pair BEFORE the disjoint check: such slots are
+        // stale by definition (a live leaf/exception needs no restore),
+        // so duplicate slots on both sides must not refuse the pair.
+        let remove_stale_slot = |id: &WindowId, _: &mut DomainRestoreSlot| {
+            !source.leaves.contains_key(id)
+                && !target.leaves.contains_key(id)
+                && !source.exceptions.contains_key(id)
+                && !target.exceptions.contains_key(id)
+        };
+        source.minimized_slots.retain(remove_stale_slot);
+        target.minimized_slots.retain(remove_stale_slot);
+
+        if target_orig.is_some() && !domains_disjoint(&source, &target) {
+            return Err(PairAssemblyFailure::DuplicateState);
+        }
 
         let mut focused_domain = source.focused_leaf.as_ref().map(|_| source_key.clone());
         let mut focused_leaf = source.focused_leaf.clone();
@@ -514,16 +525,6 @@ impl WorldLayout {
                 .admission_order
                 .retain(|id, _| !source.admission_order.contains_key(id));
         }
-
-        // Drop minimized slots for any window present tiled or excepted anywhere in the pair.
-        let remove_stale_slot = |id: &WindowId, _: &mut DomainRestoreSlot| {
-            !source.leaves.contains_key(id)
-                && !target.leaves.contains_key(id)
-                && !source.exceptions.contains_key(id)
-                && !target.exceptions.contains_key(id)
-        };
-        source.minimized_slots.retain(remove_stale_slot);
-        target.minimized_slots.retain(remove_stale_slot);
 
         let pair = PairCandidate {
             source_domain: source_domain.clone(),

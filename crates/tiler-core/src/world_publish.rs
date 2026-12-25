@@ -428,6 +428,9 @@ impl WorldTransaction<'_> {
                     for window in &domain.windows {
                         if live.contains(&window.window.0)
                             || redirect.contains_key(&window.window.0)
+                            || self
+                                .transfer_target_for(&window.window)
+                                .is_some_and(|target| target != key)
                             || !emitted.insert(window.window.0.clone())
                         {
                             continue;
@@ -464,6 +467,9 @@ impl WorldTransaction<'_> {
                     for window in &domain.minimized {
                         if live.contains(&window.0)
                             || redirect.contains_key(&window.0)
+                            || self
+                                .transfer_target_for(window)
+                                .is_some_and(|target| target != key)
                             || !emitted.insert(window.0.clone())
                         {
                             continue;
@@ -488,6 +494,9 @@ impl WorldTransaction<'_> {
                     for window in &domain.unreadable {
                         if live.contains(&window.0)
                             || redirect.contains_key(&window.0)
+                            || self
+                                .transfer_target_for(window)
+                                .is_some_and(|target| target != key)
                             || !emitted.insert(window.0.clone())
                         {
                             continue;
@@ -530,6 +539,13 @@ impl WorldTransaction<'_> {
                     .collect();
                 if !slots.is_empty() {
                     for window in slots {
+                        if !redirect.contains_key(&window.0)
+                            && self
+                                .transfer_target_for(&window)
+                                .is_some_and(|target| target != key)
+                        {
+                            continue;
+                        }
                         if !self.minimized_slot_current(&window, &key) {
                             continue;
                         }
@@ -1066,6 +1082,13 @@ impl WorldTransaction<'_> {
                 .cloned()
                 .collect();
             for window in minimized {
+                if !redirect.contains_key(&window.0)
+                    && self
+                        .transfer_target_for(&window)
+                        .is_some_and(|target| target != key)
+                {
+                    continue;
+                }
                 if !self.minimized_slot_current(&window, &key) {
                     continue;
                 }
@@ -1204,7 +1227,19 @@ impl WorldTransaction<'_> {
                 .get(&fact.window.0)
                 .map(|target| (target.output.clone(), target.workspace.clone()))
                 .or_else(|| {
+                    // Held transfer targets never enter `redirect`
+                    // above, but the row still owes its one homing at
+                    // the target (item 11 order: transfer > staged >
+                    // core > slot), never at the stale source.
+                    self.transfer_target_for(&fact.window)
+                        .map(|key| (key.output, key.workspace))
+                })
+                .or_else(|| {
                     self.staged_homing(&fact.window)
+                        .map(|key| (key.output, key.workspace))
+                })
+                .or_else(|| {
+                    self.core_homing(&fact.window)
                         .map(|key| (key.output, key.workspace))
                 })
                 .or_else(|| {
@@ -1274,6 +1309,15 @@ impl WorldTransaction<'_> {
                 state: Vec::new(),
             });
         }
+        // Retained-lifetime backstop (item 11): see
+        // `retained_lifetime_backstop_rows` in the planning module.
+        windows.extend(self.retained_lifetime_backstop_rows(
+            &staged,
+            &live,
+            &mut emitted,
+            held_scopes,
+            style_held_output,
+        ));
         // Commandless persistent above: one mutating
         // reconcile plus central decoration over the assembled rows, after
         // membership/commands are complete. Runs before the sticky row so

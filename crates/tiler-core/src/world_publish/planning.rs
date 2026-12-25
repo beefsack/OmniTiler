@@ -43,6 +43,182 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Outstanding transfer target for one window, if any: window
+    /// transfers win over migration membership (the redirect map's
+    /// precedence), regardless of whether the target scope is held
+    /// (the redirect map suppresses held targets; the row-home order
+    /// in item 11 does not).
+    pub(crate) fn transfer_target_for(&self, window: &WindowId) -> Option<DomainKey> {
+        for retained in &self.world.settlement.retained {
+            if matches!(&retained.target.kind, TransferKind::Window(w) if w == window) {
+                return Some(DomainKey {
+                    output: retained.target.target_output.clone(),
+                    workspace: WorkspaceId(retained.target.target_workspace.clone()),
+                });
+            }
+        }
+        for retained in &self.world.settlement.retained {
+            if matches!(&retained.target.kind, TransferKind::Migration)
+                && retained.members.iter().any(|member| member == window)
+            {
+                return Some(DomainKey {
+                    output: retained.target.target_output.clone(),
+                    workspace: WorkspaceId(retained.target.target_workspace.clone()),
+                });
+            }
+        }
+        None
+    }
+
+    /// The one row home for a retained lifetime no lane has emitted
+    /// yet: transfer target > staged homing > core home > the domain
+    /// holding its restore slot (else any domain linking it). A
+    /// retained lifetime always resolves exactly one home here, so
+    /// [`Self::minimized_slot_current`] is a lossless guard: a slot it
+    /// skips still publishes exactly once, at this home.
+    pub(crate) fn retained_row_home(&self, window: &WindowId) -> Option<DomainKey> {
+        self.transfer_target_for(window)
+            .or_else(|| self.staged_homing(window))
+            .or_else(|| self.core_homing(window))
+            .or_else(|| {
+                self.world
+                    .layout()
+                    .domain_keys()
+                    .into_iter()
+                    .find(|key| self.world.layout().has_minimized_slot(key, window))
+            })
+            .or_else(|| {
+                self.world.layout().domain_keys().into_iter().find(|key| {
+                    self.world.layout().is_tiled_window(key, window)
+                        || self.world.layout().is_exception(key, window)
+                })
+            })
+    }
+
+    /// Retained-lifetime backstop rows (item 11): every publish lane
+    /// above can skip a lifetime the guards deem stale (a slot
+    /// superseded by a moved home, a live window swept into a held
+    /// scope whose layout lacks it, an absent fact with no slot at
+    /// the moved home). A retained lifetime carrying live evidence
+    /// (staged fact or homing, held row, outstanding transfer, or
+    /// any layout link) that no lane emitted still gets exactly one
+    /// row at its resolved home (transfer target > staged > core >
+    /// slot), with Hold membership when that scope is held or
+    /// unreadable. Exclusions and closes never publish here.
+    /// Candidates carry live evidence only: a bare retained
+    /// membership with none of those is a cap-pressure ghost, not a
+    /// publishable lifetime (the membership cap tests seed
+    /// thousands; rowing them all would breach the reply cap).
+    pub(crate) fn retained_lifetime_backstop_rows(
+        &self,
+        staged: &crate::world_staged::StagedReport,
+        live: &BTreeSet<String>,
+        emitted: &mut BTreeSet<String>,
+        held_scopes: &BTreeSet<DomainKey>,
+        style_held_output: Option<&OutputId>,
+    ) -> Vec<WindowDesire> {
+        let mut candidates: BTreeSet<WindowId> = BTreeSet::new();
+        for window in staged.homing.keys() {
+            candidates.insert(window.clone());
+        }
+        for retained in &self.world.settlement.retained {
+            match &retained.target.kind {
+                TransferKind::Window(window) => {
+                    candidates.insert(window.clone());
+                }
+                TransferKind::Migration => {
+                    for window in &retained.members {
+                        candidates.insert(window.clone());
+                    }
+                }
+                TransferKind::View => {}
+            }
+        }
+        for window in staged.facts.keys() {
+            candidates.insert(window.clone());
+        }
+        for held in &staged.held_windows {
+            candidates.insert(held.window.clone());
+        }
+        for key in self.world.layout().domain_keys() {
+            for window in self.world.layout().tiled_windows(&key) {
+                candidates.insert(window.clone());
+            }
+            for window in self.world.layout().exception_windows(&key) {
+                candidates.insert(window.clone());
+            }
+            for window in self.world.layout().minimized_windows(&key) {
+                candidates.insert(window.clone());
+            }
+        }
+        let mut rows = Vec::new();
+        for window in candidates {
+            if live.contains(&window.0)
+                || emitted.contains(&window.0)
+                || self.is_excluded_window(&window)
+                || staged.closes.contains(&window)
+            {
+                continue;
+            }
+            let Some(home) = self.retained_row_home(&window) else {
+                continue;
+            };
+            emitted.insert(window.0.clone());
+            let member = self.world.workspace.members.get(&window);
+            let minimized = member.is_some_and(|state| state.minimized)
+                || staged
+                    .facts
+                    .get(&window)
+                    .is_some_and(|fact| self.derived_for(&fact.window).hidden);
+            let scope_hold = staged
+                .domains
+                .iter()
+                .find(|domain| domain.key == home)
+                .and_then(|domain| {
+                    if !domain.readable {
+                        Some(domain.hold.unwrap_or(HoldReason::Unreadable))
+                    } else {
+                        self.world.hold_reasons.get(&home).copied()
+                    }
+                })
+                .or_else(|| self.world.hold_reasons.get(&home).copied())
+                .or_else(|| {
+                    held_scopes
+                        .contains(&home)
+                        .then_some(HoldReason::Unreadable)
+                });
+            rows.push(WindowDesire {
+                lifetime: window.clone(),
+                output: home.output.clone(),
+                workspace: home.workspace.0.clone(),
+                allocation: None,
+                effective_frame: None,
+                frame_authority: if minimized {
+                    ScopeAuthority::Hold(HoldReason::Minimized)
+                } else if let Some(reason) = scope_hold {
+                    ScopeAuthority::Hold(reason)
+                } else {
+                    ScopeAuthority::Untouched
+                },
+                membership_authority: match scope_hold {
+                    Some(reason) => ScopeAuthority::Hold(reason),
+                    None if self.style_flight_held(style_held_output, &window) => {
+                        ScopeAuthority::Hold(HoldReason::Unreadable)
+                    }
+                    None => ScopeAuthority::Controlled,
+                },
+                frame_operation: None,
+                floating: member.is_some_and(|state| state.floating),
+                float_origin: None,
+                command_seq: None,
+                visibility: None,
+                visibility_authority: ScopeAuthority::Untouched,
+                state: Vec::new(),
+            });
+        }
+        rows
+    }
+
     /// Retained lifetime rows for a held scope: tiled windows, exceptions,
     /// and minimized slots homed on `key`, each with narrow holds. Skips
     /// live lifetimes (they carry their own rows) and already-emitted ids,
@@ -124,6 +300,14 @@ impl WorldTransaction<'_> {
         }
         for window in layout.minimized_windows(key) {
             if self.is_excluded_window(window) {
+                continue;
+            }
+            // A slot superseded by an outstanding transfer to another
+            // domain never claims the row here: the retained-lifetime
+            // backstop emits exactly one row at the transfer target.
+            if let Some(target) = self.transfer_target_for(window)
+                && target != *key
+            {
                 continue;
             }
             if !self.minimized_slot_current(window, key) {

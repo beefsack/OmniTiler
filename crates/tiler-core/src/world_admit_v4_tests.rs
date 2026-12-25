@@ -1616,6 +1616,7 @@ fn policy_terminal_reserve_v4_counts_displaced_unlive_rings() {
             origin_identity: crate::world_report::OutputIdentity::unknown(),
             origin_tuple_contested: false,
             origin_connector_contested: false,
+            active_view: None,
         },
     );
     engine
@@ -4255,6 +4256,7 @@ fn retained_membership_cap_uncertainty_controls_and_command_created_entry() {
             origin_identity: crate::world_report::OutputIdentity::unknown(),
             origin_tuple_contested: false,
             origin_connector_contested: false,
+            active_view: None,
         },
     );
 
