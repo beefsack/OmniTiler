@@ -530,6 +530,9 @@ impl WorldTransaction<'_> {
                     .collect();
                 if !slots.is_empty() {
                     for window in slots {
+                        if !self.minimized_slot_current(&window, &key) {
+                            continue;
+                        }
                         if live.contains(&window.0) || !emitted.insert(window.0.clone()) {
                             continue;
                         }
@@ -1063,6 +1066,9 @@ impl WorldTransaction<'_> {
                 .cloned()
                 .collect();
             for window in minimized {
+                if !self.minimized_slot_current(&window, &key) {
+                    continue;
+                }
                 let live_in_layout = self.world.layout().is_tiled_or_exception_any(&window);
                 if live.contains(&window.0) || live_in_layout || !emitted.insert(window.0.clone()) {
                     continue;

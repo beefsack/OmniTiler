@@ -2760,3 +2760,651 @@ fn cross_output_follow_held_mover_never_freezes_at_destination() {
         sent.focus_request
     );
 }
+
+// --- Captured-shape regressions (live devkit capture, 2026-12-25) ---
+// Shapes replayed from broker TEMP-DUMP captures of the private GNOME
+// devkit run: two virtual outputs, extension-inhibited (suppression
+// owned, host-hidden) facts while a view is away.
+
+fn hidden_fact(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut fact = sfact(window, output, x);
+    fact.visibility.visible = Some(false);
+    fact.visibility.suppression_owned = Some(true);
+    fact.host_hidden = Some(true);
+    fact
+}
+
+/// F4 live shape: plain switch away and back. At the switch-back
+/// report the member facts are still suppression-owned hidden (the
+/// extension inhibits them while away) and nothing is focused. The
+/// designed behaviour is a focus grant for the member on the
+/// restored view; the live reply carried `focusReq=None` on every
+/// capture and focus stayed unset.
+#[test]
+fn plain_switch_back_grants_focus_to_restored_member() {
+    let (mut engine, home, away, _boot) = two_window_boot(caps_both());
+    plain(&mut engine, 2, both_facts(), "w1");
+    let hidden_away = vec![
+        hidden_fact("w1", "out-a", 0),
+        hidden_fact("w2", "out-a", 100),
+    ];
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            hidden_away.clone(),
+            Some(3),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let _ = away;
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            hidden_away,
+            Some(4),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 1,
+            }),
+            "",
+        ),
+    );
+    let _ = home;
+    let grant = back
+        .focus_request
+        .as_ref()
+        .expect("switch back to a non-empty workspace grants focus");
+    assert_eq!(grant.target.0, "w1", "grant targets the restored member");
+}
+
+/// Guard for the switch-back grant: genuinely ineligible restored
+/// members (minimised, or hidden by someone other than our own
+/// suppression) still complete the switch focusless.
+#[test]
+fn plain_switch_back_stays_focusless_for_genuinely_ineligible_members() {
+    for name in ["minimized", "foreign-hidden"] {
+        let (mut engine, home, _away, _boot) = two_window_boot(caps_both());
+        plain(&mut engine, 2, both_facts(), "w1");
+        let mut facts = vec![
+            hidden_fact("w1", "out-a", 0),
+            hidden_fact("w2", "out-a", 100),
+        ];
+        match name {
+            "minimized" => {
+                facts[0].minimized = Some(true);
+                facts[1].minimized = Some(true);
+            }
+            _ => {
+                facts[0].visibility.suppression_owned = Some(false);
+                facts[1].visibility.suppression_owned = Some(false);
+            }
+        }
+        accepted(
+            &mut engine,
+            &report(
+                3,
+                facts.clone(),
+                Some(3),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 2,
+                }),
+                "",
+            ),
+        );
+        let back = accepted(
+            &mut engine,
+            &report(
+                4,
+                facts,
+                Some(4),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 1,
+                }),
+                "",
+            ),
+        );
+        let _ = home;
+        assert!(
+            back.focus_request.is_none(),
+            "{name} members complete focusless: {:?}",
+            back.focus_request
+        );
+    }
+}
+
+/// Captured-shape regression (live devkit capture, 2026-12-25): a
+/// window first homed on out-a and then observed on out-b leaves a
+/// minimized restore slot in out-a's session (convergence stores one
+/// when the tiled leaf leaves the domain). When the window later
+/// turns host-hidden on out-b, that stale slot must not claim its
+/// one reply row at out-a: the row homed away from the member home
+/// gets no level visibility, and the extension fail-closes, leaving
+/// the window hidden forever. The row must stay at out-b with
+/// controlled visibility, hidden while away and shown on return.
+#[test]
+fn stale_slot_in_former_domain_does_not_steal_hidden_rehomed_window() {
+    let mut engine = engine_with_caps(caps_both());
+    let mut boot_report = report(1, vec![sfact("w1", "out-a", 0)], None, None, "");
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let ring_a = ring_ids(&boot, "out-a");
+    let ring_b = ring_ids(&boot, "out-b");
+    assert!(ring_a.len() >= 2, "out-a ring: {ring_a:?}");
+    assert!(
+        !ring_b.is_empty(),
+        "out-b boots a view workspace: {ring_b:?}"
+    );
+    let home_b = ring_b[0].clone();
+
+    let two_screens = |seq: u64,
+                       windows: Vec<WindowFact>,
+                       command_seq: Option<u64>,
+                       command: Option<WorldCommand>,
+                       focused: &str| {
+        let mut report = report(seq, windows, command_seq, command, focused);
+        report.screens.push(screen("out-b", 800));
+        report
+    };
+
+    // w2 born on out-a: tiled leaf (and member home) in out-a's domain.
+    let born = accepted(
+        &mut engine,
+        &two_screens(
+            2,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            None,
+            None,
+            "",
+        ),
+    );
+    assert_eq!(row(&born, "w2").output.0, "out-a");
+
+    // External move to out-b: w2 re-homes to out-b; out-a's session
+    // convergence stores a minimized restore slot for the departed leaf.
+    let moved = accepted(
+        &mut engine,
+        &two_screens(
+            3,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let moved_row = row(&moved, "w2");
+    assert_eq!(moved_row.output.0, "out-b");
+    assert_eq!(moved_row.workspace, home_b);
+    assert!(
+        moved_row.visibility.expect("moved window shows").shown,
+        "w2 shown on out-b after the external move"
+    );
+
+    // Switch out-b away: w2 hides under level visibility at out-b.
+    let away = accepted(
+        &mut engine,
+        &two_screens(
+            4,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-b", 800)],
+            Some(4),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-b".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let away_row = row(&away, "w2");
+    assert_eq!(away_row.output.0, "out-b");
+    assert_eq!(away_row.workspace, home_b);
+    assert!(
+        !away_row.visibility.expect("away window hides").shown,
+        "w2 hidden while out-b is away"
+    );
+
+    // The extension now inhibits w2: host-hidden facts on out-b.
+    // Its reply row must remain homed at out-b with controlled
+    // visibility, never claimed by the stale out-a slot.
+    let hidden = accepted(
+        &mut engine,
+        &two_screens(
+            5,
+            vec![sfact("w1", "out-a", 0), hidden_fact("w2", "out-b", 800)],
+            None,
+            None,
+            "",
+        ),
+    );
+    let hidden_row = row(&hidden, "w2");
+    assert_eq!(
+        hidden_row.output.0, "out-b",
+        "hidden row stays homed at the member home, not the stale slot domain"
+    );
+    assert_eq!(hidden_row.workspace, home_b);
+    assert_eq!(
+        hidden_row.visibility_authority,
+        ScopeAuthority::Controlled,
+        "hidden row carries controlled visibility authority"
+    );
+    assert!(
+        !hidden_row
+            .visibility
+            .expect("hidden row publishes level visibility")
+            .shown,
+        "w2 still hidden while out-b is away"
+    );
+
+    // Switch back with the same hidden facts: w2 is shown again.
+    let back = accepted(
+        &mut engine,
+        &two_screens(
+            6,
+            vec![sfact("w1", "out-a", 0), hidden_fact("w2", "out-b", 800)],
+            Some(6),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-b".to_owned())),
+                index: 1,
+            }),
+            "",
+        ),
+    );
+    let back_row = row(&back, "w2");
+    assert_eq!(back_row.output.0, "out-b");
+    assert_eq!(back_row.workspace, home_b);
+    assert!(
+        back_row
+            .visibility
+            .expect("switch-back publishes level visibility")
+            .shown,
+        "w2 shown again after switching back"
+    );
+}
+
+/// Count rows published for one lifetime: the one-row invariant is
+/// about the count as much as the home.
+fn rows_for(reply: &crate::world_report::WorldReplyV4, window: &str) -> usize {
+    reply
+        .windows
+        .iter()
+        .filter(|row| row.lifetime.0 == window)
+        .count()
+}
+
+/// Boot shape shared by the stale-slot attack probes below: w1 on
+/// out-a, then w2 born on out-a and externally moved to out-b, which
+/// leaves a minimized restore slot in out-a's domain. Returns the
+/// engine plus out-a's home workspace id.
+fn rehomed_w2_engine() -> (WorldEngine, String, String) {
+    let mut engine = engine_with_caps(caps_both());
+    let mut boot_report = report(1, vec![sfact("w1", "out-a", 0)], None, None, "");
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let home_b = ring_ids(&boot, "out-b")[0].clone();
+    let two_screens = |seq: u64, windows: Vec<WindowFact>| {
+        let mut report = report(seq, windows, None, None, "");
+        report.screens.push(screen("out-b", 800));
+        report
+    };
+    let born = accepted(
+        &mut engine,
+        &two_screens(2, vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)]),
+    );
+    let home_a = row(&born, "w2").workspace.clone();
+    let moved = accepted(
+        &mut engine,
+        &two_screens(3, vec![sfact("w1", "out-a", 0), sfact("w2", "out-b", 800)]),
+    );
+    assert_eq!(row(&moved, "w2").output.0, "out-b");
+    (engine, home_a, home_b)
+}
+
+fn two_screen_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+) -> WorldReportV4 {
+    let mut report = report(seq, windows, command_seq, command, "");
+    report.screens.push(screen("out-b", 800));
+    report
+}
+
+/// Genuinely minimized after re-homing: w2 minimizes on out-b, so
+/// both domains now hold a restore slot (the stale out-a one and the
+/// current out-b one). The one row must stay at out-b through the
+/// minimize, the unminimize, and a later move back to out-a.
+#[test]
+fn minimized_after_rehome_keeps_one_row_at_current_home() {
+    let (mut engine, home_a, home_b) = rehomed_w2_engine();
+
+    let mut minimized = sfact("w2", "out-b", 800);
+    minimized.minimized = Some(true);
+    let minimized_reply = accepted(
+        &mut engine,
+        &two_screen_report(4, vec![sfact("w1", "out-a", 0), minimized], None, None),
+    );
+    assert_eq!(
+        rows_for(&minimized_reply, "w2"),
+        1,
+        "minimized re-homed window keeps exactly one row: {:?}",
+        minimized_reply
+            .windows
+            .iter()
+            .filter(|r| r.lifetime.0 == "w2")
+            .collect::<Vec<_>>()
+    );
+    let minimized_row = row(&minimized_reply, "w2");
+    assert_eq!(minimized_row.output.0, "out-b");
+    assert_eq!(minimized_row.workspace, home_b);
+    assert_eq!(
+        minimized_row.frame_authority,
+        ScopeAuthority::Hold(crate::world_report::HoldReason::Minimized),
+        "current-home slot publishes the minimized hold"
+    );
+
+    let restored = accepted(
+        &mut engine,
+        &two_screen_report(
+            5,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-b", 800)],
+            None,
+            None,
+        ),
+    );
+    assert_eq!(rows_for(&restored, "w2"), 1, "unminimize keeps one row");
+    let restored_row = row(&restored, "w2");
+    assert_eq!(restored_row.output.0, "out-b");
+    assert_eq!(restored_row.workspace, home_b);
+    assert!(
+        restored_row.visibility.expect("restored shows").shown,
+        "w2 shown at out-b after unminimize"
+    );
+
+    let back_home = accepted(
+        &mut engine,
+        &two_screen_report(
+            6,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            None,
+            None,
+        ),
+    );
+    assert_eq!(rows_for(&back_home, "w2"), 1, "move back keeps one row");
+    let back_row = row(&back_home, "w2");
+    assert_eq!(back_row.output.0, "out-a");
+    assert_eq!(back_row.workspace, home_a);
+}
+
+/// Held after re-homing: w2 minimizes on out-b (its out-b leaf is
+/// replaced by the current slot there), then its fact is replaced by
+/// a held row on out-b. With no live leaf anywhere, the stale out-a
+/// slot is the only lane that could wrongly claim the row at out-a;
+/// the held row must stay at out-b.
+#[test]
+fn held_after_rehome_keeps_one_row_at_current_home() {
+    let (mut engine, _home_a, home_b) = rehomed_w2_engine();
+    let mut minimized = sfact("w2", "out-b", 800);
+    minimized.minimized = Some(true);
+    let _ = accepted(
+        &mut engine,
+        &two_screen_report(4, vec![sfact("w1", "out-a", 0), minimized], None, None),
+    );
+    let mut held_report = two_screen_report(5, vec![sfact("w1", "out-a", 0)], None, None);
+    held_report.held_windows = vec![crate::world_report::HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-b".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: crate::world_report::RowDiagnosticKind::Unreadable,
+    }];
+    let held = accepted(&mut engine, &held_report);
+    assert_eq!(
+        rows_for(&held, "w2"),
+        1,
+        "held re-homed window keeps exactly one row: {:?}",
+        held.windows
+            .iter()
+            .filter(|r| r.lifetime.0 == "w2")
+            .collect::<Vec<_>>()
+    );
+    let held_row = row(&held, "w2");
+    assert_eq!(held_row.output.0, "out-b");
+    assert_eq!(held_row.workspace, home_b);
+}
+
+/// Sole-minimized former domain: out-a's only remaining lifetime is
+/// the stale slot (its sole window moved to out-b and minimized
+/// there). The sole-minimized scope lane must not claim the row at
+/// out-a; the current out-b slot publishes it.
+#[test]
+fn sole_minimized_stale_slot_does_not_claim_rehomed_minimized_window() {
+    let mut engine = engine_with_caps(caps_both());
+    let mut boot_report = report(1, vec![sfact("w1", "out-a", 0)], None, None, "");
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let home_b = ring_ids(&boot, "out-b")[0].clone();
+
+    let moved = accepted(
+        &mut engine,
+        &two_screen_report(2, vec![sfact("w1", "out-b", 800)], None, None),
+    );
+    assert_eq!(row(&moved, "w1").output.0, "out-b");
+
+    let mut minimized = sfact("w1", "out-b", 800);
+    minimized.minimized = Some(true);
+    let minimized_reply = accepted(
+        &mut engine,
+        &two_screen_report(3, vec![minimized], None, None),
+    );
+    assert_eq!(
+        rows_for(&minimized_reply, "w1"),
+        1,
+        "sole stale slot keeps exactly one row: {:?}",
+        minimized_reply
+            .windows
+            .iter()
+            .filter(|r| r.lifetime.0 == "w1")
+            .collect::<Vec<_>>()
+    );
+    let minimized_row = row(&minimized_reply, "w1");
+    assert_eq!(minimized_row.output.0, "out-b");
+    assert_eq!(minimized_row.workspace, home_b);
+}
+
+/// Floating-only workspace: the sole member is a floating exception
+/// and the remembered target. A visible switch-back grants it focus
+/// through the carrier lane (canonical memory carries floats without
+/// tiled preference); the suppression-hidden switch-back must grant
+/// the same window, not fall through to a tiled sibling or nothing.
+#[test]
+fn floating_only_workspace_restores_remembered_focus_when_suppression_hidden() {
+    for name in ["visible", "suppression-hidden"] {
+        let mut engine = engine_with_caps(caps_both());
+        let boot = accepted(
+            &mut engine,
+            &report(1, vec![sfact("w1", "out-a", 0)], None, None, ""),
+        );
+        let ring = ring_ids(&boot, "out-a");
+        assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+
+        let floated = accepted(
+            &mut engine,
+            &report(
+                2,
+                vec![sfact("w1", "out-a", 0)],
+                Some(2),
+                Some(WorldCommand::Operation(
+                    crate::boundary::CoreCommand::ToggleFloat {
+                        window: crate::directional::WindowSubject::Window(WindowId(
+                            "w1".to_owned(),
+                        )),
+                        float_rect: None,
+                    },
+                )),
+                "w1",
+            ),
+        );
+        assert!(
+            row(&floated, "w1").floating,
+            "sole member floats after ToggleFloat"
+        );
+        // Record w1 as the workspace's remembered focus.
+        let _ = accepted(
+            &mut engine,
+            &report(
+                3,
+                vec![sfact("w1", "out-a", 0)],
+                Some(3),
+                Some(WorldCommand::Focus {
+                    window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                }),
+                "w1",
+            ),
+        );
+
+        let facts = || match name {
+            "visible" => vec![sfact("w1", "out-a", 0)],
+            _ => vec![hidden_fact("w1", "out-a", 0)],
+        };
+        accepted(
+            &mut engine,
+            &report(
+                4,
+                facts(),
+                Some(4),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 2,
+                }),
+                "",
+            ),
+        );
+        let back = accepted(
+            &mut engine,
+            &report(
+                5,
+                facts(),
+                Some(5),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 1,
+                }),
+                "",
+            ),
+        );
+        let grant = back
+            .focus_request
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} floating-only switch-back grants focus"));
+        assert_eq!(
+            grant.target.0, "w1",
+            "{name} grant targets the floating remembered member"
+        );
+    }
+}
+
+/// Sticky remembered target, suppression-hidden on switch-back: the
+/// visible control grants through the carrier sticky rule (same
+/// output suffices); the suppression-hidden shape stages homing on
+/// the away view and must grant through the same rule.
+#[test]
+fn sticky_remembered_focus_restores_when_suppression_hidden() {
+    for name in ["visible", "suppression-hidden"] {
+        let mut caps = caps_both();
+        caps.native_sticky = true;
+        let mut engine = engine_with_caps(caps);
+        let sticky_fact = || {
+            let mut fact = sfact("w1", "out-a", 0);
+            fact.sticky = Some(true);
+            fact
+        };
+        // With native sticky supported, a null sticky fact holds its
+        // window (and its domain), so every fact carries sticky truth.
+        let plain_fact = || {
+            let mut fact = sfact("w2", "out-a", 100);
+            fact.sticky = Some(false);
+            fact
+        };
+        let hidden_plain_fact = || {
+            let mut fact = hidden_fact("w2", "out-a", 100);
+            fact.sticky = Some(false);
+            fact
+        };
+        let _boot = accepted(
+            &mut engine,
+            &report(1, vec![sticky_fact(), plain_fact()], None, None, ""),
+        );
+        let settled = accepted(
+            &mut engine,
+            &report(2, vec![sticky_fact(), plain_fact()], None, None, "w1"),
+        );
+        let ring = ring_ids(&settled, "out-a");
+        assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+        let _focus_reply = accepted(
+            &mut engine,
+            &report(
+                3,
+                vec![sticky_fact(), plain_fact()],
+                Some(3),
+                Some(WorldCommand::Focus {
+                    window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+                }),
+                "w1",
+            ),
+        );
+
+        let facts = || match name {
+            "visible" => vec![sticky_fact(), plain_fact()],
+            _ => vec![
+                {
+                    let mut fact = hidden_fact("w1", "out-a", 0);
+                    fact.sticky = Some(true);
+                    fact
+                },
+                hidden_plain_fact(),
+            ],
+        };
+        accepted(
+            &mut engine,
+            &report(
+                4,
+                facts(),
+                Some(4),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 2,
+                }),
+                "",
+            ),
+        );
+        let back = accepted(
+            &mut engine,
+            &report(
+                5,
+                facts(),
+                Some(5),
+                Some(WorldCommand::SelectNumbered {
+                    output: Some(OutputId("out-a".to_owned())),
+                    index: 1,
+                }),
+                "",
+            ),
+        );
+        let grant = back
+            .focus_request
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} sticky switch-back grants focus"));
+        assert_eq!(
+            grant.target.0, "w1",
+            "{name} grant targets the sticky remembered member"
+        );
+    }
+}

@@ -1406,8 +1406,56 @@ impl WorldTransaction<'_> {
         if !staged.readable {
             return None;
         }
+        // One carrier rule for both lanes below. Live members ride their
+        // Engine row in `by_id`. A restored member whose only hiding is
+        // our own suppression (level-triggered hide while its view was
+        // away) stages in the minimized lane outside `by_id`; the same
+        // reply re-shows it, so it translates to the identical carrier
+        // fields from fact/derived truth. Genuinely minimized or
+        // foreign-hidden members (suppression not ours) never qualify.
+        struct Carrier {
+            fit_excluded: bool,
+            floating: bool,
+            fullscreen: bool,
+            maximized: bool,
+            sticky: bool,
+        }
+        let carrier = |window: &WindowId| -> Option<Carrier> {
+            if let Some(row) = by_id.get(window) {
+                return Some(Carrier {
+                    fit_excluded: row.fit_excluded,
+                    floating: row.floating,
+                    fullscreen: row.fullscreen,
+                    maximized: row.maximized,
+                    sticky: row.sticky,
+                });
+            }
+            let fact = self.world.staged.facts.get(window)?;
+            if fact.visibility.suppression_owned != Some(true)
+                || fact.minimized == Some(true)
+                || self.is_held_window(window)
+                || self.is_excluded_window(window)
+            {
+                return None;
+            }
+            let derived = self.derived_for(window);
+            if derived.excluded || derived.own_excluded || derived.hold {
+                return None;
+            }
+            Some(Carrier {
+                fit_excluded: derived.fit_excluded,
+                floating: derived.floating,
+                fullscreen: derived.overlay_fullscreen,
+                maximized: derived.overlay_maximized,
+                sticky: derived.sticky,
+            })
+        };
         if let Some(window) = self.world.focus.last_active_window.get(target).cloned() {
-            let eligible = by_id.get(&window).is_some_and(|row| {
+            // Canonical memory carries tile/float/sticky without
+            // preference: only an unexplained fit-excluded carrier
+            // (game/overlay without a floating, fullscreen, or
+            // maximized origin) is ineligible here.
+            let eligible = carrier(&window).is_some_and(|row| {
                 if row.fit_excluded && !row.floating && !row.fullscreen && !row.maximized {
                     return false;
                 }
@@ -1434,22 +1482,26 @@ impl WorldTransaction<'_> {
             let Some(window) = self.world.layout.window_for_leaf(target, &leaf) else {
                 continue;
             };
-            let Some(row) = by_id.get(&window) else {
+            let Some(row) = carrier(&window) else {
                 continue;
             };
+            // Suppression-restored members ride only at their staged
+            // home; live carriers already resolve through the
+            // target-domain leaf above.
+            if !by_id.contains_key(&window) && self.world.staged.homing.get(&window) != Some(target)
+            {
+                continue;
+            }
             // No automatic permission for unexplained fit-excluded rows
             // (game/overlay without a floating, fullscreen, or maximized
             // origin), mirroring the send path. Overlays stay focusable;
-            // sticky never rides a view return.
-            if row.sticky {
+            // sticky never rides a view return. Floating rows never
+            // resolve through a linked leaf, but belt-and-suspenders
+            // keeps the view return on tiled members.
+            if row.sticky || row.floating {
                 continue;
             }
-            if row.fit_excluded && !row.floating && !row.fullscreen && !row.maximized {
-                continue;
-            }
-            // Floating rows never resolve through a linked leaf, but
-            // belt-and-suspenders keeps the view return on tiled members.
-            if row.floating {
+            if row.fit_excluded && !row.fullscreen && !row.maximized {
                 continue;
             }
             return Some(window);

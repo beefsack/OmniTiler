@@ -17,6 +17,32 @@ use crate::world_report::{
 };
 
 impl WorldTransaction<'_> {
+    /// Whether a minimized restore slot in `key` may publish for
+    /// `window`: only while the slot stands in the window's current
+    /// homing domain. Convergence stores a restore slot in the old
+    /// domain when a tiled leaf leaves it, so a window that re-homed
+    /// elsewhere leaves a stale slot behind; that slot must never
+    /// claim the window's one row at the old domain (the row would
+    /// home the window away from its member home, level visibility
+    /// would refuse it, and the window would stay hidden). Held
+    /// placeholders stage with no staged homing, so the retained
+    /// core home breaks the tie between slots; with no
+    /// homing evidence at all only a sole remaining slot may publish
+    /// (never a first-domain-wins claim among several).
+    pub(crate) fn minimized_slot_current(&self, window: &WindowId, key: &DomainKey) -> bool {
+        match self
+            .staged_homing(window)
+            .or_else(|| self.core_homing(window))
+        {
+            Some(home) => home == *key,
+            None => {
+                !self.world.layout().domain_keys().iter().any(|other| {
+                    other != key && self.world.layout().has_minimized_slot(other, window)
+                })
+            }
+        }
+    }
+
     /// Retained lifetime rows for a held scope: tiled windows, exceptions,
     /// and minimized slots homed on `key`, each with narrow holds. Skips
     /// live lifetimes (they carry their own rows) and already-emitted ids,
@@ -98,6 +124,9 @@ impl WorldTransaction<'_> {
         }
         for window in layout.minimized_windows(key) {
             if self.is_excluded_window(window) {
+                continue;
+            }
+            if !self.minimized_slot_current(window, key) {
                 continue;
             }
             if live.contains(&window.0) || !emitted.insert(window.0.clone()) {

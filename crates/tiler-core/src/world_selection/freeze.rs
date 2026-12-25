@@ -301,6 +301,23 @@ impl WorldTransaction<'_> {
                     if row.visibility.is_none_or(|target| !target.shown) {
                         continue;
                     }
+                    // Minimized windows never join, matching the
+                    // host-owned snapshot: they cannot prove a
+                    // controlled arrival (the proof demands visible,
+                    // non-minimized samples), so freezing one would
+                    // defer the afterShown spend forever. A
+                    // minimised focus target is refused extension-side
+                    // without readiness; a minimised sibling simply
+                    // is not a required member.
+                    if self
+                        .world
+                        .staged
+                        .facts
+                        .get(&row.lifetime)
+                        .is_none_or(|fact| fact.minimized == Some(true))
+                    {
+                        continue;
+                    }
                     // Committed migration movers freeze the granted home
                     // (entry.home): staged homing still names the source
                     // cell until arrival while the binding already owns

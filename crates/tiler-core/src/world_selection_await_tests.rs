@@ -7300,6 +7300,109 @@ fn focusless_minimized_only_invents_no_focus() {
     );
 }
 
+#[test]
+fn minimized_member_never_freezes_into_arrival_snapshot() {
+    // Live shape (owned, minimised remembered focus): after a full
+    // select cycle grants the home workspace member a shown target,
+    // that window is minimised; selecting back names the
+    // non-minimised successor as focus target. The minimised window
+    // must not freeze as a required shown arrival member: it can
+    // never sample visible/non-minimized, so its presence would
+    // defer the afterShown spend forever (the host-owned snapshot
+    // already excludes minimised windows).
+    let mut engine = engine_with_caps(caps_level_return());
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w1",
+        ),
+    );
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "home plus away: {ring:?}");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    let select = |engine: &mut WorldEngine, seq: u64, ws: &str, focused: &str, w1: bool| {
+        let mut w1fact = sfact("w1", "out-a", 0);
+        if w1 {
+            w1fact.minimized = Some(true);
+            w1fact.host_hidden = Some(true);
+            w1fact.visibility = VisibilityFact {
+                visible: Some(false),
+                suppression_owned: Some(false),
+            };
+        }
+        accepted(
+            engine,
+            &report(
+                seq,
+                vec![w1fact, sfact("w2", "out-a", 100)],
+                vec![],
+                Some(seq),
+                Some(WorldCommand::SelectWorkspace {
+                    output: OutputId("out-a".to_owned()),
+                    workspace: crate::directional::WorkspaceId(ws.to_owned()),
+                }),
+                vec![],
+                focused,
+            ),
+        )
+    };
+    // One full cycle so home members hold granted shown targets.
+    let _ = select(&mut engine, 2, &away, "", false);
+    let _ = select(&mut engine, 3, &home, "w1", false);
+    // Minimise w1 on home; focus passes to w2.
+    let mut w1min = sfact("w1", "out-a", 0);
+    w1min.minimized = Some(true);
+    w1min.host_hidden = Some(true);
+    w1min.visibility = VisibilityFact {
+        visible: Some(false),
+        suppression_owned: Some(false),
+    };
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![w1min.clone(), sfact("w2", "out-a", 100)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "w2",
+        ),
+    );
+    let _ = select(&mut engine, 5, &away, "", true);
+    let reply = select(&mut engine, 6, &home, "", true);
+    let effect = reply
+        .focus_request
+        .clone()
+        .expect("select back names a focus target");
+    assert_ne!(
+        effect.target,
+        WindowId("w1".to_owned()),
+        "minimised remembered window is never the target: {effect:?}"
+    );
+    let after = effect.after_shown.expect("focus carries afterShown");
+    assert!(
+        !after
+            .members
+            .iter()
+            .any(|member| member.win == WindowId("w1".to_owned())),
+        "minimised window never freezes as a required shown member: {after:?}"
+    );
+    assert!(
+        after
+            .members
+            .iter()
+            .any(|member| member.win == effect.target),
+        "successor target freezes: {after:?}"
+    );
+}
+
 fn host_native_report(
     seq: u64,
     windows: Vec<WindowFact>,
