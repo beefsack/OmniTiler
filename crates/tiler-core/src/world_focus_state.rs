@@ -41,6 +41,15 @@ pub(crate) struct FocusState {
     pub(crate) ffc_last_hover: Option<WindowId>,
     pub(crate) fresh_focus: FreshFocusMemory,
     pub(crate) last_active_window: BTreeMap<DomainKey, WindowId>,
+    /// The one cross-kind focus recency order (oldest first): every
+    /// canonical focus recording demote-appends its window, tiled and
+    /// floating alike. Positive-close survivor selection scans it
+    /// newest-first filtered by current homing; workspace single-slot
+    /// memory and the tiled-only MRU/history orders stay separate and
+    /// unchanged for their other consumers. In-memory only: a restart
+    /// starts empty and close selection then falls back to the tiled
+    /// return order and deterministic float order.
+    pub(crate) focus_recency: Vec<WindowId>,
     pub(crate) logical_focus_cursor: Option<WindowId>,
     pub(crate) detached_cursor_guards: BTreeMap<OutputId, DetachedCursorGuard>,
     pub(crate) batch_base_focus: BTreeMap<DomainKey, Option<WindowId>>,
@@ -68,6 +77,7 @@ impl FocusState {
             ffc_last_hover: None,
             fresh_focus: FreshFocusMemory::default(),
             last_active_window: BTreeMap::new(),
+            focus_recency: Vec::new(),
             logical_focus_cursor: None,
             detached_cursor_guards: BTreeMap::new(),
             batch_base_focus: BTreeMap::new(),

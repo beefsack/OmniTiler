@@ -258,7 +258,7 @@ is the observation-driven proposal, never the native verb.
 - Then (survivors leg) sway: MRU view under the nearest ancestor, at
   most L's workspace; never R
   ([source](https://github.com/swaywm/sway/blob/1652c54b73f67df17b7b4ab0b0f7048204aa8104/sway/input/seat.c#L234-L325)).
-- Then (survivors leg) Ours (all four): MRU tiled survivor on L even
+- Then (survivors leg) Ours (all four): MRU survivor (tiled or ordinary floating; minimised, fullscreen and sticky excluded) on L even
   when the host focused R; a later user focus change wins; native
   journey TBD.
 - Variant hook: provisional/TBD (sole-close retention hook, to discuss).
@@ -276,10 +276,10 @@ is the observation-driven proposal, never the native verb.
   the tiling tree, so tiles keep allocations); focus B via MRU fixup.
   `S(S-cos-flttoggle)` + `S(S-cos-focusfix)`.
 - Then Hyprland/Dwindle: F removed from the floating set only (float
-  data erased, tiled nodes untouched with no tiled recalc); focus none
-  (the floating/history-reverse branch has no closing-window exclusion
-  so it returns closing F itself, and focusing that unmapped candidate
-  clears to none). `S(S-hyp-close)` + `S(S-hyp-float)`.
+  data erased, tiled nodes untouched with no tiled recalc); focus B
+  (the closing float is excluded before candidate selection, its
+  target space nulled on close, so the MRU candidate B wins).
+  `S(S-hyp-close)` + `S(S-hyp-float)`.
 - Then bspwm: F unlinked with no tiling-space effect (floats use none);
   focus B via history MRU guess. `S(S-bsp-float)` + `S(S-bsp-close)`.
 - Then i3: floating wrapper detached with tiling percents untouched;

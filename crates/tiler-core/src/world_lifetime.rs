@@ -52,6 +52,16 @@ impl WorldTransaction<'_> {
             // proves departure, so drop the retained intent. Explicit
             // closes already cleared at capture time.
             let excluded = self.world.staged.excluded.clone();
+            // Recency shares the sibling ledgers' fence: a held row or
+            // an exclusion in a complete inventory is live proof, not
+            // departure, so the window keeps its close-focus order.
+            let mut recency_live = live.clone();
+            recency_live.extend(held.iter().cloned());
+            recency_live.extend(excluded.iter().cloned());
+            self.world
+                .focus
+                .focus_recency
+                .retain(|window| recency_live.contains(window));
             self.world
                 .intent
                 .excluded_intent
@@ -154,6 +164,10 @@ impl WorldTransaction<'_> {
                 .focus
                 .last_active_window
                 .retain(|_, window| !closed.contains(window));
+            self.world
+                .focus
+                .focus_recency
+                .retain(|window| !closed.contains(window));
             self.world
                 .intent
                 .excluded_intent

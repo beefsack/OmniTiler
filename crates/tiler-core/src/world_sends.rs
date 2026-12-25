@@ -42,9 +42,12 @@ impl WorldTransaction<'_> {
     /// [`crate::session::Session::remember_focus`]; float/sticky targets
     /// record only the canonical slot through the narrow owning-Session
     /// gate plus World effective-domain validation. Fail-closed skips
-    /// (held home/effective, unlinked/unknown target, floating scope,
-    /// unreadable effective, pending/drag/divergence or binding residue)
-    /// record nothing and report false. Effects and rejections unchanged.
+    /// (held home/effective, unlinked/unknown target, unreadable
+    /// effective, pending/drag/divergence or binding residue) record
+    /// nothing and report false. Tiling-off (floating-scope) members
+    /// record only the close-focus recency order and also report false,
+    /// so the canonical slot and focus cursor keep their tiled-era
+    /// values. Effects and rejections unchanged.
     #[must_use]
     pub(crate) fn record_command_focus(
         &mut self,
@@ -94,6 +97,16 @@ impl WorldTransaction<'_> {
         self.world.focus.last_active_window.get(domain).cloned()
     }
 
+    /// Demote-append `window` to the newest end of the one cross-kind
+    /// focus recency order. Called only on a successful canonical
+    /// recording, so the order tracks the same accepted/observed focus
+    /// events as the per-workspace slot without widening its gates.
+    pub(crate) fn record_focus_recency(&mut self, window: &WindowId) {
+        let recency = &mut self.world.focus.focus_recency;
+        recency.retain(|candidate| candidate != window);
+        recency.push(window.clone());
+    }
+
     /// Shared canonical write for command and observation paths. When
     /// `advance_tiled` is set, tiled links also advance the Session leaf
     /// (existing contract); float/sticky never touch Session topology.
@@ -115,10 +128,22 @@ impl WorldTransaction<'_> {
         if self.world.staged.excluded.contains(window) {
             return false;
         }
-        let home = self.world.layout.domain_keys().into_iter().find(|key| {
+        let layout_home = self.world.layout.domain_keys().into_iter().find(|key| {
             !held_scopes.contains(key)
                 && (self.world.layout.is_tiled_window(key, window)
                     || self.world.layout.is_exception(key, window))
+        });
+        // A tiling-off workspace has no layout domain, so its members
+        // have no layout home; their staged/retained homing is the only
+        // candidate, and the floating-scope recording below decides.
+        let home = layout_home.or_else(|| {
+            self.world
+                .staged
+                .homing
+                .get(window)
+                .cloned()
+                .or_else(|| self.core_homing(window))
+                .filter(|key| self.world.floating_scopes.contains(key))
         });
         let Some(home) = home else {
             return false;
@@ -130,6 +155,30 @@ impl WorldTransaction<'_> {
             .facts
             .get(window)
             .is_some_and(|fact| fact.sticky == Some(true));
+        // Floating-scope (tiling-off) members record only the
+        // close-focus recency order: no layout domain exists to validate
+        // or advance, so the readable-domain gate is the only staged
+        // veto, and reporting false keeps the canonical slot and the
+        // focus cursor at their tiled-era values (the caller's failure
+        // path clears the cursor exactly as before this branch existed).
+        // Linked windows keep the tiled contract below.
+        if !is_linked && !sticky && self.world.floating_scopes.contains(&home) {
+            if held_scopes.contains(&home) {
+                return false;
+            }
+            let readable = self
+                .world
+                .staged
+                .domains
+                .iter()
+                .find(|domain| domain.key == home)
+                .is_some_and(|domain| domain.readable);
+            if !readable {
+                return false;
+            }
+            self.record_focus_recency(window);
+            return false;
+        }
         // Tiled command contract first (pre-canonical behavior): the owned
         // layout gate alone decides. Staged effective/readability state
         // may lag a just-committed move (post-swap moved domain), so no
@@ -143,6 +192,7 @@ impl WorldTransaction<'_> {
                 .focus
                 .last_active_window
                 .insert(home, window.clone());
+            self.record_focus_recency(window);
             self.world.focus.logical_focus_cursor = Some(window.clone());
             return true;
         }
@@ -189,6 +239,7 @@ impl WorldTransaction<'_> {
                 .focus
                 .last_active_window
                 .insert(effective, window.clone());
+            self.record_focus_recency(window);
             self.world.focus.logical_focus_cursor = Some(window.clone());
             return true;
         }
@@ -213,6 +264,7 @@ impl WorldTransaction<'_> {
             .focus
             .last_active_window
             .insert(effective, window.clone());
+        self.record_focus_recency(window);
         self.world.focus.logical_focus_cursor = Some(window.clone());
         true
     }

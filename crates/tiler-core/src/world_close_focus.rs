@@ -41,12 +41,13 @@ pub(crate) struct PendingFocus {
     pub(crate) after_shown: Option<AfterShown>,
     /// First exact-tuple correlated feedback row, if any.
     pub(crate) feedback: Option<FocusFeedback>,
-    /// Exact cross-display fallback that authorized a positive-close
-    /// mint at freeze time; `None` for every other mint (including
-    /// same-output positive-close mints). Publish validation exempts
-    /// only this exact focused window from the float/sticky ownership
-    /// fence.
-    pub(crate) cross_output_fallback: Option<WindowId>,
+    /// Exact host fallback recorded at freeze time when it authorized a
+    /// positive-close correction over a focused float/sticky window
+    /// (a provable other-display jump, or an eligible ordinary-float
+    /// same-display fallback): publish validation exempts only this
+    /// exact focused window from the float/sticky ownership fence.
+    /// `None` for every other mint.
+    pub(crate) recorded_fallback: Option<WindowId>,
 }
 
 impl PendingFocus {
@@ -491,7 +492,7 @@ impl WorldTransaction<'_> {
         if !cohort.contains(&focused_window) {
             return;
         }
-        // Ordinary float close uses its retained source home: the tiled MRU
+        // Ordinary float close uses its retained source home: the recency
         // survivor still comes from the source domain. Members still carry
         // the pre-reconcile home here; staged homing is post-classification
         // and already dropped the closed lifetime.
@@ -507,16 +508,9 @@ impl WorldTransaction<'_> {
         {
             return;
         }
-        // Existing tiled MRU/removal fallback, excluding the entire close
-        // cohort: newest-first history, then deterministic layout order.
-        // Tiled links only, never float/sticky/fullscreen broadening.
-        let survivor = self
-            .world
-            .layout
-            .view_return_candidates(&source)
-            .into_iter()
-            .filter_map(|leaf| self.world.layout.window_for_leaf(&source, &leaf))
-            .find(|window| !cohort.contains(window));
+        // Pure recency over tiled and ordinary floating survivors alike,
+        // excluding the entire close cohort (see `close_focus_survivor`).
+        let survivor = self.close_focus_survivor(&source, &cohort);
         let survivor = match survivor {
             Some(survivor) => survivor,
             // Sole close: the shown empty workspace stays unfocused with no
@@ -541,20 +535,28 @@ impl WorldTransaction<'_> {
             return;
         }
         // A non-target same-report fallback authorizes the correction when
-        // it is an eligible same-domain tiled survivor (same retained
-        // home, tiled-linked, readable, free of vetoes), or when it is
-        // provably on another output than the close source: a host that
-        // jumps displays on close never satisfies the same-display
-        // correction, which mints regardless of the fallback's kind
-        // (tiled, float, or otherwise) unless the fallback carries
-        // same-report user-intent evidence or the fullscreen fence
-        // applies. Same-output float/hidden/ineligible fallbacks still
-        // authorize nothing, and an other-output fallback whose output
-        // cannot be determined keeps today's veto. A stale fallback
-        // still naming the closed cohort carries no new information and
-        // does not block.
+        // it is an eligible same-domain survivor (same retained home,
+        // tiled or ordinary float, free of vetoes, and not a modal
+        // dialog: activating behind a focused modal window is never a
+        // correction), or when it is provably on another output than
+        // the close source: a host that jumps displays on close never
+        // satisfies the same-display correction, which mints regardless
+        // of the fallback's kind (tiled, float, or otherwise) unless the
+        // fallback carries same-report user-intent evidence or the
+        // fullscreen fence applies. Same-output sticky/hidden/ineligible
+        // fallbacks still authorize nothing, and an other-output
+        // fallback whose output cannot be determined keeps today's
+        // veto. A stale fallback still naming the closed cohort carries
+        // no new information and does not block.
         let fallback = WindowId(report.focused_global.clone());
-        let fallback_eligible = self.close_fallback_eligible(&report.focused_global, &source);
+        let fallback_modal = self
+            .world
+            .staged
+            .facts
+            .get(&fallback)
+            .is_some_and(|fact| fact.modal == Some(true));
+        let fallback_eligible =
+            !fallback_modal && self.close_survivor_eligible(&fallback, &source, &cohort);
         let via_other_output = !report.focused_global.is_empty()
             && report.focused_global != survivor.0
             && !cohort.contains(&fallback)
@@ -574,6 +576,20 @@ impl WorldTransaction<'_> {
         {
             return;
         }
+        // A correction over a focused ordinary float (same-display
+        // eligible fallback or cross-display jump) records that exact
+        // fallback so publish validation's float-ownership fence exempts
+        // it. Cross-display fallbacks record whatever their kind,
+        // including a sticky or modal window on the other display (the
+        // recorded fallback also exempts a focused sticky fallback at
+        // validation); a same-display fallback records only when
+        // eligible, which already excludes modal dialogs above.
+        let recorded_fallback =
+            if via_other_output || (fallback_eligible && self.derived_for(&fallback).floating) {
+                Some(fallback.clone())
+            } else {
+                None
+            };
         // A distinct newly qualifying close supersedes the old slot; the
         // same pending close observed again keeps its id (no repeated
         // correction for the same close).
@@ -604,7 +620,7 @@ impl WorldTransaction<'_> {
             cmd_seq: None,
             after_shown: None,
             feedback: None,
-            cross_output_fallback: via_other_output.then_some(fallback),
+            recorded_fallback,
         });
         // The accepted close choice advances the execution-time cursor
         // immediately, like every other accepted focus choice.
@@ -678,32 +694,96 @@ impl WorldTransaction<'_> {
         true
     }
 
-    /// Whether the same-report non-target fallback is an eligible
-    /// same-domain tiled survivor that the bounded correction may supersede.
-    /// Reads retained pre-reconcile membership (still carrying the closed
-    /// lifetime's home) plus the freshly classified facts: staged homing
-    /// and domains are not built until after convergence, so they are
-    /// unavailable at freeze time.
-    fn close_fallback_eligible(&self, focused: &str, source: &DomainKey) -> bool {
-        let fallback = WindowId(focused.to_owned());
-        if self.core_homing(&fallback).as_ref() != Some(source) {
+    /// Whether `window` may receive positive-close focus as a survivor on
+    /// `source`: a live member (tiled-linked, an ordinary float
+    /// exception, or any member of a tiling-off floating scope) whose
+    /// retained pre-reconcile home is still `source`,
+    /// outside the close cohort, not safety-excluded, and free of the
+    /// vetoes publish validation would retire it under (minimised,
+    /// host-hidden, fullscreen, sticky, held/hidden/excluded derived
+    /// state, the unexplained fit-excluded game/overlay shape, and a
+    /// maximised ordinary float). Maximised tiled survivors stay
+    /// eligible. Reads retained membership plus the freshly classified
+    /// facts: staged homing and domains are not built until after
+    /// convergence, so they are unavailable at freeze time.
+    fn close_survivor_eligible(
+        &self,
+        window: &WindowId,
+        source: &DomainKey,
+        cohort: &std::collections::BTreeSet<WindowId>,
+    ) -> bool {
+        if window.0.is_empty() || cohort.contains(window) {
             return false;
         }
-        let tiled = self.world.layout.is_tiled_window(source, &fallback);
-        if !tiled {
+        if self.core_homing(window).as_ref() != Some(source) {
             return false;
         }
-        if self.world.staged.excluded.contains(&fallback) {
+        if self.world.staged.excluded.contains(window) {
             return false;
         }
-        match self.world.staged.facts.get(&fallback) {
-            Some(fact) => {
-                fact.minimized != Some(true)
-                    && fact.host_hidden != Some(true)
-                    && fact.fullscreen != Some(true)
+        if !self.world.layout.is_tiled_window(source, window)
+            && !self.world.layout.is_exception(source, window)
+            && !self.world.floating_scopes.contains(source)
+        {
+            return false;
+        }
+        let Some(fact) = self.world.staged.facts.get(window) else {
+            return false;
+        };
+        if fact.minimized == Some(true)
+            || fact.host_hidden == Some(true)
+            || fact.fullscreen == Some(true)
+            || fact.sticky == Some(true)
+        {
+            return false;
+        }
+        let derived = self.derived_for(window);
+        if derived.sticky || derived.hidden || derived.hold || derived.excluded {
+            return false;
+        }
+        if derived.fit_excluded
+            && !derived.floating
+            && !derived.overlay_fullscreen
+            && !derived.overlay_maximized
+        {
+            return false;
+        }
+        if derived.floating && (derived.overlay_maximized || fact.maximized == Some(true)) {
+            return false;
+        }
+        true
+    }
+
+    /// The positive-close survivor on `source`: the most recently
+    /// recorded focus (the one cross-kind recency order, newest first)
+    /// among eligible survivors outside the close cohort, tiled and
+    /// ordinary floating alike. When no recorded focus survives (for
+    /// example after a restart, which retains no recency), fall back to
+    /// the existing tiled view-return order, then to float exceptions in
+    /// deterministic identity order. `None` when nothing eligible
+    /// survives: the shown workspace then stays with nothing focused.
+    fn close_focus_survivor(
+        &self,
+        source: &DomainKey,
+        cohort: &std::collections::BTreeSet<WindowId>,
+    ) -> Option<WindowId> {
+        for window in self.world.focus.focus_recency.iter().rev() {
+            if self.close_survivor_eligible(window, source, cohort) {
+                return Some(window.clone());
             }
-            None => false,
         }
+        for leaf in self.world.layout.view_return_candidates(source) {
+            if let Some(window) = self.world.layout.window_for_leaf(source, &leaf)
+                && self.close_survivor_eligible(&window, source, cohort)
+            {
+                return Some(window);
+            }
+        }
+        self.world
+            .layout
+            .exception_windows(source)
+            .find(|window| self.close_survivor_eligible(window, source, cohort))
+            .cloned()
     }
 
     /// Use the retained selected view, never the echo-first effective view:
@@ -1026,7 +1106,7 @@ impl WorldTransaction<'_> {
                 binding.after_shown_projection(&self.world.settlement.selection_scopes),
             ),
             feedback: None,
-            cross_output_fallback: None,
+            recorded_fallback: None,
         };
         matches!(
             self.adjudicate_focus_changes(report, &pending, predecessor, reborrow_sink(&mut sink)),
@@ -1137,7 +1217,7 @@ impl WorldTransaction<'_> {
             cmd_seq,
             after_shown: None,
             feedback: None,
-            cross_output_fallback: None,
+            recorded_fallback: None,
         });
     }
 
@@ -1416,7 +1496,15 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
-        if self.world.floating_scopes.contains(&source) {
+        // Floating-mode workspaces are adapter-owned for membership and
+        // geometry, but the positive-close rule covers every focused
+        // close: a close survivor there freezes and publishes like any
+        // other (the readability, fact, sticky, sibling, game and
+        // intent fences above and below still apply). Admission and
+        // hover grants on floating scopes stay retired here.
+        if pending.cause != FocusRequestCause::PositiveClose
+            && self.world.floating_scopes.contains(&source)
+        {
             self.world.focus.pending_focus = None;
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
@@ -1441,9 +1529,10 @@ impl WorldTransaction<'_> {
         // hover winners past the producer gate, so this retained
         // revalidation never authorizes a second mechanism. The one
         // exception is a positive-close correction whose focused
-        // float/sticky IS the exact cross-output fallback recorded at
+        // float/sticky IS the exact host fallback recorded at
         // freeze time: the freeze minted it precisely because the host
-        // jumped displays to that window, and the gaming fence
+        // jumped displays to that window, or landed on an eligible
+        // ordinary float on the same display, and the gaming fence
         // (fullscreen) was already applied there. Any other focused
         // float/sticky, including one arriving in a later report,
         // keeps the fence.
@@ -1452,8 +1541,7 @@ impl WorldTransaction<'_> {
         {
             let focused = WindowId(self.world.staged.observation.focused_global.clone());
             let shape = self.derived_for(&focused);
-            let focused_is_recorded_fallback =
-                pending.cross_output_fallback.as_ref() == Some(&focused);
+            let focused_is_recorded_fallback = pending.recorded_fallback.as_ref() == Some(&focused);
             if (shape.floating || shape.sticky) && !focused_is_recorded_fallback {
                 self.world.focus.pending_focus = None;
                 self.world.focus.logical_focus_cursor = self.observed_focus_subject();
