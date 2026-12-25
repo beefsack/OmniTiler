@@ -4008,6 +4008,199 @@ fn release_keeps_displaced_transfer_on_third_display() {
 }
 
 #[test]
+fn release_drops_reclaimed_displacement_policy_view_on_return() {
+    // B4: out-b disconnects with win-b focused, minting a policy
+    // displacement view (op-dpv-*) showing b0 on out-a beside the
+    // member flight. Before the plan proves, out-b returns and the
+    // topology release keeps both flights; return convergence then
+    // reclaims b0 onto out-b, so the policy view targets a
+    // workspace its output no longer rings. It must drop there:
+    // republishing it stalls every later shared-roster plan.
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    let disc_reply = accepted(&mut engine, &disc);
+    let policy_view = disc_reply
+        .transfers
+        .iter()
+        .find(|transfer| {
+            matches!(transfer.kind, TransferKind::View)
+                && transfer.operation_id.starts_with("op-dpv-")
+        })
+        .expect("displacement policy view minted at disconnect");
+    assert_eq!(policy_view.target_output.0, "out-a");
+    assert_eq!(policy_view.target_workspace, ring_b[0]);
+    let plan1 = engine
+        .desired_shared_roster_plan()
+        .expect("disconnect plan pending")
+        .clone();
+    // Report 3: out-b returns before P1 proves; win-b is still
+    // captured on out-a, so the return reclaims b0 off out-a while
+    // the released policy view still targets it there.
+    let mut back = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    let back_reply = accepted(&mut engine, &back);
+    assert!(
+        back_reply
+            .transfers
+            .iter()
+            .all(|transfer| !(matches!(transfer.kind, TransferKind::View)
+                && transfer.target_output.0 == "out-a"
+                && transfer.target_workspace == ring_b[0])),
+        "reclaimed policy view must not republish on out-a: {:?}",
+        back_reply.transfers
+    );
+    let plan2 = engine
+        .desired_shared_roster_plan()
+        .expect("replan forms once the reclaimed policy view drops");
+    assert_ne!(plan2.operation_id, plan1.operation_id);
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-b".to_owned(), ring_b[0].clone())),
+        "win-b is home on the returned display"
+    );
+}
+
+#[test]
+fn release_keeps_explicit_user_view_when_its_workspace_returns() {
+    // B4 contrast: an explicit user select of the displaced
+    // workspace on out-a mints a command view (op-2), not a policy
+    // view. The reclaimed-policy-view prune does not drop explicit
+    // user views in the same case: this one survives the return
+    // (supersession and vanish lanes own its retirement), even
+    // though b0 has left out-a's ring. Only op-dpv policy views
+    // drop when their target workspace is reclaimed.
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    let disc_reply = accepted(&mut engine, &disc);
+    assert!(
+        disc_reply.transfers.iter().any(|transfer| {
+            matches!(transfer.kind, TransferKind::View)
+                && transfer.operation_id.starts_with("op-dpv-")
+                && transfer.target_output.0 == "out-a"
+                && transfer.target_workspace == ring_b[0]
+        }),
+        "precondition: policy view minted at disconnect: {:?}",
+        disc_reply.transfers
+    );
+    // The explicit user view rides the constructor explicit selects
+    // use (retain_view_inner: op-<seq> identity, command_seq Some).
+    // Retained directly here because a shared-roster select command
+    // routes through plan views instead of a retained flight; the
+    // constructor supersedes the policy view on out-a latest-wins.
+    engine.tx(|tx| {
+        tx.retain_view_inner(
+            &OutputId("out-a".to_owned()),
+            &ring_b[0],
+            "op-2".to_owned(),
+            Some(2),
+        )
+    });
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.operation_id == "op-2"
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "precondition: explicit view retained: {:?}",
+        engine.world.settlement.retained
+    );
+    let mut back = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    let back_reply = accepted(&mut engine, &back);
+    assert!(
+        back_reply.transfers.iter().any(|transfer| {
+            matches!(transfer.kind, TransferKind::View)
+                && transfer.operation_id == "op-2"
+                && transfer.target_output.0 == "out-a"
+                && transfer.target_workspace == ring_b[0]
+        }),
+        "explicit user view is not pruned with the policy views: {:?}",
+        back_reply.transfers
+    );
+}
+
+#[test]
 fn release_keeps_explicit_send_on_unrelated_hotplug() {
     // F3 variant B: an explicit send sits in the pending plan's
     // transfer_ids; an unrelated display connects before feedback.
@@ -4558,6 +4751,142 @@ fn witness_refusal_replans_when_mover_closed() {
     );
 }
 
+/// Returns an engine whose pending plan is P2 from the witness test:
+/// P1 released at out-b's return, P2 baselined on win-a/win-b at
+/// native-1 on out-a. Also returns P2's operation id and its win-b
+/// member step id.
+fn p5b_returned_plan2() -> (WorldEngine, String, String) {
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &boot);
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    let mut flying = disc.clone();
+    flying.observation_seq = 3;
+    flying.request_seq = 3;
+    flying.request_id = "req-3".to_owned();
+    accepted(&mut engine, &flying);
+    let mut back = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &back);
+    let plan2 = engine
+        .desired_shared_roster_plan()
+        .expect("P2 replanned at the return")
+        .clone();
+    let step2 = plan2
+        .members
+        .iter()
+        .find(|member| member.window.0 == "win-b")
+        .map(|member| member.step_id.clone())
+        .or_else(|| plan2.members.first().map(|member| member.step_id.clone()))
+        .expect("P2 has a win-b member step");
+    (engine, plan2.operation_id, step2)
+}
+
+#[test]
+fn witness_refusal_holds_when_baseline_occupant_unreadable() {
+    // B3: an ordinary no-readback refusal on matching baseline
+    // evidence must stay terminal refused work. When one baseline
+    // occupant's fact is unreadable (omitted/empty native, no
+    // output, unknown sticky), the baseline match cannot be
+    // evaluated, and unreadable evidence authorizes no witness
+    // release: P2 stays pending in every variant. (Known-closed
+    // occupants stay excluded and still release; see the closed
+    // occupant/mover tests above.)
+    use crate::world_roster::{RosterFeedback, RosterStepFeedback, RosterStepStatus};
+    for variant in ["omitted", "empty", "no-output", "no-sticky"] {
+        let (mut engine, plan2_id, step2) = p5b_returned_plan2();
+        let mut fact_a = host_fact("win-a", "out-a", "native-1", 8);
+        match variant {
+            "omitted" => fact_a.native_workspace = NativeWorkspaceFact::Omitted,
+            "empty" => fact_a.native_workspace = NativeWorkspaceFact::Value(String::new()),
+            "no-output" => fact_a.output = None,
+            "no-sticky" => fact_a.sticky = None,
+            _ => unreachable!(),
+        }
+        let mut landed = report_full(
+            5,
+            5,
+            vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+            vec![fact_a, host_fact("win-b", "out-a", "native-1", 60)],
+            vec![],
+            "win-a",
+            None,
+            None,
+        );
+        landed.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+        let refusal = RosterFeedback {
+            operation_id: plan2_id.clone(),
+            generation: engine
+                .desired_shared_roster_plan()
+                .expect("P2 pending")
+                .generation
+                .clone(),
+            revision: engine
+                .desired_shared_roster_plan()
+                .expect("P2 pending")
+                .revision,
+            steps: std::collections::BTreeMap::from([(
+                step2,
+                RosterStepFeedback {
+                    status: RosterStepStatus::Refused,
+                    before: None,
+                    after: None,
+                },
+            )]),
+        };
+        p5b_feedback(&mut engine, &landed, &refusal);
+        assert_eq!(
+            engine
+                .world
+                .settlement
+                .shared_roster
+                .pending_plan()
+                .map(|plan| plan.operation_id.clone()),
+            Some(plan2_id.clone()),
+            "{variant}: unreadable baseline occupant authorizes no witness release"
+        );
+    }
+}
+
 #[test]
 fn partly_proved_plan_releases_on_display_change() {
     // Review note 4: a partly proved plan (append + member applied,
@@ -4693,6 +5022,7 @@ fn partly_proved_plan_releases_on_display_change() {
     steady.observation_seq = 5;
     steady.request_seq = 5;
     steady.request_id = "req-5".to_owned();
+    accepted(&mut engine, &steady);
     let replanned = engine
         .desired_shared_roster_plan()
         .expect("replan from live facts after the partly proved release");

@@ -13354,6 +13354,109 @@ fn policy_displaced_view_binds_focusless_under_own_parent_and_completes() {
 }
 
 #[test]
+fn non_host_owned_return_home_fact_mints_no_policy_transfer() {
+    // N2: on a non-host-owned host there is no native receipt
+    // vocabulary, so a returning window already observed on the
+    // origin screen must skip the policy return transfer exactly
+    // as the pre-receipt code did. Asserted at the converge mint
+    // boundary (stage + converge only): full-pipeline membership
+    // settlement would retire a readable redundant flight in the
+    // same report and mask the mint, while a held/unreadable
+    // returning scope would keep the unnecessary flight alive.
+    let identified = |output: &str, x: i32, serial: &str| {
+        let mut row = screen(output, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some(format!("{output}-model"));
+        row.identity.serial = Some(serial.to_owned());
+        row
+    };
+    let mut engine = engine();
+    let boot = accepted(
+        &mut engine,
+        &report_multi(
+            1,
+            vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-b", 800)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            vec![
+                identified("out-a", 0, "SN-A"),
+                identified("out-b", 800, "SN-B"),
+            ],
+        ),
+    );
+    let home_b = ring_ids(&boot, "out-b")[0].clone();
+    // out-b disconnects; w-b is displaced onto out-a.
+    accepted(
+        &mut engine,
+        &report_multi(
+            2,
+            vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-a", 800)],
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            vec![identified("out-a", 0, "SN-A")],
+        ),
+    );
+    // Precondition: displacement rehomed w-b onto out-a. (The
+    // displacement flight itself may settle within the disconnect
+    // report; the recorded home is the mint scan's input.)
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId("w-b".to_owned()))
+            .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone())),
+        Some(("out-a".to_owned(), home_b.clone())),
+        "precondition: w-b displaced onto out-a"
+    );
+    // Return report staged through converge only: w-b is already
+    // back on out-b (the host returned it), so no policy return
+    // transfer may mint for it.
+    let back = report_multi(
+        3,
+        vec![sfact("w-a", "out-a", 0), sfact("w-b", "out-b", 800)],
+        vec![],
+        None,
+        None,
+        vec![],
+        "",
+        vec![
+            identified("out-a", 0, "SN-A"),
+            identified("out-b", 800, "SN-B"),
+        ],
+    );
+    engine.tx(|tx| tx.stage_facts_v4(&back));
+    engine.tx(|tx| tx.converge_logical_pre());
+    // Positive control: the return rekey actually ran (otherwise
+    // the mint assertion below would pass vacuously).
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId("w-b".to_owned()))
+            .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone())),
+        Some(("out-b".to_owned(), home_b.clone())),
+        "precondition: return rekeyed w-b onto out-b"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().all(|retained| !(
+            matches!(&retained.target.kind, crate::world_report::TransferKind::Window(w) if w.0 == "w-b")
+                && retained.target.target_output.0 == "out-b"
+                && retained.target.target_workspace == home_b
+        )),
+        "window already home on the origin mints no redundant policy return transfer: {:?}",
+        engine.world.settlement.retained
+    );
+}
+
+#[test]
 fn policy_pending_loses_to_overlapping_command_in_the_same_cycle() {
     // Same-cycle overlapping command supersedes the policy carrier:
     // command dispatch owns supersession, so the policy pending drops

@@ -697,10 +697,15 @@ impl WorldTransaction<'_> {
                     // owned workspace stays separate (disconnect /
                     // reconnect keeps the two workspaces apart), so
                     // its return transfer still fires. Unknown output
-                    // never counts as observed on origin.
+                    // never counts as observed on origin. Hosts without
+                    // host-owned workspace domains have no receipt
+                    // vocabulary (the receipt is always None there), so
+                    // the origin-screen observation alone skips the
+                    // return, as it did before receipts existed.
                     if fact.output.as_ref() == Some(&origin_id)
-                        && self.effective_logical_receipt(fact).as_deref()
-                            == Some(moved_id.as_str())
+                        && (!self.connection.host_owned_workspace_domains()
+                            || self.effective_logical_receipt(fact).as_deref()
+                                == Some(moved_id.as_str()))
                     {
                         continue;
                     }

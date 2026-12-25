@@ -663,6 +663,52 @@ impl WorldTransaction<'_> {
         // evidence retire (with dependent selections) before any view
         // settlement republishes them; incomplete evidence holds.
         self.retire_dynamic_roster_transfers();
+        // Reclaimed policy views: a displacement/return policy view
+        // (op-dpv-*) whose target workspace has been reclaimed off
+        // its target output can never land there (the workspace now
+        // rings on its origin output instead), and republishing it
+        // stalls shared-roster planning, which bails when a desired
+        // view is not ringed on its output. Drop it, its pending
+        // policy carrier and its frozen selection target here, where
+        // this report's ring is final. Explicit user views
+        // (command views) are not pruned here: supersession and the
+        // vanish lanes own their retirement.
+        let reclaimed: Vec<(OutputId, String)> = self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .filter(|retained| {
+                matches!(retained.target.kind, TransferKind::View)
+                    && (retained.policy || retained.target.operation_id.starts_with("op-dpv-"))
+                    && !self.known_workspace(
+                        &retained.target.target_output,
+                        &retained.target.target_workspace,
+                    )
+            })
+            .map(|retained| {
+                (
+                    retained.target.target_output.clone(),
+                    retained.target.operation_id.clone(),
+                )
+            })
+            .collect();
+        if !reclaimed.is_empty() {
+            let ids: BTreeSet<&str> = reclaimed
+                .iter()
+                .map(|(_, operation_id)| operation_id.as_str())
+                .collect();
+            self.world
+                .settlement
+                .retained
+                .retain(|retained| !ids.contains(retained.target.operation_id.as_str()));
+            self.scratch
+                .pending_policy_selections
+                .retain(|pending| !ids.contains(pending.parent_op.as_str()));
+            for (output, parent) in &reclaimed {
+                self.retire_superseded_view(output, parent, false);
+            }
+        }
         if self.connection.shared_roster_slots() {
             return;
         }

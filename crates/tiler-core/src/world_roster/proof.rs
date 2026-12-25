@@ -88,20 +88,32 @@ impl WorldTransaction<'_> {
                 .values()
                 .flat_map(|members| members.keys())
                 .all(|window| {
+                    // Known-closed occupants are gone, not unreadable.
+                    // Every other baseline occupant needs a readable
+                    // fact: present and not held, with a known output
+                    // and (sticky, or non-sticky with a known native).
+                    // Omitted/empty natives, unknown outputs and
+                    // unknown sticky states authorize nothing.
                     self.world.staged.closes.contains(window)
-                        || self
+                        || (!self
                             .world
                             .staged
-                            .observation
-                            .raw_windows
+                            .held_windows
                             .iter()
-                            .any(|fact| {
-                                &fact.window == window
-                                    && !matches!(
-                                        fact.native_workspace,
-                                        crate::world_report::NativeWorkspaceFact::Null
-                                    )
-                            })
+                            .any(|held| &held.window == window)
+                            && self
+                                .world
+                                .staged
+                                .observation
+                                .raw_windows
+                                .iter()
+                                .any(|fact| {
+                                    &fact.window == window
+                                        && fact.output.is_some()
+                                        && (fact.sticky == Some(true)
+                                            || (fact.sticky == Some(false)
+                                                && fact.native_workspace.as_deref().is_some()))
+                                }))
                 })
             && !matches_baseline_occupants(pending, &self.world.staged);
         let release_pending = complete_report
