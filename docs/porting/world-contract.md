@@ -820,16 +820,16 @@ continuity and the handling of unresolved native writes.
   heuristic. User-invoked Window-menu Zoom has no readable maximize state and
   is ordinary frame drift, not a native maximize/restore command for this route.
   [M4 amendment](../decisions/contract.md#window-state-commands-r14).
-- Amendment (User 2026-12-24): In GNOME tiler-owned mode, a modal dialog takes
-  the home of the window it blocks, moves with it, and follows it for
-  visibility. Sending the dialog sends that window, and both move together.
-  With follow, focus stays on the dialog that was sent (User 2026-12-25).
-  If that window cannot be moved, the send is refused and neither moves. Any
-  other window with a parent is an ordinary window with its own home, and is
-  sent individually. `focus` on a window with owned suppression selects its
-  workspace. A modal dialog whose root owner is unreadable or unmanaged is not
-  homed from that root, core publishes no controlled hide for it, and its
-  family stays shown.
+- Amendment (User 2026-12-24; amended User 2026-12-25): Where OmniTiler owns
+  the workspaces, a modal dialog takes the home of the window it blocks, moves
+  with it, and follows it for visibility. Sending the dialog sends that window,
+  and both move together. With follow, focus stays on the dialog that was sent
+  (User 2026-12-25). If that window cannot be moved, the send is refused and
+  neither moves. Any other window with a parent is an ordinary window with its
+  own home, and is sent individually. `focus` on a window with owned suppression
+  selects its workspace. A modal dialog whose root owner is unreadable or
+  unmanaged is not homed from that root, core publishes no controlled hide for
+  it, and its family stays shown.
 
 ### Neutral classification vocabulary and applicability
 

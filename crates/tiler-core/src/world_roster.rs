@@ -569,6 +569,37 @@ impl WorldTransaction<'_> {
             return;
         };
         let previous = self.world.settlement.shared_roster.settled.clone();
+        // A returning display whose displaced units still live on a
+        // survivor adopts those units where their windows report on
+        // the returning display, not fresh ids at positional slots:
+        // the reclaim scan below rekeys members to the displaced ids,
+        // and the settled binding must name the same ids at the same
+        // natives or the returning windows would rehome onto fresh
+        // workspaces (which would also strand any focus frozen for
+        // them). Only the owned subset seeds; riders stay behind.
+        let displaced_source: BTreeMap<String, (OutputId, Vec<String>)> =
+            {
+                let live_panels: Vec<(String, crate::world_report::OutputIdentity)> = self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .map(|screen| (screen.output.0.clone(), screen.identity.clone()))
+                    .collect();
+                let live_refs: Vec<(&str, &crate::world_report::OutputIdentity)> = live_panels
+                    .iter()
+                    .map(|(handle, identity)| (handle.as_str(), identity))
+                    .collect();
+                let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
+                self.matched_physical_returns(&live_refs, &origins)
+                    .into_iter()
+                    .filter_map(|(origin, handle)| {
+                        self.world.workspace.displaced.get(&origin).map(|entry| {
+                            (handle, (OutputId(entry.dest.clone()), entry.owned.clone()))
+                        })
+                    })
+                    .collect()
+            };
         let mut projections = BTreeMap::new();
         for output in self.shared_roster_live_sorted().into_iter().map(OutputId) {
             let Some(entry) = self
@@ -594,7 +625,7 @@ impl WorldTransaction<'_> {
                             && fact.sticky != Some(true)
                     })
             };
-            let old_slots: Vec<Option<String>> = native_order
+            let mut old_slots: Vec<Option<String>> = native_order
                 .iter()
                 .map(|native| {
                     previous
@@ -606,6 +637,40 @@ impl WorldTransaction<'_> {
             let is_new = previous
                 .as_ref()
                 .is_none_or(|old| !old.projections.contains_key(&output));
+            if is_new && let Some((dest, owned)) = displaced_source.get(&output.0) {
+                for (index, native) in native_order.iter().enumerate() {
+                    let placed =
+                        self.world
+                            .staged
+                            .observation
+                            .raw_windows
+                            .iter()
+                            .find_map(|fact| {
+                                if fact.output.as_ref() != Some(&output)
+                                    || fact.native_workspace.as_deref() != Some(native.as_str())
+                                    || fact.sticky == Some(true)
+                                {
+                                    return None;
+                                }
+                                let home =
+                                    self.world.workspace.members.get(&fact.window)?.home.clone();
+                                if home.output != *dest {
+                                    return None;
+                                }
+                                owned.iter().find(|id| **id == home.workspace.0).cloned()
+                            });
+                    // First claim wins: one owned workspace whose
+                    // windows report on two natives of the returning
+                    // display must not take two slots (the ring would
+                    // name it twice); later natives fall through to
+                    // the unbound fill below.
+                    if let Some(id) = placed
+                        && !old_slots.iter().flatten().any(|old| old == &id)
+                    {
+                        old_slots[index] = Some(id);
+                    }
+                }
+            }
             let last = native_order
                 .iter()
                 .enumerate()
@@ -640,6 +705,21 @@ impl WorldTransaction<'_> {
                 .cloned()
                 .unwrap_or_default();
             unbound.retain(|id| !old_slots.iter().flatten().any(|old| old == id));
+            if is_new && let Some((_, owned)) = displaced_source.get(&output.0) {
+                // Owned units with no window reporting here (the
+                // backed spare) keep their ids too, ahead of any
+                // other unbound fill.
+                let spare: Vec<String> = owned
+                    .iter()
+                    .filter(|id| {
+                        !old_slots.iter().flatten().any(|old| old == *id) && !unbound.contains(id)
+                    })
+                    .cloned()
+                    .collect();
+                let mut merged = spare;
+                merged.extend(unbound);
+                unbound = merged;
+            }
             for old in old_slots.into_iter().take(last + 1) {
                 let id = old.or_else(|| {
                     if is_new && !unbound.is_empty() {
@@ -705,11 +785,28 @@ impl WorldTransaction<'_> {
         Some(id)
     }
 
+    /// Freeze a gating grant into a same-report plan only when the
+    /// plan can resolve it: the adapter maps `(output, workspace)`
+    /// through `plan.projections` to a native slot, so a workspace the
+    /// plan prunes (its last window moves away in this plan) resolves
+    /// to nothing - the grant would be dropped there, or stall every
+    /// removal behind it. An unresolvable grant stays withheld
+    /// (`plan.focus` stays `None`, held back from this reply) while the
+    /// plan's steps publish unaffected. Together with the topology
+    /// release in `settle_shared_roster` this is one rule: a plan owns
+    /// a focus grant only while it can resolve it.
     pub(crate) fn freeze_shared_roster_focus(&mut self, focus: Option<FocusRequest>) {
         if let Some(pending) = &mut self.world.settlement.shared_roster.pending
             && pending.plan.revision == self.world.staged.revision
         {
-            pending.plan.focus = focus;
+            let resolvable = focus.as_ref().is_none_or(|focus| {
+                pending
+                    .plan
+                    .projections
+                    .get(&focus.output)
+                    .is_some_and(|row| row.iter().any(|id| id == &focus.workspace))
+            });
+            pending.plan.focus = focus.filter(|_| resolvable);
         }
     }
 

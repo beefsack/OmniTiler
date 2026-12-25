@@ -229,6 +229,21 @@ impl WorldTransaction<'_> {
         // Arrived movers already home at the target and ride their
         // sweep rows below.
         let mut redirect: BTreeMap<String, DomainKey> = BTreeMap::new();
+        // A mover never rides a Controlled redirect onto a target scope
+        // that is missing or unreadable: the same reply holds that
+        // scope, so the row would contradict it. The mover then falls
+        // through to the retained-lifetime backstop, which homes it at
+        // the transfer target with Hold membership. Style-held targets
+        // are excluded: their redirect row already holds (see
+        // `style_flight_held` below).
+        let target_unreadable = |key: &DomainKey| {
+            style_held_output.is_none_or(|held| *held != key.output)
+                && staged
+                    .domains
+                    .iter()
+                    .find(|domain| domain.key == *key)
+                    .is_none_or(|domain| !domain.readable)
+        };
         for retained in &self.world.settlement.retained {
             let (window, key) = match &retained.target.kind {
                 TransferKind::Window(window) => (
@@ -247,6 +262,9 @@ impl WorldTransaction<'_> {
             if held_scopes.contains(&key)
                 && style_held_output.is_none_or(|held| *held != key.output)
             {
+                continue;
+            }
+            if target_unreadable(&key) {
                 continue;
             }
             // Narrowly held rows keep their retained homes, never a mover
@@ -270,6 +288,9 @@ impl WorldTransaction<'_> {
             if held_scopes.contains(&key)
                 && style_held_output.is_none_or(|held| *held != key.output)
             {
+                continue;
+            }
+            if target_unreadable(&key) {
                 continue;
             }
             for member in &retained.members {

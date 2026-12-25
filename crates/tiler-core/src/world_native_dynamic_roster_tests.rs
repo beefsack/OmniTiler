@@ -2715,7 +2715,7 @@ fn gn4_deleted_flight_target_keeps_ring_head_fallback() {
 }
 
 #[test]
-fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
+fn shared_roster_plan_focus_return_publishes_and_unrelated_publishes() {
     fn obs_n(output: &str, c1: u32, c2: u32) -> NativeObservation {
         let mut row = obs(output, &["native-1", "native-2"], "native-1");
         row.occupancy[0].count = Some(c1);
@@ -2795,6 +2795,11 @@ fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
         engine.desired_shared_roster_plan().is_some(),
         "disconnect leaves a pending shared-roster plan"
     );
+    let disc_plan_op = engine
+        .desired_shared_roster_plan()
+        .expect("disconnect plan")
+        .operation_id
+        .clone();
     // An unrelated explicit focus on the survivor publishes on the
     // ordinary lane while the plan is pending: never frozen into the
     // plan, so its readiness can never strand the plan's steps.
@@ -2821,10 +2826,13 @@ fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
         "unrelated grant is not frozen into the pending plan"
     );
     // out-b returns under its physical identity while the disconnect
-    // plan is still pending (no adapter readback has applied it). The
-    // returned window reclaims its unit, but the reply binds no native
-    // slot for that unit, so an explicit focus for it is withheld
-    // unpublished instead of being spent against an unbound workspace.
+    // plan is still pending (no adapter readback has applied it, and
+    // the real adapter sends no feedback for a plan whose witness
+    // currents no longer match). The plan never started and the live
+    // displays no longer match its baseline, so core releases it,
+    // the returned window reclaims its unit with a native binding,
+    // and the explicit focus publishes in the return reply instead
+    // of being withheld for good.
     let mut ret = report_full(
         4,
         4,
@@ -2844,8 +2852,11 @@ fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
     let (reply4, settlements4) = accepted_with_settlements(&mut engine, &ret);
     assert_eq!(refusal(&settlements4, 4), None);
     assert!(
-        engine.desired_shared_roster_plan().is_some(),
-        "disconnect plan still pending at return"
+        engine
+            .desired_shared_roster_plan()
+            .is_none_or(|plan| plan.operation_id != disc_plan_op),
+        "never-started disconnect plan is released at the return: {:?}",
+        engine.desired_shared_roster_plan()
     );
     let row_b = reply4
         .windows
@@ -2854,22 +2865,477 @@ fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
         .expect("returned window row");
     assert_eq!(row_b.output.0, "out-b");
     assert_eq!(row_b.workspace, ring_b[0]);
+    let bound_b = reply4
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.id == ring_b[0])
+        .and_then(|row| row.native_binding.clone());
     assert!(
-        reply4
-            .workspaces
-            .iter()
-            .filter(|row| row.output.0 == "out-b")
-            .all(|row| row.native_binding.is_none()),
-        "return reply binds no native slot on the returning display: {:?}",
-        reply4
-            .workspaces
-            .iter()
-            .filter(|row| row.output.0 == "out-b")
-            .collect::<Vec<_>>()
+        bound_b.is_some(),
+        "returned unit is bound on the returning display in the return reply: {:?}",
+        reply4.workspaces
+    );
+    let request4 = reply4
+        .focus_request
+        .expect("focus for the returned window publishes at the return");
+    assert_eq!(request4.target, WindowId("win-b".to_owned()));
+    assert_eq!(request4.output.0, "out-b");
+    assert_eq!(request4.workspace, ring_b[0]);
+}
+
+#[test]
+fn shared_plan_freeze_withholds_focus_outside_projections() {
+    use crate::ids::{CorrelationId, OwnerId};
+    use crate::world_report::BatchedCommand;
+    // F1 production path: one batched report focuses win-b on ws-2 and
+    // sends it to ws-1 without follow. The send's same-report plan
+    // prunes ws-2 (projections [ws-1, ws-3]), so the ws-2 grant cannot
+    // resolve through the plan: it must not freeze into plan.focus nor
+    // publish on the reply, while the plan itself still forms.
+    fn obs3(counts: [u32; 3]) -> NativeObservation {
+        let mut row = obs("out-a", &["native-1", "native-2", "native-3"], "native-1");
+        for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+            slot.count = Some(count);
+        }
+        row
+    }
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut boot = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![obs3([1, 1, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert_eq!(ring.len(), 3, "boot ring: {ring:?}");
+    assert!(engine.desired_shared_roster_plan().is_none());
+    let mut batched = boot.clone();
+    batched.observation_seq = 2;
+    batched.request_seq = 2;
+    batched.request_id = "req-2".to_owned();
+    let issue = crate::world_engine::EventIssue {
+        owner: OwnerId::parse("adapter-1").expect("owner"),
+        correlation: CorrelationId::parse("req-2").expect("correlation"),
+    };
+    let queued = vec![
+        BatchedCommand::new(
+            2,
+            WorldCommand::Focus {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+            },
+        ),
+        BatchedCommand::new(
+            3,
+            WorldCommand::Send {
+                window: WindowSubject::Window(WindowId("win-b".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(ring[0].clone()),
+                follow: false,
+            },
+        ),
+    ];
+    let (outcome, settlements) = engine.handle_report_v4_batched(&batched, &issue, &queued);
+    let reply = match outcome {
+        crate::world_run_v4::V4RunOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted batch, got {other:?}"),
+    };
+    assert_eq!(refusal(&settlements, 2), None, "focus executes");
+    assert_eq!(refusal(&settlements, 3), None, "send executes");
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("send creates a same-report shared-roster plan");
+    assert_eq!(
+        plan.projections.get(&OutputId("out-a".to_owned())).cloned(),
+        Some(vec![ring[0].clone(), ring[2].clone()]),
+        "plan prunes ws-2: {:?}",
+        plan.projections
     );
     assert_eq!(
-        reply4.focus_request, None,
-        "focus for the returned window is withheld while its workspace is unbound"
+        plan.focus, None,
+        "grant naming the pruned ws-2 is not frozen into the plan"
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "grant naming the pruned ws-2 is withheld, not published unresolvable"
+    );
+}
+
+#[test]
+fn returning_display_seeding_claims_one_owned_workspace_once() {
+    // One owned workspace's windows report on two natives of the
+    // returning display: the displaced seeding must claim the
+    // workspace for the first native only, so the ring names it once
+    // and the second native falls through to the unbound fill.
+    fn obs_n(out: &str, counts: [u32; 2]) -> NativeObservation {
+        let mut row = obs(out, &["native-1", "native-2"], "native-1");
+        row.occupancy[0].count = Some(counts[0]);
+        row.occupancy[1].count = Some(counts[1]);
+        row
+    }
+    fn scr(out: &str, x: i32, serial: &str) -> crate::world_report::ScreenReport {
+        let mut row = screen(out, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some(format!("{out}-model"));
+        row.identity.serial = Some(serial.to_owned());
+        row
+    }
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut boot = report_full(
+        1,
+        1,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-1", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![obs_n("out-a", [3, 0]), obs_n("out-b", [3, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    assert!(ring_b.len() >= 2, "boot out-b ring: {ring_b:?}");
+    assert!(engine.desired_shared_roster_plan().is_none());
+    let mut disc = report_full(
+        2,
+        2,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+            host_fact("win-c", "out-a", "native-1", 112),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![obs_n("out-a", [3, 0])];
+    accepted(&mut engine, &disc);
+    assert!(engine.desired_shared_roster_plan().is_some());
+    // Return: win-b and win-c share the one owned workspace but report
+    // on different natives of the returning display.
+    let mut back = report_full(
+        3,
+        3,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-2", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![obs_n("out-a", [2, 1]), obs_n("out-b", [2, 1])];
+    let back_reply = accepted(&mut engine, &back);
+    let ring = ring_ids(&back_reply, "out-b");
+    assert_eq!(
+        ring.iter().filter(|id| **id == ring_b[0]).count(),
+        1,
+        "owned workspace names once on the returning ring: {ring:?}"
+    );
+    let mut deduped = ring.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(
+        ring.len(),
+        deduped.len(),
+        "no workspace named twice: {ring:?}"
+    );
+}
+
+#[test]
+fn returning_display_seeding_keeps_second_owned_workspace() {
+    // Two different owned workspaces' windows report on one native of
+    // the returning display: `find_map` claims only the first fact's
+    // workspace for that native, and homing follows the native, so
+    // both windows home there and the other workspace is pruned.
+    fn obs_n(out: &str, counts: [u32; 3]) -> NativeObservation {
+        let mut row = obs(out, &["native-1", "native-2", "native-3"], "native-1");
+        for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+            slot.count = Some(count);
+        }
+        row
+    }
+    fn scr(out: &str, x: i32, serial: &str) -> crate::world_report::ScreenReport {
+        let mut row = screen(out, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some(format!("{out}-model"));
+        row.identity.serial = Some(serial.to_owned());
+        row
+    }
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut boot = report_full(
+        1,
+        1,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-d", "out-b", "native-2", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![obs_n("out-a", [2, 1, 0]), obs_n("out-b", [2, 1, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    assert!(ring_b.len() >= 2, "boot out-b ring: {ring_b:?}");
+    assert!(engine.desired_shared_roster_plan().is_none());
+    let mut disc = report_full(
+        2,
+        2,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+            host_fact("win-d", "out-a", "native-1", 112),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![obs_n("out-a", [3, 0, 0])];
+    accepted(&mut engine, &disc);
+    assert!(engine.desired_shared_roster_plan().is_some());
+    let mut back = report_full(
+        3,
+        3,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-d", "out-b", "native-1", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![obs_n("out-a", [3, 0, 0]), obs_n("out-b", [3, 0, 0])];
+    let back_reply = accepted(&mut engine, &back);
+    let ring = ring_ids(&back_reply, "out-b");
+    // Homing follows the native: both windows report on native-1, so
+    // both home to the workspace seeded for that native (the first
+    // fact's); the other owned workspace is left empty and pruned.
+    assert_eq!(
+        ring.iter().filter(|id| **id == ring_b[0]).count(),
+        1,
+        "first claimed workspace survives once: {ring:?}"
+    );
+    assert_eq!(
+        member_home(&engine, "win-d"),
+        Some(("out-b".to_owned(), ring_b[0].clone())),
+        "second window homes by its reported native"
+    );
+    let mut deduped = ring.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(
+        ring.len(),
+        deduped.len(),
+        "no workspace named twice: {ring:?}"
+    );
+}
+
+#[test]
+fn shared_roster_release_after_unproved_dispatch_replans_from_facts() {
+    // The adapter ran one member move (win-b already reports on the
+    // plan's target native) but returned no feedback, then the display
+    // returns unchanged. Release must replan from live facts: no extra
+    // desktop is created and win-b is not moved again.
+    fn obs_n(out: &str, counts: [u32; 2]) -> NativeObservation {
+        let mut row = obs(out, &["native-1", "native-2"], "native-1");
+        row.occupancy[0].count = Some(counts[0]);
+        row.occupancy[1].count = Some(counts[1]);
+        row
+    }
+    fn scr(out: &str, x: i32, serial: &str) -> crate::world_report::ScreenReport {
+        let mut row = screen(out, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some(format!("{out}-model"));
+        row.identity.serial = Some(serial.to_owned());
+        row
+    }
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let mut boot = report_full(
+        1,
+        1,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![obs_n("out-a", [2, 0]), obs_n("out-b", [2, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let home_b = ring_ids(&boot_reply, "out-b")[0].clone();
+    assert!(engine.desired_shared_roster_plan().is_none());
+    let mut disc = report_full(
+        2,
+        2,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![obs_n("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    let pending = engine
+        .desired_shared_roster_plan()
+        .expect("disconnect plan is pending");
+    assert!(
+        pending
+            .members
+            .iter()
+            .any(|member| member.window.0 == "win-b"),
+        "disconnect plan moves win-b: {:?}",
+        pending.members
+    );
+    // Unproved dispatch: win-b already reports on native-2; no
+    // feedback was sent, so the plan still pends.
+    let mut moved = report_full(
+        3,
+        3,
+        vec![scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    moved.native = vec![obs_n("out-a", [1, 1])];
+    accepted(&mut engine, &moved);
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "plan still pends without feedback"
+    );
+    // The display returns; win-b reports home again.
+    let mut back = report_full(
+        4,
+        4,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![obs_n("out-a", [2, 0]), obs_n("out-b", [2, 0])];
+    let back_reply = accepted(&mut engine, &back);
+    assert!(
+        back_reply.native_creations.is_empty(),
+        "no extra desktop on release: {:?}",
+        back_reply.native_creations
+    );
+    if let Some(plan) = engine.desired_shared_roster_plan() {
+        assert!(
+            !plan.members.iter().any(|member| member.window.0 == "win-b"),
+            "win-b is not moved again after release: {:?}",
+            plan.members
+        );
+    }
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-b".to_owned(), home_b)),
+        "win-b is home on the returned display"
     );
 }
 
@@ -2877,11 +3343,13 @@ fn shared_roster_plan_focus_return_withholds_and_unrelated_publishes() {
 /// settles first (report 3 actuates it), then an unrelated plan
 /// goes pending (report 4: win-c takes the last workspace), then
 /// out-b returns with an explicit focus in the same report
-/// (report 5). The unrelated plan never names win-b or out-b, so
-/// the gate must still withhold the grant while b0 has no native
-/// binding; a grant published here would be spent by the adapter
-/// against an unbound workspace and dropped. Once the unrelated
-/// plan settles (report 6) the retained grant publishes.
+/// (report 5). The unrelated plan never names win-b or out-b, but
+/// its baseline names only out-a, so the return strands it: the
+/// real adapter spends nothing and reports nothing when its
+/// witness stops matching. Core releases the never-started plan
+/// at the return, binds b0 from its displaced unit, and publishes
+/// the grant in that same reply; report 6 (no feedback at all,
+/// the real adapter shape) publishes it again.
 #[test]
 fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
     use crate::world_roster::{
@@ -3164,9 +3632,20 @@ fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
     ];
     let (reply5, settlements5) = accepted_with_settlements(&mut engine, &ret);
     assert_eq!(refusal(&settlements5, 5), None);
+    // The topology changed under the unrelated plan (out-b returned
+    // while its baseline named only out-a) and no step of it was ever
+    // proved, so core releases it outright instead of stranding the
+    // grant behind an epoch that can never prove: the real KWin
+    // adapter spends no step and sends no feedback when its witness
+    // currents stop matching the plan (preflight stop, empty steps),
+    // so waiting for a refusal or a proof would wait forever. Any
+    // plan desired now is a fresh one replanned from live state.
     assert!(
-        engine.desired_shared_roster_plan().is_some(),
-        "unrelated plan still pending at the return"
+        engine
+            .desired_shared_roster_plan()
+            .is_none_or(|plan| plan.operation_id != unrelated_plan.operation_id),
+        "never-started unrelated plan is released at the return: {:?}",
+        engine.desired_shared_roster_plan()
     );
     let row_b = reply5
         .windows
@@ -3175,30 +3654,29 @@ fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
         .expect("returned window row");
     assert_eq!(row_b.output.0, "out-b");
     assert_eq!(row_b.workspace, ring_b[0]);
+    let bound_b0_5 = reply5
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.id == ring_b[0])
+        .and_then(|row| row.native_binding.clone());
     assert!(
-        reply5
-            .workspaces
-            .iter()
-            .filter(|row| row.output.0 == "out-b")
-            .all(|row| row.native_binding.is_none()),
-        "return reply binds no native slot on the returning display: {:?}",
-        reply5
-            .workspaces
-            .iter()
-            .filter(|row| row.output.0 == "out-b")
-            .collect::<Vec<_>>()
+        bound_b0_5.is_some(),
+        "b0 is bound on the returning display in the return reply: {:?}",
+        reply5.workspaces
     );
-    assert_eq!(
-        reply5.focus_request, None,
-        "focus for win-b is withheld while the unrelated plan pends and b0 is unbound"
-    );
+    let request5 = reply5
+        .focus_request
+        .expect("focus for win-b publishes at the return once the stale plan is released");
+    assert_eq!(request5.target, WindowId("win-b".to_owned()));
+    assert_eq!(request5.output.0, "out-b");
+    assert_eq!(request5.workspace, ring_b[0]);
 
-    // Report 6: the topology changed under the unrelated plan
-    // (out-b returned), so the adapter's witness no longer matches
-    // and the append step comes back refused with no write. Core
-    // exits the epoch via refusal recovery and replans from actual
-    // state; the retained grant then publishes against the newly
-    // observed binding.
+    // Report 6: the same observation with NO roster feedback at all.
+    // That is the real adapter output for report 5's plan: KWin's
+    // `applyWorldRoster` witness check fails on the returned display
+    // before any step spends, so its feedback is null and the entry
+    // omits `rosterFeedback` from the next report. Core must not
+    // need a fabricated refusal to make progress.
     let mut settled_report = ret.clone();
     settled_report.command_seq = None;
     settled_report.command = None;
@@ -3209,33 +3687,7 @@ fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
         obs_counts("out-a", &["native-1", "native-2", "native-3"], &[1, 1, 1]),
         obs_counts("out-b", &["native-1", "native-2", "native-3"], &[1, 1, 1]),
     ];
-    let append_step = unrelated_plan
-        .slots
-        .iter()
-        .find_map(|slot| match slot {
-            RosterSlot::Append(step) => Some(step.clone()),
-            RosterSlot::Existing(_) => None,
-        })
-        .expect("unrelated plan appends");
-    let refused_order = RosterReadback::Order(vec![
-        "native-1".to_owned(),
-        "native-2".to_owned(),
-        "native-3".to_owned(),
-    ]);
-    let refused = RosterFeedback {
-        operation_id: unrelated_plan.operation_id.clone(),
-        generation: unrelated_plan.generation.clone(),
-        revision: unrelated_plan.revision,
-        steps: std::collections::BTreeMap::from([(
-            append_step,
-            RosterStepFeedback {
-                status: RosterStepStatus::Refused,
-                before: Some(refused_order.clone()),
-                after: Some(refused_order),
-            },
-        )]),
-    };
-    let reply6 = accepted_feedback(&mut engine, &settled_report, &refused);
+    let reply6 = accepted(&mut engine, &settled_report);
     let bound_b0 = reply6
         .workspaces
         .iter()

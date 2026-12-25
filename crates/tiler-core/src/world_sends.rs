@@ -107,26 +107,17 @@ impl WorldTransaction<'_> {
         recency.push(window.clone());
     }
 
-    /// Shared canonical write for command and observation paths. When
-    /// `advance_tiled` is set, tiled links also advance the Session leaf
-    /// (existing contract); float/sticky never touch Session topology.
-    /// Non-sticky tiled command choices use the Session gate first with no
-    /// staged veto (post-commit restage may lag). Single slot per
-    /// effective domain: most recent wins regardless of kind. Cross-output
-    /// effective never records; non-sticky requires effective == home.
-    pub(crate) fn record_canonical(
-        &mut self,
+    /// Canonical home resolution shared by [`Self::record_canonical`]
+    /// and [`Self::canonical_recordable`]: `(home, is_linked, sticky)`.
+    /// Safety/own-process exclusions never take canonical focus memory:
+    /// no membership, no slot, no control.
+    fn canonical_home(
+        &self,
         window: &WindowId,
         held_scopes: &BTreeSet<DomainKey>,
-        advance_tiled: bool,
-    ) -> bool {
-        if window.0.is_empty() {
-            return false;
-        }
-        // Safety/own-process exclusions never take canonical focus memory:
-        // no membership, no slot, no control.
+    ) -> Option<(DomainKey, bool, bool)> {
         if self.world.staged.excluded.contains(window) {
-            return false;
+            return None;
         }
         let layout_home = self.world.layout.domain_keys().into_iter().find(|key| {
             !held_scopes.contains(key)
@@ -144,10 +135,7 @@ impl WorldTransaction<'_> {
                 .cloned()
                 .or_else(|| self.core_homing(window))
                 .filter(|key| self.world.floating_scopes.contains(key))
-        });
-        let Some(home) = home else {
-            return false;
-        };
+        })?;
         let is_linked = self.world.layout.is_tiled_window(&home, window);
         // Derived sticky (composed/native intent included) governs, not
         // the raw fact alone, so a composed-sticky window on a tiling-off
@@ -159,6 +147,99 @@ impl WorldTransaction<'_> {
                 .facts
                 .get(window)
                 .is_some_and(|fact| fact.sticky == Some(true));
+        Some((home, is_linked, sticky))
+    }
+
+    fn canonical_effective(&self, home: &DomainKey, sticky: bool) -> DomainKey {
+        if sticky {
+            let view = self.effective_view(&home.output);
+            crate::world_directional::effective_domain(home, true, view.as_deref())
+        } else {
+            home.clone()
+        }
+    }
+
+    /// The staged gates `record_canonical` applies after its
+    /// advance-tiled and floating-scope branches, shared so a caller
+    /// that must not record yet (hover) asks the same questions instead
+    /// of repeating them inline.
+    fn canonical_gates_pass(
+        &self,
+        window: &WindowId,
+        held_scopes: &BTreeSet<DomainKey>,
+        home: &DomainKey,
+        _is_linked: bool,
+        sticky: bool,
+    ) -> bool {
+        let effective = self.canonical_effective(home, sticky);
+        if effective.output != home.output {
+            return false;
+        }
+        if !sticky && effective != *home {
+            return false;
+        }
+        if held_scopes.contains(&effective) || held_scopes.contains(home) {
+            return false;
+        }
+        if self.world.floating_scopes.contains(&effective) {
+            return false;
+        }
+        let readable = self
+            .world
+            .staged
+            .domains
+            .iter()
+            .find(|domain| domain.key == effective)
+            .is_some_and(|domain| domain.readable);
+        if !readable {
+            return false;
+        }
+        if !self.world.layout.validates_memory_target(home, window) {
+            return false;
+        }
+        true
+    }
+
+    /// Whether `record_canonical(window, held_scopes, false)` would
+    /// return true, without recording anything. The floating-scope
+    /// recency-only branch records recency yet returns false (no slot,
+    /// no cursor), so it is not recordable here.
+    pub(crate) fn canonical_recordable(
+        &self,
+        window: &WindowId,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> bool {
+        if window.0.is_empty() {
+            return false;
+        }
+        let Some((home, is_linked, sticky)) = self.canonical_home(window, held_scopes) else {
+            return false;
+        };
+        if !is_linked && !sticky && self.world.floating_scopes.contains(&home) {
+            return false;
+        }
+        self.canonical_gates_pass(window, held_scopes, &home, is_linked, sticky)
+    }
+
+    /// Shared canonical write for command and observation paths. When
+    /// `advance_tiled` is set, tiled links also advance the Session leaf
+    /// (existing contract); float/sticky never touch Session topology.
+    /// Non-sticky tiled command choices use the Session gate first with no
+    /// staged veto (post-commit restage may lag). Single slot per
+    /// effective domain: most recent wins regardless of kind. Cross-output
+    /// effective never records; non-sticky requires effective == home.
+    pub(crate) fn record_canonical(
+        &mut self,
+        window: &WindowId,
+        held_scopes: &BTreeSet<DomainKey>,
+        advance_tiled: bool,
+    ) -> bool {
+        if window.0.is_empty() {
+            return false;
+        }
+        let Some((home, is_linked, sticky)) = self.canonical_home(window, held_scopes) else {
+            return false;
+        };
         // Floating-scope (tiling-off) members record only the
         // close-focus recency order: no layout domain exists to validate
         // or advance, so the readable-domain gate is the only staged
@@ -200,38 +281,11 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = Some(window.clone());
             return true;
         }
-        let effective = if sticky {
-            let view = self.effective_view(&home.output);
-            crate::world_directional::effective_domain(&home, true, view.as_deref())
-        } else {
-            home.clone()
-        };
-        if effective.output != home.output {
+        if !self.canonical_gates_pass(window, held_scopes, &home, is_linked, sticky) {
             return false;
         }
-        if !sticky && effective != home {
-            return false;
-        }
-        if held_scopes.contains(&effective) || held_scopes.contains(&home) {
-            return false;
-        }
-        if self.world.floating_scopes.contains(&effective) {
-            return false;
-        }
-        let readable = self
-            .world
-            .staged
-            .domains
-            .iter()
-            .find(|domain| domain.key == effective)
-            .is_some_and(|domain| domain.readable);
-        if !readable {
-            return false;
-        }
+        let effective = self.canonical_effective(&home, sticky);
         if is_linked {
-            if !self.world.layout.validates_memory_target(&home, window) {
-                return false;
-            }
             if advance_tiled {
                 if !self.world.layout.remember_focus(&home, window) {
                     return false;
@@ -246,23 +300,6 @@ impl WorldTransaction<'_> {
             self.record_focus_recency(window);
             self.world.focus.logical_focus_cursor = Some(window.clone());
             return true;
-        }
-        if !self.world.layout.validates_memory_target(&home, window) {
-            return false;
-        }
-        if !sticky {
-            let homed_here = home == effective;
-            if !homed_here {
-                let linked_home = self
-                    .world
-                    .staged
-                    .homing
-                    .get(window)
-                    .is_some_and(|key| *key == effective);
-                if !linked_home {
-                    return false;
-                }
-            }
         }
         self.world
             .focus

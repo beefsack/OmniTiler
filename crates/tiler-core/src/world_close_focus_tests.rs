@@ -2323,6 +2323,101 @@ fn hover_report(
 }
 
 #[test]
+fn refused_hover_record_clears_logical_cursor() {
+    // B4: a hover whose target would not record canonically clears
+    // the logical cursor instead of leaving it naming the previous
+    // window for later implicit commands; when the cursor already
+    // names the refused target it is kept. Report-level staging
+    // cannot reach the refusal (hover eligibility gates every
+    // canonical check except layout validation, and admission
+    // commits before the hover pass), so stage a transfer hover
+    // directly: win-b's layout leaf stays in the held source domain
+    // while its staged homing and carrier sit on out-b, making the
+    // hover eligible but canonically unrecordable.
+    let mut engine = hover_engine();
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+    ];
+    let booted = accepted(
+        &mut engine,
+        &hover_report(1, windows.clone(), "win-a", Some((10, 10)), None),
+    );
+    let source = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(view_of(&booted, "out-a")),
+    };
+    let target = crate::session::DomainKey {
+        output: OutputId("out-b".to_owned()),
+        workspace: WorkspaceId(view_of(&booted, "out-b")),
+    };
+    let win_b = WindowId("win-b".to_owned());
+    engine.world.focus.logical_focus_cursor = Some(WindowId("win-c".to_owned()));
+    engine.world.focus.ffc_last_hover = None;
+    engine
+        .world
+        .staged
+        .homing
+        .insert(win_b.clone(), target.clone());
+    let carrier = engine
+        .world
+        .staged
+        .domains
+        .iter()
+        .find(|domain| domain.key == source)
+        .and_then(|domain| domain.windows.iter().find(|w| w.window == win_b).cloned())
+        .expect("win-b carrier on source domain");
+    engine
+        .world
+        .staged
+        .domains
+        .iter_mut()
+        .find(|domain| domain.key == target)
+        .expect("target staged domain")
+        .windows
+        .push(carrier);
+    let observation = std::sync::Arc::make_mut(&mut engine.world.staged.observation);
+    observation.cursor_hit = Some(win_b.clone());
+    observation.cursor = Some((810, 10));
+    let held = std::collections::BTreeSet::from([source.clone()]);
+    let mut effects = Vec::new();
+    {
+        let mut tx = crate::world_transaction::WorldTransaction::new(
+            &engine.connection,
+            &[],
+            &mut engine.world,
+        );
+        crate::world_cursor::maybe_push_focus_follows(&mut tx, &held, &mut effects);
+    }
+    assert_eq!(effects.len(), 1, "hover mints against the staged carrier");
+    assert_eq!(effects[0].target, win_b);
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor, None,
+        "refused record clears a cursor naming another window"
+    );
+    // Same refusal with the cursor already naming the target: kept.
+    engine.world.focus.logical_focus_cursor = Some(win_b.clone());
+    engine.world.focus.ffc_last_hover = None;
+    std::sync::Arc::make_mut(&mut engine.world.staged.observation).cursor = Some((820, 10));
+    effects.clear();
+    {
+        let mut tx = crate::world_transaction::WorldTransaction::new(
+            &engine.connection,
+            &[],
+            &mut engine.world,
+        );
+        crate::world_cursor::maybe_push_focus_follows(&mut tx, &held, &mut effects);
+    }
+    assert_eq!(effects.len(), 1, "hover mints again on a fresh entry");
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(win_b),
+        "refused record keeps a cursor already naming the target"
+    );
+}
+
+#[test]
 fn hover_movement_over_pending_keeps_id() {
     // Q3: pointer movement over the already-pending hover target keeps the
     // id and never retries. Genuine hover producer: cursor moves but the

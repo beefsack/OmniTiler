@@ -196,22 +196,14 @@ pub(crate) fn maybe_push_focus_follows(
         // the recency order. The cursor advances only when the target
         // would record canonically (the old refusal path cleared it):
         // a staged carrier that is not yet a validated layout member
-        // must not become the implicit subject of a later command.
-        let recordable = !engine.world.staged.excluded.contains(&follow.target)
-            && engine
-                .world
-                .staged
-                .homing
-                .get(&follow.target)
-                .is_some_and(|home| {
-                    !held_scopes.contains(home)
-                        && engine
-                            .world
-                            .layout
-                            .validates_memory_target(home, &follow.target)
-                });
-        if recordable {
+        // must not become the implicit subject of a later command, and
+        // never the previous cursor either: a refused record clears it
+        // unless it already names the target, exactly as the shared
+        // canonical refusal paths do.
+        if engine.canonical_recordable(&follow.target, held_scopes) {
             engine.world.focus.logical_focus_cursor = Some(follow.target.clone());
+        } else if engine.world.focus.logical_focus_cursor.as_ref() != Some(&follow.target) {
+            engine.world.focus.logical_focus_cursor = None;
         }
         effects.push(follow);
     }

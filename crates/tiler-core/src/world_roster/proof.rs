@@ -24,6 +24,56 @@ impl WorldTransaction<'_> {
         }) {
             merge_feedback(pending, feedback, obs);
         }
+        // One rule with the freeze guard in `freeze_shared_roster_focus`:
+        // a plan owns focus only while it can resolve it, and it can
+        // resolve nothing once the live displays no longer match the
+        // displays it was baselined on. An adapter whose witness stops
+        // matching (a display returned or left under the plan) sends
+        // no feedback for the plan, so an unproved plan would
+        // otherwise pend forever - and every grant it gates with it.
+        // Release it here when no step was proved and none was
+        // refused. "No step proved" does not prove no step ran: the
+        // KWin adapter arms its pending arrival and fires the setter
+        // (host.move / host.select) before readback, and can return
+        // pending with empty steps when the readback is unreadable
+        // (`dispatchArrival` in kwin/src/world-roster.ts), so an
+        // unproved step may already have moved a window or switched
+        // a view. Releasing is still safe because the next plan is
+        // built from live facts: a window the adapter moved already
+        // reports its new home, so no desktop is recreated and no
+        // move repeats. The plan's own retained transfers
+        // (`transfer_ids`, the same set `finish_shared_roster_epoch`
+        // drops) go with it: their members are rehomed by the live
+        // facts, and a stale retained transfer would keep gating
+        // focus on an output it no longer describes. Other retained
+        // transfers stay. A partly proved plan is not released: its
+        // latched proofs belong to steps the adapter really ran, and
+        // the epoch finishes by proof (or a refusal) instead.
+        let release_unstarted = pending.proofs.is_empty()
+            && pending.refused_obs.is_none()
+            && obs > pending.plan.observation_seq
+            && self
+                .world
+                .staged
+                .screens
+                .iter()
+                .map(|screen| screen.output.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                != pending
+                    .plan
+                    .baseline_currents
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+        if release_unstarted {
+            let transfer_ids = pending.transfer_ids.clone();
+            roster.pending = None;
+            self.world
+                .settlement
+                .retained
+                .retain(|transfer| !transfer_ids.contains(&transfer.target.operation_id));
+            return;
+        }
         if let Some(refused_obs) = pending.refused_obs {
             if !can_recover_refused(pending, &self.world.staged) {
                 return;

@@ -1230,6 +1230,43 @@ fn omitted_on_incomplete_inventory_holds_outstanding_transfer() {
 }
 
 #[test]
+fn present_transfer_to_unreadable_target_holds_not_controlled() {
+    // The transferred window is present, but its transfer target
+    // display is unreadable this report (incomplete screen row): the
+    // reply holds that scope, so the window must not publish a
+    // Controlled redirect onto it. It falls through to the retained
+    // hold at the same target home.
+    let mut engine = engine();
+    let (_home_out, _home_ws, target_out, target_ws) = send_win_a_right(&mut engine);
+    let mut bad_screen = screen("out-b", 800);
+    bad_screen.complete = false;
+    let report = report_full(
+        3,
+        3,
+        vec![screen("out-a", 0), bad_screen],
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    let reply = accepted(&mut engine, &report);
+    assert!(scope_hold(&reply, &target_out, &target_ws));
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("transferred window row");
+    assert!(
+        matches!(row.membership_authority, ScopeAuthority::Hold(_)),
+        "no Controlled redirect onto an unreadable target, got {:?}",
+        row.membership_authority
+    );
+    assert_eq!(row.output.0, target_out);
+    assert_eq!(row.workspace, target_ws, "retained target home, held");
+}
+
+#[test]
 fn present_window_transfer_not_stalled_by_incomplete_inventory() {
     // The same incomplete inventory with the transferred window
     // present (another window omitted) must not stall the ordinary
