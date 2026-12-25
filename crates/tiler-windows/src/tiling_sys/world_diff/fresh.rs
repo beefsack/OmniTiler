@@ -55,10 +55,6 @@ pub(in super::super) struct FreshWindow {
 #[derive(Debug, Clone, Default)]
 pub(in super::super) struct FreshHost {
     pub(in super::super) baseline: HashMap<String, FreshWindow>,
-    /// Focused token in the capture that minted this pass (`""` = the
-    /// capture positively saw no managed foreground). The positive-close
-    /// lane compares live foreground against this cut baseline.
-    pub(in super::super) focused_global: String,
     pub(in super::super) stored_tags: HashMap<String, String>,
     /// Live output views at observation time (`output -> logical workspace`
     /// echo), seeding proof re-reads. Empty when the adapter has no echoed
@@ -154,7 +150,6 @@ impl FreshHost {
         let views: HashMap<String, String> = state.applied_views.clone();
         Self {
             baseline,
-            focused_global: captured.focused_global.clone(),
             stored_tags,
             views,
         }

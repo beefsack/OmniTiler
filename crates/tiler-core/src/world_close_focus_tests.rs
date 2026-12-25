@@ -3071,8 +3071,9 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
         )
     );
 
-    // 6. target-closed retirement: the pending survivor itself closed, so
-    // the next survivor (already focused here) is reached by equality.
+    // 6. target-closed retirement: the pending survivor itself closed.
+    // It never held focus, so nothing re-freezes from its frozen domain
+    // and no equality row follows the retirement.
     let mut closed_engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let closed_req = mint_close_a(&mut closed_engine);
     let mut sink = crate::world_diagnostics::VecSink::new(true);
@@ -3093,8 +3094,8 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
     let closed_lines = sink.lines(crate::world_diagnostics::DiagnosticKind::FocusTrace);
     assert_eq!(
         closed_lines.len(),
-        2,
-        "target-closed trace: {closed_lines:?}"
+        1,
+        "target-closed trace only, no re-freeze: {closed_lines:?}"
     );
     assert_eq!(
         closed_lines[0],
@@ -3102,10 +3103,6 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
             "omnitiler:core:trace ev=focus-eval gen=gen-1 req=req-4 obs=4 rev=4 id={} target=win-a issuingRev={} cause=positive-close cmdSeq=- decision=no-call reason=target-closed",
             closed_req.id, closed_req.issued_revision
         )
-    );
-    assert_eq!(
-        closed_lines[1],
-        "omnitiler:core:trace ev=focus-eval gen=gen-1 req=req-4 obs=4 rev=4 id=- target=win-c issuingRev=- cause=positive-close cmdSeq=- decision=equality reason=already-target request=not-created"
     );
 
     // 7. focus-unproven retirement (PositiveClose with empty + unknown foreground)
@@ -3701,10 +3698,12 @@ fn tiling_off_close_without_recency_falls_back_to_identity_member() {
 }
 
 #[test]
-fn pending_survivor_closing_mints_next_survivor() {
+fn pending_survivor_closing_does_not_refreeze() {
     // Fast repeated close: recency A,B,C on out-a, D resting on out-b.
     // C closes (host lands on D) and mints B; before focus reaches B,
-    // B itself closes in the next report: the next survivor A mints.
+    // B itself closes in the next report. B never held focus, so it
+    // cannot originate a second correction: no alternate mints and
+    // the host fallback D stands (quick-successive-closes backlog gap).
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let windows = vec![
         fact("win-a", "out-a", 0),
@@ -3743,12 +3742,367 @@ fn pending_survivor_closing_mints_next_survivor() {
             None,
         ),
     );
+    assert_eq!(
+        second.focus_request, None,
+        "a pending survivor closing before holding focus re-freezes nothing"
+    );
+}
+
+#[test]
+fn pending_survivor_close_after_user_click_mints_nothing() {
+    // The user moved on in the same report the pending survivor
+    // closed: clicking E must never be overridden by a correction
+    // re-frozen from the dead request's frozen domain.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-a", 300),
+        fact("win-e", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-b", "win-c"]);
+    let first = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-a", 100),
+                fact("win-x", "out-a", 300),
+                fact("win-e", "out-b", 800),
+            ],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let first_req = first.focus_request.expect("first close mints B");
+    assert_eq!(first_req.target.0, "win-b");
+    // B closes and the user is on E in the same report: no mint.
+    let second = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-x", "out-a", 300),
+                fact("win-e", "out-b", 800),
+            ],
+            vec!["win-b"],
+            "win-e",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        second.focus_request, None,
+        "the user's same-report click is never overridden"
+    );
+}
+
+#[test]
+fn inert_pending_survivor_closing_later_mints_nothing() {
+    // The host ignores the correction and focus rests on D through a
+    // quiet report (the request stays retained, inert). When B then
+    // closes in the background, nothing may steal focus from D.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        fact("win-d", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-b", "win-c"]);
+    let with_b = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-d", "out-b", 800),
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(4, with_b.clone(), vec!["win-c"], "win-d", true, None, None),
+    );
+    let first_req = first.focus_request.expect("first close mints B");
+    assert_eq!(first_req.target.0, "win-b");
+    let quiet = accepted(
+        &mut engine,
+        &report(5, with_b, vec![], "win-d", true, None, None),
+    );
+    let retained = quiet
+        .focus_request
+        .expect("inert request stays retained and stable");
+    assert_eq!(retained.id, first_req.id);
+    let second = accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![fact("win-a", "out-a", 0), fact("win-d", "out-b", 800)],
+            vec!["win-b"],
+            "win-d",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        second.focus_request, None,
+        "a stale inert request never fires minutes later"
+    );
+}
+
+#[test]
+fn focused_close_on_other_display_keeps_its_own_origin() {
+    // An in-flight PositiveClose(B) on out-a exists while D on out-b
+    // is the observed focus. D and B close in one report: the origin
+    // is D's own close on out-b, so the survivor comes from out-b,
+    // never from B's frozen out-a domain.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        fact("win-e", "out-b", 800),
+        fact("win-f", "out-b", 900),
+        fact("win-d", "out-b", 1000),
+    ];
+    focus_sequence(
+        &mut engine,
+        1,
+        &windows,
+        &["win-a", "win-b", "win-c", "win-e", "win-f", "win-d"],
+    );
+    // Re-focus C so its close originates from out-a (prev = C), the
+    // host falls back cross-display to D, and B mints on out-a.
+    accepted(
+        &mut engine,
+        &report(7, windows.clone(), vec![], "win-c", true, None, None),
+    );
+    let first = accepted(
+        &mut engine,
+        &report(
+            8,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-a", 100),
+                fact("win-e", "out-b", 800),
+                fact("win-f", "out-b", 900),
+                fact("win-d", "out-b", 1000),
+            ],
+            vec!["win-c"],
+            "win-d",
+            true,
+            None,
+            None,
+        ),
+    );
+    let first_req = first.focus_request.expect("first close mints B");
+    assert_eq!(first_req.target.0, "win-b");
+    let second = accepted(
+        &mut engine,
+        &report(
+            9,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-e", "out-b", 800),
+                fact("win-f", "out-b", 900),
+            ],
+            vec!["win-d", "win-b"],
+            "win-e",
+            true,
+            None,
+            None,
+        ),
+    );
     let second_req = second
         .focus_request
-        .expect("pending survivor closing mints next survivor");
-    assert_eq!(second_req.target.0, "win-a");
+        .expect("D's own close mints its out-b survivor");
+    assert_eq!(
+        second_req.target.0, "win-f",
+        "survivor comes from the focused close's display, not the pending frozen one"
+    );
     assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
-    assert_ne!(second_req.id, first_req.id);
+}
+
+#[test]
+fn user_return_to_rejected_fallback_records_it() {
+    // Recency X,A,S,C: C closes, host falls back to X, correction
+    // mints S and X is skipped. The user then really focuses S and
+    // clicks straight back to X in the next report: that real focus
+    // must record X newest despite prev == observed, or X stays
+    // oldest and loses the next close contest it should win.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+        fact("win-c", "out-a", 300),
+    ];
+    focus_sequence(
+        &mut engine,
+        1,
+        &windows,
+        &["win-x", "win-a", "win-s", "win-c"],
+    );
+    let survivors = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(
+            5,
+            survivors.clone(),
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let first_req = first.focus_request.expect("correction mints S");
+    assert_eq!(first_req.target.0, "win-s");
+    // S really focused, then the user clicked back to X: the interval
+    // proves real intent for X, and the pending request settles.
+    let mut back = report(6, survivors.clone(), vec![], "win-x", true, None, None);
+    back.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-s".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-x".to_owned())),
+            },
+        ]),
+    });
+    accepted(&mut engine, &back);
+    // Focus S plainly and close it: with X recorded, the survivor is
+    // X; without the recording it would be A.
+    accepted(
+        &mut engine,
+        &report(7, survivors.clone(), vec![], "win-s", true, None, None),
+    );
+    let second = accepted(
+        &mut engine,
+        &report(
+            8,
+            vec![fact("win-x", "out-a", 0), fact("win-a", "out-a", 100)],
+            vec!["win-s"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let second_req = second.focus_request.expect("next survivor minted");
+    assert_eq!(
+        second_req.target.0, "win-x",
+        "the user's real return to X entered recency"
+    );
+    assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
+fn vetoed_close_correction_fallback_records_once_retired() {
+    // Recency X,A,S,C: C closes, host falls back to X, correction
+    // mints S and X is skipped. The adapter vetoes the correction
+    // (terminal foreground-changed) and X simply stays focused:
+    // once retired unapplied, X records - it is the real foreground
+    // history the next close must contest. While the correction was
+    // still pending (the veto report before it lands), X must not
+    // record ahead of S.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+        fact("win-c", "out-a", 300),
+    ];
+    focus_sequence(
+        &mut engine,
+        1,
+        &windows,
+        &["win-x", "win-a", "win-s", "win-c"],
+    );
+    let survivors = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-s", "out-a", 200),
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(
+            5,
+            survivors.clone(),
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let first_req = first.focus_request.expect("correction mints S");
+    assert_eq!(first_req.target.0, "win-s");
+    // Still pending, still on X: no recording yet (slow-adapter guard).
+    let pending_reply = accepted(
+        &mut engine,
+        &report(6, survivors.clone(), vec![], "win-x", true, None, None),
+    );
+    assert_eq!(
+        pending_reply
+            .focus_request
+            .as_ref()
+            .map(|req| req.id.as_str()),
+        Some(first_req.id.as_str()),
+        "correction still pending on the quiet report"
+    );
+    // The veto lands: terminal not-called feedback retires the
+    // correction while X stays focused, so X records now.
+    accepted(
+        &mut engine,
+        &with_feedback(
+            report(7, survivors.clone(), vec![], "win-x", true, None, None),
+            vec![feedback_row(FeedbackRow {
+                id: &first_req.id,
+                target: "win-s",
+                revision: first_req.issued_revision,
+                setter: None,
+                reason: VisibilityReason::ForegroundChanged,
+                pre: Some("win-x"),
+                post: Some("win-x"),
+                proven: true,
+            })],
+        ),
+    );
+    // Focus S plainly and close it: survivor X (recorded at the veto)
+    // over A.
+    accepted(
+        &mut engine,
+        &report(8, survivors.clone(), vec![], "win-s", true, None, None),
+    );
+    let second = accepted(
+        &mut engine,
+        &report(
+            9,
+            vec![fact("win-x", "out-a", 0), fact("win-a", "out-a", 100)],
+            vec!["win-s"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let second_req = second.focus_request.expect("next survivor minted");
+    assert_eq!(
+        second_req.target.0, "win-x",
+        "the vetoed correction's fallback entered recency once retired"
+    );
+    assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
 }
 
 #[test]

@@ -43,16 +43,6 @@ pub(super) fn scope_controlled(reply: &WorldReplyV4, output: &str, workspace: &s
     workspace_authority(reply, output, workspace) == Some(ScopeAuthority::Controlled)
 }
 
-/// Focus authority for the positive-close lane: a tiling-off workspace
-/// publishes `Untouched`, and the close correction must still land there.
-/// `Hold` (and unknown) scopes keep refusing.
-pub(super) fn scope_focusable(reply: &WorldReplyV4, output: &str, workspace: &str) -> bool {
-    matches!(
-        workspace_authority(reply, output, workspace),
-        Some(ScopeAuthority::Controlled) | Some(ScopeAuthority::Untouched)
-    )
-}
-
 /// Whether one view transfer leaves member visibility to the per-window
 /// lane instead of running a combined native switch. Two lanes own the real
 /// show/hide calls: a frozen selection arrival whose `after_shown` names

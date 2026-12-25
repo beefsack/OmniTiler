@@ -562,8 +562,12 @@ impl WorldTransaction<'_> {
             // A host fallback this same report's fresh positive-close
             // correction rejects is not user focus: recording it would
             // move it to the newest end of the recency order (and the
-            // workspace slot) and corrupt the next close. It records
-            // only when the user really focuses it in a later report.
+            // workspace slot) and corrupt the next close. Remember the
+            // skip instead: it records once the correction has retired
+            // unapplied and the fallback is still observed focused (the
+            // user really came back to it, or the correction was vetoed
+            // and it simply stayed). While the correction is still
+            // pending - a slow adapter - it stays unrecorded.
             let correcting_close = self
                 .world
                 .focus
@@ -574,11 +578,30 @@ impl WorldTransaction<'_> {
                         && pending.issued_revision == issuing_revision
                         && pending.target.0 != *observed
                 });
-            if !correcting_close
-                && self.world.prior_context.prev_focused_global != *observed
+            let observed_id = WindowId(observed.clone());
+            if correcting_close {
+                self.world.focus.skipped_close_fallback =
+                    (!observed.is_empty()).then(|| observed_id.clone());
+            } else if self.world.focus.pending_focus.is_none()
+                && self.world.focus.skipped_close_fallback.as_ref() == Some(&observed_id)
                 && !observed.is_empty()
             {
-                let _ = self.record_canonical(&WindowId(observed.clone()), &held_scopes, false);
+                self.world.focus.skipped_close_fallback = None;
+                let _ = self.record_canonical(&observed_id, &held_scopes, false);
+            } else {
+                if self
+                    .world
+                    .focus
+                    .skipped_close_fallback
+                    .as_ref()
+                    .is_some_and(|skipped| skipped != &observed_id)
+                {
+                    self.world.focus.skipped_close_fallback = None;
+                }
+                if self.world.prior_context.prev_focused_global != *observed && !observed.is_empty()
+                {
+                    let _ = self.record_canonical(&observed_id, &held_scopes, false);
+                }
             }
             // Canonical history follows native input independently of the
             // execution subject. It cannot cancel an adjudicated request or

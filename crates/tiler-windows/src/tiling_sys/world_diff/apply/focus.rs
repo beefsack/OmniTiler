@@ -10,15 +10,14 @@ use super::super::fresh::{DiffGate, FreshHost, FreshWindow, lifetime_ok};
 use super::super::native_ops::{ForegroundState, NativeOps};
 use super::super::proof::{
     Gate, SetterKind, ensure_fresh, inflight_arrived, pre_setter_ok, scope_controlled,
-    scope_focusable,
 };
 use super::super::state::{ApplyStats, DispatchFences, InFlightFocus};
 use super::super::visibility::{frame_setter_for, scan_arrival};
 use std::collections::{BTreeMap, HashSet};
 use tiler_core::directional::WindowId;
 use tiler_core::world_report::{
-    ArrivalBracket, FocusDisposition, FocusFeedback, FocusNoCallReason, FocusRequestCause,
-    VisibilityAttempt, VisibilityReason, WorldReplyV4,
+    ArrivalBracket, FocusDisposition, FocusFeedback, FocusNoCallReason, VisibilityAttempt,
+    VisibilityReason, WorldReplyV4,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -244,15 +243,7 @@ pub(super) fn apply_focus_requests(
             stats.held += 1;
             continue;
         };
-        // Positive-close corrections also land on tiling-off (Untouched)
-        // scopes; every other cause keeps the Controlled-only gate and
-        // Hold scopes refuse every cause.
-        let scope_ok = if request.cause == FocusRequestCause::PositiveClose {
-            scope_focusable(reply, &live_out, &live_ws)
-        } else {
-            scope_controlled(reply, &live_out, &live_ws)
-        };
-        if !scope_ok {
+        if !scope_controlled(reply, &live_out, &live_ws) {
             push_focus!(false, "skipped", false, Some("held-scope"));
             stats.held += 1;
             continue;
@@ -465,26 +456,6 @@ pub(super) fn apply_focus_requests(
             pending_focus.insert(request.id.clone(), feedback);
             push_focus!(false, "skipped", false, Some("already-foreground"));
             continue;
-        }
-        if request.cause == FocusRequestCause::PositiveClose {
-            // Cut-baseline guard: live managed foreground must still be
-            // the capture's own fallback (or still none when the capture
-            // saw none). A different managed foreground means the user
-            // clicked while the close was in flight, on any display:
-            // hold unspent for the next capture's supersession instead
-            // of stealing focus back.
-            let live = ops.foreground_managed();
-            let baseline = &fresh.focused_global;
-            let moved = if baseline.is_empty() {
-                live.is_some()
-            } else {
-                live.as_deref() != Some(baseline.as_str())
-            };
-            if moved {
-                push_focus!(false, "skipped", false, Some("foreground-changed"));
-                stats.held += 1;
-                continue;
-            }
         }
         if !effects.mark_focus_spent(&request.id) {
             push_focus!(false, "skipped", false, Some("already-spent"));

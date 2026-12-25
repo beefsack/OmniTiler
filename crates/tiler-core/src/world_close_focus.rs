@@ -466,29 +466,6 @@ impl WorldTransaction<'_> {
         issuing_revision: u64,
         predecessor: Option<u64>,
     ) {
-        // Rapid split-report closes: the pending survivor itself closes
-        // before it ever held native focus. Capture its frozen domain as
-        // the closing origin before retirement drops it as target-closed;
-        // the next survivor is then re-frozen from that same source.
-        let pending_origin = if report.inventory_complete && report.foreground_known {
-            self.world.focus.pending_focus.as_ref().and_then(|pending| {
-                if pending.cause == FocusRequestCause::PositiveClose
-                    && report.closed.contains(&pending.target)
-                {
-                    Some((
-                        pending.target.clone(),
-                        DomainKey {
-                            output: pending.output.clone(),
-                            workspace: WorkspaceId(pending.workspace.clone()),
-                        },
-                    ))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
         self.retire_pending_focus(report, predecessor);
         // Incomplete inventory, bare absence, or duplicate silence never
         // qualifies: positive close evidence only.
@@ -505,29 +482,28 @@ impl WorldTransaction<'_> {
         // the last accepted report, never local per-domain session focus:
         // floats are not tiled-linked, other outputs sort first, and an
         // empty first domain must not veto a focused close elsewhere. A
-        // nonempty prior focus was proven known by report validation. The
-        // one exception is a pending positive-close survivor closing in a
-        // split second report: its frozen domain is the origin then.
+        // nonempty prior focus was proven known by report validation.
+        // A pending positive-close survivor that itself closes before it
+        // ever held focus does not re-freeze an alternate from its frozen
+        // domain: that origin is indistinguishable from a stale inert
+        // request firing after user intent moved on (or from another
+        // display), so the host fallback for the second close stands.
         let cohort: std::collections::BTreeSet<WindowId> = report.closed.iter().cloned().collect();
-        let source = if let Some((_target, frozen)) = pending_origin {
-            frozen
-        } else {
-            let prior = self.world.prior_context.prev_focused_global.clone();
-            if prior.is_empty() {
-                return;
-            }
-            let focused_window = WindowId(prior);
-            if !cohort.contains(&focused_window) {
-                return;
-            }
-            // Ordinary float close uses its retained source home: the recency
-            // survivor still comes from the source domain. Members still carry
-            // the pre-reconcile home here; staged homing is post-classification
-            // and already dropped the closed lifetime.
-            match self.core_homing(&focused_window) {
-                Some(source) => source,
-                None => return,
-            }
+        let prior = self.world.prior_context.prev_focused_global.clone();
+        if prior.is_empty() {
+            return;
+        }
+        let focused_window = WindowId(prior);
+        if !cohort.contains(&focused_window) {
+            return;
+        }
+        // Ordinary float close uses its retained source home: the recency
+        // survivor still comes from the source domain. Members still carry
+        // the pre-reconcile home here; staged homing is post-classification
+        // and already dropped the closed lifetime.
+        let source = match self.core_homing(&focused_window) {
+            Some(source) => source,
+            None => return,
         };
         // Background close on a non-current workspace/Space reflows only:
         // no activation, no request. The gate only applies where the core

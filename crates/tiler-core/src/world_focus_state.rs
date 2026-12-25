@@ -50,6 +50,15 @@ pub(crate) struct FocusState {
     /// starts empty and close selection then falls back to the tiled
     /// return order and deterministic float order.
     pub(crate) focus_recency: Vec<WindowId>,
+    /// Host fallback observed in a close report whose fresh correction
+    /// rejected it, so canonical recording skipped it there. It records
+    /// later, once: when the correction has retired unapplied (vetoed,
+    /// failed, or superseded) and that window is still the observed
+    /// focus, its focus was user intent after all (or the correction is
+    /// gone); while the correction is still pending it stays unrecorded
+    /// so a slow adapter cannot corrupt recency ahead of the survivor.
+    /// Cleared when a different window is observed focused instead.
+    pub(crate) skipped_close_fallback: Option<WindowId>,
     pub(crate) logical_focus_cursor: Option<WindowId>,
     pub(crate) detached_cursor_guards: BTreeMap<OutputId, DetachedCursorGuard>,
     pub(crate) batch_base_focus: BTreeMap<DomainKey, Option<WindowId>>,
@@ -78,6 +87,7 @@ impl FocusState {
             fresh_focus: FreshFocusMemory::default(),
             last_active_window: BTreeMap::new(),
             focus_recency: Vec::new(),
+            skipped_close_fallback: None,
             logical_focus_cursor: None,
             detached_cursor_guards: BTreeMap::new(),
             batch_base_focus: BTreeMap::new(),
