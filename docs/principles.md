@@ -71,8 +71,10 @@ Durable project trade-off rules, approved by the user.
   - Key on window state, not on "is this a game". Keep exclusive or borderless
     fullscreen windows untouched (never tiled, resized, refocused, overlaid
     with borders, highlights or panels, or moved unasked); treat windowed games
-    as ordinary windows. When fullscreen detection is uncertain, prefer leaving
-    the window alone.
+    as ordinary windows. When a window's fullscreen state is unreadable or
+    ambiguous, prefer leaving the window alone. A window known not to be
+    fullscreen, including a maximised one, is an ordinary window, whether or
+    not it's a game.
   - Explicit user actions apply to fullscreen windows as workspace members and
     always reach core ([Layering](#layering)), using the same keys without
     special cases beyond these safety rules.
