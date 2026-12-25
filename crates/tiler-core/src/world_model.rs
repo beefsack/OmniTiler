@@ -690,10 +690,18 @@ impl WorldTransaction<'_> {
                     if source == target {
                         continue;
                     }
-                    // Observed on the origin screen: the return carries it
-                    // without actuation; only truly stray members move.
-                    // Unknown output never counts as observed on origin.
-                    if fact.output.as_ref() == Some(&origin_id) {
+                    // Observed on the origin screen at the moved row
+                    // itself: the return carries it without actuation;
+                    // only truly stray members move. A fact on the
+                    // origin screen but receipted to a *different*
+                    // owned workspace stays separate (disconnect /
+                    // reconnect keeps the two workspaces apart), so
+                    // its return transfer still fires. Unknown output
+                    // never counts as observed on origin.
+                    if fact.output.as_ref() == Some(&origin_id)
+                        && self.effective_logical_receipt(fact).as_deref()
+                            == Some(moved_id.as_str())
+                    {
                         continue;
                     }
                     fresh_members.push((window.clone(), target, source));

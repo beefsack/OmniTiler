@@ -1267,6 +1267,95 @@ fn present_transfer_to_unreadable_target_holds_not_controlled() {
 }
 
 #[test]
+fn floating_source_transfer_to_unreadable_target_holds_at_target() {
+    // Note 1: the mover's source scope is floating (set before the
+    // send, so no tiling flip settles the transfer), so the floating
+    // lane would emit it at the stale source (Untouched) before the
+    // retained-lifetime backstop can home it at the unreadable
+    // target. It must skip the floating emission and publish the
+    // backstop Hold row at the transfer target, exactly like a
+    // tiled source.
+    let mut engine = engine();
+    let boot = accepted(
+        &mut engine,
+        &two_output_report(
+            1,
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        ),
+    );
+    let home = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("win-a boot row");
+    let (home_out, home_ws) = (home.output.0.clone(), home.workspace.clone());
+    let mut float_report = two_output_report(
+        2,
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+    );
+    float_report.command_seq = Some(2);
+    float_report.command = Some(WorldCommand::SetWorkspaceTiling {
+        output: OutputId(home_out),
+        workspace: crate::directional::WorkspaceId(home_ws),
+        tiled: false,
+    });
+    accepted(&mut engine, &float_report);
+    let mut send_report = two_output_report(
+        3,
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+    );
+    send_report.focused_global = "win-a".to_owned();
+    send_report.foreground_known = true;
+    send_report.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    send_report.command_seq = Some(3);
+    send_report.command = Some(WorldCommand::SendDirectional {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+        direction: crate::directional::Direction::Right,
+        follow: false,
+    });
+    let sent = accepted(&mut engine, &send_report);
+    let transfer = sent
+        .transfers
+        .iter()
+        .find(|transfer| {
+            matches!(&transfer.kind, crate::world_report::TransferKind::Window(w) if w.0 == "win-a")
+        })
+        .expect("send from a floating source leaves an outstanding transfer");
+    let (target_out, target_ws) = (
+        transfer.target_output.0.clone(),
+        transfer.target_workspace.clone(),
+    );
+    let mut bad_screen = screen("out-b", 800);
+    bad_screen.complete = false;
+    let report = report_full(
+        4,
+        4,
+        vec![screen("out-a", 0), bad_screen],
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    let reply = accepted(&mut engine, &report);
+    assert!(scope_hold(&reply, &target_out, &target_ws));
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("floating-source mover keeps exactly one row");
+    assert!(
+        matches!(row.membership_authority, ScopeAuthority::Hold(_)),
+        "floating-source mover to an unreadable target holds, got {:?} at {} {}",
+        row.membership_authority,
+        row.output.0,
+        row.workspace
+    );
+    assert_eq!(row.output.0, target_out);
+    assert_eq!(row.workspace, target_ws, "retained target home, held");
+}
+
+#[test]
 fn present_window_transfer_not_stalled_by_incomplete_inventory() {
     // The same incomplete inventory with the transferred window
     // present (another window omitted) must not stall the ordinary

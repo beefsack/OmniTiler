@@ -349,8 +349,16 @@ impl WorldTransaction<'_> {
                 };
                 for window in &domain.windows {
                     // Floating rows here; redirected movers ride the
-                    // target homing below (one homing).
-                    if redirect.contains_key(&window.window.0) {
+                    // target homing below (one homing). A mover whose
+                    // transfer target is another homing emits nothing
+                    // here either: the backstop carries it as a Hold
+                    // at the target, never an Untouched row at the
+                    // source that would drop the transfer.
+                    if redirect.contains_key(&window.window.0)
+                        || self
+                            .transfer_target_for(&window.window)
+                            .is_some_and(|target| target != key)
+                    {
                         continue;
                     }
                     if !emitted.insert(window.window.0.clone()) {
@@ -374,7 +382,11 @@ impl WorldTransaction<'_> {
                     });
                 }
                 for window in &domain.minimized {
-                    if redirect.contains_key(&window.0) {
+                    if redirect.contains_key(&window.0)
+                        || self
+                            .transfer_target_for(window)
+                            .is_some_and(|target| target != key)
+                    {
                         continue;
                     }
                     if !emitted.insert(window.0.clone()) {

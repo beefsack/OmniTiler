@@ -119,6 +119,21 @@ describe("shared native roster apply", () => {
         assert.deepEqual(calls, []);
     });
 
+    it("reports a structured refusal when the live witness contradicts an unstarted plan", () => {
+        const { plan, host, calls, homes, state } = setup();
+        // An earlier in-flight setter has already landed the mover on
+        // the plan's target native, so the live witness contradicts
+        // the plan baseline before any step of this plan spends.
+        homes.set("mover", { out: "out-a", native: "n-b" });
+        const result = applyWorldRoster(plan, host, state);
+        assert.equal(result.stopped, "preflight");
+        assert.deepEqual(calls, []);
+        assert.deepEqual(result.feedback?.steps, [
+            { step: "move", status: "refused", before: null, after: null },
+        ]);
+        assert.ok(encodeV4RosterFeedback(result.feedback!) !== null, "refusal encodes on the wire");
+    });
+
     it("holds an unreadable append baseline without spending and retries preflight once readable", () => {
         const { plan, host, calls, state } = setup(true);
         const read = host.read;

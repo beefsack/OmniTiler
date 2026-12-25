@@ -333,6 +333,51 @@ export function applyWorldRoster(plan: WorldRosterPlan, host: WorldRosterHost, s
             const native = live?.currents.get(out);
             return isOpaqueId(native) ? { kind: "current", native } : null;
         };
+        // Structured witness refusal: with no arrival in flight, a
+        // fresh readable witness that contradicts the expected state
+        // means an earlier setter already landed outside this plan
+        // (or the topology moved under it) and no step of this plan
+        // can spend against its baseline. Report the first unproved
+        // step refused with no readback so core releases the plan and
+        // replans from live facts instead of wedging on preflight.
+        // Unreadable or stale witnesses keep the plain hold: there is
+        // no evidence to act on yet. Core bounds replans because the
+        // refusal is correlated to this plan revision and the replan
+        // baselines on the landed facts, so the mismatch cannot
+        // recur for the same state.
+        const refuseStaleWitness = (): WorldRosterResult | null => {
+            if (retained.pending !== null || !fresh()) return null;
+            const live = host.read();
+            if (live === null || matchesWitness(expected, live)) return null;
+            // Only a step subject contradicting its own preimage is a
+            // landed-setter witness refusal. Extra occupancy or a
+            // stray order entry is a plain hold: it may clear on the
+            // next capture without any plan spending.
+            const memberMoved = plan.members.some((row) => {
+                if (proved(row.step)) return false;
+                const home = sampleHome(row.win);
+                if (home !== null) return !sameHome(home, row.before);
+                // No home on a readable witness: the mover is gone
+                // (closed), which contradicts its preimage just as a
+                // landed setter does. core treats closed as known.
+                return !Array.from(live.occupants.values()).some((occupants) => occupants.has(row.win));
+            });
+            const viewMoved = plan.views.some((row) => {
+                const current = live.currents.get(row.out);
+                return !proved(row.step) && current !== undefined && current !== row.before;
+            });
+            if (!memberMoved && !viewMoved) return null;
+            let step: string | undefined;
+            for (const slot of plan.slots) {
+                if (slot.kind === "append" && !proved(slot.step)) { step = slot.step; break; }
+            }
+            step ??= plan.members.find((row) => !proved(row.step))?.step
+                ?? plan.views.find((row) => !proved(row.step))?.step
+                ?? plan.removals.find((row) => !proved(row.step))?.step;
+            if (step === undefined) return null;
+            steps.set(step, { step, status: "refused", before: null, after: null });
+            return terminal("preflight");
+        };
         const refuseArrival = (pending: PendingArrival, after: WorldRosterReadback | null, stop: Stop): WorldRosterResult => {
             retained.pending = null;
             steps.set(pending.row.step, { step: pending.row.step, status: "refused", before: pending.before, after });
@@ -386,9 +431,11 @@ export function applyWorldRoster(plan: WorldRosterPlan, host: WorldRosterHost, s
             const stop = finishArrival(retained.pending);
             if (stop !== null) return stop;
         }
-        if (checked() === null) return result(state.interrupted ? "reentrant" : "preflight");
+        if (checked() === null) return refuseStaleWitness() ?? result(state.interrupted ? "reentrant" : "preflight");
         for (const row of plan.members) {
-            if (!proved(row.step) && (!sameHome(sampleHome(row.win), row.before) || !fresh())) return result("preflight");
+            if (!proved(row.step) && (!sameHome(sampleHome(row.win), row.before) || !fresh())) {
+                return refuseStaleWitness() ?? result("preflight");
+            }
         }
         const dispatch = (
             step: string,
@@ -445,9 +492,11 @@ export function applyWorldRoster(plan: WorldRosterPlan, host: WorldRosterHost, s
             const native = resolve(row.target);
             if (native === undefined || !row.deps.every(proved)) return result("blocked");
             if (!proved(row.step)) {
-                if (checked() === null) return result("blocked");
+                if (checked() === null) return refuseStaleWitness() ?? result("blocked");
                 const before = sampleHome(row.win);
-                if (before === null || !sameHome(before, row.before) || !fresh()) return result("blocked");
+                if (before === null || !sameHome(before, row.before) || !fresh()) {
+                    return refuseStaleWitness() ?? result("blocked");
+                }
                 const stop = dispatchArrival({ kind: "member", row, before, native }, () => host.move(row.win, row.out, native));
                 if (stop !== null) return stop;
             }

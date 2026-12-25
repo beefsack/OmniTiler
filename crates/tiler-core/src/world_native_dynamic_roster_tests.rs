@@ -3089,14 +3089,31 @@ fn returning_display_seeding_claims_one_owned_workspace_once() {
         deduped.len(),
         "no workspace named twice: {ring:?}"
     );
+    // Seeding really ran: the claimed workspace is bound to native-1
+    // on the returning display (without seeding the ring gains the id
+    // unbound and this assertion fails).
+    let bound = back_reply
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.id == ring_b[0])
+        .and_then(|row| row.native_binding.clone());
+    assert_eq!(
+        bound.as_deref(),
+        Some("native-1"),
+        "owned workspace seeded onto native-1: {:?}",
+        back_reply.workspaces
+    );
 }
 
 #[test]
 fn returning_display_seeding_keeps_second_owned_workspace() {
     // Two different owned workspaces' windows report on one native of
-    // the returning display: `find_map` claims only the first fact's
-    // workspace for that native, and homing follows the native, so
-    // both windows home there and the other workspace is pruned.
+    // the returning display. Seeding claims only the first fact's
+    // workspace for that native, but the second workspace must stay
+    // separate (docs/decisions/workspaces.md: displaced layouts are
+    // never merged, and returning workspaces go back with their
+    // then-current contents): its member keeps a return transfer to
+    // its own workspace instead of adopting the seeded native's id.
     fn obs_n(out: &str, counts: [u32; 3]) -> NativeObservation {
         let mut row = obs(out, &["native-1", "native-2", "native-3"], "native-1");
         for (slot, count) in row.occupancy.iter_mut().zip(counts) {
@@ -3181,18 +3198,29 @@ fn returning_display_seeding_keeps_second_owned_workspace() {
     back.native = vec![obs_n("out-a", [3, 0, 0]), obs_n("out-b", [3, 0, 0])];
     let back_reply = accepted(&mut engine, &back);
     let ring = ring_ids(&back_reply, "out-b");
-    // Homing follows the native: both windows report on native-1, so
-    // both home to the workspace seeded for that native (the first
-    // fact's); the other owned workspace is left empty and pruned.
+    // Both owned workspaces survive on the returning ring: the
+    // seeded native-1 claim names b0 once, and b1 (whose member
+    // reported on the same native) is kept by its return transfer
+    // instead of being merged into b0.
     assert_eq!(
         ring.iter().filter(|id| **id == ring_b[0]).count(),
         1,
         "first claimed workspace survives once: {ring:?}"
     );
     assert_eq!(
+        ring.iter().filter(|id| **id == ring_b[1]).count(),
+        1,
+        "second owned workspace survives on the returning ring: {ring:?}"
+    );
+    assert_eq!(
         member_home(&engine, "win-d"),
+        Some(("out-b".to_owned(), ring_b[1].clone())),
+        "second window stays in its own workspace"
+    );
+    assert_eq!(
+        member_home(&engine, "win-b"),
         Some(("out-b".to_owned(), ring_b[0].clone())),
-        "second window homes by its reported native"
+        "first window stays in its own workspace"
     );
     let mut deduped = ring.clone();
     deduped.sort();
@@ -3704,4 +3732,1045 @@ fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
     assert_eq!(request6.target, WindowId("win-b".to_owned()));
     assert_eq!(request6.output.0, "out-b");
     assert_eq!(request6.workspace, ring_b[0]);
+}
+
+// --- Patch 5B regressions (external review of 8f05ef53) ---
+
+fn p5b_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation")
+}
+
+fn p5b_scr(out: &str, x: i32, serial: &str) -> crate::world_report::ScreenReport {
+    let mut row = screen(out, x);
+    row.identity.manufacturer = Some("Acme".to_owned());
+    row.identity.model = Some(format!("{out}-model"));
+    row.identity.serial = Some(serial.to_owned());
+    row
+}
+
+fn p5b_obs(out: &str, counts: [u32; 2]) -> NativeObservation {
+    let mut row = obs(out, &["native-1", "native-2"], "native-1");
+    row.occupancy[0].count = Some(counts[0]);
+    row.occupancy[1].count = Some(counts[1]);
+    row
+}
+
+fn p5b_feedback(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    feedback: &crate::world_roster::RosterFeedback,
+) -> WorldReplyV4 {
+    let run = engine
+        .handle_report_with_roster_feedback_and_prepare(
+            report,
+            &[],
+            &crate::world_admit_v4::StructuralCoreAdmissionGate,
+            feedback,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .unwrap_or_else(|e| match e {});
+    match run.outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    }
+}
+
+fn p5b_obs3(out: &str, counts: [u32; 3]) -> NativeObservation {
+    let mut row = obs(out, &["native-1", "native-2", "native-3"], "native-1");
+    for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+        slot.count = Some(count);
+    }
+    row
+}
+
+#[test]
+fn unproved_plan_survives_transient_held_screen_and_incomplete_inventory() {
+    // F2: a healthy pending plan baselined on {out-a, out-b} must not
+    // be released when out-b is only transiently held (absent from
+    // screens, present in held_screens) or when inventory is
+    // incomplete. Release requires a complete report with no held
+    // screens and at least one screen.
+    use crate::world_report::{AuthorityScope, HeldScreenRow, RowDiagnostic, RowDiagnosticLane};
+    let mut engine = p5b_engine();
+    let facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-x", "out-a", "native-2", 60),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ]
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs3("out-a", [1, 1, 0]), p5b_obs3("out-b", [1, 0, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "boot forms no plan"
+    );
+    // Report 2: explicit send creates a healthy pending plan.
+    let mut send = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        facts(),
+        vec![],
+        "win-x",
+        Some(2),
+        Some(WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-x".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(ring_a[0].clone()),
+            follow: false,
+        }),
+    );
+    send.native = vec![p5b_obs3("out-a", [1, 1, 0]), p5b_obs3("out-b", [1, 0, 0])];
+    accepted(&mut engine, &send);
+    // Report 2b: the send lands (win-x factually on native-1); the
+    // proved transfer prunes its old workspace and a shared-roster
+    // plan goes pending with the send's transfer in transfer_ids.
+    let mut landed = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-x", "out-a", "native-1", 60),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    landed.native = vec![p5b_obs3("out-a", [2, 0, 0]), p5b_obs3("out-b", [1, 0, 0])];
+    accepted(&mut engine, &landed);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("send plan pending")
+        .clone();
+    assert_eq!(
+        plan.baseline_currents
+            .keys()
+            .map(|out| out.0.clone())
+            .collect::<Vec<_>>(),
+        vec!["out-a".to_owned(), "out-b".to_owned()],
+        "plan baselined on both displays"
+    );
+    // Report 4: out-b transiently held/unreadable before feedback.
+    let mut held = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-x", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    held.native = vec![p5b_obs3("out-a", [2, 0, 0])];
+    held.held_screens = vec![HeldScreenRow {
+        output: OutputId("out-b".to_owned()),
+        ordinal: 1,
+        diagnostic: RowDiagnostic {
+            scope: AuthorityScope::Output(OutputId("out-b".to_owned())),
+            row: RowDiagnosticLane::Screen,
+            id: Some("out-b".to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }];
+    accepted(&mut engine, &held);
+    assert_eq!(
+        engine
+            .desired_shared_roster_plan()
+            .map(|plan| plan.operation_id.clone()),
+        Some(plan.operation_id.clone()),
+        "held screen does not release a healthy unproved plan"
+    );
+    // Report 5: inventory incomplete, out-b omitted.
+    let mut gapped = held.clone();
+    gapped.observation_seq = 5;
+    gapped.request_seq = 5;
+    gapped.request_id = "req-5".to_owned();
+    gapped.held_screens = Vec::new();
+    gapped.inventory_complete = false;
+    accepted(&mut engine, &gapped);
+    assert_eq!(
+        engine
+            .desired_shared_roster_plan()
+            .map(|plan| plan.operation_id.clone()),
+        Some(plan.operation_id.clone()),
+        "incomplete inventory does not release a healthy unproved plan"
+    );
+}
+
+#[test]
+fn release_keeps_displaced_transfer_on_third_display() {
+    // F3 variant A: out-b disconnects (policy transfer pending), then
+    // an unrelated third display connects before the plan proves.
+    // The displaced transfer is still valid (target live, source
+    // still displaced), so release must keep it: win-b stays in its
+    // own displaced workspace instead of merging into out-a's.
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "disconnect plan pending"
+    );
+    let mut third = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-c", 3840, "SN-C")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    third.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-c", [0, 0])];
+    accepted(&mut engine, &third);
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-a".to_owned(), ring_b[0].clone())),
+        "displaced window keeps its own workspace on an unrelated hotplug"
+    );
+}
+
+#[test]
+fn release_keeps_explicit_send_on_unrelated_hotplug() {
+    // F3 variant B: an explicit send sits in the pending plan's
+    // transfer_ids; an unrelated display connects before feedback.
+    // Source and target are both still live, so the send must
+    // survive the release and ride the replanned reply.
+    let mut engine = p5b_engine();
+    let facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-x", "out-a", "native-2", 60),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ]
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs3("out-a", [1, 1, 0]), p5b_obs3("out-b", [1, 0, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "boot forms no plan"
+    );
+    let mut send = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        facts(),
+        vec![],
+        "win-x",
+        Some(2),
+        Some(WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-x".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(ring_a[0].clone()),
+            follow: false,
+        }),
+    );
+    send.native = vec![p5b_obs3("out-a", [1, 1, 0]), p5b_obs3("out-b", [1, 0, 0])];
+    let sent_reply = accepted(&mut engine, &send);
+    assert!(
+        has_transfer(
+            &sent_reply,
+            &ring_a[0],
+            &TransferKind::Window(WindowId("win-x".to_owned()))
+        ),
+        "send transfer minted: {:?}",
+        sent_reply.transfers
+    );
+    // Report 2b: the send lands (win-x factually on native-1); the
+    // proved transfer prunes its old workspace and a shared-roster
+    // plan goes pending with the send's transfer in transfer_ids.
+    let mut landed = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-x", "out-a", "native-1", 60),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    landed.native = vec![p5b_obs3("out-a", [2, 0, 0]), p5b_obs3("out-b", [1, 0, 0])];
+    accepted(&mut engine, &landed);
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "send plan pending"
+    );
+    let mut third = report_full(
+        4,
+        4,
+        vec![
+            p5b_scr("out-a", 0, "SN-A"),
+            p5b_scr("out-b", 1920, "SN-B"),
+            p5b_scr("out-c", 3840, "SN-C"),
+        ],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-x", "out-a", "native-1", 60),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    third.native = vec![
+        p5b_obs3("out-a", [2, 0, 0]),
+        p5b_obs3("out-b", [1, 0, 0]),
+        p5b_obs3("out-c", [0, 0, 0]),
+    ];
+    let reply3 = accepted(&mut engine, &third);
+    let transfer = reply3
+        .transfers
+        .iter()
+        .find(|transfer| matches!(&transfer.kind, TransferKind::Window(w) if w.0 == "win-x"))
+        .expect("explicit send survives an unrelated hotplug release");
+    assert_eq!(transfer.target_output.0, "out-a");
+    assert_eq!(transfer.target_workspace, ring_a[0]);
+}
+
+#[test]
+fn witness_refusal_replans_stuck_unstarted_plan() {
+    // F1: P1's setter is still in flight when out-b returns; P1 is
+    // released and P2 baselined on the pre-landing facts. The setter
+    // then lands (win-b on native-2), so P2's witness can never
+    // match and KWin stops at preflight. The adapter's structured
+    // witness refusal (refused first step, no readbacks) must make
+    // core release P2 and replan from the landed facts, not wedge.
+    use crate::world_roster::{RosterFeedback, RosterStepFeedback, RosterStepStatus};
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &boot);
+    // Report 2: out-b disconnects; P1 pending, setter in flight.
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    assert!(engine.desired_shared_roster_plan().is_some(), "P1 pending");
+    // Report 3: unchanged facts, no feedback (setter still flying).
+    let mut flying = disc.clone();
+    flying.observation_seq = 3;
+    flying.request_seq = 3;
+    flying.request_id = "req-3".to_owned();
+    accepted(&mut engine, &flying);
+    // Report 4: out-b returns, win-b still captured at native-1.
+    // P1 releases on the topology change; P2 baselines on these facts.
+    let mut back = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &back);
+    let plan2 = engine
+        .desired_shared_roster_plan()
+        .expect("P2 replanned at the return")
+        .clone();
+    let step2 = plan2
+        .members
+        .iter()
+        .find(|member| member.window.0 == "win-b")
+        .map(|member| member.step_id.clone())
+        .or_else(|| plan2.members.first().map(|member| member.step_id.clone()))
+        .expect("P2 has a win-b member step");
+    // Report 5: P1's setter lands (win-b on native-2); KWin reports
+    // the structured witness refusal for P2 instead of feedback.
+    let mut landed = report_full(
+        5,
+        5,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    landed.native = vec![p5b_obs("out-a", [1, 1]), p5b_obs("out-b", [1, 1])];
+    let refusal = RosterFeedback {
+        operation_id: plan2.operation_id.clone(),
+        generation: plan2.generation.clone(),
+        revision: plan2.revision,
+        steps: std::collections::BTreeMap::from([(
+            step2,
+            RosterStepFeedback {
+                status: RosterStepStatus::Refused,
+                before: None,
+                after: None,
+            },
+        )]),
+    };
+    p5b_feedback(&mut engine, &landed, &refusal);
+    let plan3 = engine
+        .desired_shared_roster_plan()
+        .expect("stuck P2 is replanned from the landed facts, not wedged")
+        .clone();
+    assert_ne!(
+        plan3.operation_id, plan2.operation_id,
+        "P2 released on the witness refusal"
+    );
+    let member3 = plan3
+        .members
+        .iter()
+        .find(|member| member.window.0 == "win-b")
+        .expect("replanned plan still carries win-b home");
+    assert_eq!(
+        member3.before.native, "native-2",
+        "replan baselines on the landed fact: {:?}",
+        plan3.members
+    );
+    // Report 6: steady facts, no feedback. The replanned plan must
+    // not loop-release: it stays pending as the same operation.
+    let mut steady = landed.clone();
+    steady.observation_seq = 6;
+    steady.request_seq = 6;
+    steady.request_id = "req-6".to_owned();
+    accepted(&mut engine, &steady);
+    assert_eq!(
+        engine
+            .desired_shared_roster_plan()
+            .map(|plan| plan.operation_id.clone()),
+        Some(plan3.operation_id.clone()),
+        "steady state does not re-trigger release"
+    );
+}
+
+#[test]
+fn witness_refusal_replans_when_occupant_closed() {
+    // F1: P1's setter is still in flight when out-b returns; P1 is
+    // released and P2 baselined on the pre-landing facts. The setter
+    // then lands (win-b on native-2), so P2's witness can never
+    // match and KWin stops at preflight. The adapter's structured
+    // witness refusal (refused first step, no readbacks) must make
+    // core release P2 and replan from the landed facts, not wedge.
+    use crate::world_roster::{RosterFeedback, RosterStepFeedback, RosterStepStatus};
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &boot);
+    // Report 2: out-b disconnects; P1 pending, setter in flight.
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    assert!(engine.desired_shared_roster_plan().is_some(), "P1 pending");
+    // Report 3: unchanged facts, no feedback (setter still flying).
+    let mut flying = disc.clone();
+    flying.observation_seq = 3;
+    flying.request_seq = 3;
+    flying.request_id = "req-3".to_owned();
+    accepted(&mut engine, &flying);
+    // Report 4: out-b returns, win-b still captured at native-1.
+    // P1 releases on the topology change; P2 baselines on these facts.
+    let mut back = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &back);
+    let plan2 = engine
+        .desired_shared_roster_plan()
+        .expect("P2 replanned at the return")
+        .clone();
+    let step2 = plan2
+        .members
+        .iter()
+        .find(|member| member.window.0 == "win-b")
+        .map(|member| member.step_id.clone())
+        .or_else(|| plan2.members.first().map(|member| member.step_id.clone()))
+        .expect("P2 has a win-b member step");
+    // Report 5: P1's setter lands (win-b on native-2) and win-a
+    // (a non-mover baseline occupant) has closed; KWin reports the
+    // structured witness refusal for P2 instead of feedback. A
+    // closed occupant is known-gone, not unreadable, so it must not
+    // block the witness release.
+    let mut landed = report_full(
+        5,
+        5,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![host_fact("win-b", "out-a", "native-2", 60)],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    landed.closed = vec![WindowId("win-a".to_owned())];
+    landed.native = vec![p5b_obs("out-a", [0, 1]), p5b_obs("out-b", [1, 1])];
+    let refusal = RosterFeedback {
+        operation_id: plan2.operation_id.clone(),
+        generation: plan2.generation.clone(),
+        revision: plan2.revision,
+        steps: std::collections::BTreeMap::from([(
+            step2,
+            RosterStepFeedback {
+                status: RosterStepStatus::Refused,
+                before: None,
+                after: None,
+            },
+        )]),
+    };
+    p5b_feedback(&mut engine, &landed, &refusal);
+    assert!(
+        engine
+            .world
+            .settlement
+            .shared_roster
+            .pending_plan()
+            .is_none_or(|plan| plan.operation_id != plan2.operation_id),
+        "closed occupant does not wedge P2: {:?}",
+        engine.world.settlement.shared_roster.pending_plan()
+    );
+    // P2 released on the witness refusal despite the closed
+    // occupant. The replan may legitimately be empty (win-b already
+    // sits on its landed slot); if a plan exists it is fresh and
+    // baselines on the landed fact.
+    if let Some(plan3) = engine.desired_shared_roster_plan() {
+        assert_ne!(
+            plan3.operation_id, plan2.operation_id,
+            "P2 released on the witness refusal"
+        );
+        if let Some(member3) = plan3
+            .members
+            .iter()
+            .find(|member| member.window.0 == "win-b")
+        {
+            assert_eq!(
+                member3.before.native, "native-2",
+                "replan baselines on the landed fact: {:?}",
+                plan3.members
+            );
+        }
+    }
+    // Report 6: steady facts, no feedback. Nothing re-triggers.
+    let mut steady = landed.clone();
+    steady.observation_seq = 6;
+    steady.request_seq = 6;
+    steady.request_id = "req-6".to_owned();
+    accepted(&mut engine, &steady);
+    assert!(
+        engine
+            .desired_shared_roster_plan()
+            .is_none_or(|plan| plan.operation_id != plan2.operation_id),
+        "steady state does not re-trigger release"
+    );
+}
+
+#[test]
+fn witness_refusal_replans_when_mover_closed() {
+    // F1: P1's setter is still in flight when out-b returns; P1 is
+    // released and P2 baselined on the pre-landing facts. The setter
+    // then lands (win-b on native-2), so P2's witness can never
+    // match and KWin stops at preflight. The adapter's structured
+    // witness refusal (refused first step, no readbacks) must make
+    // core release P2 and replan from the landed facts, not wedge.
+    use crate::world_roster::{RosterFeedback, RosterStepFeedback, RosterStepStatus};
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &boot);
+    // Report 2: out-b disconnects; P1 pending, setter in flight.
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    assert!(engine.desired_shared_roster_plan().is_some(), "P1 pending");
+    // Report 3: unchanged facts, no feedback (setter still flying).
+    let mut flying = disc.clone();
+    flying.observation_seq = 3;
+    flying.request_seq = 3;
+    flying.request_id = "req-3".to_owned();
+    accepted(&mut engine, &flying);
+    // Report 4: out-b returns, win-b still captured at native-1.
+    // P1 releases on the topology change; P2 baselines on these facts.
+    let mut back = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &back);
+    let plan2 = engine
+        .desired_shared_roster_plan()
+        .expect("P2 replanned at the return")
+        .clone();
+    let step2 = plan2
+        .members
+        .iter()
+        .find(|member| member.window.0 == "win-b")
+        .map(|member| member.step_id.clone())
+        .or_else(|| plan2.members.first().map(|member| member.step_id.clone()))
+        .expect("P2 has a win-b member step");
+    // Report 5: the mover win-b has closed; KWin reports the
+    // structured witness refusal for P2 instead of feedback. The
+    // closed mover is known-gone, not unreadable, so the release
+    // must still fire and replan without it.
+    let mut landed = report_full(
+        5,
+        5,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![host_fact("win-a", "out-a", "native-1", 8)],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    landed.closed = vec![WindowId("win-b".to_owned())];
+    landed.native = vec![p5b_obs("out-a", [1, 0]), p5b_obs("out-b", [1, 1])];
+    let refusal = RosterFeedback {
+        operation_id: plan2.operation_id.clone(),
+        generation: plan2.generation.clone(),
+        revision: plan2.revision,
+        steps: std::collections::BTreeMap::from([(
+            step2,
+            RosterStepFeedback {
+                status: RosterStepStatus::Refused,
+                before: None,
+                after: None,
+            },
+        )]),
+    };
+    p5b_feedback(&mut engine, &landed, &refusal);
+    assert!(
+        engine
+            .world
+            .settlement
+            .shared_roster
+            .pending_plan()
+            .is_none_or(|plan| plan.operation_id != plan2.operation_id),
+        "closed mover does not wedge P2: {:?}",
+        engine.world.settlement.shared_roster.pending_plan()
+    );
+    // P2 released on the witness refusal despite the closed mover;
+    // any replan plan must not carry the closed mover.
+    if let Some(plan3) = engine.desired_shared_roster_plan() {
+        assert_ne!(
+            plan3.operation_id, plan2.operation_id,
+            "P2 released on the witness refusal"
+        );
+        assert!(
+            plan3
+                .members
+                .iter()
+                .all(|member| member.window.0 != "win-b"),
+            "closed mover needs no member step in the replan: {:?}",
+            plan3.members
+        );
+    }
+    // Report 6: steady facts, no feedback. Nothing re-triggers.
+    let mut steady = landed.clone();
+    steady.observation_seq = 6;
+    steady.request_seq = 6;
+    steady.request_id = "req-6".to_owned();
+    accepted(&mut engine, &steady);
+    assert!(
+        engine
+            .desired_shared_roster_plan()
+            .is_none_or(|plan| plan.operation_id != plan2.operation_id),
+        "steady state does not re-trigger release"
+    );
+}
+
+#[test]
+fn partly_proved_plan_releases_on_display_change() {
+    // Review note 4: a partly proved plan (append + member applied,
+    // views unproved) strands on a display change with no refusal:
+    // proved_order can never hold for the old screen set. The same
+    // baseline-stale release that covers unproved plans must release
+    // it and replan from live facts.
+    use crate::world_roster::{
+        RosterFeedback, RosterReadback, RosterSlot, RosterStepFeedback, RosterStepStatus,
+    };
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [2, 0]), p5b_obs("out-b", [2, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 0])];
+    accepted(&mut engine, &disc);
+    let plan1 = engine
+        .desired_shared_roster_plan()
+        .expect("P1 pending")
+        .clone();
+    // Report 3: append applied, member/views omitted (partly proved).
+    let mut applied = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    let mut obs3 = obs("out-a", &["native-1", "native-2", "native-3"], "native-1");
+    obs3.occupancy[0].count = Some(1);
+    obs3.occupancy[1].count = Some(1);
+    obs3.occupancy[2].count = Some(0);
+    applied.native = vec![obs3];
+    let mut steps = std::collections::BTreeMap::new();
+    let mut order = plan1.baseline.native_order.clone();
+    for slot in &plan1.slots {
+        if let RosterSlot::Append(step) = slot {
+            let before = order.clone();
+            order.push("native-3".to_owned());
+            steps.insert(
+                step.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Appended,
+                    before: Some(RosterReadback::Order(before)),
+                    after: Some(RosterReadback::Order(order.clone())),
+                },
+            );
+        }
+    }
+    let feedback = RosterFeedback {
+        operation_id: plan1.operation_id.clone(),
+        generation: plan1.generation.clone(),
+        revision: plan1.revision,
+        steps,
+    };
+    p5b_feedback(&mut engine, &applied, &feedback);
+    assert_eq!(
+        engine
+            .desired_shared_roster_plan()
+            .map(|plan| plan.operation_id.clone()),
+        Some(plan1.operation_id.clone()),
+        "partly proved plan still pends before any display change"
+    );
+    // Report 4: out-b returns; no refusal at all.
+    let mut back = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    // native-3 (appended under P1) is still in the returning order:
+    // the replan from live facts must retire the now-surplus empty
+    // desktop with a removal step, not strand it in the ring.
+    let mut back_obs = obs("out-a", &["native-1", "native-2", "native-3"], "native-1");
+    back_obs.occupancy[0].count = Some(1);
+    back_obs.occupancy[1].count = Some(0);
+    back_obs.occupancy[2].count = Some(0);
+    let mut back_obs_b = obs("out-b", &["native-1", "native-2", "native-3"], "native-1");
+    back_obs_b.occupancy[0].count = Some(1);
+    back_obs_b.occupancy[1].count = Some(0);
+    back_obs_b.occupancy[2].count = Some(0);
+    back.native = vec![back_obs, back_obs_b];
+    accepted(&mut engine, &back);
+    assert!(
+        engine
+            .desired_shared_roster_plan()
+            .is_none_or(|plan| plan.operation_id != plan1.operation_id),
+        "partly proved plan released on the display change: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+    // The removal may only materialize once the next steady report
+    // replans from the post-release settled state.
+    let mut steady = back.clone();
+    steady.observation_seq = 5;
+    steady.request_seq = 5;
+    steady.request_id = "req-5".to_owned();
+    let replanned = engine
+        .desired_shared_roster_plan()
+        .expect("replan from live facts after the partly proved release");
+    assert!(
+        replanned
+            .removals
+            .iter()
+            .any(|removal| removal.native == "native-3"),
+        "surplus native-3 gets a removal in the replan: {:?}",
+        replanned.removals
+    );
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-b".to_owned(), ring_b[0].clone())),
+        "win-b is home on the returned display"
+    );
+}
+
+#[test]
+fn returning_seeding_skips_unknown_sticky_fact() {
+    // Note 3: seeding must skip facts whose sticky state is not
+    // proved non-sticky (unknown counts as skippable, matching
+    // plan_shared_roster's fence), so the owned workspace claims
+    // the native of its proved-non-sticky member instead.
+    let mut engine = p5b_engine();
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-1", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [3, 0]), p5b_obs("out-b", [3, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&boot_reply, "out-b");
+    let mut disc = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 60),
+            host_fact("win-c", "out-a", "native-1", 112),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [3, 0])];
+    accepted(&mut engine, &disc);
+    assert!(engine.desired_shared_roster_plan().is_some());
+    // Return: win-c (sticky unknown) reports on native-1 first,
+    // win-b (proved non-sticky) on native-2; both in the one owned
+    // workspace b0.
+    let mut win_c = host_fact("win-c", "out-b", "native-1", 1928);
+    win_c.sticky = None;
+    let mut back = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            win_c,
+            host_fact("win-b", "out-b", "native-2", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    back.native = vec![p5b_obs("out-a", [2, 1]), p5b_obs("out-b", [2, 1])];
+    let back_reply = accepted(&mut engine, &back);
+    let bound = back_reply
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.id == ring_b[0])
+        .and_then(|row| row.native_binding.clone());
+    assert_eq!(
+        bound.as_deref(),
+        Some("native-2"),
+        "unknown-sticky fact does not seed the returning slot: {:?}",
+        back_reply.workspaces
+    );
 }

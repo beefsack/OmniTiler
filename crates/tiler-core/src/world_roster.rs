@@ -646,9 +646,15 @@ impl WorldTransaction<'_> {
                             .raw_windows
                             .iter()
                             .find_map(|fact| {
+                                // Seeding a returning slot from a fact
+                                // needs known non-sticky membership: a
+                                // sticky or unknown-sticky fact may ride
+                                // any native, and a derived-sticky window
+                                // is not evidence for this slot either.
                                 if fact.output.as_ref() != Some(&output)
                                     || fact.native_workspace.as_deref() != Some(native.as_str())
-                                    || fact.sticky == Some(true)
+                                    || fact.sticky != Some(false)
+                                    || self.derived_for(&fact.window).sticky
                                 {
                                     return None;
                                 }

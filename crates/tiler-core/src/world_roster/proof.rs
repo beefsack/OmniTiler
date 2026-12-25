@@ -27,51 +27,139 @@ impl WorldTransaction<'_> {
         // One rule with the freeze guard in `freeze_shared_roster_focus`:
         // a plan owns focus only while it can resolve it, and it can
         // resolve nothing once the live displays no longer match the
-        // displays it was baselined on. An adapter whose witness stops
-        // matching (a display returned or left under the plan) sends
-        // no feedback for the plan, so an unproved plan would
-        // otherwise pend forever - and every grant it gates with it.
-        // Release it here when no step was proved and none was
-        // refused. "No step proved" does not prove no step ran: the
-        // KWin adapter arms its pending arrival and fires the setter
-        // (host.move / host.select) before readback, and can return
-        // pending with empty steps when the readback is unreadable
-        // (`dispatchArrival` in kwin/src/world-roster.ts), so an
-        // unproved step may already have moved a window or switched
-        // a view. Releasing is still safe because the next plan is
-        // built from live facts: a window the adapter moved already
-        // reports its new home, so no desktop is recreated and no
-        // move repeats. The plan's own retained transfers
-        // (`transfer_ids`, the same set `finish_shared_roster_epoch`
-        // drops) go with it: their members are rehomed by the live
-        // facts, and a stale retained transfer would keep gating
-        // focus on an output it no longer describes. Other retained
-        // transfers stay. A partly proved plan is not released: its
-        // latched proofs belong to steps the adapter really ran, and
-        // the epoch finishes by proof (or a refusal) instead.
-        let release_unstarted = pending.proofs.is_empty()
-            && pending.refused_obs.is_none()
+        // displays it was baselined on, or once the adapter reports a
+        // structured witness refusal (a refused step with no readback:
+        // the live witness contradicted the plan before it spent).
+        // Either signal can strand any pending plan - unproved,
+        // partly proved, or refused - so release covers all three.
+        // Releasing is safe because the next plan is built from live
+        // facts: a step the adapter already ran reports its landed
+        // home, so no desktop is recreated and no move repeats.
+        //
+        // The release fires only on a complete report (inventory
+        // complete, no held screens, at least one screen) newer than
+        // the plan, so a transiently unreadable display or a gapped
+        // inventory never releases a healthy plan. It cannot loop:
+        // at most one release per plan, gated on a newer observation;
+        // the replanned plan baselines on the live screens, so the
+        // topology signal stays false in steady state, and a witness
+        // refusal is emitted only for a plan whose witness already
+        // mismatched, which the replan from landed facts removes.
+        //
+        // The plan's retained transfers still valid ride through the
+        // release: a transfer whose target is live stays, except a
+        // policy transfer whose member is being reclaimed at its
+        // source homing (a displaced origin that is live again and
+        // owns the member's home now); a policy transfer whose
+        // origin is still displaced stays with it, as do return
+        // flights whose member home already left the source.
+        // Transfers whose target is gone drop. Other retained
+        // transfers stay.
+        let live_screens = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .map(|screen| screen.output.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let complete_report = self.world.staged.observation.inventory_complete
+            && self.world.staged.held_screens.is_empty()
+            && !live_screens.is_empty();
+        let topology_changed = live_screens
+            != pending
+                .plan
+                .baseline_currents
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+        // A structured witness refusal releases in the report it
+        // arrives on, only when every baseline occupant is readable
+        // (or known closed: gone is not unreadable) and the live
+        // occupants actually contradict the baseline: an ordinary
+        // no-readback refusal on matching evidence stays terminal
+        // refused work for the recovery path below, and an
+        // unreadable occupant authorizes nothing either.
+        let fresh_witness_refusal = pending.proofs.is_empty()
+            && matches!(pending.refused_obs, Some(seen) if seen == obs)
+            && pending.refused_without_readback
+            && pending
+                .plan
+                .baseline_occupants
+                .values()
+                .flat_map(|members| members.keys())
+                .all(|window| {
+                    self.world.staged.closes.contains(window)
+                        || self
+                            .world
+                            .staged
+                            .observation
+                            .raw_windows
+                            .iter()
+                            .any(|fact| {
+                                &fact.window == window
+                                    && !matches!(
+                                        fact.native_workspace,
+                                        crate::world_report::NativeWorkspaceFact::Null
+                                    )
+                            })
+                })
+            && !matches_baseline_occupants(pending, &self.world.staged);
+        let release_pending = complete_report
             && obs > pending.plan.observation_seq
-            && self
-                .world
-                .staged
-                .screens
-                .iter()
-                .map(|screen| screen.output.clone())
-                .collect::<std::collections::BTreeSet<_>>()
-                != pending
-                    .plan
-                    .baseline_currents
-                    .keys()
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-        if release_unstarted {
+            && (topology_changed || fresh_witness_refusal);
+        if release_pending {
             let transfer_ids = pending.transfer_ids.clone();
-            roster.pending = None;
+            let _released = roster.pending.take();
+            let mut drop_ids = std::collections::BTreeSet::new();
+            for transfer in &self.world.settlement.retained {
+                if !transfer_ids.contains(&transfer.target.operation_id) {
+                    continue;
+                }
+                // Reclaimed: a displacement flight (its source is a
+                // displaced origin) whose member facts back on that
+                // origin, or whose core home is the source homing
+                // again. Return flights source from the survivor, so
+                // they never match. (Settle runs before the return
+                // rekey lands in core homes, so the fact signal is
+                // the timely one here.)
+                let at_source = |window: &crate::directional::WindowId| {
+                    (self
+                        .world
+                        .workspace
+                        .displaced
+                        .contains_key(&transfer.source_output.0)
+                        && self
+                            .world
+                            .staged
+                            .facts
+                            .get(window)
+                            .and_then(|fact| fact.output.as_ref())
+                            == Some(&transfer.source_output))
+                        || self.core_homing(window).is_some_and(|home| {
+                            home.output == transfer.source_output
+                                && home.workspace.0 == transfer.source_workspace
+                        })
+                };
+                let member_reclaimed = transfer.policy
+                    && match &transfer.target.kind {
+                        crate::world_report::TransferKind::Window(window) => at_source(window),
+                        crate::world_report::TransferKind::Migration => {
+                            // All members reclaimed, never a partial
+                            // bounce: dropping the flight while any
+                            // member still rides it would strand that
+                            // member between homings.
+                            !transfer.members.is_empty() && transfer.members.iter().all(at_source)
+                        }
+                        crate::world_report::TransferKind::View => false,
+                    };
+                if member_reclaimed || !live_screens.contains(&transfer.target.target_output) {
+                    drop_ids.insert(transfer.target.operation_id.clone());
+                }
+            }
             self.world
                 .settlement
                 .retained
-                .retain(|transfer| !transfer_ids.contains(&transfer.target.operation_id));
+                .retain(|transfer| !drop_ids.contains(&transfer.target.operation_id));
             return;
         }
         if let Some(refused_obs) = pending.refused_obs {
