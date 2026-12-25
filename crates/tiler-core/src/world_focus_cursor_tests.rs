@@ -695,6 +695,18 @@ fn sole_mover_setup() -> (WorldEngine, String, String) {
     (engine, shown, other)
 }
 
+fn suppressed_b_fact() -> WindowFact {
+    let mut fact = fact("win-b", "out-a", 100);
+    fact.visibility.visible = Some(false);
+    fact.visibility.suppression_owned = Some(true);
+    fact.suppression_available = Some(true);
+    fact
+}
+
+fn windows_suppressed_b() -> Vec<WindowFact> {
+    vec![fact("win-a", "out-a", 0), suppressed_b_fact()]
+}
+
 fn send_b(target: &str, follow: bool) -> WorldCommand {
     WorldCommand::Send {
         window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
@@ -787,6 +799,369 @@ fn batched_focus_then_send_follow_keeps_pending_focus() {
         .clone()
         .expect("send with follow keeps pending focus on B");
     assert_eq!(pending.target.0, "win-b");
+}
+
+fn toggle_max_current() -> WorldCommand {
+    WorldCommand::ToggleMaximize {
+        window: crate::directional::WindowSubject::CurrentFocus,
+    }
+}
+
+fn disposition_of(settlements: &[BatchDisposition], seq: u64) -> &CommandDisposition {
+    &settlements
+        .iter()
+        .find(|settlement| settlement.seq == seq)
+        .expect("settlement present")
+        .disposition
+}
+
+/// Patch 5E item 1 (sole mover, observed focus): a stay-send of the
+/// focused sole window in the same batch must not let a later implicit
+/// command act on the window that left; it refuses as focus unknown.
+#[test]
+fn stay_send_of_focused_sole_window_then_implicit_refuses() {
+    let (mut engine, shown, _other) = sole_mover_setup();
+    run_batched(
+        &mut engine,
+        &report(5, windows(), "win-b", Some(20), Some(focus_cmd("win-b"))),
+        &[],
+    );
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(6, windows(), "win-b", Some(30), Some(send_b(&shown, false))),
+        &[BatchedCommand::new(31, toggle_max_current())],
+    );
+    assert_not_rejected(disposition_of(&settlements, 30), "stay-send B");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 31),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "implicit after stay-send of the focused sole window must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 31)
+    );
+}
+
+/// Patch 5E item 1 (suppression view switch): Focus(B) switches the
+/// view to B's sole workspace, the stay-send empties it, and a later
+/// implicit command in the same batch refuses instead of falling back
+/// to the observed foreground on the departed workspace.
+#[test]
+fn batched_focus_send_stay_then_implicit_refuses() {
+    let (mut engine, shown, _other) = sole_mover_setup();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(5, windows(), "win-a", Some(20), Some(focus_cmd("win-b"))),
+        &[
+            BatchedCommand::new(21, send_b(&shown, false)),
+            BatchedCommand::new(22, toggle_max_current()),
+        ],
+    );
+    assert_not_rejected(disposition_of(&settlements, 21), "stay-send B");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 22),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "implicit after batched focus+stay-send must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 22)
+    );
+}
+
+/// Patch 5E item 1 (survivor): when the stay-send of the focused
+/// window picks a replacement focus on the source workspace, a later
+/// implicit command in the same batch acts on that replacement.
+#[test]
+fn stay_send_of_focused_window_then_implicit_acts_on_survivor() {
+    let mut engine = engine();
+    let (boot, _) = run_batched(&mut engine, &observe(1, windows(), "win-b"), &[]);
+    let ring: Vec<String> = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let shown = boot
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("logical view");
+    let other = ring
+        .iter()
+        .find(|id| *id != &shown)
+        .expect("second workspace")
+        .clone();
+    let send_b_away = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: crate::directional::WorkspaceId(other),
+        follow: false,
+    };
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(2, windows(), "win-b", Some(10), Some(send_b_away)),
+        &[BatchedCommand::new(11, toggle_max_current())],
+    );
+    assert_not_rejected(disposition_of(&settlements, 10), "stay-send B");
+    assert_maximize_on(
+        disposition_of(&settlements, 11),
+        "win-a",
+        "implicit after stay-send must act on the source survivor",
+    );
+}
+
+/// Patch 5E item 2: [Focus(B), Send(B, stay)] in one batch must not
+/// resurrect the pending focus on C that Focus(B) superseded; the
+/// result matches the same commands in separate reports (none).
+#[test]
+fn batched_focus_send_stay_does_not_resurrect_prior_pending() {
+    fn abc() -> Vec<WindowFact> {
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            fact("win-c", "out-a", 200),
+        ]
+    }
+    fn select(workspace: &str) -> WorldCommand {
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        }
+    }
+    let mut engine = engine();
+    let boot = engine
+        .handle_report_v4_for_test(&observe(
+            1,
+            vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)],
+            "win-a",
+        ))
+        .expect("admission observes");
+    let ring: Vec<String> = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let shown = boot
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("logical view");
+    let other = ring
+        .iter()
+        .find(|id| *id != &shown)
+        .expect("second workspace")
+        .clone();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            2,
+            vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)],
+            "",
+            Some(10),
+            Some(select(&other)),
+        ),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select spare");
+    run_batched(&mut engine, &observe(3, abc(), "win-b"), &[]);
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(4, abc(), "win-a", Some(12), Some(select(&shown))),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select back");
+    // Prior pending focus on C, never actuated. The reported
+    // foreground stays win-a across this report and the batch below,
+    // so no observed foreground change retires it in between.
+    run_batched(
+        &mut engine,
+        &report(5, abc(), "win-a", Some(20), Some(focus_cmd("win-c"))),
+        &[],
+    );
+    let prior = engine
+        .tx(|tx| tx.world.focus.pending_focus.clone())
+        .expect("prior pending on C");
+    assert_eq!(prior.target.0, "win-c");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &report(6, abc(), "win-a", Some(30), Some(focus_cmd("win-b"))),
+        &[BatchedCommand::new(31, send_b(&shown, false))],
+    );
+    assert_not_rejected(disposition_of(&settlements, 31), "stay-send B");
+    assert_eq!(
+        reply.focus_request, None,
+        "same-batch Focus(B)+stay-send must not resurrect superseded pending C"
+    );
+    assert!(
+        engine.tx(|tx| tx.world.focus.pending_focus.is_none()),
+        "retained pending focus is gone, matching separate reports"
+    );
+}
+
+/// Patch 5E item 3A: cancelling the pending focus at stay-send
+/// acceptance settles any retained-selection binding naming it
+/// focusless, instead of stranding it waiting for feedback that
+/// will never arrive.
+#[test]
+fn stay_send_cancelling_pending_clears_retained_selection_effect() {
+    let (mut engine, shown, _other) = sole_mover_setup();
+    run_batched(
+        &mut engine,
+        &report(
+            5,
+            windows_suppressed_b(),
+            "win-a",
+            Some(20),
+            Some(focus_cmd("win-b")),
+        ),
+        &[],
+    );
+    let out_a = OutputId("out-a".to_owned());
+    let bound = engine.tx(|tx| {
+        tx.world
+            .settlement
+            .retained_selection
+            .get(&out_a)
+            .and_then(|binding| binding.effect.as_ref().map(|e| e.target.0.clone()))
+    });
+    assert_eq!(
+        bound,
+        Some("win-b".to_owned()),
+        "setup: suppression focus freezes a retained binding naming B"
+    );
+    // The adapter never actuated the selection focus (no feedback),
+    // but the host by now reports B as foreground on its workspace,
+    // so the stay-send of B itself executes.
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(6, windows(), "win-b", Some(30), Some(send_b(&shown, false))),
+        &[],
+    );
+    assert_not_rejected(disposition_of(&settlements, 30), "stay-send B");
+    let after = engine.tx(|tx| {
+        tx.world
+            .settlement
+            .retained_selection
+            .get(&out_a)
+            .and_then(|binding| binding.effect.as_ref().map(|e| e.target.0.clone()))
+    });
+    assert_eq!(
+        after, None,
+        "cancelled binding effect settles focusless instead of stranding"
+    );
+}
+
+/// Patch 5E item 3B: a same-batch suppression Focus(B) followed by a
+/// stay-send freezes the selection scopes for the view switch already
+/// committed to `views`, focusless.
+#[test]
+fn batched_suppression_focus_send_stay_freezes_selection_scopes() {
+    let (mut engine, shown, other) = sole_mover_setup();
+    let out_a = OutputId("out-a".to_owned());
+    let _ = engine.tx(|tx| tx.world.settlement.selection_scopes.remove(&out_a));
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            5,
+            windows_suppressed_b(),
+            "win-a",
+            Some(20),
+            Some(focus_cmd("win-b")),
+        ),
+        &[BatchedCommand::new(21, send_b(&shown, false))],
+    );
+    assert_not_rejected(disposition_of(&settlements, 21), "stay-send B");
+    assert!(
+        engine.tx(|tx| tx.world.settlement.selection_scopes.contains_key(&out_a)),
+        "committed view switch freezes selection scopes focusless"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.world.workspace.views.get("out-a").cloned()),
+        Some(other),
+        "the view switch itself stands"
+    );
+}
+
+/// Patch 5E item 2 (hover): whether a trailing refused command is
+/// present must not decide whether hover focus mints. With the
+/// cancel filter running before the hover pass, both batches mint
+/// the hover focus at the stay-send, exactly as separate reports do.
+#[test]
+fn batched_focus_send_stay_hover_not_trailing_dependent() {
+    fn setup() -> (WorldEngine, String) {
+        let mut engine = engine_with_hover();
+        let facts = || vec![fact("win-b", "out-a", 0), fact("win-h", "out-b", 800)];
+        let mut boot_report = observe(1, facts(), "win-b");
+        boot_report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        let (boot, _) = run_batched(&mut engine, &boot_report, &[]);
+        let ring: Vec<String> = boot
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-a")
+            .map(|row| row.id.clone())
+            .collect();
+        let shown = boot
+            .outputs
+            .iter()
+            .find(|row| row.output.0 == "out-a")
+            .and_then(|row| row.logical_view.clone())
+            .expect("logical view");
+        let other = ring
+            .iter()
+            .find(|id| *id != &shown)
+            .expect("second workspace")
+            .clone();
+        (engine, other)
+    }
+    fn batch(with_trailing_refused: bool) -> Option<String> {
+        let (mut engine, other) = setup();
+        let mut batch_report = report(
+            2,
+            vec![fact("win-b", "out-a", 0), fact("win-h", "out-b", 800)],
+            "win-b",
+            Some(20),
+            Some(focus_cmd("win-b")),
+        );
+        batch_report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        batch_report.cursor_hit = Some(WindowId("win-h".to_owned()));
+        batch_report.cursor = Some((810, 10));
+        let send_stay = WorldCommand::Send {
+            window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(other),
+            follow: false,
+        };
+        let mut queued = vec![BatchedCommand::new(21, send_stay)];
+        if with_trailing_refused {
+            queued.push(BatchedCommand::new(
+                22,
+                WorldCommand::MoveDirectional {
+                    window: crate::directional::WindowSubject::Window(WindowId(
+                        "win-zzz".to_owned(),
+                    )),
+                    direction: crate::directional::Direction::Left,
+                    same_axis: crate::directional::SameAxisMove::GroupWithNeighbor,
+                },
+            ));
+        }
+        let (reply, settlements) = run_batched(&mut engine, &batch_report, &queued);
+        assert_not_rejected(disposition_of(&settlements, 21), "stay-send B");
+        reply.focus_request.map(|req| req.target.0)
+    }
+    let without_trailing = batch(false);
+    let with_trailing = batch(true);
+    assert_eq!(
+        without_trailing,
+        Some("win-h".to_owned()),
+        "hover mints at the stay-send once its cancelled focus is dropped"
+    );
+    assert_eq!(
+        with_trailing, without_trailing,
+        "a trailing refused command must not decide hover minting"
+    );
 }
 
 /// Pending B refused by correlated feedback: the cursor resets to the

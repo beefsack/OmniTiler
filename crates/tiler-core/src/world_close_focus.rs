@@ -389,6 +389,9 @@ impl WorldTransaction<'_> {
         if self.world.staged.batch_focus_issued {
             return None;
         }
+        if self.world.staged.batch_cursor_invalidated {
+            return None;
+        }
         // A retained request owns the subject while the cursor slot reads
         // empty, except on a strictly newer accepted report whose pending
         // target is unavailable (where observed live bound foreground acts

@@ -167,6 +167,12 @@ pub(crate) struct StagedReport {
     /// emitted for this report before `drain_focus_candidates` updates
     /// `pending_focus`, preventing same-batch implicit fallback.
     pub(crate) batch_focus_issued: bool,
+    /// True during `run_accepted_v4_batched` once a stay-send in this
+    /// batch cancelled the logical cursor with no replacement focus.
+    /// The staged foreground still names the departed window, so
+    /// `execution_subject` refuses focus-unknown for the rest of the
+    /// batch instead of falling back to it. Cleared at batch end.
+    pub(crate) batch_cursor_invalidated: bool,
 }
 
 impl StagedReport {

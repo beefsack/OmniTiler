@@ -440,50 +440,26 @@ impl WorldTransaction<'_> {
                 // User 2026-12-25: an accepted send without follow that
                 // moves a window cancels any pending focus still
                 // targeting it, and the logical cursor stops naming
-                // it. The moved set is the whole modal chain: the
-                // mover, the commanded window and its owner ancestors,
-                // and every staged dialog whose transient root is the
-                // mover, because modal homing moves the chain with its
-                // root. Cancel here, at command acceptance in this Ok
-                // branch: the Err branch cancels nothing and the batch
-                // loop restores the pre-command image on refusal, so
-                // no cancelled focus can survive behind a refused
-                // send. Waiting until the transfer is proved would
-                // leave the stale request publishing (and able to
-                // freeze into roster plans) until then. Same-batch
-                // focus effects not yet drained are dropped by the run
-                // tail from the scratch record.
+                // it. The moved set is the mover plus every staged
+                // window whose transient root is the mover: modal
+                // homing moves the whole chain with its root, and a
+                // modal swap already rewrote the commanded window to
+                // that root, so the transient-root loop below collects
+                // the commanded dialog and every intermediate on the
+                // chain exactly as homing does. Cancel here, at
+                // command acceptance in this Ok branch: the Err
+                // branch cancels nothing and the batch loop restores
+                // the pre-command image on refusal, so no cancelled
+                // focus can survive behind a refused send. Waiting
+                // until the transfer is proved would leave the stale
+                // request publishing (and able to freeze into roster
+                // plans) until then. Same-batch focus effects not yet
+                // drained are dropped by the run tail from the scratch
+                // record.
                 if !retained.target.follow
                     && let Some(mover) = &mover
                 {
                     let mut cancelled: BTreeSet<WindowId> = BTreeSet::from([mover.clone()]);
-                    if let Some(commanded) = focus_target {
-                        let mut visited: BTreeSet<WindowId> = BTreeSet::new();
-                        let mut current = commanded.clone();
-                        loop {
-                            if !visited.insert(current.clone()) {
-                                break;
-                            }
-                            cancelled.insert(current.clone());
-                            // The mover itself moved; its owners did
-                            // not (a modal swap already rewrote the
-                            // mover to the root, so ascending past it
-                            // would cancel windows that stayed).
-                            if current == *mover {
-                                break;
-                            }
-                            let Some(fact) = self.world.staged.facts.get(&current) else {
-                                break;
-                            };
-                            if fact.modal != Some(true) {
-                                break;
-                            }
-                            let Some(owner) = fact.owner.clone() else {
-                                break;
-                            };
-                            current = owner;
-                        }
-                    }
                     // Dialogs homed with the mover move only where
                     // core homes them (non-host-owned, as in modal
                     // homing); on a host-owned host they keep their
@@ -525,7 +501,45 @@ impl WorldTransaction<'_> {
                         .as_ref()
                         .is_some_and(|cursor| cancelled.contains(cursor))
                     {
-                        self.world.focus.logical_focus_cursor = None;
+                        // A replacement focus this send picked on the
+                        // source workspace takes over the cursor for
+                        // later same-batch commands. With none, the
+                        // cursor is invalidated for the rest of the
+                        // batch: the staged foreground still names the
+                        // departed window, so execution must refuse
+                        // focus-unknown rather than fall back to it.
+                        match &focus {
+                            Some(survivor) if !cancelled.contains(survivor) => {
+                                self.world.focus.logical_focus_cursor = Some(survivor.clone());
+                            }
+                            _ => {
+                                self.world.focus.logical_focus_cursor = None;
+                                self.world.staged.batch_cursor_invalidated = true;
+                            }
+                        }
+                    }
+                    // A retained selection whose frozen focus names a
+                    // cancelled window settles focusless: its request
+                    // will never be published or answered, so waiting
+                    // for its feedback would strand the binding. A
+                    // same-report pending selection likewise freezes
+                    // its committed view switch focusless.
+                    for binding in self.world.settlement.retained_selection.values_mut() {
+                        if binding
+                            .effect
+                            .as_ref()
+                            .is_some_and(|effect| cancelled.contains(&effect.target))
+                        {
+                            binding.effect = None;
+                        }
+                    }
+                    if let Some(pending) = self.scratch.pending_selection.as_mut()
+                        && pending
+                            .focus
+                            .as_ref()
+                            .is_some_and(|target| cancelled.contains(target))
+                    {
+                        pending.focus = None;
                     }
                     self.world
                         .focus
