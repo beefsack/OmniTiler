@@ -1137,6 +1137,17 @@ impl WorldTransaction<'_> {
             if dropped_focus {
                 self.world.focus.pending_focus = None;
                 self.world.focus.pending_warp = None;
+                // No focus effect remains and the cursor slot is
+                // empty: later implicit commands must refuse rather
+                // than fall back to the observed foreground, which
+                // may name the just-departed window.
+                if self.world.focus.logical_focus_cursor.is_none()
+                    && !effects
+                        .iter()
+                        .any(|existing| existing.kind == EffectKind::Focus)
+                {
+                    self.world.staged.batch_cursor_invalidated = true;
+                }
             }
             self.world.staged.batch_focus_issued = effects
                 .iter()

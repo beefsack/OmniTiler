@@ -4472,6 +4472,326 @@ fn release_drops_explicit_user_view_when_its_workspace_returns() {
 }
 
 #[test]
+fn reclaimed_prune_keeps_migration_refill_child_and_parent_focus() {
+    // Blocking Finding 1: a paired migration refill child must be
+    // left to its still-live Migration parent by the reclaimed-view
+    // prune. On this host-owned shape (no shared roster) the
+    // migration mints no selection binding or pending focus, so the
+    // observable contract is the flight itself: when the child's
+    // display leaves mid-migration the refill flight stays retained
+    // for the parent to settle, instead of being pruned here.
+    let mut engine = static_engine();
+    let facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-m", "out-b", "native-1", 808),
+        ]
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")],
+        facts(),
+        vec![],
+        "win-m",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [1, 0]), p5b_obs("out-b", [1, 0])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert!(ring_a.len() >= 2, "source ring: {ring_a:?}");
+    let migrating = ring_a[0].clone();
+    // The refill child of the migration names the second workspace
+    // on the source ring; the source display then leaves while the
+    // parent is still live on the target.
+    let refill = ring_a[1].clone();
+    // Report 2: unchanged facts settle the boot epoch.
+    let mut settle = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")],
+        facts(),
+        vec![],
+        "win-m",
+        None,
+        None,
+    );
+    settle.native = vec![p5b_obs("out-a", [1, 0]), p5b_obs("out-b", [1, 0])];
+    accepted(&mut engine, &settle);
+    // Report 3: migrate win-a's workspace out-a -> out-b. The commit
+    // retains the Migration parent plus its paired refill View child
+    // on the source.
+    let mut migrate = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")],
+        facts(),
+        vec![],
+        "win-a",
+        Some(10),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-a".to_owned()),
+            target_output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(migrating.clone()),
+        }),
+    );
+    migrate.native = vec![p5b_obs("out-a", [1, 0]), p5b_obs("out-b", [1, 0])];
+    let (_migrate_reply, settlements) = accepted_with_settlements(&mut engine, &migrate);
+    assert_eq!(
+        refusal(&settlements, 10),
+        None,
+        "migration accepted: {settlements:?}"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.operation_id == "op-10-refill"
+                && matches!(retained.target.kind, TransferKind::View)
+                && retained.target.target_output.0 == "out-a"
+                && retained.target.target_workspace == refill
+                && retained.migration_parent_op.as_deref() == Some("op-10")
+        }),
+        "setup: paired refill child retained: {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|retained| retained.target.operation_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.operation_id == "op-10"
+                && matches!(retained.target.kind, TransferKind::Migration)
+        }),
+        "setup: migration parent retained"
+    );
+    // Report 4: the source display leaves while the parent migration
+    // is still in flight on live out-b.
+    let mut ret = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-b", 800, "SN-B")],
+        vec![
+            host_fact("win-a", "out-b", "native-1", 920),
+            host_fact("win-m", "out-b", "native-1", 808),
+        ],
+        vec![],
+        "win-m",
+        None,
+        None,
+    );
+    ret.native = vec![p5b_obs("out-b", [2, 0])];
+    let disc = ret;
+    accepted(&mut engine, &disc);
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.operation_id == "op-10-refill"
+                && matches!(retained.target.kind, TransferKind::View)
+        }),
+        "paired refill child left to its live parent, not pruned: {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|retained| retained.target.operation_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained.target.operation_id == "op-10"
+                && matches!(retained.target.kind, TransferKind::Migration)
+        }),
+        "parent migration still live after the source display leaves: {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|retained| retained.target.operation_id.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn shared_per_output_select_flight_and_binding_survive_sibling_disconnect() {
+    // In Shared mode one select retains one View per display under
+    // one operation id, and shared rings stay unified across a
+    // disconnect (converge never drops the departed display's ring),
+    // so the live display's flight, its binding obligation, and the
+    // pending focus survive a sibling disconnect and the switch
+    // completes there.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_selector_scope: NativeSelectorScope::PerOutput,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("shared".to_owned()),
+        )],
+    )
+    .expect("generation");
+    let facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-a2", "out-a", "native-2", 60),
+            host_fact("win-b", "out-b", "native-1", 808),
+            host_fact("win-b2", "out-b", "native-2", 860),
+        ]
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")],
+        facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![p5b_obs("out-a", [1, 1]), p5b_obs("out-b", [1, 1])];
+    let boot_reply = accepted(&mut engine, &boot);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert!(ring_a.len() >= 2, "source ring: {ring_a:?}");
+    let target = ring_a[1].clone();
+    // Report 2: select the second workspace. One operation retains a
+    // View per display.
+    let mut select = report_full(
+        2,
+        2,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")],
+        facts(),
+        vec![],
+        "win-a",
+        Some(5),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(target.clone()),
+        }),
+    );
+    select.native = vec![p5b_obs("out-a", [1, 1]), p5b_obs("out-b", [1, 1])];
+    let (_reply, settlements) = accepted_with_settlements(&mut engine, &select);
+    assert_eq!(
+        refusal(&settlements, 5),
+        None,
+        "select accepted: {settlements:?}"
+    );
+    let view_flights = |engine: &WorldEngine| {
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .filter(|retained| {
+                retained.target.operation_id == "op-5"
+                    && matches!(retained.target.kind, TransferKind::View)
+            })
+            .map(|retained| retained.target.target_output.0.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        view_flights(&engine),
+        vec!["out-a".to_owned(), "out-b".to_owned()],
+        "setup: one select retains one View per display"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "setup: select mints pending focus"
+    );
+    // Report 3: out-b disconnects before the switch proves.
+    let mut disc = report_full(
+        3,
+        3,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-a2", "out-a", "native-2", 60),
+            host_fact("win-b", "out-a", "native-1", 116),
+            host_fact("win-b2", "out-a", "native-2", 168),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    disc.native = vec![p5b_obs("out-a", [2, 2])];
+    accepted(&mut engine, &disc);
+    assert!(
+        view_flights(&engine).contains(&"out-a".to_owned()),
+        "live display's View flight survives the disconnect"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-5"
+                && binding
+                    .view_targets
+                    .contains_key(&OutputId("out-a".to_owned()))),
+        "binding keeps the live display's obligation: {:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "pending focus survives on the live display"
+    );
+    // Report 4: the live display proves the switch (native-2 current,
+    // its window focused); the switch and focus complete there.
+    let mut proved = report_full(
+        4,
+        4,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-a2", "out-a", "native-2", 60),
+            host_fact("win-b", "out-a", "native-1", 116),
+            host_fact("win-b2", "out-a", "native-2", 168),
+        ],
+        vec![],
+        "win-a2",
+        None,
+        None,
+    );
+    let mut proved_row = obs("out-a", &["native-1", "native-2"], "native-2");
+    proved_row.occupancy[0].count = Some(2);
+    proved_row.occupancy[1].count = Some(2);
+    proved.native = vec![proved_row];
+    let reply = accepted(&mut engine, &proved);
+    assert_eq!(
+        view(&reply, "out-a").as_deref(),
+        Some(target.as_str()),
+        "live display completes the switch"
+    );
+    assert!(
+        !view_flights(&engine).contains(&"out-a".to_owned()),
+        "completed switch retires the live display's View flight"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .any(|binding| binding.parent_op == "op-5"
+                && binding
+                    .view_targets
+                    .contains_key(&OutputId("out-a".to_owned()))),
+        "binding keeps the live display's obligation: {:?}",
+        engine.world.settlement.retained_selection
+    );
+}
+
+#[test]
 fn release_keeps_explicit_send_on_unrelated_hotplug() {
     // F3 variant B: an explicit send sits in the pending plan's
     // transfer_ids; an unrelated display connects before feedback.

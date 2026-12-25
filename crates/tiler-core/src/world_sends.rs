@@ -476,6 +476,11 @@ impl WorldTransaction<'_> {
                             }
                         }
                     }
+                    // Decide from the subject execution really used,
+                    // captured before the pending state below clears:
+                    // with the cursor slot empty, execution may have
+                    // acted on the observed fallback subject instead.
+                    let acted_subject = self.execution_subject();
                     if self
                         .world
                         .focus
@@ -494,12 +499,9 @@ impl WorldTransaction<'_> {
                     {
                         self.world.focus.pending_warp = None;
                     }
-                    if self
-                        .world
-                        .focus
-                        .logical_focus_cursor
+                    if acted_subject
                         .as_ref()
-                        .is_some_and(|cursor| cancelled.contains(cursor))
+                        .is_some_and(|subject| cancelled.contains(subject))
                     {
                         // A replacement focus this send picked on the
                         // source workspace takes over the cursor for

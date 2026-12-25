@@ -612,9 +612,9 @@ impl WorldTransaction<'_> {
     /// or raw third-location proof settles to observed; any other raw
     /// attempt latches ambiguity without re-actuation (the adapter's spent
     /// view-phase fence blocks repeats). Paired migration refill children
-    /// Paired migration refill children (carrying `migration_parent_op`
-    /// matching a live migration parent) are skipped here
-    /// and settled with their parent in [`WorldEngine::settle_migration`].
+    /// (carrying `migration_parent_op` matching a live migration parent)
+    /// are skipped here and settled with their parent in
+    /// [`WorldEngine::settle_migration`].
     /// Runs before [`WorldEngine::build_staged`] so homing assigns against
     /// adapter truth, never a stale desire.
     pub(crate) fn settle_views_pre(&mut self) {
@@ -634,37 +634,66 @@ impl WorldTransaction<'_> {
         // evidence: an incomplete inventory or a held screen can
         // transiently misstate the ring, and dropping a still-valid
         // view on such evidence is unrecoverable.
+        let parent_ops: BTreeSet<String> = self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .filter(|retained| matches!(retained.target.kind, TransferKind::Migration))
+            .map(|retained| retained.target.operation_id.clone())
+            .collect();
         if self.world.staged.observation.inventory_complete
             && self.world.staged.held_screens.is_empty()
         {
-            let reclaimed: Vec<(String, Option<u64>)> = self
-                .world
-                .settlement
-                .retained
-                .iter()
-                .filter(|retained| {
-                    matches!(retained.target.kind, TransferKind::View)
-                        && !self.known_workspace(
-                            &retained.target.target_output,
-                            &retained.target.target_workspace,
-                        )
-                })
-                .map(|retained| (retained.target.operation_id.clone(), retained.command_seq))
-                .collect();
-            if !reclaimed.is_empty() {
-                let ids: BTreeSet<&str> = reclaimed
+            // Reclamation is per operation: outside Shared mode a
+            // command retains at most one View flight, and the only
+            // fan-out (a Shared per-output select) shares one unified
+            // ring, so a workspace unknown on one display is unknown
+            // on every sibling. Paired migration refill children stay
+            // with their live parent, and an unhomed detached switch
+            // stays while its display is live: its target workspace
+            // is only the correlation anchor, not a membership.
+            let mut operations: Vec<(String, Option<u64>)> = Vec::new();
+            for retained in &self.world.settlement.retained {
+                if matches!(retained.target.kind, TransferKind::View)
+                    && !self.known_workspace(
+                        &retained.target.target_output,
+                        &retained.target.target_workspace,
+                    )
+                    && !retained
+                        .migration_parent_op
+                        .as_ref()
+                        .is_some_and(|parent| parent_ops.contains(parent))
+                    && !(retained
+                        .detached_destination
+                        .as_ref()
+                        .is_some_and(|dest| self.core_homing(&dest.member).is_none())
+                        && self
+                            .world
+                            .workspace
+                            .mapping
+                            .contains_key(&retained.target.target_output.0))
+                {
+                    let key = (retained.target.operation_id.clone(), retained.command_seq);
+                    if !operations.contains(&key) {
+                        operations.push(key);
+                    }
+                }
+            }
+            if !operations.is_empty() {
+                let reclaimed: BTreeSet<&str> = operations
                     .iter()
                     .map(|(operation_id, _)| operation_id.as_str())
                     .collect();
-                self.world
-                    .settlement
-                    .retained
-                    .retain(|retained| !ids.contains(retained.target.operation_id.as_str()));
-                self.scratch
-                    .pending_policy_selections
-                    .retain(|pending| !ids.contains(pending.parent_op.as_str()));
-                for (parent, command_seq) in &reclaimed {
-                    self.retire_selection_binding(parent, *command_seq);
+                self.world.settlement.retained.retain(|retained| {
+                    !(matches!(retained.target.kind, TransferKind::View)
+                        && reclaimed.contains(retained.target.operation_id.as_str()))
+                });
+                for (parent, command_seq) in operations {
+                    self.scratch
+                        .pending_policy_selections
+                        .retain(|pending| pending.parent_op != parent);
+                    self.retire_selection_binding(&parent, command_seq);
                 }
             }
         }
@@ -677,14 +706,6 @@ impl WorldTransaction<'_> {
         self.settle_view_predecessors();
         // Migration parents live in the same vec: refill children with a
         // live parent settle with the parent, never alone.
-        let parent_ops: std::collections::BTreeSet<String> = self
-            .world
-            .settlement
-            .retained
-            .iter()
-            .filter(|retained| matches!(&retained.target.kind, TransferKind::Migration))
-            .map(|retained| retained.target.operation_id.clone())
-            .collect();
         let native_free = !self.connection.host_owned_workspace_domains();
         let mut superseded: Vec<(OutputId, String)> = Vec::new();
         let mut ordinary_superseded: Vec<(OutputId, String)> = Vec::new();

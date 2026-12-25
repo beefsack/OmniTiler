@@ -868,6 +868,201 @@ fn batched_focus_send_stay_then_implicit_refuses() {
     );
 }
 
+/// Blocking Finding 4 sequence A (sole): a retained pending focus on
+/// an unavailable window leaves the cursor empty on a newer
+/// incomplete report, so the observed foreground owns the subject.
+/// A stay-send of that sole observed window must invalidate the
+/// batch cursor: the trailing implicit command refuses
+/// focus-unknown instead of acting on the departed window.
+#[test]
+fn stay_send_unavailable_pending_sole_then_implicit_refuses() {
+    let (mut engine, shown, _other) = sole_mover_setup();
+    let trio = || {
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-x", "out-a", 50),
+            fact("win-b", "out-a", 100),
+        ]
+    };
+    run_batched(&mut engine, &observe(5, trio(), "win-a"), &[]);
+    let (minted, _) = run_batched(
+        &mut engine,
+        &report(6, trio(), "win-a", Some(20), Some(focus_cmd("win-x"))),
+        &[],
+    );
+    assert_eq!(
+        minted
+            .focus_request
+            .as_ref()
+            .map(|req| req.target.0.as_str()),
+        Some("win-x"),
+        "setup: explicit focus on win-x retains a pending request: {:?}",
+        minted.focus_request
+    );
+    // Newer incomplete report omits win-x: the pending request is
+    // retained but unavailable, the cursor seeds empty, and the
+    // observed foreground (win-b) owns the execution subject.
+    let mut batch = report(7, windows(), "win-b", Some(30), Some(send_b(&shown, false)));
+    batch.inventory_complete = false;
+    assert_eq!(
+        engine.tx(|tx| tx.world.focus.logical_focus_cursor.clone()),
+        Some(WindowId("win-x".to_owned())),
+        "setup: cursor names the pending target before the batch report"
+    );
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &batch,
+        &[BatchedCommand::new(31, toggle_max_current())],
+    );
+    assert_not_rejected(disposition_of(&settlements, 30), "stay-send B");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 31),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "implicit after sole stay-send under unavailable pending must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 31)
+    );
+}
+
+/// Blocking Finding 4 sequence A (survivor): same unavailable-pending
+/// shape, but the stay-send of the observed sole-named window has a
+/// survivor on its source workspace. The trailing implicit command
+/// must act on the survivor, matching separate reports.
+#[test]
+fn stay_send_unavailable_pending_survivor_then_implicit_acts_on_survivor() {
+    fn select(workspace: &str) -> WorldCommand {
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        }
+    }
+    let mut engine = engine();
+    let roster = |with_mover: bool| {
+        let mut rows = vec![fact("win-a", "out-a", 0), fact("win-x", "out-a", 50)];
+        if with_mover {
+            rows.push(fact("win-b", "out-a", 100));
+            rows.push(fact("win-c", "out-a", 200));
+        }
+        rows
+    };
+    let boot = engine
+        .handle_report_v4_for_test(&observe(1, roster(false), "win-a"))
+        .expect("admission observes");
+    let ring: Vec<String> = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let shown = boot
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("logical view");
+    let other = ring
+        .iter()
+        .find(|id| *id != &shown)
+        .expect("second workspace")
+        .clone();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(2, roster(false), "", Some(10), Some(select(&other))),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select spare");
+    run_batched(&mut engine, &observe(3, roster(true), "win-b"), &[]);
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(4, roster(true), "win-a", Some(12), Some(select(&shown))),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select back");
+    let (minted, _) = run_batched(
+        &mut engine,
+        &report(5, roster(true), "win-a", Some(20), Some(focus_cmd("win-x"))),
+        &[],
+    );
+    assert_eq!(
+        minted
+            .focus_request
+            .as_ref()
+            .map(|req| req.target.0.as_str()),
+        Some("win-x"),
+        "setup: pending on win-x retained: {:?}",
+        minted.focus_request
+    );
+    let mut batch = report(
+        6,
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            fact("win-c", "out-a", 200),
+        ],
+        "win-b",
+        Some(30),
+        Some(send_b(&shown, false)),
+    );
+    batch.inventory_complete = false;
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &batch,
+        &[BatchedCommand::new(31, toggle_max_current())],
+    );
+    assert_not_rejected(disposition_of(&settlements, 30), "stay-send B");
+    assert_maximize_on(
+        disposition_of(&settlements, 31),
+        "win-c",
+        "implicit after stay-send under unavailable pending must act on the source survivor",
+    );
+}
+
+/// Blocking Finding 4 sequence B: a same-batch Focus on a floating
+/// workspace fails canonical recording, leaving the cursor empty.
+/// The stay-send drops that only same-batch focus effect; the
+/// trailing implicit command must then refuse focus-unknown
+/// instead of falling back to the observed foreground on the
+/// departed workspace.
+#[test]
+fn batched_suppression_focus_send_stay_then_implicit_refuses_when_cursor_empty() {
+    let (mut engine, shown, other) = sole_mover_setup();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            5,
+            windows(),
+            "win-a",
+            Some(15),
+            Some(WorldCommand::SetWorkspaceTiling {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(other.clone()),
+                tiled: false,
+            }),
+        ),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup float B workspace");
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(6, windows(), "win-a", Some(20), Some(focus_cmd("win-b"))),
+        &[
+            BatchedCommand::new(21, send_b(&shown, false)),
+            BatchedCommand::new(22, toggle_max_current()),
+        ],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "floating focus B");
+    assert_not_rejected(disposition_of(&settlements, 21), "stay-send B");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 22),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "implicit after suppression focus+stay-send with empty cursor must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 22)
+    );
+}
+
 /// Patch 5E item 1 (survivor): when the stay-send of the focused
 /// window picks a replacement focus on the source workspace, a later
 /// implicit command in the same batch acts on that replacement.

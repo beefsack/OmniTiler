@@ -1294,3 +1294,332 @@ fn capability_false_engine_never_projects_slots_or_stamp() {
     );
     assert!(view_flights(&engine).is_empty());
 }
+
+fn panel_screen(output: &str, x: i32, serial: &str) -> ScreenReport {
+    ScreenReport {
+        output: out(output),
+        full_rect: Some(crate::world_v4_support_tests::rect(x, 0, 800, 600)),
+        work_area: Some(crate::world_v4_support_tests::rect(x, 0, 800, 560)),
+        complete: true,
+        scale: 1.0,
+        identity: crate::world_report::OutputIdentity {
+            manufacturer: Some("Acme".to_owned()),
+            model: Some("Panel".to_owned()),
+            serial: Some(serial.to_owned()),
+            connector: Some(format!("DP-{serial}")),
+        },
+    }
+}
+
+fn bound_fact(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
+    WindowFact {
+        native_workspace: NativeWorkspaceFact::Value(native.to_owned()),
+        ..fact(window, output, x)
+    }
+}
+
+fn seed_two_displays(engine: &mut WorldEngine) {
+    ring(engine, "out-a", &["ws-home"]);
+    view(engine, "out-a", "ws-home");
+    native_binding(engine, "out-a", "n-home", "ws-home");
+    ring(engine, "out-b", &["ws-b"]);
+    view(engine, "out-b", "ws-b");
+    native_binding(engine, "out-b", "n-b", "ws-b");
+    member(engine, "win-a1", "out-a", "ws-home");
+    member(engine, "win-b1", "out-b", "ws-b");
+}
+
+fn detached_view_ops(engine: &WorldEngine) -> Vec<String> {
+    engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .filter(|retained| {
+            matches!(retained.target.kind, TransferKind::View)
+                && retained.detached_destination.is_some()
+        })
+        .map(|retained| retained.target.operation_id.clone())
+        .collect()
+}
+
+#[test]
+fn reclaimed_prune_keeps_unhomed_detached_view_when_anchor_leaves_display() {
+    let mut engine = make_engine(true);
+    seed_two_displays(&mut engine);
+    // Report 1: boot both displays so the disconnect snapshot records
+    // out-b's panel identity for the physical return.
+    accepted(
+        &mut engine,
+        &obs_report(
+            1,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    // Report 2: out-b disconnects; ws-b is displaced onto out-a.
+    accepted(
+        &mut engine,
+        &obs_report(
+            2,
+            vec![panel_screen("out-a", 0, "serial-a")],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-a", "n-home", 60),
+            ],
+            vec![native_row("out-a", &["n-home"], "n-home")],
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "setup: out-b is displaced after the disconnect"
+    );
+    // Report 3: select the displaced ws-b on the survivor, so the
+    // detached click anchors on ws-b.
+    let mut select = report(
+        3,
+        3,
+        vec![panel_screen("out-a", 0, "serial-a")],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+            detached_fact("win-fs", "out-a", "surf-fs", 116),
+        ],
+        Some(3),
+        Some(WorldCommand::SelectWorkspace {
+            output: out("out-a"),
+            workspace: crate::directional::WorkspaceId("ws-b".to_owned()),
+        }),
+    );
+    select.native = vec![detached_row("out-a", &["n-home"], "surf-fs")];
+    let _reply = accepted(&mut engine, &select);
+    // Report 4: the surface goes away (a desktop is current), rendering
+    // the away slot the click stamps against.
+    let away_reply = accepted(
+        &mut engine,
+        &obs_report(
+            4,
+            vec![panel_screen("out-a", 0, "serial-a")],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-a", "n-home", 60),
+                detached_fact("win-fs", "out-a", "surf-fs", 116),
+            ],
+            vec![native_row("out-a", &["n-home"], "n-home")],
+        ),
+    );
+    let slots = pager_detached(&away_reply, "out-a");
+    assert_eq!(slots.len(), 1, "setup: the away slot renders: {slots:?}");
+    assert!(!slots[0].current, "setup: the slot is away");
+    assert_eq!(
+        engine.logical_view("out-a"),
+        Some("ws-b".to_owned()),
+        "setup: the click anchor is the displaced ws-b"
+    );
+    // Report 5: click the unhomed detached fullscreen.
+    let stamp = stamp_of(&away_reply);
+    let mut click = click_report(
+        5,
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+            detached_fact("win-fs", "out-a", "surf-fs", 116),
+        ],
+        vec![native_row("out-a", &["n-home"], "n-home")],
+        detached_ref("out-a", "surf-fs"),
+        &stamp,
+        vec![panel_screen("out-a", 0, "serial-a")],
+    );
+    click.native = vec![native_row("out-a", &["n-home"], "n-home")];
+    let (_click_reply, click_dispositions) = accepted_with_dispositions(&mut engine, &click);
+    assert_eq!(
+        disposition_for(&click_dispositions, 5),
+        &CommandDisposition::Executed(None),
+        "setup: the away click executes: {click_dispositions:?}"
+    );
+    let ops = detached_view_ops(&engine);
+    assert_eq!(ops.len(), 1, "setup: the click retains one detached View");
+    // Report 6: out-b returns; ws-b leaves out-a's ring.
+    accepted(
+        &mut engine,
+        &obs_report(
+            6,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+                detached_fact("win-fs", "out-a", "surf-fs", 116),
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    assert_eq!(
+        detached_view_ops(&engine),
+        ops,
+        "the unhomed detached View survives its anchor leaving the display"
+    );
+}
+
+#[test]
+fn reclaimed_prune_drops_homed_detached_view_when_anchor_leaves_display() {
+    let mut engine = make_engine(true);
+    seed_two_displays(&mut engine);
+    member(&mut engine, "win-fs", "out-b", "ws-b");
+    // Report 1: boot both displays so the disconnect snapshot records
+    // out-b's panel identity for the physical return.
+    accepted(
+        &mut engine,
+        &obs_report(
+            1,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    // Report 2: out-b disconnects; ws-b is displaced onto out-a.
+    accepted(
+        &mut engine,
+        &obs_report(
+            2,
+            vec![panel_screen("out-a", 0, "serial-a")],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-a", "n-home", 60),
+            ],
+            vec![native_row("out-a", &["n-home"], "n-home")],
+        ),
+    );
+    // Report 3: select the displaced ws-b on the survivor.
+    let mut select = report(
+        3,
+        3,
+        vec![panel_screen("out-a", 0, "serial-a")],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+            detached_fact("win-fs", "out-a", "surf-fs", 116),
+        ],
+        Some(3),
+        Some(WorldCommand::SelectWorkspace {
+            output: out("out-a"),
+            workspace: crate::directional::WorkspaceId("ws-b".to_owned()),
+        }),
+    );
+    select.native = vec![detached_row("out-a", &["n-home"], "surf-fs")];
+    let _reply = accepted(&mut engine, &select);
+    // Report 4: the surface goes away, rendering the away slot.
+    let away_reply = accepted(
+        &mut engine,
+        &obs_report(
+            4,
+            vec![panel_screen("out-a", 0, "serial-a")],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-a", "n-home", 60),
+                detached_fact("win-fs", "out-a", "surf-fs", 116),
+            ],
+            vec![native_row("out-a", &["n-home"], "n-home")],
+        ),
+    );
+    let slots = pager_detached(&away_reply, "out-a");
+    assert_eq!(slots.len(), 1, "setup: the away slot renders: {slots:?}");
+    assert!(!slots[0].current, "setup: the slot is away");
+    assert_eq!(
+        engine.logical_view("out-a"),
+        Some("ws-b".to_owned()),
+        "setup: the click anchor is the displaced ws-b"
+    );
+    // Report 5: click the homed detached fullscreen (member of ws-b).
+    let stamp = stamp_of(&away_reply);
+    let mut click = click_report(
+        5,
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+            detached_fact("win-fs", "out-a", "surf-fs", 116),
+        ],
+        vec![native_row("out-a", &["n-home"], "n-home")],
+        detached_ref("out-a", "surf-fs"),
+        &stamp,
+        vec![panel_screen("out-a", 0, "serial-a")],
+    );
+    click.native = vec![native_row("out-a", &["n-home"], "n-home")];
+    let (_click_reply, click_dispositions) = accepted_with_dispositions(&mut engine, &click);
+    assert_eq!(
+        disposition_for(&click_dispositions, 5),
+        &CommandDisposition::Executed(None),
+        "setup: the away click executes: {click_dispositions:?}"
+    );
+    let ops = detached_view_ops(&engine);
+    assert_eq!(ops.len(), 1, "setup: the click retains one detached View");
+    // Report 6: out-b returns; ws-b leaves out-a's ring.
+    accepted(
+        &mut engine,
+        &obs_report(
+            6,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+                bound_fact("win-fs", "out-b", "n-b", 116),
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    // Report 7: same evidence again; membership settlement has now
+    // homed the destination member, so the prune drops the flight.
+    accepted(
+        &mut engine,
+        &obs_report(
+            7,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+                bound_fact("win-fs", "out-b", "n-b", 116),
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    assert!(
+        detached_view_ops(&engine).is_empty(),
+        "the homed detached View drops with its anchor workspace"
+    );
+}
