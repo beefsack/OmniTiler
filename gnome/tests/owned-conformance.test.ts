@@ -1116,12 +1116,14 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             // Pin the published targets exactly as core rules them.
             assert.equal(rowOf(back, "win-a").visibility?.shown, false, "hidden row stays hidden on return");
             // The returning windows are not focused in this
-            // sequence (win-c holds focus throughout), so no view
-            // retention applies: the former view is not restored,
-            // only prior-view history is (decisions/workspaces.md:
-            // 266-277). The focused returning window's workspace
-            // IS shown instead - see the focused hotplug test.
-            assert.equal(rowOf(back, "win-b").visibility?.shown, false, "unfocused former view row stays hidden on return: prior view not restored");
+            // sequence (win-c holds focus throughout), but a
+            // returning display still shows the workspace it had
+            // when unplugged unless the focused window's workspace
+            // is on it; beyond that, only prior-view history is
+            // restored (decisions/workspaces.md: 266-277). The
+            // focused returning window's workspace IS shown
+            // instead - see the focused hotplug test.
+            assert.equal(rowOf(back, "win-b").visibility?.shown, true, "returning display restores its unplugged view");
         } finally {
             await transport.close();
         }

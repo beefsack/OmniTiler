@@ -177,6 +177,7 @@ impl IntentState {
         raw_windows: &[WindowFact],
         intent_records: &[IntentRecord],
         restore_homes: bool,
+        member_windows: &BTreeSet<WindowId>,
     ) {
         #[cfg(test)]
         {
@@ -274,7 +275,11 @@ impl IntentState {
             // lands: clear the seed before any ledger charge below so
             // the seed never charges alongside its own record.
             self.pending_seeds.remove(win);
-            if restore_homes {
+            // Already a workspace member: its stored home was consumed
+            // at admission (hidden/held members are never marked
+            // intent_admitted), so re-intaking it would only arm a
+            // false home_conflict against the next real home move.
+            if restore_homes && !member_windows.contains(win) {
                 // Conflicting stored homes across reports (the window
                 // still unadmitted): a different stored home conflicts
                 // exactly like a conflicting float/sticky import below.
@@ -356,7 +361,12 @@ impl IntentState {
                     }
                 }
                 None => {
-                    if self.ledger_used() < MAX_INTENT_RECORDS {
+                    // A window already carrying its split home lane
+                    // charges zero net for the intent lane, so the cap
+                    // must not drop it (and latch incomplete) here.
+                    if self.ledger_used() < MAX_INTENT_RECORDS
+                        || self.pending_homes.contains_key(win)
+                    {
                         self.pending_intent.insert(win.clone(), decoded.clone());
                         if !saved_boundary_conflict {
                             self.remember_first_sticky_saved(win, decoded);

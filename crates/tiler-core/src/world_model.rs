@@ -370,6 +370,27 @@ impl WorldTransaction<'_> {
             );
         }
         let primary = Self::primary_output_in(&self.world.staged).map(|out| out.0.clone());
+        // Live handles reclaiming a displaced return this report skip
+        // the bootstrap mint below: the reclaim pushes their owned
+        // units onto the empty ring, and a minted spare shown at once
+        // would pollute the returning display's observed history when
+        // the active-view pass supersedes it.
+        let returning_handles: BTreeSet<String> = if shared {
+            BTreeSet::new()
+        } else {
+            let live_refs: Vec<(&str, &crate::world_report::OutputIdentity)> = self
+                .world
+                .staged
+                .screens
+                .iter()
+                .map(|screen| (screen.output.0.as_str(), &screen.identity))
+                .collect();
+            let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
+            self.matched_physical_returns(&live_refs, &origins)
+                .into_iter()
+                .map(|(_, handle)| handle)
+                .collect()
+        };
         // Bootstrap: every live screen owns at least one logical workspace
         // plus a view. Fresh ids are stable within the generation. Shared
         // mode bootstraps one logical workspace on the first live output in
@@ -480,6 +501,9 @@ impl WorldTransaction<'_> {
                     if native_ready {
                         continue;
                     }
+                    if returning_handles.contains(output) {
+                        continue;
+                    }
                     let id = self.create_trailing_workspace(
                         &OutputId(output.clone()),
                         self.connection.default_tiled(),
@@ -501,10 +525,6 @@ impl WorldTransaction<'_> {
         let mut fresh_return_views: Vec<(OutputId, String)> = Vec::new();
         let mut fresh_active_views: Vec<(OutputId, String)> = Vec::new();
         let mut fresh_members: Vec<(WindowId, DomainKey, DomainKey)> = Vec::new();
-        // Sole bootstrap mints rotated behind reclaimed units: their
-        // shown view drops at sanity only when no focused/active
-        // policy flight superseded it this report.
-        let mut bootstrap_mints: Vec<(String, String)> = Vec::new();
         if !shared {
             // Returns first: a live panel whose physical reconnect identity
             // matches a displaced origin's disconnect-time snapshot reclaims
@@ -525,7 +545,6 @@ impl WorldTransaction<'_> {
                 .collect();
             let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
             let matched = self.matched_physical_returns(&live_refs, &origins);
-            // (bootstrap_mints lives beside fresh_views above)
             // Pre-rekey member homes: the scan below must read where
             // members lived before this report's return rekeys them onto
             // the live handle, otherwise every home already names the
@@ -549,28 +568,16 @@ impl WorldTransaction<'_> {
                     self.take_workspace_from_all(id, &live_handle);
                 }
                 {
-                    // Sole bootstrap mint (see `return_bootstrap_mint`):
-                    // rotate it behind the owned units for now so the
-                    // focused/active passes read it as the departing
-                    // view; sanity drops it from the ring below.
-                    let sole_mint = self.return_bootstrap_mint(&live_handle, &owned);
                     let slot = self
                         .world
                         .workspace
                         .mapping
                         .entry(live_handle.clone())
                         .or_default();
-                    if sole_mint.is_some() {
-                        slot.clear();
-                    }
                     for id in &owned {
                         if !slot.iter().any(|kept| kept == id) {
                             slot.push(id.clone());
                         }
-                    }
-                    if let Some(mint) = sole_mint {
-                        slot.push(mint.clone());
-                        bootstrap_mints.push((live_handle.clone(), mint));
                     }
                 }
                 for id in &owned {
@@ -1110,10 +1117,22 @@ impl WorldTransaction<'_> {
                         .is_some_and(|(proved, echo)| {
                             echo != proved && self.known_workspace(&output, &echo)
                         });
-                if !user_departed
-                    && (observed_hit || retained_hit)
-                    && self.effective_view(&output).as_deref() != Some(workspace.as_str())
-                {
+                // Return flights compare against the retained view,
+                // not the effective fallback: the returning ring's
+                // head can be the focused workspace while the host
+                // selector still shows another desktop, so the flight
+                // must mint for the switch to happen.
+                let view_differs = if is_return {
+                    self.world
+                        .workspace
+                        .views
+                        .get(output.0.as_str())
+                        .map(String::as_str)
+                        != Some(workspace.as_str())
+                } else {
+                    self.effective_view(&output).as_deref() != Some(workspace.as_str())
+                };
+                if !user_departed && (observed_hit || retained_hit) && view_differs {
                     let operation_id = format!("op-dpv-{epoch}-{index}");
                     self.retain_policy_view(&output, &workspace, operation_id.clone());
                     if return_hit {
@@ -1189,9 +1208,6 @@ impl WorldTransaction<'_> {
         for key in ringed {
             self.world.workspace.tiling.entry(key).or_insert(seed);
         }
-        // Return bootstrap mints leave the ring here, before trailing
-        // lifecycle (see `drop_return_bootstrap_mints`).
-        self.drop_return_bootstrap_mints(&bootstrap_mints);
         // View sanity: invalid views use the known-echo fallback.
         for output in &live {
             let valid = self.world.workspace.views.get(output).is_some_and(|view| {

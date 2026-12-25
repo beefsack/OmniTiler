@@ -398,6 +398,66 @@ impl WorldTransaction<'_> {
         })
     }
 
+    /// Whether the pending shared-roster plan's steps are prerequisites
+    /// for this focus grant: the target (or a frozen afterShown member)
+    /// moves in the plan, a plan view step switches to or away from the
+    /// focus scope, or slot assignment changes the native backing the
+    /// focus scope resolves through. Only a gating grant freezes into
+    /// the plan: the adapter runs focus before removals, so freezing an
+    /// unrelated retained grant (for example an earlier explicit send
+    /// whose scope this plan does not touch) would strand every removal
+    /// behind that grant's readiness deferral. An unfrozen grant still
+    /// publishes on the focus lane and is evaluated after the roster
+    /// steps under the ordinary readiness gates.
+    pub(crate) fn shared_plan_gates_focus(&self, focus: &FocusRequest) -> bool {
+        let state = &self.world.settlement;
+        let Some(plan) = state.shared_roster.pending_plan() else {
+            return self.shared_output_write_held(&focus.output);
+        };
+        if plan
+            .members
+            .iter()
+            .any(|member| member.window == focus.target)
+        {
+            return true;
+        }
+        if let Some(after) = &focus.after_shown
+            && after
+                .members
+                .iter()
+                .any(|m| plan.members.iter().any(|member| member.window == m.win))
+        {
+            return true;
+        }
+        let baseline_index = plan
+            .baseline
+            .projections
+            .get(&focus.output)
+            .and_then(|row| row.iter().position(|id| id == &focus.workspace));
+        let baseline_native = baseline_index
+            .and_then(|index| plan.baseline.native_order.get(index))
+            .map(String::as_str);
+        let plan_index = plan
+            .projections
+            .get(&focus.output)
+            .and_then(|row| row.iter().position(|id| id == &focus.workspace));
+        let plan_native = plan_index
+            .and_then(|index| plan.slots.get(index))
+            .and_then(|slot| match slot {
+                RosterSlot::Existing(native) => Some(native.as_str()),
+                RosterSlot::Append(_) => None,
+            });
+        if baseline_index.is_some() != plan_index.is_some() || baseline_native != plan_native {
+            return true;
+        }
+        plan.views.iter().any(|view| {
+            view.output == focus.output
+                && (Some(view.before.as_str()) == baseline_native
+                    || matches!(&view.target, RosterSlot::Existing(native)
+                        if Some(native.as_str()) == plan_native))
+        })
+    }
+
     /// Pre-plan view remains descriptive truth until the plan proves.
     pub(crate) fn unproved_shared_view(&self, output: &OutputId) -> Option<String> {
         if let Some(plan) = self.world.settlement.shared_roster.pending_plan() {

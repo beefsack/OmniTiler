@@ -49,6 +49,12 @@ impl WorldTransaction<'_> {
     /// (the redirect map suppresses held targets; the row-home order
     /// in item 11 does not).
     pub(crate) fn transfer_target_for(&self, window: &WindowId) -> Option<DomainKey> {
+        // A narrowly held window's outstanding transfer never claims
+        // a row home: the redirect lanes already exclude it, and the
+        // backstop must publish it held at its own home instead.
+        if self.is_held_window(window) || self.derived_for(window).hold {
+            return None;
+        }
         for retained in &self.world.settlement.retained {
             if matches!(&retained.target.kind, TransferKind::Window(w) if w == window) {
                 return Some(DomainKey {
@@ -112,7 +118,6 @@ impl WorldTransaction<'_> {
     pub(crate) fn retained_lifetime_backstop_rows(
         &self,
         staged: &crate::world_staged::StagedReport,
-        live: &BTreeSet<String>,
         emitted: &mut BTreeSet<String>,
         held_scopes: &BTreeSet<DomainKey>,
         style_held_output: Option<&OutputId>,
@@ -153,8 +158,7 @@ impl WorldTransaction<'_> {
         }
         let mut rows = Vec::new();
         for window in candidates {
-            if live.contains(&window.0)
-                || emitted.contains(&window.0)
+            if emitted.contains(&window.0)
                 || self.is_excluded_window(&window)
                 || staged.closes.contains(&window)
             {
@@ -187,6 +191,13 @@ impl WorldTransaction<'_> {
                         .contains(&home)
                         .then_some(HoldReason::Unreadable)
                 });
+            let held_window = staged.held_windows.iter().any(|held| held.window == window)
+                || self.derived_for(&window).hold;
+            let floating_home = self.world.floating_scopes.contains(&home);
+            let unstaged_home = !staged.domains.iter().any(|domain| domain.key == home);
+            let scope_hold = scope_hold.or_else(|| {
+                (!floating_home && (held_window || unstaged_home)).then_some(HoldReason::Unreadable)
+            });
             rows.push(WindowDesire {
                 lifetime: window.clone(),
                 output: home.output.clone(),
@@ -200,12 +211,16 @@ impl WorldTransaction<'_> {
                 } else {
                     ScopeAuthority::Untouched
                 },
-                membership_authority: match scope_hold {
-                    Some(reason) => ScopeAuthority::Hold(reason),
-                    None if self.style_flight_held(style_held_output, &window) => {
-                        ScopeAuthority::Hold(HoldReason::Unreadable)
+                membership_authority: if floating_home {
+                    ScopeAuthority::Untouched
+                } else {
+                    match scope_hold {
+                        Some(reason) => ScopeAuthority::Hold(reason),
+                        None if self.style_flight_held(style_held_output, &window) => {
+                            ScopeAuthority::Hold(HoldReason::Unreadable)
+                        }
+                        None => ScopeAuthority::Controlled,
                     }
-                    None => ScopeAuthority::Controlled,
                 },
                 frame_operation: None,
                 floating: member.is_some_and(|state| state.floating),

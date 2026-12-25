@@ -76,18 +76,8 @@ impl WorldTransaction<'_> {
             .capabilities()
             .is_some_and(|caps| caps.window_suppression);
         let state_neutral = self.connection.state_neutral_suppression();
-        let domain_readable = self
-            .world
-            .staged
-            .domains
-            .iter()
-            .any(|domain| domain.key == *home && domain.readable);
         let mut controlled = caps_ok
-            && self.world.staged.observation.inventory_complete
-            && !self.world.staged.gesture_barrier
-            && !held_scopes.contains(home)
-            && !self.is_held_window(window)
-            && domain_readable
+            && self.visibility_safety_gates(window, home, held_scopes)
             && (self.world.engine_knows_window_any(window)
                 || self.world.workspace.members.contains_key(window));
         let owned_supported = self.connection.capabilities().is_none_or(|caps| {
@@ -98,24 +88,11 @@ impl WorldTransaction<'_> {
         if owned_supported && fact.owned.is_none() {
             controlled = false;
         }
-        if !state_neutral {
-            if fact.minimized != Some(false)
-                || fact.host_hidden != Some(false)
-                || fact.fullscreen != Some(false)
-            {
-                controlled = false;
-            }
-            let maximize_supported = self
-                .connection
-                .capabilities()
-                .is_some_and(|caps| caps.maximize);
-            if maximize_supported && fact.maximized != Some(false) {
-                controlled = false;
-            }
+        if !state_neutral && (fact.minimized != Some(false) || fact.host_hidden != Some(false)) {
+            controlled = false;
         }
-        if derived.hold
-            || (!state_neutral
-                && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized))
+        if !state_neutral
+            && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized)
         {
             controlled = false;
         }
@@ -126,6 +103,60 @@ impl WorldTransaction<'_> {
             shown_now: current_view == home.workspace.0,
             minimized_known: !state_neutral && fact.minimized == Some(true),
         })
+    }
+
+    /// Shared visibility safety gates for the selection, level-lane,
+    /// and remembered-focus lanes: inventory completeness, gesture
+    /// barrier, held scope/window, domain readability, derived hold,
+    /// readable suppression facts, and (off state-neutral hosts) the
+    /// fullscreen/maximized fact gates. Lane-specific gates (view
+    /// polarity, homing currency, ownership readability, provenance)
+    /// stay with each caller.
+    pub(crate) fn visibility_safety_gates(
+        &self,
+        window: &WindowId,
+        home: &DomainKey,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> bool {
+        if !self.world.staged.observation.inventory_complete
+            || self.world.staged.gesture_barrier
+            || held_scopes.contains(home)
+            || self.is_held_window(window)
+            || self.derived_for(window).hold
+        {
+            return false;
+        }
+        if !self
+            .world
+            .staged
+            .domains
+            .iter()
+            .any(|domain| domain.key == *home && domain.readable)
+        {
+            return false;
+        }
+        let Some(fact) = self.world.staged.facts.get(window) else {
+            return false;
+        };
+        if fact.suppression_available != Some(true)
+            || fact.visibility.visible.is_none()
+            || fact.visibility.suppression_owned.is_none()
+        {
+            return false;
+        }
+        if !self.connection.state_neutral_suppression() {
+            if fact.fullscreen != Some(false) {
+                return false;
+            }
+            let maximize_supported = self
+                .connection
+                .capabilities()
+                .is_some_and(|caps| caps.maximize);
+            if maximize_supported && fact.maximized != Some(false) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether this reply will show one suppression-restored member
@@ -152,9 +183,6 @@ impl WorldTransaction<'_> {
             return false;
         };
         if fact.minimized == Some(true)
-            || fact.suppression_available != Some(true)
-            || fact.visibility.visible.is_none()
-            || fact.visibility.suppression_owned.is_none()
             || held_scopes.contains(home)
             || self.is_held_window(window)
             || self.is_excluded_window(window)
@@ -164,6 +192,12 @@ impl WorldTransaction<'_> {
         }
         if self.connection.host_owned_workspace_domains() {
             return true;
+        }
+        if fact.suppression_available != Some(true)
+            || fact.visibility.visible.is_none()
+            || fact.visibility.suppression_owned.is_none()
+        {
+            return false;
         }
         let derived = self.derived_for(window);
         if derived.excluded || derived.own_excluded {
@@ -194,6 +228,9 @@ impl WorldTransaction<'_> {
             // the route-eligibility readability preimage; the cloaked
             // (host-hidden) state itself is what the switch reveals.
             if !switches_view {
+                return false;
+            }
+            if !self.visibility_safety_gates(window, home, held_scopes) {
                 return false;
             }
             let owned_supported = self.connection.capabilities().is_none_or(|caps| {

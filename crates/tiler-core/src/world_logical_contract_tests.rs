@@ -7216,6 +7216,134 @@ fn disconnect_discards_logical_history_and_reconnect_never_restores_it() {
 }
 
 #[test]
+fn tiler_owned_return_history_previous_never_names_deleted_bootstrap_mint() {
+    // Finding 4: on a tiler-owned host the returning handle must not
+    // bootstrap-mint a temporary spare shown at once. When the
+    // active-view pass then supersedes it with the disconnect-time
+    // active workspace, the non-host-owned history prime would record
+    // the mint as the observed previous - a workspace that is not a
+    // returning unit - and SelectPrevious would jump to it.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("valid generation");
+    let boot = accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            two_screens(),
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    let initial_b = output_view(&boot, "out-b").expect("view b");
+    let target_b = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b")
+        .map(|row| row.id.clone())
+        .find(|id| id != &initial_b)
+        .expect("a second workspace");
+    // Show out-b's second workspace when it unplugs.
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+            vec![],
+            vec![],
+            "",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: WorkspaceId(target_b.clone()),
+            }),
+            true,
+            false,
+        ),
+    );
+    // Disconnect out-b: its units displace onto the survivor.
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-b"),
+        "out-b displaced: {:?}",
+        engine.world.workspace.displaced.keys().collect::<Vec<_>>()
+    );
+    // Return under a renamed handle carrying out-b's physical identity.
+    // Drive convergence only through `converge_logical_pre` (which owns
+    // the bootstrap, the reclaim, the active-view prime and the mint
+    // drop): the later post pass would scrub a dangling previous
+    // against the pruned ring, hiding exactly this regression.
+    let mut returned = screen("out-b2", 800);
+    returned.identity = screen("out-b", 800).identity;
+    let back = report(
+        4,
+        4,
+        vec![screen("out-a", 0), returned],
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+        vec![],
+        vec![],
+        "",
+        None,
+        None,
+        true,
+        false,
+    );
+    let observation = WorldEngine::capture_observation_v4(&back);
+    engine.tx(|tx| tx.ingest_staged_intent(&observation));
+    engine.tx(|tx| tx.stage_facts_v4(&back));
+    engine.tx(|tx| tx.converge_logical_pre());
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-b2")
+            .map(String::as_str),
+        Some(target_b.as_str()),
+        "returning display shows its disconnect-time active workspace"
+    );
+    let ring = engine
+        .world
+        .workspace
+        .mapping
+        .get("out-b2")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        ring.contains(&initial_b) && ring.contains(&target_b),
+        "owned units ride home: {ring:?}"
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-b2"),
+        Some(initial_b),
+        "previous departs from the returning ring head, never a deleted \
+         temporary bootstrap mint"
+    );
+}
+
+#[test]
 fn scope_history_logical_pair_seams_and_lifecycle() {
     use crate::workspace_scope::{PreviousTarget, ScopeHistory};
     let scope: Vec<String> = ["ws-1", "ws-2", "ws-3"]

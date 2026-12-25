@@ -1,6 +1,8 @@
 //! Intent-lifecycle composition on the world transaction: gesture replay,
 //! intent ingress/commit, exclusion capture, and command bookkeeping.
 
+use std::collections::BTreeSet;
+
 use crate::directional::WindowId;
 use crate::gesture::GestureSettled;
 use crate::world_engine::ExcludedIntent;
@@ -76,12 +78,15 @@ impl WorldTransaction<'_> {
             .as_ref()
             .and_then(|identity| identity.process_id.as_deref());
         let restore_homes = self.connection.level_triggered_visibility();
+        let member_windows: BTreeSet<WindowId> =
+            self.world.workspace.members.keys().cloned().collect();
         self.world.intent.ingest_rows(
             own_pid,
             closed_ids,
             raw_windows,
             intent_records,
             restore_homes,
+            &member_windows,
         );
     }
 

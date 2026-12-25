@@ -1313,7 +1313,6 @@ impl WorldTransaction<'_> {
         // `retained_lifetime_backstop_rows` in the planning module.
         windows.extend(self.retained_lifetime_backstop_rows(
             &staged,
-            &live,
             &mut emitted,
             held_scopes,
             style_held_output,

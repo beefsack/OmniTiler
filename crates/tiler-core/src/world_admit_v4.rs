@@ -773,12 +773,15 @@ impl WorldEngine {
                 .as_ref()
                 .and_then(|identity| identity.process_id.as_deref());
             let restore_homes = self.connection.level_triggered_visibility();
+            let member_windows: BTreeSet<crate::directional::WindowId> =
+                self.world.workspace.members.keys().cloned().collect();
             staged_intent.ingest_rows(
                 own_pid,
                 &report.closed,
                 &report.windows,
                 &report.intent_records,
                 restore_homes,
+                &member_windows,
             );
             if report.inventory_complete {
                 let live: BTreeSet<crate::directional::WindowId> = report

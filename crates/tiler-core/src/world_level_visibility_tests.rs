@@ -4148,3 +4148,220 @@ fn windows_cloaked_switch_back_grants_remembered_member() {
         .expect("cloaked remembered member grants focus on switch-back");
     assert_eq!(grant.target.0, "w1");
 }
+
+/// Finding 5 regression (Windows caps): the combined-switch arm of
+/// `remembered_focus_showable` applies the same visibility safety
+/// gates as the selection lane, so a fullscreen fact or a gesture
+/// barrier withholds the grant even though the switch itself would
+/// reveal the cloaked member.
+#[test]
+fn windows_remembered_focus_showable_applies_safety_gates() {
+    let (mut engine, home, _away, _boot) = two_window_boot(caps_windows_like());
+    plain(&mut engine, 2, both_facts(), "w1");
+    let facts = || {
+        vec![
+            hidden_fact("w1", "out-a", 0),
+            hidden_fact("w2", "out-a", 100),
+        ]
+    };
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            facts(),
+            Some(3),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let home_key = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(home),
+    };
+    let w1 = WindowId("w1".to_owned());
+    assert!(
+        engine.tx(|tx| tx.remembered_focus_showable(&w1, &home_key, &BTreeSet::new(), true)),
+        "cloaked member on the switched-to workspace is showable"
+    );
+    let mut fullscreen = hidden_fact("w1", "out-a", 0);
+    fullscreen.fullscreen = Some(true);
+    plain(
+        &mut engine,
+        4,
+        vec![fullscreen, hidden_fact("w2", "out-a", 100)],
+        "",
+    );
+    assert!(
+        !engine.tx(|tx| tx.remembered_focus_showable(&w1, &home_key, &BTreeSet::new(), true)),
+        "fullscreen remembered member is not showable"
+    );
+    let mut gesture = report(5, facts(), None, None, "");
+    gesture.gesture_barrier = true;
+    accepted(&mut engine, &gesture);
+    assert!(
+        !engine.tx(|tx| tx.remembered_focus_showable(&w1, &home_key, &BTreeSet::new(), true)),
+        "gesture barrier withholds the remembered-focus grant"
+    );
+}
+
+/// Finding 2 regression: a stale selection-lane hide target must
+/// not block the level release lane when the window becomes
+/// native-sticky; the release overwrites the shown:false target so
+/// the window cannot strand hidden.
+#[test]
+fn release_lane_overwrites_stale_selection_hide_for_sticky() {
+    let (mut engine, _home, away) = sticky_two_window_boot();
+    let _sent = send(&mut engine, 2, "w2", &away, sticky_pair());
+    let suppressed_w1 = || {
+        let mut fact = sticky_fact("w1", "out-a", 0, false);
+        suppressed(&mut fact);
+        fact
+    };
+    let suppressed_w2 = || {
+        let mut fact = sticky_fact("w2", "out-a", 100, false);
+        suppressed(&mut fact);
+        fact
+    };
+    let away_facts = || vec![suppressed_w1(), suppressed_w2()];
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            away_facts(),
+            Some(3),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 2,
+            }),
+            "",
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            4,
+            away_facts(),
+            Some(4),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-a".to_owned())),
+                index: 1,
+            }),
+            "",
+        ),
+    );
+    assert_eq!(
+        row(&back, "w2").visibility.map(|target| target.shown),
+        Some(false),
+        "selection lane stamped the hide while w2 was off-view: {back:?}"
+    );
+    let mut w2 = sticky_fact("w2", "out-a", 100, true);
+    suppressed(&mut w2);
+    let later = plain(&mut engine, 5, vec![suppressed_w1(), w2], "");
+    let target = row(&later, "w2")
+        .visibility
+        .expect("sticky window gets a release target");
+    assert!(
+        target.shown,
+        "release overwrites the stale selection hide: {target:?}"
+    );
+}
+
+/// Finding 1 regression: a narrowly held window with an outstanding
+/// transfer publishes from the backstop at its own home with Hold
+/// membership, never Controlled membership at the transfer target.
+#[test]
+fn backstop_holds_held_window_with_outstanding_transfer() {
+    let (mut engine, _home, away, _boot) = two_window_boot(caps_level());
+    let _sent = send(&mut engine, 2, "w2", &away, both_facts());
+    let w2 = WindowId("w2".to_owned());
+    engine.tx(|tx| {
+        tx.world.staged.held_windows.push(HeldWindowRow {
+            window: w2.clone(),
+            ordinal: 0,
+            output: Some(OutputId("out-a".to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::Unreadable,
+        });
+        assert_eq!(
+            tx.transfer_target_for(&w2),
+            None,
+            "held window transfer never claims a row home"
+        );
+        let rows = tx.retained_lifetime_backstop_rows(
+            &tx.world.staged,
+            &mut BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.lifetime == w2)
+            .expect("backstop row for held w2");
+        assert_eq!(
+            row.workspace, away,
+            "staged homing already names the commanded target; the row holds there"
+        );
+        assert_eq!(
+            row.membership_authority,
+            ScopeAuthority::Hold(crate::world_report::HoldReason::Unreadable),
+            "held window membership holds unreadable"
+        );
+    });
+}
+
+/// Finding 1 regression: a backstop candidate whose home domain is
+/// absent from the staged report holds unreadable, while a floating
+/// scope home stays Untouched.
+#[test]
+fn backstop_unstaged_home_holds_and_floating_home_untouched() {
+    let (mut engine, home, _away, _boot) = two_window_boot(caps_level());
+    plain(&mut engine, 2, both_facts(), "w1");
+    let w2 = WindowId("w2".to_owned());
+    let home_key = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(home.clone()),
+    };
+    engine.tx(|tx| {
+        tx.world
+            .staged
+            .domains
+            .retain(|domain| domain.key != home_key);
+        let rows = tx.retained_lifetime_backstop_rows(
+            &tx.world.staged,
+            &mut BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.lifetime == w2)
+            .expect("backstop row for unstaged w2");
+        assert_eq!(
+            row.membership_authority,
+            ScopeAuthority::Hold(crate::world_report::HoldReason::Unreadable),
+            "unstaged home holds unreadable"
+        );
+    });
+    engine.tx(|tx| {
+        tx.world.floating_scopes.insert(home_key);
+        let rows = tx.retained_lifetime_backstop_rows(
+            &tx.world.staged,
+            &mut BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.lifetime == w2)
+            .expect("backstop row for floating w2");
+        assert_eq!(
+            row.membership_authority,
+            ScopeAuthority::Untouched,
+            "floating scope home stays untouched"
+        );
+    });
+}

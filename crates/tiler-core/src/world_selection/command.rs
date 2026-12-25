@@ -807,12 +807,6 @@ impl WorldTransaction<'_> {
             let derived = self.derived_for(&window);
             let excluded_lane =
                 self.is_excluded_window(&window) || derived.excluded || derived.own_excluded;
-            let domain_readable = self
-                .world
-                .staged
-                .domains
-                .iter()
-                .any(|domain| domain.key == entry.home && domain.readable);
             let homing_current = self.staged_homing(&window).as_ref() == Some(&entry.home);
             // Committed whole-workspace migration members show at the
             // target under commit authority even though staged homing
@@ -839,12 +833,8 @@ impl WorldTransaction<'_> {
                 current_view.is_some_and(|view| view != entry.home.workspace.0)
             };
             let mut controlled = caps_ok
-                && self.world.staged.observation.inventory_complete
-                && !self.world.staged.gesture_barrier
-                && !held_scopes.contains(&entry.home)
-                && !self.is_held_window(&window)
+                && self.visibility_safety_gates(&window, &entry.home, held_scopes)
                 && !excluded_lane
-                && domain_readable
                 && (homing_current || committed_mover)
                 && view_current
                 && !broken_root
@@ -852,14 +842,6 @@ impl WorldTransaction<'_> {
                     || self.world.workspace.members.contains_key(&window));
             match self.world.staged.facts.get(&window) {
                 Some(fact) => {
-                    if fact.suppression_available != Some(true) {
-                        controlled = false;
-                    }
-                    if fact.visibility.visible.is_none()
-                        || fact.visibility.suppression_owned.is_none()
-                    {
-                        controlled = false;
-                    }
                     let owned_supported = self.connection.capabilities().is_none_or(|caps| {
                         !caps
                             .unavailable_facts
@@ -876,34 +858,21 @@ impl WorldTransaction<'_> {
                     }
                     // Unknown never defaults false: each nullable safety
                     // input must read an explicit known-safe value.
-                    // `host_hidden`/`minimized`/`fullscreen` carry no
+                    // `host_hidden`/`minimized` carry no
                     // unavailable-fact name, so their gates stay
-                    // unconditional. `maximized` is capability-gated:
-                    // unsupported `null` is the contract-valid absent
-                    // value and must not hold the show; `Some(true)`
-                    // still withholds via the overlay gate below.
-                    // State-neutral hosts skip these four fact gates.
-                    if !state_neutral {
-                        if fact.minimized != Some(false)
-                            || fact.host_hidden != Some(false)
-                            || fact.fullscreen != Some(false)
-                        {
-                            controlled = false;
-                        }
-                        let maximize_supported = self
-                            .connection
-                            .capabilities()
-                            .is_some_and(|caps| caps.maximize);
-                        if maximize_supported && fact.maximized != Some(false) {
-                            controlled = false;
-                        }
+                    // unconditional; the fullscreen/maximized gates
+                    // live in `visibility_safety_gates`. State-neutral
+                    // hosts skip these fact gates.
+                    if !state_neutral
+                        && (fact.minimized != Some(false) || fact.host_hidden != Some(false))
+                    {
+                        controlled = false;
                     }
                 }
                 None => controlled = false,
             }
-            if derived.hold
-                || (!state_neutral
-                    && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized))
+            if !state_neutral
+                && (derived.hidden || derived.overlay_fullscreen || derived.overlay_maximized)
             {
                 controlled = false;
             }
@@ -1103,7 +1072,15 @@ impl WorldTransaction<'_> {
             // fail-closed). Unproven suppression, a visible window,
             // or a row another lane already targeted publishes
             // nothing here.
-            if decision.ineligible && (desire.visibility.is_some() || !decision.release_ready) {
+            // Only an already-controlled shown:true target (composed
+            // sticky) yields the lane; a stale shown:false or Hold
+            // selection target is overwritten so the window cannot
+            // strand hidden.
+            if decision.ineligible
+                && (!decision.release_ready
+                    || (desire.visibility.is_some_and(|target| target.shown)
+                        && desire.visibility_authority == ScopeAuthority::Controlled))
+            {
                 continue;
             }
             let shown = decision.ineligible || decision.shown_now;

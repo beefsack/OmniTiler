@@ -310,7 +310,7 @@ impl WorldTransaction<'_> {
         let focus_held = roster_unproved
             && focus_request
                 .as_ref()
-                .is_some_and(|focus| self.shared_output_write_held(&focus.output));
+                .is_some_and(|focus| self.shared_plan_gates_focus(focus));
         self.freeze_shared_roster_focus(focus_request.as_ref().filter(|_| focus_held).cloned());
         // Keep the single canonical retained grant visible. On the shared
         // slot route its identical plan operand gates the native action;

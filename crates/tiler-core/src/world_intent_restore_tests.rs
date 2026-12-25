@@ -2772,3 +2772,102 @@ fn hydrated_fixed_override_reserves_leaf_beneath_native_maximize_both_born_modes
         }
     }
 }
+
+/// Finding 3 regression: stored-home intake skips windows already
+/// in `workspace.members` (hidden/held members are never marked
+/// `intent_admitted`), so a resent stored home cannot arm a false
+/// `home_conflict` against the window's next real home move.
+#[test]
+fn stored_home_intake_skips_workspace_members() {
+    use std::collections::BTreeSet;
+
+    use crate::intent_data::IntentHome;
+    use crate::world_intent_state::IntentState;
+    let win = WindowId("w-member".to_owned());
+    let data = |ordinal: u32| {
+        encode_intent_data(&IntentData::new(Some(true), None).with_home(IntentHome {
+            ordinal,
+            manufacturer: None,
+            model: None,
+            serial: None,
+            connector: None,
+        }))
+    };
+    let members: BTreeSet<WindowId> = [win.clone()].into_iter().collect();
+    let mut state = IntentState::new();
+    state.ingest_rows(
+        None,
+        &[],
+        &[],
+        &[record("w-member", &data(0))],
+        true,
+        &members,
+    );
+    assert!(
+        !state.pending_homes.contains_key(&win),
+        "member stored home is not re-intaken: {:?}",
+        state.pending_homes
+    );
+    state.ingest_rows(
+        None,
+        &[],
+        &[],
+        &[record("w-member", &data(1))],
+        true,
+        &members,
+    );
+    assert!(
+        !state.intent_conflicts.contains(&win),
+        "no false home conflict for a member"
+    );
+    assert!(!state.pending_homes.contains_key(&win));
+}
+
+/// Finding 3 regression: at `MAX_INTENT_RECORDS - 1` the split home
+/// lane fills the last charge, so the float/sticky lane for the same
+/// window must still insert (zero net charge) instead of dropping
+/// and latching `sticky_saved_incomplete`.
+#[test]
+fn pending_intent_at_cap_minus_one_keeps_home_lane_window() {
+    use std::collections::BTreeSet;
+
+    use crate::intent_data::IntentHome;
+    use crate::world_intent_state::IntentState;
+    use crate::world_report::MAX_INTENT_RECORDS;
+    let mut state = IntentState::new();
+    for i in 0..(MAX_INTENT_RECORDS - 1) {
+        state.pending_intent.insert(
+            WindowId(format!("filler-{i}")),
+            IntentData::new(Some(true), None),
+        );
+    }
+    assert_eq!(state.ledger_used(), MAX_INTENT_RECORDS - 1);
+    let win = WindowId("w-cap".to_owned());
+    let data = encode_intent_data(&IntentData::new(Some(true), None).with_home(IntentHome {
+        ordinal: 0,
+        manufacturer: None,
+        model: None,
+        serial: None,
+        connector: None,
+    }));
+    state.ingest_rows(
+        None,
+        &[],
+        &[],
+        &[record("w-cap", &data)],
+        true,
+        &BTreeSet::new(),
+    );
+    assert!(
+        state.pending_homes.contains_key(&win),
+        "home lane admitted at cap-1"
+    );
+    assert!(
+        state.pending_intent.contains_key(&win),
+        "float lane kept at zero net charge"
+    );
+    assert!(
+        !state.sticky_saved_incomplete,
+        "no incomplete latch for the zero-charge lane"
+    );
+}
