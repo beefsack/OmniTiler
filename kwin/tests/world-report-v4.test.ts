@@ -1034,6 +1034,25 @@ describe("v4 local frame witness (adapter-local watermark)", () => {
         assert.equal(deriveLocalFrameWitness(badCounter), null);
     });
 
+    it("fails the whole inner report closed on a malformed native invalid witness", () => {
+        const innerJson = (obs: object): string | null => buildWorldReportV4InnerJson({
+            focusChanges: null,
+            observation: obs as never,
+            creationAttempts: [],
+            frameAttempts: [],
+            memberAttempts: [],
+            viewAttempts: [],
+            stateAttempts: [],
+            intentRecords: [],
+        });
+        const badCounter = observeWith(makeSurface([makeWin({})]), facts(), "5");
+        (badCounter as { nativeInvalidWitness?: unknown }).nativeInvalidWitness = { instance: "effect-1", counter: "07" };
+        assert.equal(innerJson(badCounter), null, "non-canonical counter must not encode verbatim");
+        const nullInstance = observeWith(makeSurface([makeWin({})]), facts(), "5");
+        (nullInstance as { nativeInvalidWitness?: unknown }).nativeInvalidWitness = { instance: null, counter: "7" };
+        assert.equal(innerJson(nullInstance), null, "null instance must fail closed, not throw");
+    });
+
     it("nulls on mismatched foreground vs focusedGlobal", () => {
         const obs = observeWith(makeSurface([makeWin({})]), facts(), "5");
         (obs.presentation as { foreground: string }).foreground = "win-b";

@@ -754,6 +754,10 @@ export function freezeWorldReportV4InnerJson(input: WorldReportV4FrozenInput): F
             return null;
         }
         const rawWitness = input.rawLanes.nativeInvalidWitness;
+        if (rawWitness !== null &&
+            (!isOpaqueId(rawWitness.instance) || !isCanonicalU64(rawWitness.counter))) {
+            return null;
+        }
         const witnessBytes = rawWitness === null
             ? "null"
             : `{"instance":${esc(rawWitness.instance)},"counter":${esc(rawWitness.counter)}}`;

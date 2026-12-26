@@ -10,7 +10,7 @@ import {
     createWorldPresentationSubscriber,
     PRESENTATION_READ_METHOD,
 } from "../src/world-presentation";
-import { isWorldPresentationReply, isWorldRejection, parseWorldReply } from "../../ts/world-client/src/index";
+import { MAX_REPLY_WINDOWS, isWorldPresentationReply, isWorldRejection, parseWorldReply } from "../../ts/world-client/src/index";
 
 const GEN = "gen-1";
 
@@ -502,6 +502,25 @@ describe("world presentation subscriber", () => {
         h.sub.notifyInvalidated();
         h.answerAll((r) => projection(r, "14", "14"));
         assert.equal(h.paints.length, 3, "recovery paints the newer point");
+    });
+
+    it("rejects presentation replies with duplicate or over-cap windows", () => {
+        const row = {
+            win: "win-a", out: "out", ws: "ws",
+            alloc: [4, 4, 792, 592], frame: [4, 4, 792, 592],
+            frame_auth: "controlled", frame_hold: "",
+            member_auth: "controlled", member_hold: "",
+            floating: false, float_origin: "",
+            cmdSeq: null, visibility: null,
+            visibility_auth: "controlled", visibility_hold: "",
+            state: [],
+        };
+        const dup = projection("pres-1", "12", "12", { windows: [row, row] });
+        assert.equal(parseWorldReply(dup), null, "duplicate window ids refuse");
+        const many = Array.from({ length: MAX_REPLY_WINDOWS + 1 }, (_, i) => ({ ...row, win: `win-${i}` }));
+        const overCap = projection("pres-2", "12", "12", { windows: many });
+        assert.equal(parseWorldReply(overCap), null, "over-cap windows refuse");
+        assert.ok(isWorldPresentationReply(parseWorldReply(projection("pres-3", "12", "12"))), "single window still parses");
     });
 
     it("stops by dropping flights and clearing the paint", () => {

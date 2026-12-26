@@ -20,6 +20,8 @@ import { startWorldAdapterEntry } from "../src/world-entry";
 import {
     buildQueueRequest,
     buildTakeRequest,
+    isCarriedPoint,
+    isCarriedRect,
     isCoreWorldReply,
     isWorldPresentationReply,
     isWorldQueueReply,
@@ -288,6 +290,20 @@ function isCanonicalU64(text: unknown): boolean {
 // Broker-owned keys must never ride the inner report: exactly one
 // sequencing namespace exists service-side.
 const BROKER_KEYS = ["owner", "adapter", "gen", "obs", "reqSeq", "req", "cmdSeq", "command", "monotonicMs"];
+
+describe("carried geometry guards", () => {
+    it("require numeric coordinates (fractional passes for capture-time rounding) without coercion", () => {
+        assert.equal(isCarriedPoint(1, 2), true);
+        assert.equal(isCarriedPoint(1.5, 2), true);
+        assert.equal(isCarriedPoint(1, Number.NaN), false);
+        assert.equal(isCarriedPoint("1" as unknown as number, 2), false);
+        assert.equal(isCarriedPoint(true as unknown as number, 2), false);
+        assert.equal(isCarriedRect(0, 0, 10, 10), true);
+        assert.equal(isCarriedRect(0.5, 0, 10.5, 10), true);
+        assert.equal(isCarriedRect(0, 0, "10" as unknown as number, 10), false);
+        assert.equal(isCarriedRect(0, 0, 10, -1), false);
+    });
+});
 
 describe("world wire fixture (TS construction <-> Rust codec)", () => {
     it("production entry discovery is strict v4 handshake plus settings binding the producer adapter", () => {

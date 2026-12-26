@@ -527,11 +527,18 @@ function parsePresentationReply(r: Record<string, unknown>, gen: string): WorldP
         return null;
     }
     const winRaw = r["windows"];
-    if (!Array.isArray(winRaw)) {
+    if (!Array.isArray(winRaw) || winRaw.length > MAX_REPLY_WINDOWS) {
         return null;
     }
     try {
         const windows = (winRaw as ReadonlyArray<unknown>).map(parsePresentationWindowRow);
+        const seenWins = new Set<string>();
+        for (const w of windows) {
+            if (seenWins.has(w.win)) {
+                throw new Error("duplicate-window");
+            }
+            seenWins.add(w.win);
+        }
         const presentation = parsePresentationProjection(r["presentation"]);
         const preview = parsePreview(r["preview"]);
         return {

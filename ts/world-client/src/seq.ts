@@ -21,11 +21,15 @@ export function isCarriedCoord(n: unknown): n is number {
 }
 
 export function isCarriedPoint(x: number, y: number): boolean {
-    return x >= -COORDINATE_BOUND && x <= COORDINATE_BOUND && y >= -COORDINATE_BOUND && y <= COORDINATE_BOUND;
+    // Fractional values pass at capture boundaries (callers round once at
+    // capture); non-numbers never coerce into bounds.
+    return typeof x === "number" && typeof y === "number" &&
+        x >= -COORDINATE_BOUND && x <= COORDINATE_BOUND && y >= -COORDINATE_BOUND && y <= COORDINATE_BOUND;
 }
 
 export function isCarriedRect(x: number, y: number, w: number, h: number): boolean {
-    return w > 0 && h > 0 && w <= EXTENT_BOUND && h <= EXTENT_BOUND &&
+    return typeof x === "number" && typeof y === "number" && typeof w === "number" && typeof h === "number" &&
+        w > 0 && h > 0 && w <= EXTENT_BOUND && h <= EXTENT_BOUND &&
         x >= -COORDINATE_BOUND && y >= -COORDINATE_BOUND &&
         x + w <= COORDINATE_BOUND && y + h <= COORDINATE_BOUND;
 }

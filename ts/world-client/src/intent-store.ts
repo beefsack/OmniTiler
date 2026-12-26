@@ -30,7 +30,7 @@
 // records.length, stored requires stored === sent rows; anything else
 // settles degraded (seed) or false (write), never synthesized success.
 
-import { isCorrelationId, isOpaqueId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "./index";
+import { hasExactKeys, isCorrelationId, isOpaqueId, utf8ByteLength, WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES } from "./index";
 import type { WorldIntentDesire } from "./index";
 
 export const INTENT_STORE_VERSION = 2;
@@ -105,23 +105,15 @@ function intentUnwrapBraced(text: string): string | null {
 }
 
 function normalizeIntentWinId(value: unknown): string | null {
-    if (typeof value === "string") {
-        if (intentIdOpaque(value)) {
-            return value;
-        }
-        return intentUnwrapBraced(value);
-    }
-    let text = "";
-    try {
-        text = String(value);
-    } catch (error) {
-        void error;
+    // String-only: non-string window ids never coerce through String()
+    // (a numeric or boolean id must not silently become its spelling).
+    if (typeof value !== "string") {
         return null;
     }
-    if (intentIdOpaque(text)) {
-        return text;
+    if (intentIdOpaque(value)) {
+        return value;
     }
-    return intentUnwrapBraced(text);
+    return intentUnwrapBraced(value);
 }
 
 export interface WorldIntentStoreRoute {
@@ -211,12 +203,6 @@ function fixedReason(value: unknown, fallback: string): string {
         return value;
     }
     return fallback;
-}
-
-function hasExactKeys(o: Record<string, unknown>, keys: ReadonlyArray<string>): boolean {
-    const got = Object.keys(o).sort();
-    const want = [...keys].sort();
-    return got.length === want.length && got.every((k, i) => k === want[i]);
 }
 
 function isRecordRow(value: unknown): value is { win: string; data: string } {
@@ -599,7 +585,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
             const correlation = `intent-write-${nonce}`;
             const payload =
                 `{"v":${INTENT_STORE_VERSION},"correlation_id":${JSON.stringify(correlation)},"records":[${rows.join(",")}]}`;
-            if (utf8ByteLength(payload) > WORLD_MAX_REPLY_BYTES) {
+            if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
                 transport.log(
                     `omnitiler:world:intent-write outcome=rejected reason=oversize correlation=${sanitizeCorrelation(correlation)} stored=-`,
                 );

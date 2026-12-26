@@ -17,7 +17,9 @@ import { dirname, join, resolve } from "node:path";
 import { captureWorldObservation } from "../src/world-observe";
 import {
     buildCaptureEnvelope,
+    encodeV4CreationAttempt,
     encodeV4StateAttempt,
+    type WorldCreationAttempt,
     type WorldStateAttempt,
     type WorldStateProperty,
 } from "../../ts/world-client/src/index";
@@ -211,6 +213,44 @@ describe("world state attempt encoding", () => {
             );
         }
         assert.deepEqual(new WorldAdapterState("adapter-a", "owner-a").statesForReport(), []);
+    });
+});
+
+describe("world creation attempt encoding", () => {
+    it("spells a valid row and refuses bad setters, counters, arrays, and extra keys", () => {
+        const good: WorldCreationAttempt = {
+            op: "op-1", ws: "ws-1", out: "out-1", setter: "accepted",
+            before: ["win-a"], after: ["win-a", "win-b"], created: "win-b", attemptMs: "42",
+        };
+        assert.equal(
+            encodeV4CreationAttempt(good),
+            `{"op":"op-1","ws":"ws-1","out":"out-1","setter":"accepted",` +
+            `"before":["win-a"],"after":["win-a","win-b"],"created":"win-b","attemptMs":"42"}`,
+        );
+        assert.equal(
+            encodeV4CreationAttempt({ ...good, created: null }),
+            `{"op":"op-1","ws":"ws-1","out":"out-1","setter":"accepted",` +
+            `"before":["win-a"],"after":["win-a","win-b"],"created":null,"attemptMs":"42"}`,
+        );
+        const bad: unknown[] = [
+            null, [], "x", 7,
+            { ...good, setter: "called" },
+            { ...good, setter: "" },
+            { ...good, setter: 42 },
+            { ...good, attemptMs: "07" },
+            { ...good, attemptMs: "" },
+            { ...good, attemptMs: 42 },
+            { ...good, before: "win-a" },
+            { ...good, after: null },
+            { ...good, before: ["win-a", "bad id"] },
+            { ...good, after: [42] },
+            { ...good, created: "bad id" },
+            { ...good, extra: 1 },
+            { op: good.op, ws: good.ws },
+        ];
+        for (const row of bad) {
+            assert.equal(encodeV4CreationAttempt(row as WorldCreationAttempt), null, `refuses ${JSON.stringify(row)}`);
+        }
     });
 });
 

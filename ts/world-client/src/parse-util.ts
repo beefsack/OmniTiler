@@ -174,9 +174,10 @@ const STATE_PROPERTIES = new Set(["fullscreen", "maximized", "sticky", "above"])
 const DRAG_EDGES = new Set(["left", "right", "top", "bottom", "center"]);
 
 function hasExactKeys(r: Record<string, unknown>, keys: ReadonlyArray<string>): boolean {
-    const got = [...Object.keys(r)].sort();
-    const want = [...keys].sort();
-    return got.length === want.length && got.every((k, i) => k === want[i]);
+    if (Object.keys(r).length !== keys.length) {
+        return false;
+    }
+    return keys.every((k) => Object.prototype.hasOwnProperty.call(r, k));
 }
 
 

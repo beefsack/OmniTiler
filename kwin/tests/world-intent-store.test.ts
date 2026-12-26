@@ -303,12 +303,15 @@ describe("world intent store (retained desire controller)", () => {
         f.setStopped(true);
         assert.equal(store.setDesired([{ win: "win-a", data: DATA_A }], "gen-1"), false);
         f.setStopped(false);
-        // Malformed rows never enter the map: bad id, oversize data, and
-        // non-string data are skipped; first-wins keeps uniqueness.
+        // Malformed rows never enter the map: bad id, oversize data,
+        // non-string data, and non-string window ids (never coerced via
+        // String()) are skipped; first-wins keeps uniqueness.
         assert.equal(store.setDesired([
             { win: "", data: DATA_A },
             { win: "win-a", data: "x".repeat(8193) },
             { win: "win-b", data: 42 as unknown as string },
+            { win: 123 as unknown as string, data: DATA_A },
+            { win: true as unknown as string, data: DATA_A },
             { win: "win-c", data: DATA_A },
             { win: "win-c", data: DATA_B },
         ], "gen-1"), true);

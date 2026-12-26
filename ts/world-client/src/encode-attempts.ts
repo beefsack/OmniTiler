@@ -405,7 +405,24 @@ export function encodeV4StateAttempt(a: WorldStateAttempt): string | null {
 }
 
 function encodeV4CreationAttempt(a: WorldCreationAttempt): string | null {
+    if (typeof a !== "object" || a === null || Array.isArray(a)) {
+        return null;
+    }
+    if (!hasExactKeys(a as unknown as Record<string, unknown>, [
+        "op", "ws", "out", "setter", "before", "after", "created", "attemptMs",
+    ])) {
+        return null;
+    }
     if (!isOpaqueId(a.op) || !isOpaqueId(a.ws) || !isOpaqueId(a.out)) {
+        return null;
+    }
+    if (typeof a.setter !== "string" || !FRAME_SETTERS.has(a.setter)) {
+        return null;
+    }
+    if (!Array.isArray(a.before) || !Array.isArray(a.after)) {
+        return null;
+    }
+    if (typeof a.attemptMs !== "string" || !isCanonicalU64(a.attemptMs)) {
         return null;
     }
     const before: string[] = [];

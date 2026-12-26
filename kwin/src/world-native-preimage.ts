@@ -32,7 +32,7 @@
 // reasons: never ids, owners, bus ids, paths, or payloads. No native writes
 // run here (prerequisite only).
 
-import { isCorrelationId, utf8ByteLength, WORLD_MAX_REPLY_BYTES } from "../../ts/world-client/src/index";
+import { hasExactKeys, isCorrelationId, utf8ByteLength, WORLD_MAX_REPLY_BYTES, WORLD_MAX_REQUEST_BYTES } from "../../ts/world-client/src/index";
 import { normalizeNativeId } from "./native-id";
 import type { WorldStateProperty } from "../../ts/world-client/src/index";
 
@@ -204,12 +204,6 @@ function fixedReason(value: unknown, fallback: string): string {
         return value;
     }
     return fallback;
-}
-
-function hasExactKeys(o: Record<string, unknown>, keys: ReadonlyArray<string>): boolean {
-    const got = Object.keys(o).sort();
-    const want = [...keys].sort();
-    return got.length === want.length && got.every((k, i) => k === want[i]);
 }
 
 // Lane separator as an ASCII escape: opaque ids never contain NUL, so the
@@ -695,7 +689,7 @@ export function createNativePreimageStore(
         entry.sentRows = rows.length;
         const payload =
             `{"v":${NATIVE_PREIMAGE_VERSION},"correlation_id":${JSON.stringify(entry.correlation)},"records":[${rows.join(",")}]}`;
-        if (utf8ByteLength(payload) > WORLD_MAX_REPLY_BYTES) {
+        if (utf8ByteLength(payload) > WORLD_MAX_REQUEST_BYTES) {
             settleEntry(
                 entry,
                 false,

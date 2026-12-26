@@ -21,6 +21,7 @@ import {
     WORLD_MAX_REQUEST_BYTES,
     utf8ByteLength,
 } from "./seq";
+import { hasExactKeys } from "./parse-util";
 
 // Connection wire version: v4 only. The report lane shares the same
 // WORLD_CONTRACT_VERSION; connection messages always carry 4.
@@ -149,8 +150,7 @@ function parseErrorEnvelope(
         return null;
     }
     const r = value as Record<string, unknown>;
-    const keys = [...Object.keys(r)].sort();
-    if (keys.length !== wantKeys.length || !keys.every((k, i) => k === wantKeys[i])) {
+    if (!hasExactKeys(r, wantKeys)) {
         return null;
     }
     if (r["v"] !== WORLD_CONNECTION_VERSION || r["outcome"] !== "rejected") {
@@ -420,9 +420,7 @@ export function parseHandshakeReply(text: string): HandshakeReply | null {
         return null;
     }
     const r = value as Record<string, unknown>;
-    const keys = [...Object.keys(r)].sort();
-    const want = ["adapter", "gen", "kind", "req", "ready", "type", "v"].sort();
-    if (keys.length !== want.length || !keys.every((k, i) => k === want[i])) {
+    if (!hasExactKeys(r, ["adapter", "gen", "kind", "req", "ready", "type", "v"])) {
         return null;
     }
     if (r["type"] !== "handshake-reply" || r["v"] !== WORLD_CONNECTION_VERSION) {
@@ -587,9 +585,7 @@ export function parseSettingsReply(text: string): SettingsReply | null {
         return null;
     }
     const r = value as Record<string, unknown>;
-    const keys = [...Object.keys(r)].sort();
-    const want = ["adapter", "diagnostics", "gen", "req", "rev", "status", "type", "v"].sort();
-    if (keys.length !== want.length || !keys.every((k, i) => k === want[i])) {
+    if (!hasExactKeys(r, ["adapter", "diagnostics", "gen", "req", "rev", "status", "type", "v"])) {
         return null;
     }
     if (r["type"] !== "settings-reply" || r["v"] !== WORLD_CONNECTION_VERSION) {
@@ -614,8 +610,7 @@ export function parseSettingsReply(text: string): SettingsReply | null {
             return null;
         }
         const d = entry as Record<string, unknown>;
-        const dKeys = [...Object.keys(d)].sort();
-        if (dKeys.length !== 2 || dKeys[0] !== "key" || dKeys[1] !== "kind") {
+        if (!hasExactKeys(d, ["key", "kind"])) {
             return null;
         }
         if (typeof d["key"] !== "string" || utf8ByteLength(d["key"] as string) > 4096 || seen.has(d["key"] as string)) {
@@ -900,12 +895,6 @@ function hasDuplicateOrMalformedJson(text: string): boolean {
     return skipJsonWhitespace(text, end) !== text.length;
 }
 
-function lifecycleKeysExactly(record: Record<string, unknown>, want: ReadonlyArray<string>): boolean {
-    const keys = [...Object.keys(record)].sort();
-    const wanted = [...want].sort();
-    return keys.length === wanted.length && keys.every((key, index) => key === wanted[index]);
-}
-
 function parseLifecycleObject(text: string, maxBytes: number): Record<string, unknown> | null {
     if (utf8ByteLength(text) > maxBytes || hasDuplicateOrMalformedJson(text)) {
         return null;
@@ -982,7 +971,7 @@ export function buildResumeRequest(
 // Strict v4 suspend/reset hint parse (closed arm: exact keys and type).
 export function parseLifecycleHint(text: string): LifecycleHint | null {
     const r = parseLifecycleObject(text, WORLD_MAX_REQUEST_BYTES);
-    if (r === null || !lifecycleKeysExactly(r, ["type", "v", "adapter", "req", "gen"])) {
+    if (r === null || !hasExactKeys(r, ["type", "v", "adapter", "req", "gen"])) {
         return null;
     }
     if (r["v"] !== WORLD_CONNECTION_VERSION) {
@@ -1013,7 +1002,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
     );
     if (
         r === null ||
-        !lifecycleKeysExactly(r, [
+        !hasExactKeys(r, [
             "type", "v", "adapter", "req", "applicationIdentity", "capabilities", "workspaceCount",
         ])
     ) {
@@ -1030,7 +1019,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         return null;
     }
     const identityRecord = identityValue as Record<string, unknown>;
-    if (!lifecycleKeysExactly(identityRecord, ["appId", "executable", "processId"])) {
+    if (!hasExactKeys(identityRecord, ["appId", "executable", "processId"])) {
         return null;
     }
     const identityText = (value: unknown, ownProcess: boolean): string | null | undefined => {
@@ -1055,7 +1044,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
     }
     const cm = capabilitiesValue as Record<string, unknown>;
     if (
-        !lifecycleKeysExactly(cm, [
+        !hasExactKeys(cm, [
             "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "nativeSelectorScope",
             "windowSuppression", "maximize", "fullscreen", "nativeSticky", "above", "warp",
             "tiledFloatTransfer", "unavailableFacts", "detachedFullscreenView", "nonOverlayPager",
@@ -1155,7 +1144,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
 // Strict v4 hint acknowledgement parse (closed arm: exact keys and type).
 export function parseLifecycleReply(text: string): LifecycleReply | null {
     const r = parseLifecycleObject(text, WORLD_MAX_REPLY_BYTES);
-    if (r === null || !lifecycleKeysExactly(r, ["type", "v", "adapter", "req", "gen"])) {
+    if (r === null || !hasExactKeys(r, ["type", "v", "adapter", "req", "gen"])) {
         return null;
     }
     if (r["type"] !== "lifecycle-reply" || r["v"] !== WORLD_CONNECTION_VERSION) {
@@ -1178,7 +1167,7 @@ export function parseResumeReply(text: string): ResumeReply | null {
     const r = parseLifecycleObject(text, WORLD_MAX_REPLY_BYTES);
     if (
         r === null ||
-        !lifecycleKeysExactly(r, [
+        !hasExactKeys(r, [
             "type", "v", "adapter", "req", "gen", "ready", "sourceFloor", "clock",
             "settingsRev", "nativeRoster",
         ])
@@ -1233,7 +1222,7 @@ export function parseResumeReply(text: string): ResumeReply | null {
 // resume proof token never rides setup, and `resume-unavailable`
 // always carries empty `gen`.
 export function parseLifecycleSetupError(text: string): LifecycleSetupError | null {
-    if (hasDuplicateOrMalformedJson(text)) {
+    if (utf8ByteLength(text) > WORLD_MAX_REPLY_BYTES || hasDuplicateOrMalformedJson(text)) {
         return null;
     }
     const parsed = parseSetupError(text);
@@ -1255,7 +1244,7 @@ export function parseLifecycleSetupError(text: string): LifecycleSetupError | nu
 // `resume-unavailable` never rides the bound envelope.
 export function parseLifecycleBoundError(text: string): LifecycleBoundError | null {
     const r = parseLifecycleObject(text, WORLD_MAX_REPLY_BYTES);
-    if (r === null || !lifecycleKeysExactly(r, [...BOUND_ERROR_KEYS])) {
+    if (r === null || !hasExactKeys(r, [...BOUND_ERROR_KEYS])) {
         return null;
     }
     if (r["v"] !== WORLD_CONNECTION_VERSION || r["outcome"] !== "rejected") {
