@@ -519,6 +519,22 @@ impl WorldTransaction<'_> {
                                 self.world.staged.batch_cursor_invalidated = true;
                             }
                         }
+                    } else if self.world.focus.logical_focus_cursor.is_none()
+                        && let Some(survivor) = &focus
+                        && !cancelled.contains(survivor)
+                    {
+                        // The batch already issued a focus, so there is
+                        // no acted subject to compare against the
+                        // cancelled set and the cursor slot is empty.
+                        // A stay-send that still picked a survivor focus
+                        // (only when the mover was the domain-focused
+                        // window) promotes that survivor: the focus
+                        // effect below supersedes any admission focus,
+                        // and later same-batch implicit commands must
+                        // act on it rather than refuse focus-unknown.
+                        // A background send picks no survivor focus and
+                        // never moves the cursor here.
+                        self.world.focus.logical_focus_cursor = Some(survivor.clone());
                     }
                     // A retained selection whose frozen focus names a
                     // cancelled window settles focusless: its request

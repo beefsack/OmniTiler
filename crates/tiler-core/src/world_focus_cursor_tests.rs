@@ -4387,3 +4387,240 @@ fn detached_cursor_guard_is_output_scoped_and_uses_fresh_foreground() {
         assert_eq!(tx.execution_subject(), Some(a_fact.window));
     });
 }
+
+fn f3_abc() -> Vec<WindowFact> {
+    vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+    ]
+}
+
+fn f3_float_fact(window: &str, x: i32) -> WindowFact {
+    let mut fact = fact(window, "out-a", x);
+    fact.visibility.visible = Some(false);
+    fact.visibility.suppression_owned = Some(true);
+    fact.suppression_available = Some(true);
+    fact
+}
+
+fn f3_all(_focused: &str) -> Vec<WindowFact> {
+    let mut windows = f3_abc();
+    windows.push(f3_float_fact("win-f", 300));
+    windows.push(f3_float_fact("win-f2", 400));
+    windows
+}
+
+/// Three workspaces on out-a: shown `a_ws` holds win-a (tiled),
+/// `f_ws` floats holding win-f/win-f2, `b_ws` is tiled holding
+/// win-b/win-c with focus order a, c, b (win-c survives win-b).
+fn f3_setup() -> (WorldEngine, String, String) {
+    fn select(workspace: &str) -> WorldCommand {
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        }
+    }
+    let ring_of = |reply: &WorldReplyV4| -> Vec<String> {
+        reply
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == "out-a")
+            .map(|row| row.id.clone())
+            .collect()
+    };
+    let mut engine = engine();
+    let boot = engine
+        .handle_report_v4_for_test(&observe(1, vec![fact("win-a", "out-a", 0)], "win-a"))
+        .expect("admission observes");
+    let ring = ring_of(&boot);
+    let a_ws = boot
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("logical view");
+    let f_ws = ring
+        .iter()
+        .find(|id| *id != &a_ws)
+        .expect("second workspace")
+        .clone();
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &report(
+            2,
+            vec![fact("win-a", "out-a", 0)],
+            "win-a",
+            Some(10),
+            Some(select(&f_ws)),
+        ),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select floating-to-be");
+    let _ = &reply;
+    let (reply3, _) = run_batched(
+        &mut engine,
+        &observe(
+            3,
+            vec![
+                fact("win-a", "out-a", 0),
+                f3_float_fact("win-f", 300),
+                f3_float_fact("win-f2", 400),
+            ],
+            "win-f",
+        ),
+        &[],
+    );
+    let ring2 = ring_of(&reply3);
+    let b_ws = ring2
+        .iter()
+        .find(|id| *id != &a_ws && *id != &f_ws)
+        .expect("third workspace minted as trailing spare")
+        .clone();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            4,
+            vec![
+                fact("win-a", "out-a", 0),
+                f3_float_fact("win-f", 300),
+                f3_float_fact("win-f2", 400),
+            ],
+            "win-a",
+            Some(11),
+            Some(select(&b_ws)),
+        ),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select b workspace");
+    run_batched(&mut engine, &observe(5, f3_all("win-b"), "win-b"), &[]);
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(6, f3_all("win-a"), "win-a", Some(12), Some(select(&a_ws))),
+        &[],
+    );
+    assert_not_rejected(&settlements[0].disposition, "setup select back");
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            7,
+            f3_all("win-a"),
+            "win-a",
+            Some(13),
+            Some(WorldCommand::SetWorkspaceTiling {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(f_ws.clone()),
+                tiled: false,
+            }),
+        ),
+        &[],
+    );
+    assert_not_rejected(disposition_of(&settlements, 13), "setup float f workspace");
+    run_batched(&mut engine, &observe(8, f3_all("win-a"), "win-a"), &[]);
+    run_batched(&mut engine, &observe(9, f3_all("win-c"), "win-c"), &[]);
+    run_batched(&mut engine, &observe(10, f3_all("win-b"), "win-b"), &[]);
+    (engine, a_ws, b_ws)
+}
+
+/// Finding 3: a batch that already issued a focus for a floating
+/// window (cursor empty) followed by a stay-send of the observed
+/// focused tiled window must promote the picked survivor to the
+/// cursor, so a later implicit command in the same batch acts on it
+/// instead of refusing focus-unknown.
+#[test]
+fn batched_focus_stay_send_promotes_survivor_when_cursor_empty() {
+    let (mut engine, a_ws, _b_ws) = f3_setup();
+    let send_b_away = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-b".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: crate::directional::WorkspaceId(a_ws),
+        follow: false,
+    };
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            11,
+            f3_all("win-b"),
+            "win-b",
+            Some(20),
+            Some(focus_cmd("win-f")),
+        ),
+        &[
+            BatchedCommand::new(21, send_b_away),
+            BatchedCommand::new(22, toggle_max_current()),
+        ],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "batch focus floating F");
+    assert_not_rejected(disposition_of(&settlements, 21), "stay-send B");
+    match disposition_of(&settlements, 22) {
+        CommandDisposition::Executed(Some(CommandResult::Maximize { window, .. }))
+            if window.0 == "win-a" || window.0 == "win-c" => {}
+        other => {
+            panic!(
+                "implicit after batch-focus stay-send must act on a source survivor; got {other:?}"
+            )
+        }
+    }
+}
+
+/// Finding 3 guard: a background stay-send of an unfocused floating
+/// window (no survivor focus picked) must not move the cursor; the
+/// implicit command still refuses focus-unknown while empty.
+#[test]
+fn batched_background_stay_send_does_not_promote_cursor_when_empty() {
+    let (mut engine, a_ws, _b_ws) = f3_setup();
+    let send_f2 = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-f2".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: crate::directional::WorkspaceId(a_ws),
+        follow: false,
+    };
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(
+            11,
+            f3_all("win-b"),
+            "win-b",
+            Some(20),
+            Some(focus_cmd("win-f")),
+        ),
+        &[
+            BatchedCommand::new(21, send_f2),
+            BatchedCommand::new(22, toggle_max_current()),
+        ],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "batch focus floating F");
+    assert_not_rejected(disposition_of(&settlements, 21), "background stay-send F2");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 22),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "implicit with empty cursor after background send must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 22)
+    );
+    assert!(
+        engine.world.focus.logical_focus_cursor.is_none(),
+        "background send must not move the cursor"
+    );
+}
+
+/// Finding 3 guard: with no known focus at all, an implicit command
+/// still refuses focus-unknown.
+#[test]
+fn implicit_command_refuses_when_focus_genuinely_unknown() {
+    let mut engine = engine();
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &report(1, windows(), "", Some(10), Some(toggle_max_current())),
+        &[],
+    );
+    assert!(
+        matches!(
+            disposition_of(&settlements, 10),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "implicit with unknown focus must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 10)
+    );
+}
