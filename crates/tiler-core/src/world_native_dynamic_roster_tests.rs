@@ -5818,3 +5818,985 @@ fn shared_plan_freeze_withholds_focus_minted_after_stay_send() {
     );
     assert_eq!(pending.cmd_seq, Some(3));
 }
+
+fn f1_exact_feedback(
+    plan: &crate::world_roster::SharedRosterPlan,
+) -> crate::world_roster::RosterFeedback {
+    use crate::world_roster::{
+        NativeHome, RosterFeedback, RosterReadback, RosterSlot, RosterStepFeedback,
+        RosterStepStatus,
+    };
+    let mut order = plan.baseline.native_order.clone();
+    let mut appended = std::collections::BTreeMap::new();
+    let mut steps = std::collections::BTreeMap::new();
+    for slot in &plan.slots {
+        if let RosterSlot::Append(step) = slot {
+            let before = order.clone();
+            let id = format!("native-{}", order.len() + 1);
+            order.push(id.clone());
+            appended.insert(step.clone(), id.clone());
+            steps.insert(
+                step.clone(),
+                RosterStepFeedback {
+                    status: RosterStepStatus::Appended,
+                    before: Some(RosterReadback::Order(before)),
+                    after: Some(RosterReadback::Order(order.clone())),
+                },
+            );
+        }
+    }
+    let resolve = |slot: &RosterSlot| match slot {
+        RosterSlot::Existing(native) => native.clone(),
+        RosterSlot::Append(step) => appended[step].clone(),
+    };
+    for member in &plan.members {
+        steps.insert(
+            member.step_id.clone(),
+            RosterStepFeedback {
+                status: RosterStepStatus::Applied,
+                before: Some(RosterReadback::Home(member.before.clone())),
+                after: Some(RosterReadback::Home(NativeHome {
+                    output: member.output.clone(),
+                    native: resolve(&member.target),
+                })),
+            },
+        );
+    }
+    for view in &plan.views {
+        steps.insert(
+            view.step_id.clone(),
+            RosterStepFeedback {
+                status: RosterStepStatus::Applied,
+                before: Some(RosterReadback::Current(view.before.clone())),
+                after: Some(RosterReadback::Current(resolve(&view.target))),
+            },
+        );
+    }
+    for removal in &plan.removals {
+        let before = order.clone();
+        order.retain(|id| id != &removal.native);
+        steps.insert(
+            removal.step_id.clone(),
+            RosterStepFeedback {
+                status: RosterStepStatus::Applied,
+                before: Some(RosterReadback::Order(before)),
+                after: Some(RosterReadback::Order(order.clone())),
+            },
+        );
+    }
+    RosterFeedback {
+        operation_id: plan.operation_id.clone(),
+        generation: plan.generation.clone(),
+        revision: plan.revision,
+        steps,
+    }
+}
+
+fn f1_retained_ids(engine: &WorldEngine) -> Vec<String> {
+    engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .map(|r| r.target.operation_id.clone())
+        .collect()
+}
+
+fn f1_obs4(out: &str, counts: [u32; 4], current: &str) -> NativeObservation {
+    let mut row = obs(
+        out,
+        &["native-1", "native-2", "native-3", "native-4"],
+        current,
+    );
+    for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+        slot.count = Some(count);
+    }
+    row
+}
+
+fn f1_obs3(out: &str, counts: [u32; 3], current: &str) -> NativeObservation {
+    let mut row = obs(out, &["native-1", "native-2", "native-3"], current);
+    for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+        slot.count = Some(count);
+    }
+    row
+}
+
+fn f1_mru_shared_engine() -> WorldEngine {
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            equal_count: true,
+            shared_native_roster: true,
+            native_dynamic_roster: false,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            above: true,
+            tiled_float_transfer: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "migration.refill".to_owned(),
+            RawSettingValue::String("most-recently-used-workspace".to_owned()),
+        )],
+    )
+    .expect("generation");
+    let _ = engine.apply_test_settings(
+        7,
+        vec![(
+            "refill".to_owned(),
+            RawSettingValue::String("most-recently-used-workspace".to_owned()),
+        )],
+    );
+    engine
+}
+
+#[test]
+fn shared_migration_refill_child_reclaimed_off_source_lets_parent_finish() {
+    // Finding 1, shared roster slots: a migration whose paired refill
+    // workspace is reclaimed by its returned origin display leaves the
+    // child View naming an unringed workspace on the source. Planning
+    // bails on that view forever, so the parent migration (and its
+    // pending focus) never finish. The child must drop without touching
+    // the parent binding; the parent then finishes through a proved plan.
+    let mut engine = f1_mru_shared_engine();
+    let boot_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-c", "native-1", 3848),
+            host_fact("win-c2", "out-c", "native-2", 3900),
+        ]
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![
+            p5b_scr("out-a", 0, "SN-A"),
+            p5b_scr("out-b", 800, "SN-B"),
+            p5b_scr("out-c", 1600, "SN-C"),
+        ],
+        boot_facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![
+        p5b_obs("out-a", [3, 1]),
+        p5b_obs("out-b", [3, 1]),
+        p5b_obs("out-c", [3, 1]),
+    ];
+    let reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&reply, "out-b");
+    let disc_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-1", 900),
+            host_fact("win-c2", "out-b", "native-1", 950),
+        ]
+    };
+    let screens2 = || vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")];
+    let mut disc = report_full(2, 2, screens2(), disc_facts(), vec![], "win-a", None, None);
+    disc.native = vec![p5b_obs("out-a", [4, 0]), p5b_obs("out-b", [4, 0])];
+    accepted(&mut engine, &disc);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("setup: displaced plan forms at disconnect");
+    let applied_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-2", 900),
+            host_fact("win-c2", "out-b", "native-3", 950),
+        ]
+    };
+    let mut applied = report_full(
+        3,
+        3,
+        screens2(),
+        applied_facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    applied.native = vec![
+        f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-b", [2, 1, 1, 0], "native-1"),
+    ];
+    p5b_feedback(&mut engine, &applied, &f1_exact_feedback(&plan));
+    assert!(
+        f1_retained_ids(&engine).is_empty(),
+        "setup: disconnect plan proved: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // Seed MRU refill history on out-b: view ws-6, then back to ws-3, so
+    // the migration refill names the occupied, reclaimable ws-6.
+    let ws6 = engine.world.workspace.mapping["out-b"][2].clone();
+    let ws3 = ring_b[0].clone();
+    let mut seq = 3u64;
+    let mut cmd_current = "native-1";
+    for (target_ws, current) in [(ws6.clone(), "native-3"), (ws3.clone(), "native-1")] {
+        seq += 1;
+        let cmd_seq = if current == "native-3" { 11 } else { 12 };
+        let mut cmd = report_full(
+            seq,
+            seq,
+            screens2(),
+            applied_facts(),
+            vec![],
+            "win-b",
+            Some(cmd_seq),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(target_ws),
+            }),
+        );
+        cmd.native = vec![
+            f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+            f1_obs4("out-b", [2, 1, 1, 0], cmd_current),
+        ];
+        let (_r, settlements) = accepted_with_settlements(&mut engine, &cmd);
+        assert_eq!(
+            refusal(&settlements, cmd_seq),
+            None,
+            "setup view: {settlements:?}"
+        );
+        let plan = engine
+            .desired_shared_roster_plan()
+            .cloned()
+            .expect("setup: view plan forms");
+        seq += 1;
+        let mut landed = report_full(
+            seq,
+            seq,
+            screens2(),
+            applied_facts(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        );
+        landed.native = vec![
+            f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+            f1_obs4("out-b", [2, 1, 1, 0], current),
+        ];
+        p5b_feedback(&mut engine, &landed, &f1_exact_feedback(&plan));
+        cmd_current = current;
+    }
+    // Migrate ws-3 out-b -> out-a (seq 13).
+    let mut mig = report_full(
+        8,
+        8,
+        screens2(),
+        applied_facts(),
+        vec![],
+        "win-b",
+        Some(13),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-b".to_owned()),
+            target_output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(ws3.clone()),
+        }),
+    );
+    mig.native = vec![
+        f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-b", [2, 1, 1, 0], "native-1"),
+    ];
+    let (_r, settlements) = accepted_with_settlements(&mut engine, &mig);
+    assert_eq!(
+        refusal(&settlements, 13),
+        None,
+        "setup migrate: {settlements:?}"
+    );
+    let child = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|r| r.migration_parent_op.as_deref() == Some("op-13"))
+        .map(|r| {
+            (
+                r.target.operation_id.clone(),
+                r.target.target_workspace.clone(),
+            )
+        })
+        .expect("setup: paired refill child retained");
+    assert_eq!(child.1, ws6, "setup: MRU refill names ws-6: {child:?}");
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-13"
+                && matches!(r.target.kind, TransferKind::Migration)
+                && r.migration_refill.as_deref() == Some(ws6.as_str())),
+        "setup: parent retained with refill: {:?}",
+        f1_retained_ids(&engine)
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.clone()),
+        Some("win-b".to_owned()),
+        "setup: pending focus on mover"
+    );
+    // Settle report: parent and child stay live awaiting the plan.
+    let mut settle = report_full(
+        9,
+        9,
+        screens2(),
+        applied_facts(),
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    settle.native = vec![
+        f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-b", [2, 1, 1, 0], "native-1"),
+    ];
+    accepted(&mut engine, &settle);
+    // out-c returns: ws-5/ws-6 are reclaimed to out-c, leaving the
+    // child's ws-6 unringed on out-b.
+    let screens3 = || {
+        vec![
+            p5b_scr("out-a", 0, "SN-A"),
+            p5b_scr("out-b", 800, "SN-B"),
+            p5b_scr("out-c", 1600, "SN-C"),
+        ]
+    };
+    let mut back = report_full(
+        10,
+        10,
+        screens3(),
+        applied_facts(),
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    back.native = vec![
+        f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-b", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-c", [2, 1, 1, 0], "native-1"),
+    ];
+    accepted(&mut engine, &back);
+    assert!(
+        !engine.world.workspace.mapping["out-b"].contains(&ws6),
+        "setup: ws-6 reclaimed off out-b: {:?}",
+        engine.world.workspace.mapping
+    );
+    assert!(
+        !f1_retained_ids(&engine).contains(&child.0),
+        "paired refill child naming reclaimed ws-6 must drop, retained: {:?}",
+        f1_retained_ids(&engine)
+    );
+    assert!(
+        f1_retained_ids(&engine).contains(&"op-13".to_owned()),
+        "parent migration stays live: {:?}",
+        f1_retained_ids(&engine)
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.clone()),
+        Some("win-b".to_owned()),
+        "pending focus survives the child drop"
+    );
+    // A fresh plan now forms and proves; the parent retires with it.
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("plan forms after the child drops");
+    let landed_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+            host_fact("win-c", "out-c", "native-1", 900),
+            host_fact("win-c2", "out-c", "native-2", 950),
+        ]
+    };
+    let mut landed = report_full(
+        11,
+        11,
+        screens3(),
+        landed_facts(),
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    landed.native = vec![
+        f1_obs3("out-a", [2, 2, 0], "native-2"),
+        f1_obs3("out-b", [2, 2, 0], "native-1"),
+        f1_obs3("out-c", [2, 2, 0], "native-1"),
+    ];
+    p5b_feedback(&mut engine, &landed, &f1_exact_feedback(&plan));
+    assert!(
+        !f1_retained_ids(&engine)
+            .iter()
+            .any(|op| op == "op-13" || op == &child.0),
+        "parent and child retire after the proved plan: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // Later planning still proceeds: a new select executes and plans.
+    let mut later = report_full(
+        12,
+        12,
+        screens3(),
+        landed_facts(),
+        vec![],
+        "win-b",
+        Some(20),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(
+                engine.world.workspace.mapping["out-a"][0].clone(),
+            ),
+        }),
+    );
+    later.native = vec![
+        f1_obs3("out-a", [2, 2, 0], "native-2"),
+        f1_obs3("out-b", [2, 2, 0], "native-1"),
+        f1_obs3("out-c", [2, 2, 0], "native-1"),
+    ];
+    let (_r, settlements) = accepted_with_settlements(&mut engine, &later);
+    assert_eq!(
+        refusal(&settlements, 20),
+        None,
+        "later select executes: {settlements:?}"
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "later planning proceeds after the parent retired"
+    );
+}
+
+#[test]
+fn shared_migration_pair_after_source_disconnect_while_plan_blocked() {
+    // Finding 1, shared roster slots: a migration whose paired refill
+    // workspace is reclaimed by its returned origin display leaves the
+    // child View naming an unringed workspace on the source. Planning
+    // bails on that view forever, so the parent migration (and its
+    // pending focus) never finish. The child must drop without touching
+    // the parent binding; the parent then finishes through a proved plan.
+    let mut engine = f1_mru_shared_engine();
+    let boot_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-c", "native-1", 3848),
+            host_fact("win-c2", "out-c", "native-2", 3900),
+        ]
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![
+            p5b_scr("out-a", 0, "SN-A"),
+            p5b_scr("out-b", 800, "SN-B"),
+            p5b_scr("out-c", 1600, "SN-C"),
+        ],
+        boot_facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    boot.native = vec![
+        p5b_obs("out-a", [3, 1]),
+        p5b_obs("out-b", [3, 1]),
+        p5b_obs("out-c", [3, 1]),
+    ];
+    let reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&reply, "out-b");
+    let disc_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-1", 900),
+            host_fact("win-c2", "out-b", "native-1", 950),
+        ]
+    };
+    let screens2 = || vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")];
+    let mut disc = report_full(2, 2, screens2(), disc_facts(), vec![], "win-a", None, None);
+    disc.native = vec![p5b_obs("out-a", [4, 0]), p5b_obs("out-b", [4, 0])];
+    accepted(&mut engine, &disc);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("setup: displaced plan forms at disconnect");
+    let applied_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-c", "out-b", "native-2", 900),
+            host_fact("win-c2", "out-b", "native-3", 950),
+        ]
+    };
+    let mut applied = report_full(
+        3,
+        3,
+        screens2(),
+        applied_facts(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    applied.native = vec![
+        f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-b", [2, 1, 1, 0], "native-1"),
+    ];
+    p5b_feedback(&mut engine, &applied, &f1_exact_feedback(&plan));
+    assert!(
+        f1_retained_ids(&engine).is_empty(),
+        "setup: disconnect plan proved: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // Seed MRU refill history on out-b: view ws-6, then back to ws-3, so
+    // the migration refill names the occupied, reclaimable ws-6.
+    let ws6 = engine.world.workspace.mapping["out-b"][2].clone();
+    let ws3 = ring_b[0].clone();
+    let mut seq = 3u64;
+    let mut cmd_current = "native-1";
+    for (target_ws, current) in [(ws6.clone(), "native-3"), (ws3.clone(), "native-1")] {
+        seq += 1;
+        let cmd_seq = if current == "native-3" { 11 } else { 12 };
+        let mut cmd = report_full(
+            seq,
+            seq,
+            screens2(),
+            applied_facts(),
+            vec![],
+            "win-b",
+            Some(cmd_seq),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(target_ws),
+            }),
+        );
+        cmd.native = vec![
+            f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+            f1_obs4("out-b", [2, 1, 1, 0], cmd_current),
+        ];
+        let (_r, settlements) = accepted_with_settlements(&mut engine, &cmd);
+        assert_eq!(
+            refusal(&settlements, cmd_seq),
+            None,
+            "setup view: {settlements:?}"
+        );
+        let plan = engine
+            .desired_shared_roster_plan()
+            .cloned()
+            .expect("setup: view plan forms");
+        seq += 1;
+        let mut landed = report_full(
+            seq,
+            seq,
+            screens2(),
+            applied_facts(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        );
+        landed.native = vec![
+            f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+            f1_obs4("out-b", [2, 1, 1, 0], current),
+        ];
+        p5b_feedback(&mut engine, &landed, &f1_exact_feedback(&plan));
+        cmd_current = current;
+    }
+    // Migrate ws-3 out-b -> out-a (seq 13).
+    let mut mig = report_full(
+        8,
+        8,
+        screens2(),
+        applied_facts(),
+        vec![],
+        "win-b",
+        Some(13),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-b".to_owned()),
+            target_output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(ws3.clone()),
+        }),
+    );
+    mig.native = vec![
+        f1_obs4("out-a", [2, 1, 1, 0], "native-1"),
+        f1_obs4("out-b", [2, 1, 1, 0], "native-1"),
+    ];
+    mig.gesture_barrier = true;
+    let (_r, settlements) = accepted_with_settlements(&mut engine, &mig);
+    assert_eq!(
+        refusal(&settlements, 13),
+        None,
+        "setup migrate: {settlements:?}"
+    );
+    let child_id = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|r| r.migration_parent_op.as_deref() == Some("op-13"))
+        .map(|r| r.target.operation_id.clone())
+        .expect("setup: paired refill child retained under barrier");
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.clone()),
+        Some("win-b".to_owned()),
+        "setup: pending focus on mover"
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "setup: gesture barrier blocks the shared plan at migrate: retained {:?} mapping={:?}",
+        f1_retained_ids(&engine),
+        engine.world.workspace.mapping.keys().collect::<Vec<_>>()
+    );
+    // Next complete report: source out-b disconnects (out-c already absent).
+    let mut gone = report_full(
+        9,
+        9,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-1", 800),
+            host_fact("win-c", "out-a", "native-1", 900),
+            host_fact("win-c2", "out-a", "native-1", 950),
+        ],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    gone.native = vec![p5b_obs("out-a", [4, 0])];
+    accepted(&mut engine, &gone);
+    assert!(
+        !f1_retained_ids(&engine).contains(&child_id),
+        "paired refill child drops when its source disconnects before any plan: retained: {:?} mapping: {:?}",
+        f1_retained_ids(&engine),
+        engine.world.workspace.mapping
+    );
+    assert!(
+        f1_retained_ids(&engine).contains(&"op-13".to_owned()),
+        "parent migration stays live: {:?}",
+        f1_retained_ids(&engine)
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.clone()),
+        Some("win-b".to_owned()),
+        "pending focus survives the child drop"
+    );
+    assert!(
+        !engine.world.workspace.mapping.contains_key("out-b"),
+        "setup: disconnected source leaves the mapping: {:?}",
+        engine.world.workspace.mapping.keys().collect::<Vec<_>>()
+    );
+    // Planning proceeds again: a plan forms over the live display.
+    let plan = engine
+        .desired_shared_roster_plan()
+        .cloned()
+        .expect("plan forms after the child drops");
+    eprintln!(
+        "SEQBD projections={:?} slots={:?}",
+        plan.projections, plan.slots
+    );
+    let landed_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-b", "out-a", "native-2", 60),
+            host_fact("win-c", "out-a", "native-3", 900),
+            host_fact("win-c2", "out-a", "native-4", 950),
+        ]
+    };
+    let mut landed = report_full(
+        10,
+        10,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        landed_facts(),
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    // The plan appends native-5; the landed readback lists all five.
+    let mut landed_row = obs(
+        "out-a",
+        &["native-1", "native-2", "native-3", "native-4", "native-5"],
+        "native-2",
+    );
+    for (slot, count) in landed_row.occupancy.iter_mut().zip([1, 1, 1, 1, 0]) {
+        slot.count = Some(count);
+    }
+    landed.native = vec![landed_row];
+    p5b_feedback(&mut engine, &landed, &f1_exact_feedback(&plan));
+    assert!(
+        !f1_retained_ids(&engine)
+            .iter()
+            .any(|op| op == "op-13" || op == &child_id),
+        "parent and child retire after the proved plan: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // Later planning still proceeds: a new select executes and plans.
+    let mut later = report_full(
+        11,
+        11,
+        vec![p5b_scr("out-a", 0, "SN-A")],
+        landed_facts(),
+        vec![],
+        "win-b",
+        Some(20),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(
+                engine.world.workspace.mapping["out-a"][0].clone(),
+            ),
+        }),
+    );
+    let mut later_row = obs(
+        "out-a",
+        &["native-1", "native-2", "native-3", "native-4", "native-5"],
+        "native-2",
+    );
+    for (slot, count) in later_row.occupancy.iter_mut().zip([1, 1, 1, 1, 0]) {
+        slot.count = Some(count);
+    }
+    later.native = vec![later_row];
+    let (_r, settlements) = accepted_with_settlements(&mut engine, &later);
+    assert_eq!(
+        refusal(&settlements, 20),
+        None,
+        "later select executes: {settlements:?}"
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_some(),
+        "later planning proceeds after the parent retired"
+    );
+}
+
+#[test]
+fn static_migration_parent_finishes_after_refill_reclaimed_to_returned_display() {
+    // Finding 1, static per-output (host-owned) host: the refill
+    // workspace is reclaimed to its returned origin display while the
+    // migration is live on the target. Without the drop, the parent
+    // holds forever on the refill check even after every member lands
+    // and the target echo completes.
+    let mut engine = static_engine();
+    let scr = |with_c: bool| {
+        let mut v = vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 800, "SN-B")];
+        if with_c {
+            v.push(p5b_scr("out-c", 1600, "SN-C"));
+        }
+        v
+    };
+    let boot_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-a2", "out-a", "native-2", 120),
+            host_fact("win-b", "out-b", "native-1", 808),
+            host_fact("win-c", "out-c", "native-1", 1608),
+        ]
+    };
+    let mut boot = report_full(1, 1, scr(true), boot_facts(), vec![], "win-c", None, None);
+    boot.native = vec![
+        p5b_obs("out-a", [1, 1]),
+        p5b_obs("out-b", [1, 0]),
+        p5b_obs("out-c", [1, 0]),
+    ];
+    let reply = accepted(&mut engine, &boot);
+    let ring_b = ring_ids(&reply, "out-b");
+    let migrating = ring_b[0].clone();
+    let disc_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-a2", "out-a", "native-2", 120),
+            host_fact("win-b", "out-b", "native-1", 808),
+            host_fact("win-c", "out-b", "native-1", 900),
+        ]
+    };
+    let mut disc = report_full(2, 2, scr(false), disc_facts(), vec![], "win-c", None, None);
+    disc.native = vec![p5b_obs("out-a", [1, 1]), p5b_obs("out-b", [2, 0])];
+    accepted(&mut engine, &disc);
+    // Migrate the ring head out-b -> out-a, seq 10.
+    let mut mig = report_full(
+        3,
+        3,
+        scr(false),
+        disc_facts(),
+        vec![],
+        "win-b",
+        Some(10),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-b".to_owned()),
+            target_output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(migrating.clone()),
+        }),
+    );
+    mig.native = vec![p5b_obs("out-a", [1, 1]), p5b_obs("out-b", [2, 0])];
+    let (_r, settlements) = accepted_with_settlements(&mut engine, &mig);
+    assert_eq!(
+        refusal(&settlements, 10),
+        None,
+        "setup migrate: {settlements:?}"
+    );
+    let child = engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .find(|r| r.migration_parent_op.as_deref() == Some("op-10"))
+        .map(|r| {
+            (
+                r.target.operation_id.clone(),
+                r.target.target_output.0.clone(),
+                r.target.target_workspace.clone(),
+            )
+        })
+        .expect("setup: paired refill child retained");
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-10"
+                && matches!(r.target.kind, TransferKind::Migration)
+                && r.migration_refill.as_deref() == Some(child.2.as_str())),
+        "setup: parent retained with refill: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // out-c returns with the same facts: the refill workspace is
+    // reclaimed to out-c and leaves the child's output ring.
+    let mut back = report_full(4, 4, scr(true), disc_facts(), vec![], "win-b", None, None);
+    back.native = vec![
+        p5b_obs("out-a", [1, 1]),
+        p5b_obs("out-b", [2, 0]),
+        p5b_obs("out-c", [0, 0]),
+    ];
+    accepted(&mut engine, &back);
+    assert!(
+        !engine.world.workspace.mapping[child.1.as_str()].contains(&child.2),
+        "setup: refill workspace reclaimed off {}: {:?}",
+        child.1,
+        engine.world.workspace.mapping
+    );
+    // The parent migration survives the reclaim of its refill child
+    // (this host carries no pending_focus for it, verified at setup:
+    // the parent transfer itself is the live carrier).
+    assert!(
+        f1_retained_ids(&engine).contains(&"op-10".to_owned()),
+        "parent migration stays live after the child reclaim: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // Landed: win-b arrives on out-a's new third native desktop (the
+    // correlated creation binds it to the migrated workspace), out-a
+    // shows it, every screen complete.
+    let landed_facts = || {
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-a2", "out-a", "native-2", 120),
+            host_fact("win-b", "out-a", "native-3", 60),
+            host_fact("win-c", "out-b", "native-1", 900),
+        ]
+    };
+    let mut obs_a3 = obs("out-a", &["native-1", "native-2", "native-3"], "native-3");
+    obs_a3.occupancy[0].count = Some(1);
+    obs_a3.occupancy[1].count = Some(1);
+    obs_a3.occupancy[2].count = Some(1);
+    let mut landed = report_full(5, 5, scr(true), landed_facts(), vec![], "win-b", None, None);
+    landed.native = vec![obs_a3, p5b_obs("out-b", [1, 0]), p5b_obs("out-c", [0, 0])];
+    {
+        use crate::world_report::{FrameSetter, NativeCreationAttempt};
+        let op = engine
+            .world
+            .settlement
+            .retained_creations
+            .iter()
+            .find(|c| c.logical_workspace == migrating && c.target_output.0 == "out-a")
+            .map(|c| c.operation_id.clone())
+            .expect("setup: migrated workspace creation pending");
+        landed.creation_attempts = vec![NativeCreationAttempt {
+            operation_id: op,
+            logical_workspace: migrating.clone(),
+            target_output: OutputId("out-a".to_owned()),
+            setter: FrameSetter::Accepted,
+            order_before: vec!["native-1".to_owned(), "native-2".to_owned()],
+            order_after: vec![
+                "native-1".to_owned(),
+                "native-2".to_owned(),
+                "native-3".to_owned(),
+            ],
+            created_native: Some("native-3".to_owned()),
+            attempt_ms: 5,
+        }];
+    }
+    accepted(&mut engine, &landed);
+    assert!(
+        !f1_retained_ids(&engine).contains(&child.0),
+        "paired refill child naming the reclaimed workspace must drop, retained: {:?}",
+        f1_retained_ids(&engine)
+    );
+    assert!(
+        !f1_retained_ids(&engine).contains(&"op-10".to_owned()),
+        "parent migration finishes once members land and the target shows: {:?}",
+        f1_retained_ids(&engine)
+    );
+    // Later commands still execute: migrate the workspace back.
+    let mut again = report_full(
+        6,
+        6,
+        scr(true),
+        landed_facts(),
+        vec![],
+        "win-b",
+        Some(20),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-a".to_owned()),
+            target_output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(migrating.clone()),
+        }),
+    );
+    again.native = vec![
+        obs("out-a", &["native-1", "native-2", "native-3"], "native-3"),
+        p5b_obs("out-b", [1, 0]),
+        p5b_obs("out-c", [0, 0]),
+    ];
+    for row in again.native[0].occupancy.iter_mut() {
+        row.count = Some(1);
+    }
+    let (_r, settlements) = accepted_with_settlements(&mut engine, &again);
+    assert_eq!(
+        refusal(&settlements, 20),
+        None,
+        "later migrate executes: {settlements:?}"
+    );
+    assert!(
+        f1_retained_ids(&engine).contains(&"op-20".to_owned()),
+        "later migration retains its parent: {:?}",
+        f1_retained_ids(&engine)
+    );
+}

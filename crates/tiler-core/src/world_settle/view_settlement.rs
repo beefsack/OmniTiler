@@ -654,6 +654,17 @@ impl WorldTransaction<'_> {
             // stays while its display is live: its target workspace
             // is only the correlation anchor, not a membership.
             let mut operations: Vec<(String, Option<u64>)> = Vec::new();
+            // Shared roster hosts settle refill children with the plan,
+            // never through settle_migration (which the shared branch
+            // skips), so a child whose workspace was reclaimed off its
+            // output can never land and only bails every later plan on
+            // its unringed view. Drop it directly: the child owns no
+            // selection binding or pending focus (the parent does), so
+            // no binding retirement rides along. Non-shared hosts keep
+            // the paired child with its parent; settle_migration drops
+            // it there once the target proves reclaimed on a complete
+            // live source screen.
+            let mut refill_children: Vec<String> = Vec::new();
             for retained in &self.world.settlement.retained {
                 if matches!(retained.target.kind, TransferKind::View)
                     && !self.known_workspace(
@@ -678,7 +689,27 @@ impl WorldTransaction<'_> {
                     if !operations.contains(&key) {
                         operations.push(key);
                     }
+                } else if self.connection.shared_roster_slots()
+                    && matches!(retained.target.kind, TransferKind::View)
+                    && !self.known_workspace(
+                        &retained.target.target_output,
+                        &retained.target.target_workspace,
+                    )
+                    && retained
+                        .migration_parent_op
+                        .as_ref()
+                        .is_some_and(|parent| parent_ops.contains(parent))
+                    && !refill_children.contains(&retained.target.operation_id)
+                {
+                    refill_children.push(retained.target.operation_id.clone());
                 }
+            }
+            if !refill_children.is_empty() {
+                let dropped: BTreeSet<&str> = refill_children.iter().map(String::as_str).collect();
+                self.world.settlement.retained.retain(|retained| {
+                    !(matches!(retained.target.kind, TransferKind::View)
+                        && dropped.contains(retained.target.operation_id.as_str()))
+                });
             }
             if !operations.is_empty() {
                 let reclaimed: BTreeSet<&str> = operations

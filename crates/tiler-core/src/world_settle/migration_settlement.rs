@@ -98,7 +98,23 @@ impl WorldTransaction<'_> {
                 .get(&child_out.0)
                 .map(String::as_str);
             let exact_blocked = self.view_predecessors_block(&child_out);
-            if echo == Some(child_ws.as_str())
+            // Reclaimed refill: on complete evidence with the source
+            // screen live and complete, the refill workspace no longer
+            // rings on the source (its origin display reclaimed it), so
+            // the child can never land there. Drop the child and clear
+            // the parent refill so the parent reconciles on member
+            // arrival and the target echo alone instead of holding
+            // forever on a refill that will never show. A source screen
+            // that is absent or incomplete keeps the child with the
+            // parent: its ring state is not yet readable evidence.
+            let reclaimed_target = self.world.staged.observation.inventory_complete
+                && self.screen_complete(&child_out) == Some(true)
+                && !self.known_workspace(&child_out, &child_ws);
+            if reclaimed_target {
+                keep.remove(pos);
+                self.world.settlement.clear_view_predecessors(&child_out);
+                retained.migration_refill = None;
+            } else if echo == Some(child_ws.as_str())
                 && (!exact_blocked
                     || child_view.is_some_and(|attempt| {
                         self.view_post_proves_target(
