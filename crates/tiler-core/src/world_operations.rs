@@ -449,7 +449,26 @@ impl WorldTransaction<'_> {
                 self.world.state_revision + 1,
             ));
         }
-        if cross_target.is_some() {
+        if let Some(target_output) = &cross_target {
+            // An ordinary tiled subject whose local neighbour exists
+            // stays local even when the next display's shown workspace
+            // is unreadable or held: try the local leg first there and
+            // fall through to the pair refusal when it does not apply.
+            if !fullscreen_subject
+                && !maximized_subject
+                && !float_subject
+                && self.directional_pair_unresolvable(
+                    &source_key,
+                    direction,
+                    target_output,
+                    held_scopes,
+                )
+            {
+                let local = self.run_local_focus_typed(command_seq, window, direction, held_scopes);
+                if matches!(local, CommandApplied::Effect(_)) {
+                    return local;
+                }
+            }
             // The cross path carries the float origin exactly when the
             // subject floats (only fullscreen/maximized floats reach here;
             // the lattice above returns for every other float).
@@ -967,16 +986,38 @@ impl WorldTransaction<'_> {
         // adapter only verifies the foreground for its snap chain and never
         // actuates a second time. Refusals pass through untouched.
         let applied = if let Some(target) = pinned {
-            self.run_pair_move_typed(
-                command_seq,
-                window,
-                direction,
-                true,
-                same_axis,
-                Some(&target),
-                by_id,
-                held_scopes,
-            )
+            // A move that stays local (a neighbouring tile in the
+            // direction) must not be refused because the next
+            // display's shown workspace is unreadable or held: try
+            // the local leg first there and fall through to the pair
+            // refusal when it does not apply.
+            let local =
+                if self.directional_pair_unresolvable(&source_key, direction, &target, held_scopes)
+                {
+                    let local = self.run_local_move_typed(
+                        command_seq,
+                        window,
+                        direction,
+                        same_axis,
+                        held_scopes,
+                    );
+                    matches!(local, CommandApplied::NoEffect).then_some(local)
+                } else {
+                    None
+                };
+            match local {
+                Some(applied) => applied,
+                None => self.run_pair_move_typed(
+                    command_seq,
+                    window,
+                    direction,
+                    true,
+                    same_axis,
+                    Some(&target),
+                    by_id,
+                    held_scopes,
+                ),
+            }
         } else {
             self.run_local_move_typed(command_seq, window, direction, same_axis, held_scopes)
         };

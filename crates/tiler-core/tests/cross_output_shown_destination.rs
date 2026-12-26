@@ -200,6 +200,14 @@ fn view_of(reply: &WorldReplyV4, output: &str) -> Option<String> {
         .and_then(|row| row.logical_view.clone())
 }
 
+fn allocation_of(reply: &WorldReplyV4, window: &str) -> Option<Rect> {
+    reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .and_then(|row| row.allocation)
+}
+
 fn members(engine: &WorldEngine, output: &str, workspace: &str) -> Vec<String> {
     engine
         .logical_members(output, workspace)
@@ -459,5 +467,246 @@ fn cross_output_move_and_focus_to_empty_shown_workspace_execute() {
             Some(CommandDisposition::Executed(_))
         ),
         "directional focus onto an empty shown workspace must execute, got {settlements:?}"
+    );
+}
+
+/// A purely local directional focus/move stays on the current display:
+/// an unreadable shown workspace on the next display must not refuse
+/// a focus or move between two healthy tiles here. The cross-output
+/// refusal itself is unchanged (see
+/// `cross_output_move_refuses_when_target_shown_workspace_unreadable`):
+/// this leg never falls back to a hidden workspace on the next
+/// display, it simply runs the local leg first.
+#[test]
+fn local_focus_and_move_stay_local_when_next_display_shown_unreadable() {
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let mut bad = fact("win-bad", "out-b", rect(1200, 0, 400, 300));
+    bad.window_type = Some(WindowType::Other);
+    let windows = vec![
+        fact("win-a", "out-a", rect(0, 0, 400, 300)),
+        fact("win-a2", "out-a", rect(400, 0, 400, 300)),
+        fact("win-b", "out-b", rect(800, 0, 400, 300)),
+        bad,
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let a_alloc = allocation_of(&first, "win-a").expect("win-a allocation");
+    let a2_alloc = allocation_of(&first, "win-a2").expect("win-a2 allocation");
+    assert_ne!(
+        a_alloc.x, a2_alloc.x,
+        "fixture tiles side by side on out-a: {a_alloc:?} vs {a2_alloc:?}"
+    );
+    // Admission order decides which named tile lands left; the local
+    // legs below always start from the left tile.
+    let (left, right, left_before) = if a_alloc.x < a2_alloc.x {
+        ("win-a", "win-a2", a_alloc)
+    } else {
+        ("win-a2", "win-a", a2_alloc)
+    };
+
+    // Focus Right between the two out-a tiles executes locally.
+    let (outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            left,
+            Some(11),
+            Some(WorldCommand::FocusDirectional {
+                window: tiler_core::world_report::FocusDirectionalSubject::Window(WindowId(
+                    left.to_owned(),
+                )),
+                direction: Direction::Right,
+            }),
+        ),
+    );
+    let reply = match outcome {
+        tiler_core::world_engine::WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Executed(_))
+        ),
+        "local focus must execute despite the unreadable next display, got {settlements:?}"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|r| r.target.clone()),
+        Some(WindowId(right.to_owned())),
+        "local focus right must land on the neighbouring tile"
+    );
+
+    // Move Right between the same two tiles swaps them locally.
+    let (outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            windows,
+            vec![],
+            vec![],
+            left,
+            Some(12),
+            Some(WorldCommand::MoveDirectional {
+                window: WindowSubject::Window(WindowId(left.to_owned())),
+                direction: Direction::Right,
+                same_axis: SameAxisMove::GroupWithNeighbor,
+            }),
+        ),
+    );
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Executed(_))
+        ),
+        "local move must execute despite the unreadable next display, got {settlements:?}"
+    );
+    let settled = match outcome {
+        tiler_core::world_engine::WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    let left_after = allocation_of(&settled, left).expect("left tile allocation after move");
+    assert!(
+        left_after.x > left_before.x,
+        "local move right must swap {left} into the right tile: before {left_before:?} after {left_after:?}"
+    );
+
+    // Edge leg: with no local neighbour in the direction, focus toward
+    // the unreadable next display still refuses - the local attempt
+    // never relabels a refused cross as a local success.
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let mut bad = fact("win-bad", "out-b", rect(800, 0, 400, 300));
+    bad.window_type = Some(WindowType::Other);
+    let windows = vec![fact("win-a", "out-a", rect(0, 0, 400, 300)), bad];
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let (_outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows,
+            vec![],
+            vec![],
+            "win-a",
+            Some(13),
+            Some(WorldCommand::FocusDirectional {
+                window: tiler_core::world_report::FocusDirectionalSubject::Window(WindowId(
+                    "win-a".to_owned(),
+                )),
+                direction: Direction::Right,
+            }),
+        ),
+    );
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Refused(_))
+        ),
+        "edge focus toward an unreadable shown workspace must refuse, got {settlements:?}"
+    );
+}
+
+/// Edge-move leg of the local stay-local rule: a sole tile pressing
+/// toward an unreadable next display has no local neighbour, so the
+/// move must refuse with no layout change. A successful local move
+/// reports `NoEffect` from the local leg, which is exactly why the
+/// edge no-op (a refusal from the local planner) must not be kept as
+/// a local success: the pair refusal stands instead of being
+/// swallowed.
+#[test]
+fn edge_move_refuses_when_next_display_shown_unreadable() {
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let mut bad = fact("win-bad", "out-b", rect(800, 0, 400, 300));
+    bad.window_type = Some(WindowType::Other);
+    let windows = vec![fact("win-a", "out-a", rect(0, 0, 400, 300)), bad];
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let before = allocation_of(&first, "win-a").expect("sole tile allocation");
+    let view_before = view_of(&first, "out-a").expect("out-a view");
+
+    let (outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows,
+            vec![],
+            vec![],
+            "win-a",
+            Some(14),
+            Some(WorldCommand::MoveDirectional {
+                window: WindowSubject::Window(WindowId("win-a".to_owned())),
+                direction: Direction::Right,
+                same_axis: SameAxisMove::GroupWithNeighbor,
+            }),
+        ),
+    );
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Refused(_))
+        ),
+        "edge move toward an unreadable shown workspace must refuse, got {settlements:?}"
+    );
+    let reply = match outcome {
+        tiler_core::world_engine::WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    assert_eq!(
+        allocation_of(&reply, "win-a"),
+        Some(before),
+        "refused edge move must not change the layout"
+    );
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_before.as_str()),
+        "refused edge move must not change the shown workspace"
+    );
+    assert!(
+        reply.focus_request.is_none()
+            || reply
+                .focus_request
+                .as_ref()
+                .is_some_and(|r| r.target == WindowId("win-a".to_owned())),
+        "refused edge move must not mint focus for another window, got {:?}",
+        reply.focus_request
     );
 }

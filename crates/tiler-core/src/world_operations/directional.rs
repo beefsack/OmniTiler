@@ -80,6 +80,34 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Whether the validated reciprocal pair for `target_output` cannot
+    /// be prepared because the target output's shown workspace is
+    /// unreadable or held (or the topology pair no longer touches).
+    /// Ordinary local directional focus/move check this before taking
+    /// the cross pair so a purely local action is not refused by the
+    /// next display; when no local leg applies the caller still runs
+    /// the pair, which refuses - never a fallback to a hidden
+    /// workspace on the target output.
+    pub(super) fn directional_pair_unresolvable(
+        &self,
+        source_key: &DomainKey,
+        direction: Direction,
+        target_output: &OutputId,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> bool {
+        let Some(source) = self
+            .world
+            .staged
+            .domains
+            .iter()
+            .find(|d| d.readable && d.key == *source_key)
+        else {
+            return false;
+        };
+        self.directional_pair_for_target(source_key, source, direction, target_output, held_scopes)
+            .is_none()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_pair_operation(
         &mut self,
