@@ -218,10 +218,13 @@ QString GestureFactsSource::AckGesture(const QString &request, const QDBusMessag
     if (!isOwnerCaller(message)) {
         // Still unknown: kick the single-flight async refresh so the next
         // call can authorize. Event-driven only (no timer, no recurring
-        // retry); this call fails closed regardless.
+        // retry); this call fails closed regardless. sendErrorReply marks
+        // the reply delayed, so the return value below is ignored and
+        // exactly one (error) reply reaches the caller; a manual send
+        // here would double-reply with the returned snapshot.
         m_kwinOwner.refreshIfUnknown();
-        m_connection.send(message.createErrorReply(QDBusError::AccessDenied,
-            QStringLiteral("gesture facts are only served to the KWin bus owner")));
+        sendErrorReply(QDBusError::AccessDenied,
+            QStringLiteral("gesture facts are only served to the KWin bus owner"));
         return QString();
     }
     if (request.size() <= MAX_REQUEST_BYTES) {

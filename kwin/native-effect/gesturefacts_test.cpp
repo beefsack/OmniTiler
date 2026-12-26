@@ -33,6 +33,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QTimer>
 
 #include <cstdio>
@@ -564,28 +566,46 @@ int main(int argc, char **argv)
     });
 
     // Step 8: foreign caller denied on wait and ack without displacement.
+    // A dbus-monitor sidecar (same dbus package as dbus-run-session)
+    // counts method returns addressed to the foreign connection: the
+    // denied ack must produce exactly one reply (the AccessDenied
+    // error). A manual error send plus the slot's return value would
+    // produce a second, empty method-return reply with the same
+    // reply_serial, which a pending-call watcher alone cannot see (the
+    // error finishes it first).
     f.steps.push_back([&]() {
+        const QString monitorBin = QStandardPaths::findExecutable(QStringLiteral("dbus-monitor"));
+        TCHECK(&f, !monitorBin.isEmpty());
+        auto *monitor = new QProcess(&app);
+        const QString foreignBase = foreignCaller->conn.baseService();
+        monitor->start(monitorBin,
+            {QStringLiteral("--session"), QStringLiteral("destination='%1'").arg(foreignBase)});
+        TCHECK(&f, monitor->waitForStarted(2000));
         TCHECK(&f, f.source->gestureStarted(QStringLiteral("win-5"), QStringLiteral("resize"),
                                             QRect(0, 0, 60, 60), false, QPoint(), false) == 5);
         auto *held = asyncWaitGesture(*scriptCaller, gestureRequestRev(f.instance, QStringLiteral("5"), currentRevision(f.source), 20000));
         auto *hostileWait = asyncWaitGesture(*foreignCaller, gestureRequest(QString(), QString(), 20000));
-        QObject::connect(hostileWait, &QDBusPendingCallWatcher::finished, &app, [&, hostileWait, held]() {
+        QObject::connect(hostileWait, &QDBusPendingCallWatcher::finished, &app, [&, hostileWait, held, monitor]() {
             QDBusPendingReply<QString> reply = *hostileWait;
             hostileWait->deleteLater();
             TCHECK(&f, reply.isError());
             TCHECK(&f, reply.error().type() == QDBusError::AccessDenied);
             TCHECK(&f, !held->isFinished());
-            auto *hostileAck = asyncAckGesture(*foreignCaller, gestureRequest(f.instance, QStringLiteral("5"), 20000));
-            QObject::connect(hostileAck, &QDBusPendingCallWatcher::finished, &app, [&, hostileAck, held]() {
-                QDBusPendingReply<QString> ackReply = *hostileAck;
-                hostileAck->deleteLater();
-                TCHECK(&f, ackReply.isError());
-                TCHECK(&f, ackReply.error().type() == QDBusError::AccessDenied);
-                TCHECK(&f, !held->isFinished());
-                TCHECK(&f, f.source->gestureFinished(QStringLiteral("win-5"), true, QPoint(2, 2)) == KWin::GesturePhase::Released);
+            // Let the monitor finish registering before the ack traffic
+            // it must observe.
+            QTimer::singleShot(150, &app, [&, held, monitor]() {
+                auto *hostileAck = asyncAckGesture(*foreignCaller, gestureRequest(f.instance, QStringLiteral("5"), 20000));
+                QObject::connect(hostileAck, &QDBusPendingCallWatcher::finished, &app, [&, hostileAck, held]() {
+                    QDBusPendingReply<QString> ackReply = *hostileAck;
+                    hostileAck->deleteLater();
+                    TCHECK(&f, ackReply.isError());
+                    TCHECK(&f, ackReply.error().type() == QDBusError::AccessDenied);
+                    TCHECK(&f, !held->isFinished());
+                    TCHECK(&f, f.source->gestureFinished(QStringLiteral("win-5"), true, QPoint(2, 2)) == KWin::GesturePhase::Released);
+                });
             });
         });
-        QObject::connect(held, &QDBusPendingCallWatcher::finished, &app, [&, held]() {
+        QObject::connect(held, &QDBusPendingCallWatcher::finished, &app, [&, held, monitor, foreignBase]() {
             QDBusPendingReply<QString> reply = *held;
             held->deleteLater();
             TCHECK(&f, reply.isValid());
@@ -594,11 +614,25 @@ int main(int argc, char **argv)
             TCHECK(&f, body.value(QStringLiteral("serial")).toString() == QStringLiteral("5"));
             TCHECK(&f, body.value(QStringLiteral("phase")).toString() == QStringLiteral("released"));
             auto *ack = asyncAckGesture(*scriptCaller, gestureRequest(f.instance, QStringLiteral("5"), 20000));
-            QObject::connect(ack, &QDBusPendingCallWatcher::finished, &app, [&, ack]() {
+            QObject::connect(ack, &QDBusPendingCallWatcher::finished, &app, [&, ack, monitor, foreignBase]() {
                 QDBusPendingReply<QString> ackReply = *ack;
                 ack->deleteLater();
                 TCHECK(&f, ackReply.isValid());
-                f.next();
+                QTimer::singleShot(300, &app, [&, monitor, foreignBase]() {
+                    monitor->terminate();
+                    TCHECK(&f, monitor->waitForFinished(2000));
+                    const QString traffic = QString::fromUtf8(monitor->readAllStandardOutput());
+                    int foreignReturns = 0;
+                    for (const QString &line : traffic.split(QLatin1Char('\n'))) {
+                        if (line.startsWith(QStringLiteral("method return"))
+                            && line.contains(QStringLiteral("destination=") + foreignBase)) {
+                            ++foreignReturns;
+                        }
+                    }
+                    TCHECK(&f, foreignReturns == 0);
+                    delete monitor;
+                    f.next();
+                });
             });
         });
     });
