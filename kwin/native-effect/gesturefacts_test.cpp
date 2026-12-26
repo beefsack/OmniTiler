@@ -18,6 +18,7 @@
 // and the test watchdog.
 
 #include "gesturefacts.h"
+#include "dedicatedbus.h"
 
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -31,6 +32,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QTimer>
 
 #include <cstdio>
@@ -127,6 +129,84 @@ QDBusPendingCallWatcher *asyncAckGesture(const Caller &caller, const QString &re
     msg.setArguments({request});
     QDBusPendingCall call = caller.conn.asyncCall(msg);
     return new QDBusPendingCallWatcher(call);
+}
+
+QDBusPendingCallWatcher *asyncLastAt(const QDBusConnection &conn, const QString &service, const QString &path)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(service, path,
+        QStringLiteral("com.omnitiler.Gesture1"), QStringLiteral("LastGesture"));
+    QDBusPendingCall call = conn.asyncCall(msg);
+    return new QDBusPendingCallWatcher(call);
+}
+
+// F-02 seam fixture: the exact production ensureDedicatedEndpoints
+// orchestration over a real dedicated connection, with production-shaped
+// ensure hooks (create-if-null plus service/object registration with
+// partial rollback, the ensureDbusEndpointOn pattern) and binding resets
+// that destroy the old sources. Both endpoints are real GestureFactsSource
+// objects on test service names; only the orchestration is under test.
+struct SeamEndpoints {
+    std::optional<QDBusConnection> bus;
+    bool groupAvailable = false;
+    bool gestureAvailable = false;
+    std::unique_ptr<KWin::GestureFactsSource> groupSource;
+    std::unique_ptr<KWin::GestureFactsSource> gestureSource;
+    QString gestureInstance;
+    int groupEnsureCalls = 0;
+    int gestureEnsureCalls = 0;
+};
+
+bool registerSeamEndpoint(QDBusConnection &bus, const QString &service, const QString &path, QObject *object)
+{
+    if (!bus.isConnected() || object == nullptr) {
+        return false;
+    }
+    const bool serviceOk = bus.registerService(service);
+    const bool objectOk = bus.registerObject(path, object, QDBusConnection::ExportScriptableContents);
+    if (serviceOk && objectOk) {
+        return true;
+    }
+    if (objectOk) {
+        bus.unregisterObject(path);
+    }
+    if (serviceOk) {
+        bus.unregisterService(service);
+    }
+    return false;
+}
+
+KWin::DedicatedEndpointHooks seamHooks(SeamEndpoints &seam)
+{
+    KWin::DedicatedEndpointHooks hooks;
+    hooks.ensureGroup = [&seam]() {
+        ++seam.groupEnsureCalls;
+        if (seam.groupAvailable && seam.groupSource != nullptr) {
+            return true;
+        }
+        if (seam.groupSource == nullptr) {
+            seam.groupSource = std::make_unique<KWin::GestureFactsSource>(*seam.bus);
+        }
+        return registerSeamEndpoint(*seam.bus, QStringLiteral("com.omnitiler.TestGroup"),
+            QStringLiteral("/com/omnitiler/TestGroup"), seam.groupSource.get());
+    };
+    hooks.ensureGesture = [&seam]() {
+        ++seam.gestureEnsureCalls;
+        if (seam.gestureAvailable && seam.gestureSource != nullptr) {
+            return true;
+        }
+        if (seam.gestureSource == nullptr) {
+            seam.gestureSource = std::make_unique<KWin::GestureFactsSource>(*seam.bus);
+            seam.gestureInstance = seam.gestureSource->instance();
+        }
+        return registerSeamEndpoint(*seam.bus, QStringLiteral("com.omnitiler.TestGesture"),
+            QStringLiteral("/com/omnitiler/TestGesture"), seam.gestureSource.get());
+    };
+    hooks.resetGroupBinding = [&seam]() { seam.groupSource.reset(); };
+    hooks.resetGestureBinding = [&seam]() {
+        seam.gestureSource.reset();
+        seam.gestureInstance.clear();
+    };
+    return hooks;
 }
 
 QString gestureRequest(const QString &instance, const QString &serial, int leaseMs)
@@ -569,8 +649,12 @@ int main(int argc, char **argv)
         auto *watcher = asyncWaitGesture(*scriptCaller,
             QStringLiteral("{\"instance\":\"%1\",\"serial\":\"%2\",\"revision\":\"0\",\"leaseMs\":20000}")
                 .arg(f.instance, serialText));
-        QTimer::singleShot(400, &app, [&, watcher]() {
-            if (!watcher->isFinished()) {
+        // Guarded: the finished handler below deleteLater()s the watcher,
+        // so an unguarded dereference here is use-after-free when the
+        // reply lands first. A deleted watcher means the reply arrived.
+        const QPointer<QDBusPendingCallWatcher> watcherGuard = watcher;
+        QTimer::singleShot(400, &app, [&, watcherGuard]() {
+            if (watcherGuard && !watcherGuard->isFinished()) {
                 f.fail("stale revision must complete immediately, not hold", __FILE__, __LINE__);
                 return;
             }
@@ -693,6 +777,85 @@ int main(int argc, char **argv)
                                 });
                             });
                     });
+                });
+            });
+        });
+    });
+
+    // Step 12c: dedicated-bus reconnect re-registers BOTH endpoints
+    // (F-02). The production ensure order is group-first: when the
+    // dedicated connection drops while both endpoints read available, the
+    // group ensure reconnects the bus first. The gesture endpoint must
+    // not trust its stale available flag afterwards: the daemon dropped
+    // its registration with the dead connection, so it re-registers a
+    // fresh source (new instance, idle snapshot, no stale terminal) on
+    // the new connection. A healthy re-ensure registers nothing again.
+    auto seam = std::make_shared<SeamEndpoints>();
+    f.steps.push_back([&, seam]() {
+        seam->bus.emplace(QDBusConnection::connectToBus(QDBusConnection::SessionBus,
+            QStringLiteral("gesture-seam-effect")));
+        TCHECK(&f, seam->bus->isConnected());
+        KWin::ensureDedicatedEndpoints(*seam->bus, QStringLiteral("gesture-seam-effect"),
+            seam->groupAvailable, seam->gestureAvailable, seamHooks(*seam));
+        TCHECK(&f, seam->groupAvailable && seam->gestureAvailable);
+        TCHECK(&f, seam->groupEnsureCalls == 1 && seam->gestureEnsureCalls == 1);
+        TCHECK(&f, !seam->gestureInstance.isEmpty());
+        const QString oldInstance = seam->gestureInstance;
+        QTimer::singleShot(100, &app, [&, seam, oldInstance]() {
+            auto *pull = asyncLastAt(*f.script, seam->bus->baseService(),
+                QStringLiteral("/com/omnitiler/TestGesture"));
+            QObject::connect(pull, &QDBusPendingCallWatcher::finished, &app, [&, seam, oldInstance, pull]() {
+                QDBusPendingReply<QString> reply = *pull;
+                pull->deleteLater();
+                TCHECK(&f, reply.isValid());
+                const QJsonObject body = parsePayload(reply.value());
+                TCHECK(&f, body.value(QStringLiteral("instance")).toString() == oldInstance);
+                TCHECK(&f, body.value(QStringLiteral("serial")).toString() == QStringLiteral("0"));
+                // Drop the dedicated connection: both registrations die
+                // with it while both flags still read available. The
+                // named handle swap mirrors a daemon-side drop, which
+                // leaves the holder with a disconnected handle (a copied
+                // handle alone does not observe disconnectFromBus).
+                QDBusConnection::disconnectFromBus(QStringLiteral("gesture-seam-effect"));
+                seam->bus.emplace(QStringLiteral("gesture-seam-effect"));
+                TCHECK(&f, !seam->bus->isConnected());
+                KWin::ensureDedicatedEndpoints(*seam->bus, QStringLiteral("gesture-seam-effect"),
+                    seam->groupAvailable, seam->gestureAvailable, seamHooks(*seam));
+                TCHECK(&f, seam->groupAvailable && seam->gestureAvailable);
+                TCHECK(&f, seam->groupEnsureCalls == 2 && seam->gestureEnsureCalls == 2);
+                TCHECK(&f, !seam->gestureInstance.isEmpty() && seam->gestureInstance != oldInstance);
+                const QString newInstance = seam->gestureInstance;
+                QTimer::singleShot(100, &app, [&, seam, newInstance]() {
+                    auto *gesturePull = asyncLastAt(*f.script, seam->bus->baseService(),
+                        QStringLiteral("/com/omnitiler/TestGesture"));
+                    QObject::connect(gesturePull, &QDBusPendingCallWatcher::finished, &app,
+                        [&, seam, newInstance, gesturePull]() {
+                            QDBusPendingReply<QString> gestureReply = *gesturePull;
+                            gesturePull->deleteLater();
+                            TCHECK(&f, gestureReply.isValid());
+                            const QJsonObject body = parsePayload(gestureReply.value());
+                            TCHECK(&f, body.value(QStringLiteral("instance")).toString() == newInstance);
+                            TCHECK(&f, body.value(QStringLiteral("serial")).toString() == QStringLiteral("0"));
+                            TCHECK(&f, body.value(QStringLiteral("phase")).toString() == QStringLiteral("idle"));
+                            auto *groupPull = asyncLastAt(*f.script, seam->bus->baseService(),
+                                QStringLiteral("/com/omnitiler/TestGroup"));
+                            QObject::connect(groupPull, &QDBusPendingCallWatcher::finished, &app,
+                                [&, seam, groupPull]() {
+                                    QDBusPendingReply<QString> groupReply = *groupPull;
+                                    groupPull->deleteLater();
+                                    TCHECK(&f, groupReply.isValid());
+                                    // Healthy again: a repeat ensure is a
+                                    // no-op, never a duplicate registration.
+                                    KWin::ensureDedicatedEndpoints(*seam->bus,
+                                        QStringLiteral("gesture-seam-effect"), seam->groupAvailable,
+                                        seam->gestureAvailable, seamHooks(*seam));
+                                    TCHECK(&f, seam->groupEnsureCalls == 2 && seam->gestureEnsureCalls == 2);
+                                    seam->groupSource.reset();
+                                    seam->gestureSource.reset();
+                                    QDBusConnection::disconnectFromBus(QStringLiteral("gesture-seam-effect"));
+                                    f.next();
+                                });
+                        });
                 });
             });
         });

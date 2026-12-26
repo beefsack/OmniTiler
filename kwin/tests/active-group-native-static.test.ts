@@ -6,6 +6,7 @@ const read = (path: string): string => readFileSync(path, "utf8");
 
 const effectHeader = read("native-effect/activewindowborder.h");
 const effectImpl = read("native-effect/activewindowborder.cpp");
+const dedicatedBus = read("native-effect/dedicatedbus.h");
 const cmake = read("native-effect/CMakeLists.txt");
 
 function extractBody(body: string, marker: string): string {
@@ -42,13 +43,25 @@ describe("presentation native static contract", () => {
         assert.match(busRegistration, /\bbus\.registerObject\(path,\s*object,\s*QDBusConnection::ExportScriptableContents\)/);
         assert.match(effectImpl, /Q_CLASSINFO\("D-Bus Interface", "com\.omnitiler\.ActiveBorder1"\)/);
         assert.match(effectImpl, /\bQ_SCRIPTABLE void WaitPresentationFacts\(/);
-        assert.match(registration, /QDBusConnection::connectToBus\(QDBusConnection::SessionBus,/);
+        // The dedicated-bus reconnect lives in dedicatedbus.h:
+        // registration fails closed on a dropped bus, and the seam
+        // drops the stale named handle before reconnecting under the
+        // dedicated name.
+        assert.match(registration, /if \(!m_groupBus\.isConnected\(\)\) \{\s*return false;\s*\}/);
+        assert.match(dedicatedBus, /QDBusConnection::disconnectFromBus\(busName\);[\s\S]*?bus = QDBusConnection::connectToBus\(QDBusConnection::SessionBus,\s*busName\);/);
         const beforeRegistration = registration.slice(0, registered.index);
         for (const seed of ["noteFactsStyle()", "noteFactsChord()", "m_stage.bindFacts("]) {
             assert.ok(beforeRegistration.includes(seed), `seed ${seed} before registration`);
         }
         const recovery = extractBody(effectImpl, "void ActiveWindowBorderEffect::ensureEndpointsRegistered()");
-        assert.match(recovery, /!m_groupDbusAvailable \|\| !m_groupBus\.isConnected\(\)/);
+        // The same per-endpoint recovery guards now live in the seam,
+        // with this effect's bus, name and availability flags bound to
+        // it; a reconnect clears both flags (see dedicatedbus.h).
+        assert.match(recovery, /ensureDedicatedEndpoints\(\s*m_groupBus,\s*m_groupBusName,\s*m_groupDbusAvailable,\s*m_gestureDbusAvailable,/);
+        assert.match(recovery, /ensureGroupEndpointRegistered\(\)[\s\S]*?ensureGestureEndpointRegistered\(\)/);
+        assert.match(dedicatedBus, /!groupAvailable \|\| !bus\.isConnected\(\)/);
+        assert.match(dedicatedBus, /!gestureAvailable \|\| !bus\.isConnected\(\)/);
+        assert.match(dedicatedBus, /groupAvailable = false;[\s\S]*?gestureAvailable = false;/);
     });
 
     it("parents the border and underlay locally at their decided stack positions", () => {

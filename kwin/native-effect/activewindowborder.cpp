@@ -3,6 +3,7 @@
 #include "activewindowborder.h"
 #include "activeborderconfig.h"
 #include "activeborderlogic.h"
+#include "dedicatedbus.h"
 #include "gesture_lifecycle.h"
 #include "gesturefacts.h"
 #include "presentationfacts.h"
@@ -1456,19 +1457,9 @@ bool ActiveWindowBorderEffect::ensureGestureEndpointRegistered()
     // limit. Independent of the ActiveBorder endpoint outcome, like the
     // group endpoint is of the gesture outcome.
     if (!m_groupBus.isConnected()) {
-        if (!m_groupBusName.isEmpty()) {
-            QDBusConnection::disconnectFromBus(m_groupBusName);
-            m_groupBus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, m_groupBusName);
-        }
-        if (!m_groupBus.isConnected()) {
-            return false;
-        }
-        // A (re)connected bus invalidates the previous binding: the source
-        // holds exactly the registering connection, so rebind and re-mint
-        // the instance (the script treats it as unknown until fresh facts).
-        m_gestureSource.reset();
-        m_gestureDbusAvailable = false;
-    } else if (m_gestureDbusAvailable && m_gestureSource != nullptr) {
+        return false;
+    }
+    if (m_gestureDbusAvailable && m_gestureSource != nullptr) {
         return true;
     }
     if (m_gestureSource == nullptr) {
@@ -1550,29 +1541,16 @@ bool ActiveWindowBorderEffect::ensureDbusEndpointOn(
 
 bool ActiveWindowBorderEffect::ensureGroupEndpointRegistered()
 {
-    // Establish the effect-owned dedicated connection once: a distinct
-    // connection to the same session bus (unique internal name, never the
-    // shared sessionBus handle), so held WaitPresentationFacts replies
-    // route cross-connection instead of hitting the local-loop limit.
+    // Register on the effect-owned dedicated connection (established and
+    // reconnected by ensureEndpointsRegistered via dedicatedbus.h): a
+    // distinct connection to the same session bus (unique internal name,
+    // never the shared sessionBus handle), so held WaitPresentationFacts
+    // replies route cross-connection instead of hitting the local-loop
+    // limit.
     if (!m_groupBus.isConnected()) {
-        // Stale named handle: drop it before a fresh connect so the name
-        // is never double-registered.
-        if (!m_groupBusName.isEmpty()) {
-            QDBusConnection::disconnectFromBus(m_groupBusName);
-            m_groupBus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, m_groupBusName);
-        }
-        if (!m_groupBus.isConnected()) {
-            return false;
-        }
-        // A (re)connected bus invalidates the previous binding: the facts
-        // source holds exactly the registering connection, so rebind the
-        // object to the current one. The instance identity resets, which
-        // the script treats as unknown (hide) until fresh facts arrive.
-        // Unbind the stage's non-owning observer before its owner dies.
-        m_stage.bindFacts(nullptr);
-        m_groupDbusObject.reset();
-        m_groupDbusAvailable = false;
-    } else if (m_groupDbusAvailable && m_groupDbusObject != nullptr) {
+        return false;
+    }
+    if (m_groupDbusAvailable && m_groupDbusObject != nullptr) {
         // Healthy and connected: never re-register while well.
         return true;
     }
@@ -1620,14 +1598,24 @@ void ActiveWindowBorderEffect::ensureEndpointsRegistered()
     // dedicated connection (cross-connection held replies); a dropped
     // dedicated connection recovers even while an endpoint still reads
     // available: the bus check below re-enters the reconnect path.
-    if (!m_groupDbusAvailable || !m_groupBus.isConnected()) {
-        ensureGroupEndpointRegistered();
-    }
-    // Gesture lifecycle endpoint stays independent of the other outcomes,
-    // so one failure never hides another service.
-    if (!m_gestureDbusAvailable || !m_groupBus.isConnected()) {
-        ensureGestureEndpointRegistered();
-    }
+    // The reconnect decision lives in dedicatedbus.h: a reconnect clears
+    // BOTH available flags and destroys BOTH bindings before either
+    // endpoint re-registers, so the group endpoint reconnecting first can
+    // never leave the gesture source bound to the dead connection behind
+    // a stale available flag. The binding resets unbind the stage's
+    // non-owning facts observer before its owner dies and destroy the
+    // gesture source so a held waiter completes unavailable instead of
+    // holding a stale snapshot.
+    ensureDedicatedEndpoints(m_groupBus, m_groupBusName, m_groupDbusAvailable, m_gestureDbusAvailable,
+        DedicatedEndpointHooks{
+            [this]() { return ensureGroupEndpointRegistered(); },
+            [this]() { return ensureGestureEndpointRegistered(); },
+            [this]() {
+                m_stage.bindFacts(nullptr);
+                m_groupDbusObject.reset();
+            },
+            [this]() { m_gestureSource.reset(); },
+        });
     ensureGestureFence();
 }
 
