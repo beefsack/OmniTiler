@@ -855,6 +855,29 @@ fn world_directional_pair_refusal_priority_and_preflight_order() {
             hold: None,
         },
     ];
+    // Cross-output pair preflight resolves the destination through the
+    // target output's shown workspace: stage the scoped views both
+    // preflights read.
+    engine
+        .world
+        .workspace
+        .mapping
+        .insert(src_key.output.0.clone(), vec![src_key.workspace.0.clone()]);
+    engine
+        .world
+        .workspace
+        .mapping
+        .insert(dst_key.output.0.clone(), vec![dst_key.workspace.0.clone()]);
+    engine
+        .world
+        .workspace
+        .views
+        .insert(src_key.output.0.clone(), src_key.workspace.0.clone());
+    engine
+        .world
+        .workspace
+        .views
+        .insert(dst_key.output.0.clone(), dst_key.workspace.0.clone());
     assert!(matches!(
         engine.tx(|tx| tx.execute_operation(&issue, 5, &bad_id_move, &by_id, &empty_held)),
         CommandApplied::Rejected {

@@ -1177,9 +1177,9 @@ impl WorldTransaction<'_> {
 /// Core-topology-derived directional pair for a cross-output move/focus:
 /// the source domain plus the retained FULL-topology target output in the
 /// requested direction (strict unique-reciprocal, never carried adapter
-/// adjacency), resolved to the same workspace preferred, else the target
-/// output's current view, else the first readable non-held domain there,
-/// with the target's validated outer gap. The returned domains carry the
+/// adjacency), resolved solely to the target output's current view (the
+/// one readable, non-held domain there naming it), with the target's
+/// validated outer gap. The returned domains carry the
 /// core-derived reciprocal pair adjacency (source names target, target
 /// names source back), so the Engine's existing reciprocal R4/session
 /// contracts validate a core derivation, not host facts. `None` refuses
@@ -1355,28 +1355,19 @@ impl WorldTransaction<'_> {
         if !self.reciprocal_pair_exists(&source_key.output, target_output, direction) {
             return None;
         }
-        let current = self.effective_view(target_output);
-        let candidates: Vec<&crate::world_engine::StagedDomain> = self
-            .world
-            .staged
-            .domains
-            .iter()
-            .filter(|d| {
-                d.readable && d.key.output == *target_output && !held_scopes.contains(&d.key)
-            })
-            .collect();
-        // Same workspace preferred (directional counterpart), else the
-        // target output's current view, else the first readable domain
-        // there.
-        let target = candidates
-            .iter()
-            .find(|d| d.key.workspace.0 == source.key.workspace.0)
-            .or_else(|| {
-                let wanted = current.as_deref()?;
-                candidates.iter().find(|d| d.key.workspace.0 == wanted)
-            })
-            .or_else(|| candidates.first())
-            .copied()?;
+        // Destination is the target output's currently shown workspace
+        // only (REQ-MOV-08 / REQ-OUT-01 / REQ-OUT-03): an unknown shown
+        // view, or a shown domain that is unreadable or held, refuses
+        // instead of landing on a hidden workspace. Screen-wide
+        // unreadability already empties the candidate set, so this only
+        // bites per-domain unreadable/held shown workspaces.
+        let current = self.effective_view(target_output)?;
+        let target = self.world.staged.domains.iter().find(|d| {
+            d.readable
+                && d.key.output == *target_output
+                && d.key.workspace.0 == current
+                && !held_scopes.contains(&d.key)
+        })?;
         let opposite = match direction {
             Direction::Left => Direction::Right,
             Direction::Right => Direction::Left,

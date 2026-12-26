@@ -1485,10 +1485,11 @@ fn unreadable_source_route(route: FocusRoute) {
 }
 
 #[test]
-fn no_focus_unreadable_destination_is_noop() {
-    // An unreadable destination view resolves past to the readable spare,
-    // which holds no selection: a quiet no-op that never selects through
-    // the unreadable scope.
+fn no_focus_unreadable_destination_refuses() {
+    // An unreadable destination view has no resolvable shown workspace:
+    // the directional command refuses rather than resolving past it to
+    // a hidden readable workspace or selecting through the unreadable
+    // scope (mirrors the unreadable-source refusal).
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let screens = side_by_side();
     accepted(
@@ -1526,12 +1527,12 @@ fn no_focus_unreadable_destination_is_noop() {
         ),
     );
     assert!(reply.focus_request.is_none());
-    assert_eq!(
-        retained_outcome(&settlements),
-        (
-            "focus-unfocused-retained".to_owned(),
-            Some("no-target".to_owned())
-        )
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(crate::world_report::CommandDisposition::Refused(_))
+        ),
+        "unreadable destination must refuse, got {settlements:?}"
     );
     assert!(engine.retained_transfers().is_empty());
 }

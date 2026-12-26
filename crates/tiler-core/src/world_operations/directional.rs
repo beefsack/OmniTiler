@@ -25,9 +25,8 @@ impl WorldTransaction<'_> {
     /// (centre/span/left-top with reciprocal existence) unless the caller
     /// pins a dispatch-selected target, which validates against fresh
     /// topology without re-ranking the mover frame. The source is the
-    /// window's homing domain; the target resolves to the same workspace
-    /// preferred, else the target output's current view, else the first
-    /// readable domain there. No resolvable target or no readable target
+    /// window's homing domain; the target resolves solely to the target
+    /// output's current view. No resolvable target or no readable target
     /// refuses without mutation: a cross-output request never silently
     /// runs as a local move. Unreadable topology refuses.
     #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,463 @@
+#![forbid(unsafe_code)]
+//! Cross-output move/focus destination regressions, driven through the
+//! real host -> core report/command sequence: every test stages screens
+//! and window facts in v4 reports, issues production commands in later
+//! reports, and asserts on reply rows/dispositions and public engine
+//! queries. No internal state is hand-staged.
+
+use tiler_core::connection::{HostCapabilities, RawSettingValue};
+use tiler_core::directional::{Direction, OutputId, SameAxisMove, WindowId, WindowSubject};
+use tiler_core::geometry::Rect;
+use tiler_core::size_hints::WindowSizeHints;
+use tiler_core::workspace_scope::WorkspaceMode;
+use tiler_core::world_engine::WorldEngine;
+use tiler_core::world_report::{
+    CommandDisposition, HeldWindowRow, NativeObservation, NativeWorkspaceFact,
+    PresentationIngressV4, PresentationRowV4, ScreenReport, WindowFact, WindowType, WorldCommand,
+    WorldReplyV4, WorldReportV4,
+};
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+fn screen(output: &str, x: i32, w: i32, h: i32) -> ScreenReport {
+    ScreenReport {
+        output: OutputId(output.to_owned()),
+        full_rect: Some(rect(x, 0, w, h)),
+        work_area: Some(rect(x, 0, w, h)),
+        complete: true,
+        scale: 1.0,
+        identity: tiler_core::world_report::OutputIdentity::unknown(),
+    }
+}
+
+fn fact(window: &str, output: &str, frame: Rect) -> WindowFact {
+    WindowFact {
+        window: WindowId(window.to_owned()),
+        output: Some(OutputId(output.to_owned())),
+        rect: Some(frame),
+        fullscreen: Some(false),
+        maximized: Some(false),
+        sticky: Some(false),
+        hints: Some(WindowSizeHints::none()),
+        minimized: Some(false),
+        native_workspace: NativeWorkspaceFact::Omitted,
+        host_hidden: Some(false),
+        privileged: Some(false),
+        managed: Some(true),
+        accepts_input: Some(true),
+        activation_inhibited: Some(false),
+        tool_window: Some(false),
+        owned: Some(false),
+        transient: Some(false),
+        modal: Some(false),
+        resizable: Some(true),
+        above: Some(false),
+        below: Some(false),
+        owner: None,
+        parent: None,
+        role: None,
+        app_id: None,
+        executable: Some("synthetic.exe".to_owned()),
+        process_id: Some("foreign-pid".to_owned()),
+        class: Some("Synthetic".to_owned()),
+        title: None,
+        window_type: Some(tiler_core::world_report::WindowType::Normal),
+        activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
+        layer: Some(0),
+        shell_surface: Some(false),
+        fullscreen_owner: None,
+        fullscreen_exitable: None,
+        suppression_available: None,
+        visibility: tiler_core::world_report::VisibilityFact {
+            visible: Some(true),
+            suppression_owned: None,
+        },
+        detached_surface: None,
+        home_seed: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report(
+    seq: u64,
+    screens: Vec<ScreenReport>,
+    windows: Vec<WindowFact>,
+    native: Vec<NativeObservation>,
+    held_windows: Vec<HeldWindowRow>,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+) -> WorldReportV4 {
+    WorldReportV4 {
+        contract_version: tiler_core::world_report::WORLD_CONTRACT_VERSION,
+        adapter_incarnation: "adapter-1".to_owned(),
+        core_generation: "gen-1".to_owned(),
+        observation_seq: seq,
+        request_seq: seq,
+        request_id: format!("req-{seq}"),
+        command_seq,
+        command,
+        screens,
+        held_screens: Vec::new(),
+        windows,
+        held_windows,
+        closed: Vec::new(),
+        native,
+        held_native: Vec::new(),
+        cursor: None,
+        cursor_hit: None,
+        focused_global: focused.to_owned(),
+        foreground_known: !focused.is_empty(),
+        action_foreground: None,
+        action_cached: None,
+        action_outputs: Vec::new(),
+        primary_output: None,
+        inventory_complete: true,
+        gesture_barrier: false,
+        gesture: None,
+        monotonic_ms: 0,
+        frames: Vec::new(),
+        member_attempts: Vec::new(),
+        view_attempts: Vec::new(),
+        creation_attempts: Vec::new(),
+        held_attempts: Vec::new(),
+        state_attempts: Vec::new(),
+        visibility_attempts: Vec::new(),
+        focus_changes: None,
+        focus_feedback: Vec::new(),
+        presentation: PresentationRowV4::Valid(PresentationIngressV4::default()),
+        intent_records: Vec::new(),
+        renderer_input: None,
+        pointer_activity: None,
+        warp_spent: None,
+    }
+}
+
+fn two_screens() -> Vec<ScreenReport> {
+    vec![screen("out-a", 0, 800, 600), screen("out-b", 800, 800, 600)]
+}
+
+fn engine_with(mode: Option<WorkspaceMode>, caps: HostCapabilities) -> WorldEngine {
+    let values = match mode {
+        Some(mode) => {
+            let token = match mode {
+                WorkspaceMode::PerOutputLocal => "per-output-local",
+                WorkspaceMode::GlobalUnique => "global-unique",
+                WorkspaceMode::Shared => "shared",
+            };
+            vec![("mode".to_owned(), RawSettingValue::String(token.to_owned()))]
+        }
+        None => Vec::new(),
+    };
+    WorldEngine::new_test_bound_with_initial_settings("gen-1", "adapter-1", caps, values)
+        .expect("generation")
+}
+
+fn synthetic_engine(mode: WorkspaceMode) -> WorldEngine {
+    engine_with(
+        Some(mode),
+        HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[path = "support/allow_gate.rs"]
+mod allow_gate;
+use allow_gate::TestGate;
+
+fn eval_report(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+) -> (
+    tiler_core::world_engine::WorldOutcome,
+    Vec<tiler_core::world_report::BatchDisposition>,
+) {
+    let run = engine
+        .handle_report_with_gate_and_prepare(report, &[], &TestGate, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|e| match e {});
+    (run.outcome, run.dispositions)
+}
+
+fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> WorldReplyV4 {
+    match eval_report(engine, report).0 {
+        tiler_core::world_engine::WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    }
+}
+
+fn view_of(reply: &WorldReplyV4, output: &str) -> Option<String> {
+    reply
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == output)
+        .and_then(|row| row.logical_view.clone())
+}
+
+fn members(engine: &WorldEngine, output: &str, workspace: &str) -> Vec<String> {
+    engine
+        .logical_members(output, workspace)
+        .into_iter()
+        .map(|w| w.0)
+        .collect()
+}
+
+/// Exhausted cross-output move must land on the target output's
+/// currently shown workspace (REQ-MOV-08 / REQ-OUT-01). When that shown
+/// workspace domain is unreadable while a hidden workspace on the same
+/// output is readable, the move must refuse instead of silently
+/// landing on the hidden workspace. The companion leg proves the same
+/// move still crosses when the shown workspace is readable.
+#[test]
+fn cross_output_move_refuses_when_target_shown_workspace_unreadable() {
+    // Companion: readable current view receives the mover.
+    {
+        let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+        let windows = vec![
+            fact("win-a", "out-a", rect(0, 0, 400, 300)),
+            fact("win-b", "out-b", rect(800, 0, 400, 300)),
+        ];
+        accepted(
+            &mut engine,
+            &report(
+                1,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+        let (_outcome, settlements) = eval_report(
+            &mut engine,
+            &report(
+                2,
+                two_screens(),
+                windows,
+                vec![],
+                vec![],
+                "win-a",
+                Some(11),
+                Some(WorldCommand::MoveDirectional {
+                    window: WindowSubject::Window(WindowId("win-a".to_owned())),
+                    direction: Direction::Right,
+                    same_axis: SameAxisMove::GroupWithNeighbor,
+                }),
+            ),
+        );
+        assert!(
+            matches!(
+                settlements.first().map(|s| &s.disposition),
+                Some(CommandDisposition::Executed(_))
+            ),
+            "readable current view must receive the cross-output move, got {settlements:?}"
+        );
+    }
+
+    // Bug leg: shown workspace on out-b is unreadable, hidden trailing
+    // workspace is readable. The move must refuse, never pick hidden.
+    // The unreadable holder is host-shaped after the KWin adapter: a
+    // window whose kind matches no recognized flag is reported with
+    // windowType "other" while the inventory stays complete, and core
+    // holds its classification, homing it (with its rect) into the
+    // shown workspace's unreadable list.
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let mut bad = fact("win-bad", "out-b", rect(800, 0, 400, 300));
+    bad.window_type = Some(WindowType::Other);
+    let windows = vec![
+        fact("win-a", "out-a", rect(0, 0, 400, 300)),
+        fact("win-b", "out-b", rect(800, 0, 400, 300)),
+        bad,
+    ];
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    let view_a = view_of(&first, "out-a").expect("view a");
+    let view_b = view_of(&first, "out-b").expect("view b");
+    let (_outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows,
+            vec![],
+            vec![],
+            "win-a",
+            Some(11),
+            Some(WorldCommand::MoveDirectional {
+                window: WindowSubject::Window(WindowId("win-a".to_owned())),
+                direction: Direction::Right,
+                same_axis: SameAxisMove::GroupWithNeighbor,
+            }),
+        ),
+    );
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Refused(_))
+        ),
+        "move must refuse when the target output's shown workspace is unreadable, got {settlements:?}"
+    );
+    assert!(
+        members(&engine, "out-a", &view_a)
+            .iter()
+            .any(|w| w == "win-a"),
+        "win-a must stay homed on out-a's shown workspace"
+    );
+    assert!(
+        !members(&engine, "out-b", &view_b)
+            .iter()
+            .any(|w| w == "win-a"),
+        "win-a must not land on out-b's shown workspace via a hidden pick"
+    );
+}
+
+/// An empty shown workspace is still a staged, readable domain on every
+/// host shape: screens report a complete work area and the core stages
+/// one domain per ring workspace whether or not any window is homed
+/// there. Cross-output move and directional focus onto an empty display
+/// must therefore execute onto its shown workspace, never refuse for
+/// lack of a window.
+#[test]
+fn cross_output_move_and_focus_to_empty_shown_workspace_execute() {
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let windows = vec![fact("win-a", "out-a", rect(0, 0, 400, 300))];
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let view_b = view_of(&first, "out-b").expect("empty display shown view");
+    assert!(
+        members(&engine, "out-b", &view_b).is_empty(),
+        "out-b shown workspace starts empty"
+    );
+
+    // Move: win-a crosses onto out-b's empty shown workspace.
+    let (_outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            Some(11),
+            Some(WorldCommand::MoveDirectional {
+                window: WindowSubject::Window(WindowId("win-a".to_owned())),
+                direction: Direction::Right,
+                same_axis: SameAxisMove::GroupWithNeighbor,
+            }),
+        ),
+    );
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Executed(_))
+        ),
+        "move to an empty shown workspace must execute, got {settlements:?}"
+    );
+    // Arrival report: the adapter now observes win-a on out-b's screen.
+    let arrived = vec![fact("win-a", "out-b", rect(800, 0, 400, 300))];
+    let _ = accepted(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            arrived.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    assert!(
+        members(&engine, "out-b", &view_b)
+            .iter()
+            .any(|w| w == "win-a"),
+        "win-a lands on out-b's shown workspace"
+    );
+
+    // Focus leg (fresh engine): directional focus from out-a onto the
+    // empty out-b display executes across the pair without refusal,
+    // through the proven no-focus subject shape host adapters send when
+    // no client owns keyboard focus.
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let windows = vec![fact("win-a", "out-a", rect(0, 0, 400, 300))];
+    let _ = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let mut loss = report(
+        2,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    loss.foreground_known = true;
+    let _ = accepted(&mut engine, &loss);
+    let (_outcome, settlements) = eval_report(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            windows,
+            vec![],
+            vec![],
+            "",
+            Some(12),
+            Some(WorldCommand::FocusDirectional {
+                window: tiler_core::world_report::FocusDirectionalSubject::NoFocus,
+                direction: Direction::Right,
+            }),
+        ),
+    );
+    assert!(
+        matches!(
+            settlements.first().map(|s| &s.disposition),
+            Some(CommandDisposition::Executed(_))
+        ),
+        "directional focus onto an empty shown workspace must execute, got {settlements:?}"
+    );
+}
