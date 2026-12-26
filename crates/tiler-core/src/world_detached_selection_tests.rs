@@ -1247,6 +1247,96 @@ fn global_unique_planned_swaps_never_emit_a_detached_destination() {
     );
 }
 
+/// A swap planned while a prior select on the active output is still
+/// unconfirmed (native echo stale) must plan from the logical command
+/// views - the same views the departing-history rotation reads - so
+/// the swapped pair is the logical currents and both logical previous
+/// entries clear as their departing ids leave scope.
+#[test]
+fn global_unique_swap_plans_from_logical_current_after_unconfirmed_select() {
+    let mut engine = global_unique_engine();
+    ring(&mut engine, "out-a", &["ws-a0", "ws-a1"]);
+    view(&mut engine, "out-a", "ws-a0");
+    native_binding(&mut engine, "out-a", "n-a0", "ws-a0");
+    native_binding(&mut engine, "out-a", "n-a1", "ws-a1");
+    ring(&mut engine, "out-b", &["ws-b0", "ws-b1"]);
+    view(&mut engine, "out-b", "ws-b0");
+    native_binding(&mut engine, "out-b", "n-b0", "ws-b0");
+    native_binding(&mut engine, "out-b", "n-b1", "ws-b1");
+    member(&mut engine, "win-a", "out-a", "ws-a0");
+    member(&mut engine, "win-b", "out-b", "ws-b0");
+    let mut win_a = fact("win-a", "out-a", 0);
+    win_a.native_workspace = NativeWorkspaceFact::Value("n-a0".to_owned());
+    let mut win_b = fact("win-b", "out-b", 800);
+    win_b.native_workspace = NativeWorkspaceFact::Value("n-b0".to_owned());
+    let windows = vec![win_a, win_b];
+    let screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    let native_rows = || {
+        vec![
+            native_row("out-a", &["n-a0", "n-a1"], "n-a0"),
+            native_row("out-b", &["n-b0", "n-b1"], "n-b0"),
+        ]
+    };
+
+    // Command 1: ordinary select of ws-a1 on out-a. The native echo
+    // still names ws-a0 on the next report (unconfirmed), while the
+    // logical view and logical previous already moved.
+    accepted(
+        &mut engine,
+        &command_report(
+            10,
+            screens.clone(),
+            windows.clone(),
+            native_rows(),
+            "out-a",
+            "ws-a1",
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-a1".to_owned())
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some("ws-a0".to_owned())
+    );
+
+    // Command 2: select out-b's current ws-b0 on out-a: a global swap
+    // of the two logical currents, ws-a1 <-> ws-b0.
+    accepted(
+        &mut engine,
+        &command_report(11, screens, windows, native_rows(), "out-a", "ws-b0"),
+    );
+    assert_eq!(
+        engine.world.workspace.mapping.get("out-a"),
+        Some(&vec!["ws-a0".to_owned(), "ws-b0".to_owned()]),
+        "the logical current ws-a1 swapped out of out-a"
+    );
+    assert_eq!(
+        engine.world.workspace.mapping.get("out-b"),
+        Some(&vec!["ws-b1".to_owned(), "ws-a1".to_owned()]),
+        "the logical current ws-a1 swapped into out-b"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&"ws-b0".to_owned())
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-b"),
+        Some(&"ws-a1".to_owned())
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        None,
+        "departing ws-a1 left out-a scope: no stale previous"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-b"),
+        None,
+        "departing ws-b0 left out-b scope: no stale previous"
+    );
+}
+
 #[test]
 fn physical_current_ref_is_typed_and_gaps_are_unknown() {
     let mut engine = detached_engine(false);

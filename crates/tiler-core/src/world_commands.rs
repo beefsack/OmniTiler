@@ -269,9 +269,13 @@ impl WorldTransaction<'_> {
                 if self.connection.workspace_mode_setting()
                     == crate::workspace_scope::WorkspaceMode::GlobalUnique
                 {
+                    // Plan from the logical command views, matching the
+                    // departing views the history rotation below reads:
+                    // a prior select still awaiting its native echo must
+                    // swap the logical current, not the stale echo.
                     let mut current_by_output: BTreeMap<String, String> = BTreeMap::new();
                     for screen in &self.world.staged.screens {
-                        if let Some(view) = self.effective_view(&screen.output) {
+                        if let Some(view) = self.logical_command_view(&screen.output) {
                             current_by_output.insert(screen.output.0.clone(), view);
                         }
                     }
