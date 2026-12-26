@@ -436,17 +436,72 @@ describe("world presentation subscriber", () => {
         assert.equal(body["v"], 2);
     });
 
-    it("stays dirty on transport failure and retries on the next event without polling", () => {
+    it("stays dirty on transport failure, retries once promptly, then waits for the next event", () => {
         const h = setup();
         h.sub.notifyGeneration(GEN);
         h.answerAll(() => ({} as unknown as string));
         assert.equal(h.paints.length, 0);
-        // No self re-arm: the retry waits for the next event.
-        assert.equal(h.calls.length, 0);
+        // One prompt self-retry covers a brief callback failure; a second
+        // consecutive failure stands down until the next event (no poll).
+        assert.equal(h.calls.length, 1, "one prompt retry");
+        h.answerAll(() => ({} as unknown as string));
+        assert.equal(h.paints.length, 0);
+        assert.equal(h.calls.length, 0, "bounded: no further self re-arm");
         h.sub.notifyInvalidated();
         assert.equal(h.calls.length, 1, "next event retries");
         h.answerAll((r) => projection(r, "12", "12"));
         assert.equal(h.paints.length, 1);
+    });
+
+    it("a brief async read failure recovers the same point without hiding or repainting", () => {
+        const h = setup();
+        h.sub.notifyGeneration(GEN);
+        h.answerAll((r) => projection(r, "12", "12"));
+        assert.equal(h.paints.length, 1);
+        // Transport-shaped failure (non-string reply): the visible paint
+        // must not flicker while the prompt retry can still prove it.
+        h.sub.notifyInvalidated();
+        h.answerAll(() => ({} as unknown as string));
+        assert.equal(h.hides, 0, "brief failure does not hide");
+        assert.equal(h.calls.length, 1, "prompt retry issued");
+        h.answerAll((r) => projection(r, "12", "12"));
+        assert.equal(h.paints.length, 1, "same point deduplicated, no repaint");
+        assert.equal(h.hides, 0);
+        // Oversize failure behaves the same way.
+        h.sub.notifyInvalidated();
+        h.answerAll(() => "x".repeat(4 * 1024 * 1024 + 1));
+        assert.equal(h.hides, 0, "brief oversize does not hide");
+        assert.equal(h.calls.length, 1, "prompt retry issued");
+        h.answerAll((r) => projection(r, "12", "12"));
+        assert.equal(h.paints.length, 1);
+        assert.equal(h.hides, 0);
+    });
+
+    it("repeated async read failures hide the stale paint and recover on the next event", () => {
+        const h = setup();
+        h.sub.notifyGeneration(GEN);
+        h.answerAll((r) => projection(r, "12", "12"));
+        assert.equal(h.paints.length, 1);
+        h.sub.notifyInvalidated();
+        h.answerAll(() => ({} as unknown as string));
+        assert.equal(h.hides, 0, "first failure still covered by the prompt retry");
+        h.answerAll(() => ({} as unknown as string));
+        assert.ok(h.hides >= 1, "second consecutive failure hides the stale paint");
+        assert.equal(h.calls.length, 0, "stands down until the next event");
+        h.sub.notifyInvalidated();
+        assert.equal(h.calls.length, 1);
+        h.answerAll((r) => projection(r, "13", "13"));
+        assert.equal(h.paints.length, 2, "recovery paints the newer point");
+        // Oversize repeats hide and stand down the same way.
+        h.sub.notifyInvalidated();
+        const hidesBefore = h.hides;
+        h.answerAll(() => "x".repeat(4 * 1024 * 1024 + 1));
+        h.answerAll(() => "x".repeat(4 * 1024 * 1024 + 1));
+        assert.ok(h.hides > hidesBefore, "repeated oversize hides the stale paint");
+        assert.equal(h.calls.length, 0, "stands down until the next event");
+        h.sub.notifyInvalidated();
+        h.answerAll((r) => projection(r, "14", "14"));
+        assert.equal(h.paints.length, 3, "recovery paints the newer point");
     });
 
     it("stops by dropping flights and clearing the paint", () => {

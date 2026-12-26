@@ -311,6 +311,14 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
     // rotation, unbind, effect-instance replacement, reconnect seed, stop)
     // so the next good read repaints.
     let painted: { rev: string; obs: string } | null = null;
+    // One prompt self-retry budget for async-shaped read failures
+    // (non-string callback answer, oversize reply): a single failure may
+    // be a brief transport hiccup, so the visible paint stays up for one
+    // immediate retry (a same-point recovery then needs no hide and no
+    // repaint). Renewed by any well-formed bound presentation reply and
+    // by every stream reset; spent by the retry itself, so a persistently
+    // failing transport stands down to the next event instead of looping.
+    let asyncFailureRetried = false;
 
     // Canonical decimal u64 ordering without precision loss: longer is
     // bigger, equal length compares lexicographically.
@@ -340,6 +348,7 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
     // from an empty fence.
     const clearRendered = (): void => {
         painted = null;
+        asyncFailureRetried = false;
         try {
             env.renderer.clearPresentation();
         } catch (error) {
@@ -457,6 +466,27 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
         pump();
     }
 
+    // Async read failure handling shared by the non-string and oversize
+    // branches: retry once promptly without hiding, then hide any stale
+    // paint (only when something painted) and stand down to the next
+    // event. The painted point is retained across the hide, so a later
+    // same-point recovery still cannot resurrect stale content; only a
+    // strictly newer projection repaints.
+    const failAsyncRead = (tag: "transport" | "oversize"): void => {
+        if (!asyncFailureRetried) {
+            asyncFailureRetried = true;
+            dirty = true;
+            env.log(`omnitiler:world:presentation-${tag} recovery=prompt-retry`);
+            pump();
+            return;
+        }
+        if (painted !== null) {
+            hideRendered();
+        }
+        dirty = true;
+        env.log(`omnitiler:world:presentation-${tag} recovery=on-next-event`);
+    };
+
     function onReadReply(nonce: number, gen: string, req: string, reply: unknown): void {
         if (stopped || inFlight === null || nonce !== inFlight.nonce) {
             // Stale completion (superseded read or rotated generation):
@@ -471,16 +501,15 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
             return;
         }
         if (typeof reply !== "string") {
-            // Transport-shaped failure (non-string answer): stay dirty so
-            // the next event or watchdog retries. Never self re-arm: a
-            // persistently failing transport must not hot-loop the bus.
-            dirty = true;
-            env.log("omnitiler:world:presentation-transport recovery=on-next-event");
+            // Transport-shaped failure (non-string answer; on the real
+            // host a failed callDBus never invokes the callback at all,
+            // so this is a wrong-shaped success): one prompt retry, then
+            // hide-and-stand-down via failAsyncRead.
+            failAsyncRead("transport");
             return;
         }
         if (utf8ByteLength(reply) > WORLD_MAX_REPLY_BYTES) {
-            dirty = true;
-            env.log("omnitiler:world:presentation-oversize recovery=on-next-event");
+            failAsyncRead("oversize");
             return;
         }
         const parsed = parseWorldReply(reply);
@@ -528,6 +557,9 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
             dirty = true;
             return;
         }
+        // A well-formed bound presentation reply proves the transport
+        // answered: renew the prompt-retry budget for the next episode.
+        asyncFailureRetried = false;
         // Continuity across all-motion invalidation (finding E refined): a
         // reply invalidated while in flight still sends instead of hiding
         // the valid same-gesture preview. The native renderer decides every
@@ -672,6 +704,7 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
             // preserved); the painted point resets so the fresh read
             // re-sends even for an identical projection.
             painted = null;
+            asyncFailureRetried = false;
             try {
                 env.renderer.hidePresentation();
             } catch (error) {
@@ -714,6 +747,7 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
         // replacement can follow the reset.
         if (stopped || boundGen === null) {
             painted = null;
+            asyncFailureRetried = false;
             return;
         }
         try {
@@ -722,6 +756,7 @@ export function createWorldPresentationSubscriber(env: WorldPresentationSubscrib
             void error;
         }
         painted = null;
+        asyncFailureRetried = false;
         inFlight = null;
         cancelWatchdog();
         dirty = true;
