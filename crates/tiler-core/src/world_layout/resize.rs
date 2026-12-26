@@ -1108,8 +1108,12 @@ fn derive_keyboard_pixel_shares(
     if !pointer_path(tree, focused_leaf, &mut levels) {
         return Some(PixelDerived::Unchanged);
     }
-    let mut feasible_exhausted = false;
-    let mut threshold_exhausted = false;
+    // Nearest-split rule (REQ-RSZ-03): the first matching-axis level
+    // with a neighbour in `edge` owns the resize. Climbing continues
+    // only past levels with no such neighbour (or the wrong axis),
+    // exactly as COSMIC climbs; once an eligible neighbour exists, a
+    // pair-minimum or child-minimum refusal stops here instead of
+    // resizing an ancestor split.
     for level in &levels {
         if level.axis != wanted {
             continue;
@@ -1140,8 +1144,7 @@ fn derive_keyboard_pixel_shares(
         }
         let pair_sum = sizes[focused_index].checked_add(sizes[neighbor_index])?;
         if !resize.pair_admits_resize(pair_sum, pair_sum, wanted) {
-            threshold_exhausted = true;
-            continue;
+            return Some(PixelDerived::BelowMinimum);
         }
         let focused_size = sizes[focused_index];
         let neighbor_size = sizes[neighbor_index];
@@ -1153,16 +1156,14 @@ fn derive_keyboard_pixel_shares(
         let Some((new_shrink, new_grow)) =
             resize.clamp_keyboard_shrink_pair(shrink, grow, i64::from(step_px), wanted)
         else {
-            if pair_sum < resize.pair_min_for_axis(wanted) {
-                threshold_exhausted = true;
+            return Some(if pair_sum < resize.pair_min_for_axis(wanted) {
+                PixelDerived::BelowMinimum
             } else {
-                feasible_exhausted = true;
-            }
-            continue;
+                PixelDerived::Unchanged
+            });
         };
         if new_shrink == shrink && new_grow == grow {
-            feasible_exhausted = true;
-            continue;
+            return Some(PixelDerived::Unchanged);
         }
         let focused_is_left = focused_index == lo;
         let clamped_left = if focused_is_left {
@@ -1178,8 +1179,7 @@ fn derive_keyboard_pixel_shares(
         };
         let current_left = sizes[lo];
         if clamped_left == current_left {
-            feasible_exhausted = true;
-            continue;
+            return Some(PixelDerived::Unchanged);
         }
         let mut avail_total: i64 = 0;
         for size in &sizes {
@@ -1199,8 +1199,7 @@ fn derive_keyboard_pixel_shares(
             old_total,
             old_pair,
         ) else {
-            feasible_exhausted = true;
-            continue;
+            return Some(PixelDerived::Unchanged);
         };
         return Some(PixelDerived::Planned {
             target: PointerTarget {
@@ -1213,12 +1212,6 @@ fn derive_keyboard_pixel_shares(
             },
             new_shares,
         });
-    }
-    if threshold_exhausted {
-        return Some(PixelDerived::BelowMinimum);
-    }
-    if feasible_exhausted {
-        return Some(PixelDerived::Unchanged);
     }
     Some(PixelDerived::Unchanged)
 }
