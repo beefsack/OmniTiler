@@ -45,6 +45,13 @@
 - Status: active, 2026-10-28
 - Evidence: [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#command-owned-memory-outcome-2026-10-28).
 
+### Core owns the focused window
+- Decision (User 2026-12-26): Core decides which window is focused. Commands and the user's own focus changes update it in the order they happened, and each command acts on the result of everything before it. The focus reported by the desktop is evidence of a user's change, or a starting point when core has no focus state yet. It never overrides the result of an earlier command in the same batch. If nothing is focused, a command that needs a window is refused.
+- Detailed cases under this rule: [Empty execution subject](#empty-execution-subject) and [Unavailable pending-target execution subject](#unavailable-pending-target-execution-subject).
+- Why: a shortcut pressed straight after sending the focused window away must not act on the window that left, however quickly it is pressed. This follows [ordered core commands](commands.md#ordered-core-commands-and-latest-world-application).
+- Assumes / revisit if: hosts report the user's focus changes in order with key presses; the accepted snapshot-only limit in that commands decision still applies on Windows and macOS.
+- Status: active, User 2026-12-26; sent windows implemented with offline core tests, other cases and host ordering not yet checked against this rule.
+
 ### Empty execution subject
 - Decision (user 2026-11-12): when the execution cursor is empty and no pending retained focus request owns the subject, an implicit command uses the host-reported foreground only if core knows it as a live, bound window of the current generation. Unknown, unbound or stale-generation foreground cannot authorize the command; unresolved subjects refuse `focus-unknown` through the existing command path. Stale-generation ingress is rejected before execution.
 - The existing single execution-subject owner resolves this read-only. It never overrides or outlives a logical focus decision or a pending retained request except for the unavailable-target exception below, changes neither canonical focus memory nor session eligibility, and mints no focus request. Automatic-focus withholding remains spent, not retried.
