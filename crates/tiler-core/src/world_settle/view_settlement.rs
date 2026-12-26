@@ -675,15 +675,38 @@ impl WorldTransaction<'_> {
                         .migration_parent_op
                         .as_ref()
                         .is_some_and(|parent| parent_ops.contains(parent))
-                    && !(retained
-                        .detached_destination
-                        .as_ref()
-                        .is_some_and(|dest| self.core_homing(&dest.member).is_none())
-                        && self
-                            .world
-                            .workspace
-                            .mapping
-                            .contains_key(&retained.target.target_output.0))
+                    && !(retained.detached_destination.as_ref().is_some_and(|dest| {
+                        // Keep an unringed detached flight only while
+                        // its member is genuinely a live (or transiently
+                        // held) unhomed detached surface still on the
+                        // target output. A closed, homed, departed, or
+                        // surface-moved member drops with its anchor
+                        // instead of stranding the switch forever.
+                        self.core_homing(&dest.member).is_none()
+                            && !self.world.staged.closes.contains(&dest.member)
+                            && self
+                                .world
+                                .workspace
+                                .mapping
+                                .contains_key(&retained.target.target_output.0)
+                            && (match self.world.staged.facts.get(&dest.member) {
+                                Some(fact) => {
+                                    (fact.output.is_none()
+                                        || fact.output.as_ref()
+                                            == Some(&retained.target.target_output))
+                                        && fact.fullscreen != Some(false)
+                                        && fact.native_workspace.as_deref().is_none()
+                                        && fact
+                                            .detached_surface
+                                            .as_ref()
+                                            .is_none_or(|surface| surface == &dest.surface)
+                                }
+                                // No fact this report: only a narrowly
+                                // held member (unreadable inventory) is
+                                // not proven gone.
+                                None => self.is_narrowly_held_window(&dest.member),
+                            })
+                    }))
                 {
                     let key = (retained.target.operation_id.clone(), retained.command_seq);
                     if !operations.contains(&key) {

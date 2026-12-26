@@ -1343,8 +1343,9 @@ fn detached_view_ops(engine: &WorldEngine) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn reclaimed_prune_keeps_unhomed_detached_view_when_anchor_leaves_display() {
+/// Reports 1-5 of the anchor-leave scene: a live unhomed detached
+/// flight anchored on displaced ws-b, returning its op ids.
+fn seed_unhomed_detached_flight() -> (WorldEngine, Vec<String>) {
     let mut engine = make_engine(true);
     seed_two_displays(&mut engine);
     // Report 1: boot both displays so the disconnect snapshot records
@@ -1449,6 +1450,12 @@ fn reclaimed_prune_keeps_unhomed_detached_view_when_anchor_leaves_display() {
     );
     let ops = detached_view_ops(&engine);
     assert_eq!(ops.len(), 1, "setup: the click retains one detached View");
+    (engine, ops)
+}
+
+#[test]
+fn reclaimed_prune_keeps_unhomed_detached_view_when_anchor_leaves_display() {
+    let (mut engine, ops) = seed_unhomed_detached_flight();
     // Report 6: out-b returns; ws-b leaves out-a's ring.
     accepted(
         &mut engine,
@@ -1480,13 +1487,128 @@ fn reclaimed_prune_keeps_unhomed_detached_view_when_anchor_leaves_display() {
 fn reclaimed_prune_drops_homed_detached_view_when_anchor_leaves_display() {
     let mut engine = make_engine(true);
     seed_two_displays(&mut engine);
-    member(&mut engine, "win-fs", "out-b", "ws-b");
     // Report 1: boot both displays so the disconnect snapshot records
     // out-b's panel identity for the physical return.
+    let mut report1 = obs_report(
+        1,
+        vec![
+            panel_screen("out-a", 0, "serial-a"),
+            panel_screen("out-b", 800, "serial-b"),
+        ],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-b", "n-b", 60),
+            bound_fact("win-fs", "out-b", "n-b", 116),
+        ],
+        vec![
+            native_row("out-a", &["n-home"], "n-home"),
+            native_row("out-b", &["n-b"], "n-b"),
+        ],
+    );
+    report1.focused_global = "win-fs".to_owned();
+    report1.foreground_known = true;
+    accepted(&mut engine, &report1);
+    // Report 2: out-b disconnects; ws-b is displaced onto out-a.
     accepted(
         &mut engine,
         &obs_report(
-            1,
+            2,
+            vec![panel_screen("out-a", 0, "serial-a")],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-a", "n-home", 60),
+                detached_fact("win-fs", "out-a", "surf-fs", 116),
+            ],
+            vec![native_row("out-a", &["n-home"], "n-home")],
+        ),
+    );
+    // Report 3: focus win-fs in the displaced scene (its surface is
+    // away, ws-home shown); the focus records the displaced home as
+    // the remembered selection member for ws-b.
+    let mut focus_report = report(
+        3,
+        3,
+        vec![panel_screen("out-a", 0, "serial-a")],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+            detached_fact("win-fs", "out-a", "surf-fs", 116),
+        ],
+        Some(3),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("win-fs".to_owned())),
+        }),
+    );
+    focus_report.native = vec![native_row("out-a", &["n-home"], "n-home")];
+    let _focus_reply = accepted(&mut engine, &focus_report);
+    assert!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-fs".to_owned()))
+            .is_some(),
+        "setup: win-fs is a homed member of displaced ws-b"
+    );
+    // Report 4: select ws-b while its homed member's detached
+    // surface is away; production freezes the homed detached
+    // destination for the remembered member and retains the flight.
+    let mut select = report(
+        4,
+        4,
+        vec![panel_screen("out-a", 0, "serial-a")],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+            detached_fact("win-fs", "out-a", "surf-fs", 116),
+        ],
+        Some(4),
+        Some(WorldCommand::SelectWorkspace {
+            output: out("out-a"),
+            workspace: crate::directional::WorkspaceId("ws-b".to_owned()),
+        }),
+    );
+    select.native = vec![native_row("out-a", &["n-home"], "n-home")];
+    let (_reply, dispositions) = accepted_with_dispositions(&mut engine, &select);
+    assert_eq!(
+        disposition_for(&dispositions, 4),
+        &CommandDisposition::Executed(None),
+        "setup: the homed detached select executes: {dispositions:?}"
+    );
+    assert_eq!(
+        detached_view_ops(&engine).len(),
+        1,
+        "setup: the select retains one detached View"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|retained| {
+            retained
+                .detached_destination
+                .as_ref()
+                .is_some_and(|destination| {
+                    destination.member == WindowId("win-fs".to_owned())
+                        && destination.surface == detached_ref("out-a", "surf-fs")
+                })
+        }),
+        "setup: the retained flight targets the homed detached surface"
+    );
+    // Report 5: win-fs closes while ws-b is still anchored on out-a.
+    let mut close_report = obs_report(
+        5,
+        vec![panel_screen("out-a", 0, "serial-a")],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-a", "n-home", 60),
+        ],
+        vec![native_row("out-a", &["n-home"], "n-home")],
+    );
+    close_report.closed.push(WindowId("win-fs".to_owned()));
+    accepted(&mut engine, &close_report);
+    // Report 6: out-b returns; ws-b leaves out-a's ring. The dead
+    // homed flight drops in this same report, with no extra report.
+    accepted(
+        &mut engine,
+        &obs_report(
+            6,
             vec![
                 panel_screen("out-a", 0, "serial-a"),
                 panel_screen("out-b", 800, "serial-b"),
@@ -1501,83 +1623,16 @@ fn reclaimed_prune_drops_homed_detached_view_when_anchor_leaves_display() {
             ],
         ),
     );
-    // Report 2: out-b disconnects; ws-b is displaced onto out-a.
-    accepted(
-        &mut engine,
-        &obs_report(
-            2,
-            vec![panel_screen("out-a", 0, "serial-a")],
-            vec![
-                bound_fact("win-a1", "out-a", "n-home", 8),
-                bound_fact("win-b1", "out-a", "n-home", 60),
-            ],
-            vec![native_row("out-a", &["n-home"], "n-home")],
-        ),
+    assert!(
+        detached_view_ops(&engine).is_empty(),
+        "the homed detached View drops in the same report its anchor leaves"
     );
-    // Report 3: select the displaced ws-b on the survivor.
-    let mut select = report(
-        3,
-        3,
-        vec![panel_screen("out-a", 0, "serial-a")],
-        vec![
-            bound_fact("win-a1", "out-a", "n-home", 8),
-            bound_fact("win-b1", "out-a", "n-home", 60),
-            detached_fact("win-fs", "out-a", "surf-fs", 116),
-        ],
-        Some(3),
-        Some(WorldCommand::SelectWorkspace {
-            output: out("out-a"),
-            workspace: crate::directional::WorkspaceId("ws-b".to_owned()),
-        }),
-    );
-    select.native = vec![detached_row("out-a", &["n-home"], "surf-fs")];
-    let _reply = accepted(&mut engine, &select);
-    // Report 4: the surface goes away, rendering the away slot.
-    let away_reply = accepted(
-        &mut engine,
-        &obs_report(
-            4,
-            vec![panel_screen("out-a", 0, "serial-a")],
-            vec![
-                bound_fact("win-a1", "out-a", "n-home", 8),
-                bound_fact("win-b1", "out-a", "n-home", 60),
-                detached_fact("win-fs", "out-a", "surf-fs", 116),
-            ],
-            vec![native_row("out-a", &["n-home"], "n-home")],
-        ),
-    );
-    let slots = pager_detached(&away_reply, "out-a");
-    assert_eq!(slots.len(), 1, "setup: the away slot renders: {slots:?}");
-    assert!(!slots[0].current, "setup: the slot is away");
-    assert_eq!(
-        engine.logical_view("out-a"),
-        Some("ws-b".to_owned()),
-        "setup: the click anchor is the displaced ws-b"
-    );
-    // Report 5: click the homed detached fullscreen (member of ws-b).
-    let stamp = stamp_of(&away_reply);
-    let mut click = click_report(
-        5,
-        vec![
-            bound_fact("win-a1", "out-a", "n-home", 8),
-            bound_fact("win-b1", "out-a", "n-home", 60),
-            detached_fact("win-fs", "out-a", "surf-fs", 116),
-        ],
-        vec![native_row("out-a", &["n-home"], "n-home")],
-        detached_ref("out-a", "surf-fs"),
-        &stamp,
-        vec![panel_screen("out-a", 0, "serial-a")],
-    );
-    click.native = vec![native_row("out-a", &["n-home"], "n-home")];
-    let (_click_reply, click_dispositions) = accepted_with_dispositions(&mut engine, &click);
-    assert_eq!(
-        disposition_for(&click_dispositions, 5),
-        &CommandDisposition::Executed(None),
-        "setup: the away click executes: {click_dispositions:?}"
-    );
-    let ops = detached_view_ops(&engine);
-    assert_eq!(ops.len(), 1, "setup: the click retains one detached View");
-    // Report 6: out-b returns; ws-b leaves out-a's ring.
+}
+
+#[test]
+fn reclaimed_prune_drops_unhomed_detached_view_when_member_exits_fullscreen_on_returning_display() {
+    let (mut engine, _ops) = seed_unhomed_detached_flight();
+    // Report 6: out-b returns and win-fs exits fullscreen onto it.
     accepted(
         &mut engine,
         &obs_report(
@@ -1597,12 +1652,21 @@ fn reclaimed_prune_drops_homed_detached_view_when_anchor_leaves_display() {
             ],
         ),
     );
-    // Report 7: same evidence again; membership settlement has now
-    // homed the destination member, so the prune drops the flight.
+    assert!(
+        detached_view_ops(&engine).is_empty(),
+        "unhomed flight drops in the same report its member exits fullscreen elsewhere"
+    );
+}
+
+#[test]
+fn reclaimed_prune_drops_unhomed_detached_view_when_member_closes_at_anchor_leave() {
+    let (mut engine, _ops) = seed_unhomed_detached_flight();
+    // Report 6: out-b returns; win-fs is absent on a complete
+    // inventory (proven close) as its anchor leaves out-a.
     accepted(
         &mut engine,
         &obs_report(
-            7,
+            6,
             vec![
                 panel_screen("out-a", 0, "serial-a"),
                 panel_screen("out-b", 800, "serial-b"),
@@ -1610,7 +1674,6 @@ fn reclaimed_prune_drops_homed_detached_view_when_anchor_leaves_display() {
             vec![
                 bound_fact("win-a1", "out-a", "n-home", 8),
                 bound_fact("win-b1", "out-b", "n-b", 60),
-                bound_fact("win-fs", "out-b", "n-b", 116),
             ],
             vec![
                 native_row("out-a", &["n-home"], "n-home"),
@@ -1620,6 +1683,101 @@ fn reclaimed_prune_drops_homed_detached_view_when_anchor_leaves_display() {
     );
     assert!(
         detached_view_ops(&engine).is_empty(),
-        "the homed detached View drops with its anchor workspace"
+        "unhomed flight drops when its member closes as the anchor leaves"
+    );
+}
+
+#[test]
+fn reclaimed_prune_drops_unhomed_detached_view_when_member_moves_surface() {
+    let (mut engine, _ops) = seed_unhomed_detached_flight();
+    // Report 6: out-b returns; win-fs now rides a different detached
+    // surface on out-a, so the retained surface is gone.
+    accepted(
+        &mut engine,
+        &obs_report(
+            6,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+                detached_fact("win-fs", "out-a", "surf-other", 116),
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    assert!(
+        detached_view_ops(&engine).is_empty(),
+        "unhomed flight drops when its member moves to another surface"
+    );
+}
+
+#[test]
+fn reclaimed_prune_keeps_unhomed_detached_view_for_held_member_at_anchor_leave() {
+    let (mut engine, ops) = seed_unhomed_detached_flight();
+    // Report 6: out-b returns, but the inventory is incomplete and
+    // win-fs has no fact: the member is held, not proven gone.
+    let mut report6 = obs_report(
+        6,
+        vec![
+            panel_screen("out-a", 0, "serial-a"),
+            panel_screen("out-b", 800, "serial-b"),
+        ],
+        vec![
+            bound_fact("win-a1", "out-a", "n-home", 8),
+            bound_fact("win-b1", "out-b", "n-b", 60),
+        ],
+        vec![
+            native_row("out-a", &["n-home"], "n-home"),
+            native_row("out-b", &["n-b"], "n-b"),
+        ],
+    );
+    report6.inventory_complete = false;
+    accepted(&mut engine, &report6);
+    assert_eq!(
+        detached_view_ops(&engine),
+        ops,
+        "unhomed flight survives while its member is only held (unreadable inventory)"
+    );
+}
+
+#[test]
+fn reclaimed_prune_keeps_unhomed_detached_view_for_unreadable_member_fact() {
+    let (mut engine, ops) = seed_unhomed_detached_flight();
+    // Report 6: out-b returns; win-fs carries an unreadable fact (no
+    // output, native workspace, or surface readable), so the flight
+    // cannot be proven dead.
+    let mut unreadable = fact("win-fs", "out-a", 116);
+    unreadable.output = None;
+    unreadable.fullscreen = None;
+    unreadable.native_workspace = NativeWorkspaceFact::Omitted;
+    accepted(
+        &mut engine,
+        &obs_report(
+            6,
+            vec![
+                panel_screen("out-a", 0, "serial-a"),
+                panel_screen("out-b", 800, "serial-b"),
+            ],
+            vec![
+                bound_fact("win-a1", "out-a", "n-home", 8),
+                bound_fact("win-b1", "out-b", "n-b", 60),
+                unreadable,
+            ],
+            vec![
+                native_row("out-a", &["n-home"], "n-home"),
+                native_row("out-b", &["n-b"], "n-b"),
+            ],
+        ),
+    );
+    assert_eq!(
+        detached_view_ops(&engine),
+        ops,
+        "unhomed flight survives while its member fact is unreadable"
     );
 }
