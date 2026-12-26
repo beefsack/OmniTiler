@@ -1237,7 +1237,13 @@ fn derive_pointer_shares(
     if !pointer_path(tree, focused_leaf, &mut levels) {
         return Some(PointerDerived::Unchanged);
     }
-    let mut feasible_exhausted = false;
+    // Nearest-split rule (REQ-RSZ-03), as for keyboard resize: the
+    // first matching-axis level with a neighbour in `direction` owns
+    // the drag. Climbing continues only past levels with no such
+    // neighbour (or the wrong axis); once an eligible neighbour
+    // exists, a pair-minimum or clamp refusal stops here instead of
+    // resizing an ancestor split, matching COSMIC's fork grab, which
+    // is bound to the nearest split at drag start and clamps there.
     for level in &levels {
         if level.axis != wanted {
             continue;
@@ -1268,8 +1274,7 @@ fn derive_pointer_shares(
         }
         let pair_avail = sizes[focused_index].checked_add(sizes[neighbor_index])?;
         if !resize.pair_admits_resize(pair_avail, pair_avail, wanted) {
-            feasible_exhausted = true;
-            continue;
+            return Some(PointerDerived::Unchanged);
         }
         let group_origin = pointer_group_origin(tree, &level.group_id, wanted, geometry)?;
         let gap = i64::from(gap);
@@ -1281,14 +1286,10 @@ fn derive_pointer_shares(
         let left_desired = i64::from(proposed_boundary).checked_sub(pair_start)?;
         let clamped_left = match resize.clamp_pair_split(pair_avail, left_desired, wanted) {
             Some((first, _)) => first,
-            None => {
-                feasible_exhausted = true;
-                continue;
-            }
+            None => return Some(PointerDerived::Unchanged),
         };
         if clamped_left == sizes[lo] {
-            feasible_exhausted = true;
-            continue;
+            return Some(PointerDerived::Unchanged);
         }
         let mut avail_total: i64 = 0;
         for size in &sizes {
@@ -1308,8 +1309,7 @@ fn derive_pointer_shares(
             old_total,
             old_pair,
         ) else {
-            feasible_exhausted = true;
-            continue;
+            return Some(PointerDerived::Unchanged);
         };
         let effective_boundary = i32::try_from(pair_start.checked_add(clamped_left)?).ok()?;
         let focused_is_left = focused_index == lo;
@@ -1337,9 +1337,6 @@ fn derive_pointer_shares(
             effective_boundary,
             mode,
         });
-    }
-    if feasible_exhausted {
-        return Some(PointerDerived::Unchanged);
     }
     Some(PointerDerived::Unchanged)
 }
