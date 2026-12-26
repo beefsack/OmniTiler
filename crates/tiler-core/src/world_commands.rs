@@ -507,6 +507,22 @@ impl WorldTransaction<'_> {
                         );
                         let departing_active = self.logical_command_view(&out_a);
                         let departing_other = self.logical_command_view(&out_b);
+                        // Rollback state for both flights, captured
+                        // before the swap: a refused swap restores each
+                        // unit at its ring index with both retained
+                        // views, exactly like an ordinary migration.
+                        let prev_view_a = self.world.workspace.views.get(&out_a.0).cloned();
+                        let prev_view_b = self.world.workspace.views.get(&out_b.0).cloned();
+                        let index_a =
+                            self.world.workspace.mapping.get(&out_a.0).and_then(|ring| {
+                                ring.iter().position(|id| id == &plan.active_current)
+                            });
+                        let index_b = self
+                            .world
+                            .workspace
+                            .mapping
+                            .get(&out_b.0)
+                            .and_then(|ring| ring.iter().position(|id| id == &plan.target));
                         self.world.workspace.mapping = next;
                         self.world
                             .workspace
@@ -582,9 +598,9 @@ impl WorldTransaction<'_> {
                                 migration_refill: None,
                                 migration_parent_op: None,
                                 migration_initial_empty: false,
-                                migration_source_index: None,
-                                migration_source_view: None,
-                                migration_target_view: None,
+                                migration_source_index: index_a,
+                                migration_source_view: prev_view_a.clone(),
+                                migration_target_view: prev_view_b.clone(),
                                 migration_terminal: None,
                                 migration_selection_rev: None,
                                 pending_member: None,
@@ -613,9 +629,9 @@ impl WorldTransaction<'_> {
                                 migration_refill: None,
                                 migration_parent_op: None,
                                 migration_initial_empty: false,
-                                migration_source_index: None,
-                                migration_source_view: None,
-                                migration_target_view: None,
+                                migration_source_index: index_b,
+                                migration_source_view: prev_view_b,
+                                migration_target_view: prev_view_a,
                                 migration_terminal: None,
                                 migration_selection_rev: None,
                                 pending_member: None,
@@ -633,6 +649,30 @@ impl WorldTransaction<'_> {
                         self.replace_detached_cursor_guards(&[out_a, out_b], false);
                         let applied =
                             self.retain_view(command_seq, output, &workspace.0, held_scopes, by_id);
+                        // Stamp the swap binding revision on both swap
+                        // flights: a later select supersedes the binding,
+                        // and rollback must tell a newer select apart from
+                        // the swap's own selection by revision even after
+                        // the swap binding itself is pruned.
+                        let swap_parent = format!("op-{command_seq}");
+                        let swap_rev = self
+                            .world
+                            .settlement
+                            .retained_selection
+                            .values()
+                            .find(|binding| binding.parent_op == swap_parent)
+                            .map(|binding| binding.rev);
+                        if let Some(rev) = swap_rev {
+                            let swap_a = format!("op-{command_seq}-swap-a");
+                            let swap_b = format!("op-{command_seq}-swap-b");
+                            for retained in self.world.settlement.retained.iter_mut() {
+                                if retained.target.operation_id == swap_a
+                                    || retained.target.operation_id == swap_b
+                                {
+                                    retained.migration_selection_rev = Some(rev);
+                                }
+                            }
+                        }
                         // retain_view pushed the view flight for the active
                         // output; the views above already moved. Its
                         // post-commit lookup misses the stale staged domain

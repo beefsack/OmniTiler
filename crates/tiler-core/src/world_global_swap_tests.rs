@@ -8,8 +8,9 @@ use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    CommandDisposition, CommandResult, PresentationIngressV4, PresentationRowV4, ScopeAuthority,
-    ScreenReport, TransferKind, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    CommandDisposition, CommandResult, FrameSetter, MemberAttempt, PresentationIngressV4,
+    PresentationRowV4, ScopeAuthority, ScreenReport, TransferKind, WORLD_CONTRACT_VERSION,
+    WindowFact, WorkspaceRef, WorldCommand, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1793,5 +1794,544 @@ fn composed_sticky_hidden_lane_migration_excludes_sticky_and_carries_plain() {
         (plain_row.output.0.as_str(), plain_row.workspace.as_str()),
         ("out-b", view_a.as_str()),
         "hidden-lane plain row follows the migration: {plain_row:?}",
+    );
+}
+
+fn ring_ids_of(reply: &crate::world_report::WorldReplyV4, output: &str) -> Vec<String> {
+    let mut rows: Vec<_> = reply
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == output)
+        .collect();
+    rows.sort_by_key(|row| row.order);
+    rows.iter().map(|row| row.id.clone()).collect()
+}
+
+/// Two GlobalUnique outputs, one tiled window each on its current
+/// workspace, with paired observed/logical history primed one switch
+/// deep through production selects: current `ring[0]`, previous
+/// (observed and logical) `ring[1]` on each output.
+fn swap_history_scene() -> (WorldEngine, Vec<String>, Vec<String>, Vec<WindowFact>) {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+    );
+    let settled = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let home_a = view_of(&settled, "out-a").expect("view a");
+    let home_b = view_of(&settled, "out-b").expect("view b");
+    assert_eq!(view_of(&first, "out-a").as_deref(), Some(home_a.as_str()));
+    // Prime out-b: select its trailing spare, switch back, calm report.
+    let trailed = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(10),
+            Some(WorldCommand::SelectTrailing {
+                output: Some(OutputId("out-b".to_owned())),
+            }),
+        ),
+    );
+    let ring_b = ring_ids_of(&trailed, "out-b");
+    assert!(ring_b.len() >= 2, "out-b ring carries a spare: {ring_b:?}");
+    let spare_b = ring_b[1].clone();
+    assert_ne!(spare_b, home_b);
+    accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(11),
+            Some(swap_command("out-b", &home_b)),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(5, 5, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    // Prime out-a the same way against its spare.
+    let ring_a = ring_ids_of(&settled, "out-a");
+    assert!(ring_a.len() >= 2, "out-a ring carries a spare: {ring_a:?}");
+    let spare_a = ring_a[1].clone();
+    accepted(
+        &mut engine,
+        &report(
+            6,
+            6,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(12),
+            Some(swap_command("out-a", &spare_a)),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            7,
+            7,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(13),
+            Some(swap_command("out-a", &home_a)),
+        ),
+    );
+    let calm = accepted(
+        &mut engine,
+        &report(8, 8, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    assert_eq!(view_of(&calm, "out-a").as_deref(), Some(home_a.as_str()));
+    assert_eq!(view_of(&calm, "out-b").as_deref(), Some(home_b.as_str()));
+    for (output, spare, home) in [("out-a", &spare_a, &home_a), ("out-b", &spare_b, &home_b)] {
+        assert_eq!(
+            engine.world.workspace.history.previous(output),
+            Some(spare.clone()),
+            "{output} observed previous primed"
+        );
+        assert_eq!(
+            engine.world.workspace.history.baseline(output),
+            Some(home.clone()),
+            "{output} observed baseline primed"
+        );
+        assert_eq!(
+            engine.world.workspace.history.logical_previous(output),
+            Some(spare.clone()),
+            "{output} logical previous primed"
+        );
+    }
+    (engine, ring_a, ring_b, windows)
+}
+
+fn swap_command(output: &str, workspace: &str) -> WorldCommand {
+    WorldCommand::SelectWorkspace {
+        output: OutputId(output.to_owned()),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    }
+}
+
+/// Late completion: a report landing before the swap members arrive
+/// must not advance observed history. The observed pair changes only
+/// on native proof (arrival), so baseline/previous survive the
+/// unproved swapped view exactly as the swap execution left them.
+#[test]
+fn global_unique_swap_observed_history_waits_for_arrival_proof() {
+    let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+    let swapped = accepted(
+        &mut engine,
+        &report(
+            9,
+            9,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &ring_b[0])),
+        ),
+    );
+    assert_eq!(
+        view_of(&swapped, "out-a").as_deref(),
+        Some(ring_b[0].as_str())
+    );
+    assert_eq!(
+        view_of(&swapped, "out-b").as_deref(),
+        Some(ring_a[0].as_str())
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-a"),
+        Some(ring_a[0].clone()),
+        "execution leaves observed history untouched"
+    );
+
+    // Late report: members still observed on their source outputs.
+    let late = accepted(
+        &mut engine,
+        &report(
+            10,
+            10,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(view_of(&late, "out-a").as_deref(), Some(ring_b[0].as_str()));
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-a"),
+        Some(ring_a[0].clone()),
+        "unproved swap must not advance observed baseline on out-a"
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-a"),
+        Some(ring_a[1].clone()),
+        "unproved swap must not wipe observed previous on out-a"
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-b"),
+        Some(ring_b[0].clone()),
+        "unproved swap must not advance observed baseline on out-b"
+    );
+    assert_eq!(
+        engine.world.workspace.history.previous("out-b"),
+        Some(ring_b[1].clone()),
+        "unproved swap must not wipe observed previous on out-b"
+    );
+
+    // Arrival proof settles the flights and records the observed pair.
+    let arrived_windows = vec![fact("win-a", "out-b", 800), fact("win-b", "out-a", 0)];
+    let arrived = accepted(
+        &mut engine,
+        &report(
+            11,
+            11,
+            two_screens(),
+            arrived_windows,
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert!(
+        arrived.transfers.is_empty(),
+        "arrival settles: {:?}",
+        arrived.transfers
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-a"),
+        Some(ring_b[0].clone()),
+        "arrival proof records the observed baseline"
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-b"),
+        Some(ring_a[0].clone()),
+        "arrival proof records the observed baseline"
+    );
+}
+
+fn member_refused_swap(
+    op: &str,
+    window: &str,
+    source_output: &str,
+    target_output: &str,
+    workspace: &str,
+) -> MemberAttempt {
+    let source = WorkspaceRef::Logical {
+        output: OutputId(source_output.to_owned()),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    };
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: workspace.to_owned(),
+        disposition: FrameSetter::Refused.into(),
+        pre: Some(source.clone()),
+        post: Some(source),
+        attempt_ms: 5,
+    }
+}
+
+/// Failed swap: both migration flights refuse with members proven at
+/// their sources, so both units roll back. The rollback is a genuine
+/// refusal, so the logical toggle reconciles from observed history on
+/// both outputs and SelectPrevious toggles again afterwards.
+#[test]
+fn global_unique_swap_failed_rollback_restores_previous_toggle() {
+    let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+    let swapped = accepted(
+        &mut engine,
+        &report(
+            9,
+            9,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &ring_b[0])),
+        ),
+    );
+    assert_eq!(
+        view_of(&swapped, "out-a").as_deref(),
+        Some(ring_b[0].as_str())
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        None,
+        "swap execution clears the departed logical previous"
+    );
+
+    let mut failed = report(
+        10,
+        10,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.member_attempts = vec![
+        member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &ring_a[0]),
+        member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &ring_b[0]),
+    ];
+    let rolled = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&rolled, "out-a").as_deref(),
+        Some(ring_a[0].as_str())
+    );
+    assert_eq!(
+        view_of(&rolled, "out-b").as_deref(),
+        Some(ring_b[0].as_str())
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some(ring_a[1].clone()),
+        "genuine refusal reconciles the logical toggle from observed"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-b"),
+        Some(ring_b[1].clone()),
+        "genuine refusal reconciles the logical toggle from observed"
+    );
+
+    let toggled = accepted(
+        &mut engine,
+        &report(
+            11,
+            11,
+            two_screens(),
+            windows,
+            vec![],
+            "",
+            Some(21),
+            Some(WorldCommand::SelectPrevious {
+                output: Some(OutputId("out-a".to_owned())),
+            }),
+        ),
+    );
+    assert_eq!(
+        view_of(&toggled, "out-a").as_deref(),
+        Some(ring_a[1].as_str()),
+        "Previous toggles back after the failed swap"
+    );
+}
+
+/// Partial swap failure: one flight refuses and rolls back while the
+/// other half arrives. The refused half's rollback reconcile must
+/// never leave an output whose logical Previous equals the workspace
+/// it is already showing (that toggle is no toggle at all).
+///
+/// Pre-existing and out of scope here: the arrived unit (`ring_b[0]`,
+/// homed on out-a by the arrived flight) stays in out-a's ring but is
+/// not shown there - the rollback restores out-a's pre-swap view over
+/// it. That view outcome predates the rollback reconcile; only the
+/// previous-equals-current toggle is this change's to prevent.
+#[test]
+fn global_unique_swap_partial_failure_never_previous_equals_current() {
+    let (mut engine, ring_a, ring_b, _windows) = swap_history_scene();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    accepted(
+        &mut engine,
+        &report(
+            9,
+            9,
+            two_screens(),
+            windows,
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &ring_b[0])),
+        ),
+    );
+    // swap-a refused (win-a stays out-a); swap-b arrives (win-b on out-a).
+    let mut failed = report(
+        10,
+        10,
+        two_screens(),
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 0)],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.member_attempts = vec![member_refused_swap(
+        "op-20-swap-a",
+        "win-a",
+        "out-a",
+        "out-b",
+        &ring_a[0],
+    )];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(ring_a[0].as_str()),
+        "refused half restores out-a's pre-swap view"
+    );
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(ring_b[1].as_str()),
+        "out-b falls back to its ring head"
+    );
+    for output in ["out-a", "out-b"] {
+        assert_ne!(
+            engine
+                .world
+                .workspace
+                .history
+                .logical_previous(output)
+                .as_deref(),
+            engine.world.workspace.views.get(output).map(String::as_str),
+            "{output}: logical Previous must never equal the shown workspace"
+        );
+    }
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-b"),
+        None,
+        "the display whose reconciled previous equalled its shown \
+         workspace has no toggle instead"
+    );
+}
+
+/// A user select issued after the swap owns its output: when the swap
+/// then refuses, rollback restores ring membership but must not
+/// discard the newer select's view or logical toggle. The select
+/// rides the refusal report itself (commands execute before
+/// settlement), so its binding is newer than the swap binding the
+/// flights carry.
+#[test]
+fn global_unique_swap_refusal_preserves_newer_select_toggle() {
+    let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+    accepted(
+        &mut engine,
+        &report(
+            9,
+            9,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &ring_b[0])),
+        ),
+    );
+    let mut failed = report(
+        10,
+        10,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        "",
+        Some(21),
+        Some(WorldCommand::SelectRelative {
+            output: Some(OutputId("out-b".to_owned())),
+            delta: 1,
+        }),
+    );
+    failed.member_attempts = vec![
+        member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &ring_a[0]),
+        member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &ring_b[0]),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(ring_a[0].as_str()),
+        "out-a (no newer select) rolls back to its pre-swap view"
+    );
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(ring_b[1].as_str()),
+        "out-b keeps the newer select's view across the rollback"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-b"),
+        Some(ring_b[0].clone()),
+        "the newer select's logical toggle survives the rollback"
+    );
+    assert_eq!(
+        engine.world.workspace.history.logical_previous("out-a"),
+        Some(ring_a[1].clone()),
+        "out-a reconciles from observed as usual"
+    );
+}
+
+/// The swap-only observed-history hold must not freeze an ordinary
+/// (non-swap) migration: while its member is still held at the source,
+/// observed history keeps the converge lane and advances to the
+/// desired views on both outputs.
+#[test]
+fn global_unique_ordinary_migration_observed_history_not_frozen_while_held() {
+    let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+    accepted(
+        &mut engine,
+        &report(
+            9,
+            9,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(WorldCommand::MigrateWorkspace {
+                source_output: OutputId("out-a".to_owned()),
+                target_output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(ring_a[0].clone()),
+            }),
+        ),
+    );
+    // Held: member still on source screen, no attempts, flight pending.
+    accepted(
+        &mut engine,
+        &report(
+            10,
+            10,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-b"),
+        Some(ring_a[0].clone()),
+        "held ordinary migration: target observed baseline advances \
+         to the desired view (not frozen at {})",
+        ring_b[0]
+    );
+    assert_eq!(
+        engine.world.workspace.history.baseline("out-a"),
+        Some(ring_a[1].clone()),
+        "held ordinary migration: source observed baseline advances \
+         to the refill view"
     );
 }

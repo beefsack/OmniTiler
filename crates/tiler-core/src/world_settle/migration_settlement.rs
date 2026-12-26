@@ -417,6 +417,28 @@ impl WorldTransaction<'_> {
                     keep.push(held);
                     return;
                 }
+                // A select issued after the swap (newer binding revision
+                // than the stamped swap binding) owns its output: rollback
+                // still restores ring membership, but it must not overwrite
+                // that newer view or discard its logical toggle. Ordinary
+                // migrations carry their own revocation below and are not
+                // guarded here (only swap flights stamp a swap parent).
+                let swap_parent = retained.command_seq.map(|seq| format!("op-{seq}"));
+                let newer_than_swap = |output: &crate::directional::OutputId| {
+                    retained.migration_selection_rev.is_some_and(|rev| {
+                        self.world
+                            .settlement
+                            .retained_selection
+                            .iter()
+                            .any(|(key, binding)| {
+                                key == output
+                                    && binding.rev > rev
+                                    && Some(&binding.parent_op) != swap_parent.as_ref()
+                            })
+                    })
+                };
+                let source_guarded = newer_than_swap(&retained.source_output);
+                let target_guarded = newer_than_swap(&retained.target.target_output);
                 if let Some(ring) = self
                     .world
                     .workspace
@@ -476,22 +498,45 @@ impl WorldTransaction<'_> {
                             .is_some_and(|ring| ring.iter().any(|id| id == view))
                     })
                     .unwrap_or_else(|| ws.clone());
-                self.world
-                    .workspace
-                    .views
-                    .insert(retained.source_output.0.clone(), source_view.clone());
-                if let Some(prev_target) = retained.migration_target_view.clone() {
-                    let known = self
-                        .world
+                if !source_guarded {
+                    self.world
                         .workspace
-                        .mapping
-                        .get(&retained.target.target_output.0)
-                        .is_some_and(|ring| ring.iter().any(|id| id == &prev_target));
-                    if known {
-                        self.world
+                        .views
+                        .insert(retained.source_output.0.clone(), source_view.clone());
+                }
+                if !target_guarded {
+                    if let Some(prev_target) = retained.migration_target_view.clone() {
+                        let known = self
+                            .world
                             .workspace
-                            .views
-                            .insert(retained.target.target_output.0.clone(), prev_target);
+                            .mapping
+                            .get(&retained.target.target_output.0)
+                            .is_some_and(|ring| ring.iter().any(|id| id == &prev_target));
+                        if known {
+                            self.world
+                                .workspace
+                                .views
+                                .insert(retained.target.target_output.0.clone(), prev_target);
+                        } else {
+                            let target_ring = self
+                                .world
+                                .workspace
+                                .mapping
+                                .get(&retained.target.target_output.0)
+                                .cloned()
+                                .unwrap_or_default();
+                            if let Some(head) = target_ring.first().cloned() {
+                                self.world
+                                    .workspace
+                                    .views
+                                    .insert(retained.target.target_output.0.clone(), head);
+                            } else {
+                                self.world
+                                    .workspace
+                                    .views
+                                    .remove(&retained.target.target_output.0);
+                            }
+                        }
                     } else {
                         let target_ring = self
                             .world
@@ -512,25 +557,6 @@ impl WorldTransaction<'_> {
                                 .remove(&retained.target.target_output.0);
                         }
                     }
-                } else {
-                    let target_ring = self
-                        .world
-                        .workspace
-                        .mapping
-                        .get(&retained.target.target_output.0)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(head) = target_ring.first().cloned() {
-                        self.world
-                            .workspace
-                            .views
-                            .insert(retained.target.target_output.0.clone(), head);
-                    } else {
-                        self.world
-                            .workspace
-                            .views
-                            .remove(&retained.target.target_output.0);
-                    }
                 }
                 let source_ring = self
                     .world
@@ -539,11 +565,46 @@ impl WorldTransaction<'_> {
                     .get(&retained.source_output.0)
                     .cloned()
                     .unwrap_or_default();
-                self.world.workspace.history.observe(
-                    &retained.source_output.0,
-                    &source_view,
-                    &source_ring,
-                );
+                if !source_guarded {
+                    self.world.workspace.history.observe(
+                        &retained.source_output.0,
+                        &source_view,
+                        &source_ring,
+                    );
+                }
+                // Genuine refusal: discard the unconfirmed logical
+                // rotation on both outputs and reconcile each toggle
+                // from observed history (unless a newer select owns the
+                // output). A reconciled previous equal to the shown view
+                // is no toggle at all: clear it rather than leave an
+                // inconsistent Previous.
+                if !source_guarded {
+                    self.reconcile_logical_for_output(&retained.source_output.clone());
+                }
+                if !target_guarded {
+                    self.reconcile_logical_for_output(&retained.target.target_output.clone());
+                }
+                if self.connection.workspace_mode_setting()
+                    != crate::workspace_scope::WorkspaceMode::Shared
+                {
+                    for (output, guarded) in [
+                        (&retained.source_output, source_guarded),
+                        (&retained.target.target_output, target_guarded),
+                    ] {
+                        if guarded {
+                            continue;
+                        }
+                        let current = self.world.workspace.views.get(&output.0).cloned();
+                        if current.is_some()
+                            && self.world.workspace.history.logical_previous(&output.0) == current
+                        {
+                            self.world
+                                .workspace
+                                .history
+                                .forget_logical_previous(&output.0);
+                        }
+                    }
+                }
                 // Terminal rollback revokes ONLY the exact parent-issued
                 // selection binding/scopes/targets by the stored issuing
                 // revision: departing-echo tolerance would otherwise keep

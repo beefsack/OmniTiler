@@ -274,6 +274,22 @@ impl WorldTransaction<'_> {
             }
         } else {
             for output in &live {
+                // An unproved GlobalUnique swap flight owns this output's
+                // selection: observed history moves only at arrival
+                // proof, never from the retained (desired) crossed view
+                // here. Ordinary migrations keep the converge lane (their
+                // observed history advances to the desired views while
+                // held), as do plain View flights.
+                if self.world.settlement.retained.iter().any(|retained| {
+                    retained.target.target_output.0 == *output
+                        && matches!(
+                            retained.target.kind,
+                            crate::world_report::TransferKind::Migration
+                        )
+                        && retained.target.operation_id.contains("-swap-")
+                }) {
+                    continue;
+                }
                 if let Some(current) = self.effective_view(&OutputId(output.clone())) {
                     let ring = self
                         .world
