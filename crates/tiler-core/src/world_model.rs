@@ -1799,8 +1799,15 @@ impl WorldTransaction<'_> {
             if known.is_none() && !self.prior_empty_controlled(&domain.key) {
                 continue;
             }
-            let domain_active = self.effective_view(&domain.key.output).as_deref()
-                == Some(domain.key.workspace.0.as_str());
+            // A displayed detached fullscreen surface replaces the
+            // regular workspace on this output, so the domain is not
+            // the shown one even when the effective view still names it.
+            let domain_active =
+                self.effective_view(&domain.key.output).as_deref()
+                    == Some(domain.key.workspace.0.as_str())
+                    && !self.world.staged.observation.native.iter().any(|row| {
+                        row.output == domain.key.output && row.detached_current.is_some()
+                    });
             let empty = BTreeSet::new();
             let before: &BTreeSet<String> = known.unwrap_or(&empty);
             let converged = current.get(&domain.key);
@@ -1909,9 +1916,21 @@ impl WorldTransaction<'_> {
                 && domain.windows.iter().any(|window| {
                     window.window != target
                         && (window.fullscreen || window.maximized)
-                        && self.retained_detached_home(&window.window).is_none()
+                        && (self.retained_detached_home(&window.window).is_none()
+                            || self.window_detached_surface_displayed(&window.window))
                 })
         }) {
+            self.world
+                .focus
+                .admission_focus_spent
+                .insert(target.0.clone());
+            return Vec::new();
+        }
+        // Focused-fullscreen pause mirrors `validate_pending_focus`:
+        // admission spends here rather than minting a winner that
+        // publish-time validation would fence after the logical cursor
+        // has already advanced to the newcomer.
+        if crate::world_cursor::cursor_game_paused(self) {
             self.world
                 .focus
                 .admission_focus_spent

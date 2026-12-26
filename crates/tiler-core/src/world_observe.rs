@@ -701,6 +701,29 @@ impl WorldTransaction<'_> {
         .then_some(home)
     }
 
+    /// Whether the staged native observation currently shows this
+    /// window's detached surface on its output. A detached fullscreen
+    /// sibling fences automatic focus only while its surface is the
+    /// one displayed; otherwise it is living on another Space and its
+    /// retained home workspace is the shown one.
+    pub(crate) fn window_detached_surface_displayed(&self, window: &WindowId) -> bool {
+        let Some(surface) = self
+            .world
+            .staged
+            .facts
+            .get(window)
+            .and_then(|fact| fact.detached_surface.as_ref())
+        else {
+            return false;
+        };
+        self.world
+            .staged
+            .observation
+            .native
+            .iter()
+            .any(|row| row.detached_current.as_ref() == Some(surface))
+    }
+
     /// Logical homing for one observed window against the staged facts:
     /// minimized facts keep their retained session homing when known (else
     /// the screen's effective view); an in-flight window observed on its

@@ -1556,7 +1556,8 @@ impl WorldTransaction<'_> {
                         && (window.fullscreen
                             || (window.maximized
                                 && pending.cause != FocusRequestCause::PositiveClose))
-                        && self.retained_detached_home(&window.window).is_none()
+                        && (self.retained_detached_home(&window.window).is_none()
+                            || self.window_detached_surface_displayed(&window.window))
                 })
         });
         if sibling_protected {
