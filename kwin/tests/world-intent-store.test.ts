@@ -439,6 +439,127 @@ describe("world intent store (retained desire controller)", () => {
         assert.equal(store.needsWrite(), true);
     });
 
+    it("overlapping persists settling out of order never regress durable to the older snapshot", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        hydrateEmpty(f);
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_A }], "gen-1"), true);
+        let settled1: boolean | null = null;
+        store.persist((ok) => {
+            settled1 = ok;
+        });
+        const write1 = f.lastCall("WriteFloatIntent");
+        // A newer desire lands and a second write flies while the first is
+        // still unanswered: the store permits overlapping writes, so the
+        // replies may settle in either order.
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_B }], "gen-1"), true);
+        let settled2: boolean | null = null;
+        store.persist((ok) => {
+            settled2 = ok;
+        });
+        const write2 = f.lastCall("WriteFloatIntent");
+        assert.notEqual(write1, write2);
+        // The newer write settles first: durable is its snapshot.
+        write2.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write2), outcome: "stored", stored: 1 }));
+        assert.equal(settled2, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a"])), [
+            { win: "win-a", data: DATA_B },
+        ]);
+        // The older write's late ack must not regress durable to DATA_A:
+        // its report stays truthful, but the snapshot is superseded.
+        write1.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write1), outcome: "stored", stored: 1 }));
+        assert.equal(settled1, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a"])), [
+            { win: "win-a", data: DATA_B },
+        ]);
+        assert.equal(store.needsWrite(), false);
+    });
+
+    it("overlapping persists settling in order apply each snapshot", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        hydrateEmpty(f);
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_A }], "gen-1"), true);
+        let settled1: boolean | null = null;
+        store.persist((ok) => {
+            settled1 = ok;
+        });
+        const write1 = f.lastCall("WriteFloatIntent");
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_B }], "gen-1"), true);
+        let settled2: boolean | null = null;
+        store.persist((ok) => {
+            settled2 = ok;
+        });
+        const write2 = f.lastCall("WriteFloatIntent");
+        write1.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write1), outcome: "stored", stored: 1 }));
+        assert.equal(settled1, true);
+        write2.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write2), outcome: "stored", stored: 1 }));
+        assert.equal(settled2, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a"])), [
+            { win: "win-a", data: DATA_B },
+        ]);
+        assert.equal(store.needsWrite(), false);
+    });
+
+    it("a seed import landing during a write flight is not overwritten by the late stored ack", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        hydrateEmpty(f);
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_A }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        // A reseed verdict lands while the write flies: server truth now
+        // carries win-c, which only the imported durable map retains.
+        store.seed("gen-1");
+        const reseed = f.lastCall("ReadFloatIntent");
+        reseed.callback(okReply(requestCorrelation(reseed), [
+            { win: "win-a", data: DATA_B },
+            { win: "win-c", data: DATA_A },
+        ]));
+        // The reseed owns a fresh desired target; re-assert the desire
+        // against the imported base before the late ack lands.
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_A }], "gen-1"), true);
+        // The write still reports its own success, but its older captured
+        // snapshot must not replace the imported durable state.
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+        assert.equal(settled, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a", "win-c"])), [
+            { win: "win-a", data: DATA_B },
+            { win: "win-c", data: DATA_A },
+        ]);
+        // Desired DATA_A still differs from imported DATA_B: still owed.
+        assert.equal(store.needsWrite(), true);
+    });
+
+    it("a degraded reseed during a write flight is not overwritten by the late stored ack", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const seedRead = f.lastCall("ReadFloatIntent");
+        seedRead.callback(okReply(requestCorrelation(seedRead), [{ win: "win-a", data: DATA_A }]));
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_B }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        store.seed("gen-1");
+        const reseed = f.lastCall("ReadFloatIntent");
+        reseed.callback("not json{{{");
+        assert.deepEqual(store.recordsForReport(new Set(["win-a"])), [], "degraded reseed cleared durable");
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_B }], "gen-1"), true);
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+        assert.equal(settled, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a"])), [], "late ack must not resurrect the cleared snapshot");
+        assert.equal(store.needsWrite(), true);
+    });
+
     it("persist failures settle false exactly once and never touch durable", () => {
         const f = makeTransport();
         const store = createWorldIntentStore(f.transport, true);

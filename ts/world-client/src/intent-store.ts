@@ -236,6 +236,15 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
     // snapshot. Desired target: the latest accepted core projection.
     const durable = new Map<string, string>();
     const desired = new Map<string, string | null>();
+    // Durable-truth fencing for write settlements: a seed import or a
+    // degraded clear replaces the durable base wholesale, so a write
+    // flight sent against the older base must not apply its captured
+    // snapshot over the newer base when its ack arrives late. Write
+    // flights also settle out of order against each other, so only a
+    // strictly newer nonce than the last applied write may replace the
+    // snapshot. Bumped on every seed import and degraded clear.
+    let durableBaseEpoch = 0;
+    let lastAppliedWriteNonce = 0;
     // Last generation whose seed round settled (imported or degraded);
     // undefined before the first settlement.
     let hydratedGen: string | null | undefined;
@@ -286,6 +295,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
     // cannot overwrite runtime choices, and the next covering write
     // converges the surviving desired target onto the degraded base.
     const degradeClearSeed = (nonce: number, settledGen: string | null, reason: string): void => {
+        durableBaseEpoch += 1;
         durable.clear();
         finishSeed(nonce, settledGen, "degraded", ` reason=${reason} stored=0 returned=0`);
     };
@@ -395,6 +405,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                         }
                         // Import durable only; the runtime desired target
                         // survives every seed verdict.
+                        durableBaseEpoch += 1;
                         durable.clear();
                         for (const [win, data] of next) {
                             durable.set(win, data);
@@ -584,6 +595,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
             }
             writeNonce += 1;
             const nonce = writeNonce;
+            const baseEpoch = durableBaseEpoch;
             const correlation = `intent-write-${nonce}`;
             const payload =
                 `{"v":${INTENT_STORE_VERSION},"correlation_id":${JSON.stringify(correlation)},"records":[${rows.join(",")}]}`;
@@ -607,11 +619,18 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                     void error;
                 }
                 pendingWrites.delete(nonce);
-                if (ok) {
+                // Apply the captured snapshot only while it is still the
+                // newest durable truth: the base must be the one the
+                // flight was sent against (no seed import or degraded
+                // clear landed meanwhile) and no newer write may already
+                // have applied. A superseded ack still reports truthfully
+                // to its caller; it just must not regress durable.
+                if (ok && baseEpoch === durableBaseEpoch && nonce > lastAppliedWriteNonce) {
                     durable.clear();
                     for (const [win, data] of captured) {
                         durable.set(win, data);
                     }
+                    lastAppliedWriteNonce = nonce;
                 }
                 // Routine success lines stay silent with debug off and
                 // their caller-built strings are never formatted (thunk).
