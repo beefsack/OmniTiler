@@ -330,7 +330,19 @@ impl WorldTransaction<'_> {
                                 &self.world.workspace.mapping,
                                 &plan,
                             );
+                            // Capture departing logical views before the
+                            // mapping swap: afterwards they are out of
+                            // ring and the fallback would misname them.
+                            let departing_active = self.logical_command_view(&out_a);
+                            let departing_other = self.logical_command_view(&out_b);
                             self.world.workspace.mapping = next;
+                            // Execution-time logical rotation on both
+                            // outputs, against the post-swap rings: each
+                            // departing id left its output's scope, so
+                            // both logical previous entries clear instead
+                            // of surviving stale. Observed history is
+                            // untouched here; it changes only on native
+                            // proof at the next report.
                             self.world
                                 .workspace
                                 .views
@@ -339,16 +351,30 @@ impl WorldTransaction<'_> {
                                 .workspace
                                 .views
                                 .insert(plan.other_output.clone(), plan.active_current.clone());
-                            for out in [&plan.active_output, &plan.other_output] {
-                                let ring = self
-                                    .world
-                                    .workspace
-                                    .mapping
-                                    .get(out)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if let Some(cur) = self.world.workspace.views.get(out).cloned() {
-                                    self.world.workspace.history.observe(out, &cur, &ring);
+                            for (out, departing, target) in [
+                                (
+                                    &plan.active_output,
+                                    departing_active.as_deref(),
+                                    plan.target.as_str(),
+                                ),
+                                (
+                                    &plan.other_output,
+                                    departing_other.as_deref(),
+                                    plan.active_current.as_str(),
+                                ),
+                            ] {
+                                if let Some(departing) = departing {
+                                    let ring = self
+                                        .world
+                                        .workspace
+                                        .mapping
+                                        .get(out)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    self.world
+                                        .workspace
+                                        .history
+                                        .record_logical_change(out, departing, target, &ring);
                                 }
                             }
                             self.note_command(command_seq);
@@ -469,13 +495,18 @@ impl WorldTransaction<'_> {
                                 message: MSG_MIGRATION,
                             };
                         }
-                        // Commit mapping/views/history (existing
-                        // parked-history semantics: out-of-scope previous
-                        // entries invalidate via observe).
+                        // Commit mapping/views/history: execution-time
+                        // logical rotation on both outputs against the
+                        // post-swap rings (each departing id left its
+                        // scope, so both logical previous entries
+                        // clear). Observed history changes only on
+                        // native proof at the next report.
                         let next = crate::workspace_scope::apply_swap_assignments(
                             &self.world.workspace.mapping,
                             &plan,
                         );
+                        let departing_active = self.logical_command_view(&out_a);
+                        let departing_other = self.logical_command_view(&out_b);
                         self.world.workspace.mapping = next;
                         self.world
                             .workspace
@@ -485,16 +516,30 @@ impl WorldTransaction<'_> {
                             .workspace
                             .views
                             .insert(plan.other_output.clone(), plan.active_current.clone());
-                        for out in [&plan.active_output, &plan.other_output] {
-                            let ring = self
-                                .world
-                                .workspace
-                                .mapping
-                                .get(out)
-                                .cloned()
-                                .unwrap_or_default();
-                            if let Some(cur) = self.world.workspace.views.get(out).cloned() {
-                                self.world.workspace.history.observe(out, &cur, &ring);
+                        for (out, departing, target) in [
+                            (
+                                &plan.active_output,
+                                departing_active.as_deref(),
+                                plan.target.as_str(),
+                            ),
+                            (
+                                &plan.other_output,
+                                departing_other.as_deref(),
+                                plan.active_current.as_str(),
+                            ),
+                        ] {
+                            if let Some(departing) = departing {
+                                let ring = self
+                                    .world
+                                    .workspace
+                                    .mapping
+                                    .get(out)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                self.world
+                                    .workspace
+                                    .history
+                                    .record_logical_change(out, departing, target, &ring);
                             }
                         }
                         // Tiling modes and floating scopes follow the ids.
