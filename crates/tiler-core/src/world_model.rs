@@ -1763,6 +1763,7 @@ impl WorldTransaction<'_> {
                 && domain.windows.iter().any(|window| {
                     window.window != target
                         && (window.fullscreen || window.maximized)
+                        && self.retained_detached_home(&window.window).is_none()
                 })
         }) {
             self.world
