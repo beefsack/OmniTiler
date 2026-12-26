@@ -183,12 +183,29 @@ impl WorldTransaction<'_> {
         {
             let mut ordered = live.clone();
             ordered.sort();
-            if let Some(first) = ordered.first() {
+            // Canonical source: the first live output carrying a ring.
+            // A joining/returning display sorting first carries none
+            // (its mirror was discarded while away), and its empty
+            // entry must never overwrite the live shared ring here
+            // either; observed/logical views fan out from the same
+            // source so linked views cannot diverge.
+            let source = ordered
+                .iter()
+                .find(|output| {
+                    self.world
+                        .workspace
+                        .mapping
+                        .get(*output)
+                        .is_some_and(|ring| !ring.is_empty())
+                })
+                .or_else(|| ordered.first())
+                .cloned();
+            if let Some(first) = source {
                 let canonical = self
                     .world
                     .workspace
                     .mapping
-                    .get(first)
+                    .get(&first)
                     .cloned()
                     .unwrap_or_default();
                 for output in &ordered {
@@ -462,6 +479,78 @@ impl WorldTransaction<'_> {
                     .get(output)
                     .is_some_and(|ring| !ring.is_empty())
             });
+            // The shared ring is global state mirrored per output, so a
+            // disconnected output's mirror is never a canonical source
+            // while a live carrier exists. It is kept equal to the
+            // live canonical ring/view instead of discarded: retained
+            // homes on the lost display anchor on that mirror while
+            // the display is away, and an equal mirror can never
+            // resurrect a superseded ring when the display returns.
+            // With no live carrier (total disconnect) the retained
+            // copies stand until an owner returns, and the one shared
+            // history persists throughout.
+            if inhabited
+                && let Some(source) = ordered
+                    .iter()
+                    .find(|output| {
+                        self.world
+                            .workspace
+                            .mapping
+                            .get(*output)
+                            .is_some_and(|ring| !ring.is_empty())
+                    })
+                    .cloned()
+            {
+                let canonical = self
+                    .world
+                    .workspace
+                    .mapping
+                    .get(&source)
+                    .cloned()
+                    .unwrap_or_default();
+                let source_view = self
+                    .world
+                    .workspace
+                    .views
+                    .get(&source)
+                    .filter(|view| canonical.contains(view))
+                    .cloned();
+                let disconnected: Vec<String> = self
+                    .world
+                    .workspace
+                    .mapping
+                    .keys()
+                    .chain(self.world.workspace.views.keys())
+                    .chain(self.world.workspace.tiling.keys().map(|key| &key.output.0))
+                    .filter(|output| !live_set.contains(output.as_str()))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for output in disconnected {
+                    self.world
+                        .workspace
+                        .mapping
+                        .insert(output.clone(), canonical.clone());
+                    match &source_view {
+                        Some(view) => {
+                            self.world
+                                .workspace
+                                .views
+                                .insert(output.clone(), view.clone());
+                        }
+                        None => {
+                            self.world.workspace.views.remove(&output);
+                        }
+                    }
+                    self.world.workspace.tiling.retain(|key, _| {
+                        key.output.0 != output || canonical.contains(&key.workspace.0)
+                    });
+                    self.world.floating_scopes.retain(|key| {
+                        key.output.0 != output || canonical.contains(&key.workspace.0)
+                    });
+                }
+            }
             if !inhabited {
                 // An incompatible fresh shared projection adopts nothing
                 // (no merge policy selected): fall through to the fallback
@@ -503,15 +592,31 @@ impl WorldTransaction<'_> {
                     }
                 }
             } else {
-                // Mirror the first ordered ring to every live output so
+                // Mirror the canonical ring to every live output so
                 // per-screen mappings stay unified without rewriting
-                // history beyond the shared rules.
-                if let Some(first) = ordered.first().cloned() {
+                // history beyond the shared rules. The canonical source
+                // is the first live output carrying a ring, never the
+                // first live output outright: a joining display (no ring
+                // yet) or a returning one (mirror equalised while away)
+                // sorts first without carrying the shared ring, and its
+                // empty/absent entry must not overwrite the live ring.
+                // The shown view mirrors from that same source.
+                if let Some(source) = ordered
+                    .iter()
+                    .find(|output| {
+                        self.world
+                            .workspace
+                            .mapping
+                            .get(*output)
+                            .is_some_and(|ring| !ring.is_empty())
+                    })
+                    .cloned()
+                {
                     let canonical = self
                         .world
                         .workspace
                         .mapping
-                        .get(&first)
+                        .get(&source)
                         .cloned()
                         .unwrap_or_default();
                     for output in &ordered {
@@ -520,7 +625,14 @@ impl WorldTransaction<'_> {
                             .mapping
                             .insert(output.clone(), canonical.clone());
                     }
-                    if let Some(view) = self.world.workspace.views.get(&first).cloned() {
+                    if let Some(view) = self
+                        .world
+                        .workspace
+                        .views
+                        .get(&source)
+                        .cloned()
+                        .filter(|view| canonical.contains(view))
+                    {
                         for output in &ordered {
                             self.world
                                 .workspace

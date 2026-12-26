@@ -743,3 +743,775 @@ fn shared_tiling_returning_display_inherits_newest_toggle_dynamic_roster() {
         TilingMode::Tiled
     );
 }
+
+fn ring_of(reply: &WorldReplyV4, output: &str) -> Vec<String> {
+    let mut rows: Vec<_> = reply
+        .workspaces
+        .iter()
+        .filter(|r| r.output.0 == output)
+        .collect();
+    rows.sort_by_key(|r| r.order);
+    rows.iter().map(|r| r.id.clone()).collect()
+}
+fn home_of(reply: &WorldReplyV4, window: &str) -> Option<(String, String)> {
+    reply
+        .windows
+        .iter()
+        .find(|r| r.lifetime.0 == window)
+        .map(|r| (r.output.0.clone(), r.workspace.clone()))
+}
+/// A display whose id sorts before every live display joining must
+/// not overwrite the shared ring with its own empty one: the live
+/// ring, its shown workspace, its per-workspace tiling modes and the
+/// windows homed on its workspaces all survive the join report, and
+/// the joining display shows the shared current workspace (linked
+/// views) with the floating mode already in force for its window.
+#[test]
+fn shared_first_sorted_joining_display_preserves_live_ring() {
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let out_b = screen("out-b", 800, 800, 600);
+    let out_a = screen("out-a", 0, 800, 600);
+    let win_b1 = fact("win-b1", "out-b", rect(800, 0, 400, 300));
+    let win_b2 = fact("win-b2", "out-b", rect(800, 0, 400, 300));
+
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![out_b.clone()],
+            vec![win_b1.clone()],
+            vec![],
+            vec![],
+            "win-b1",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        ring_of(&first, "out-b").len(),
+        2,
+        "ws-1 plus trailing spare"
+    );
+
+    let _ = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![out_b.clone()],
+            vec![win_b1.clone()],
+            vec![],
+            vec![],
+            "win-b1",
+            Some(11),
+            Some(WorldCommand::SelectTrailing {
+                output: Some(OutputId("out-b".to_owned())),
+            }),
+        ),
+    );
+    let third = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![out_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            vec![],
+            vec![],
+            "win-b2",
+            None,
+            None,
+        ),
+    );
+    let ring_before = ring_of(&third, "out-b");
+    let current = view_of(&third, "out-b").expect("shared current");
+    assert_eq!(current, ring_before[1], "trailing workspace is shown");
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![out_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            vec![],
+            vec![],
+            "win-b2",
+            Some(12),
+            Some(toggle_cmd("out-b", &current)),
+        ),
+    );
+
+    // out-a sorts before out-b and joins carrying its own window.
+    let win_a1 = fact("win-a1", "out-a", rect(0, 0, 400, 300));
+    let joined = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![out_a, out_b],
+            vec![win_a1, win_b1, win_b2],
+            vec![],
+            vec![],
+            "win-a1",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        ring_of(&joined, "out-b"),
+        ring_before,
+        "live ring survives a first-sorted join"
+    );
+    assert_eq!(
+        ring_of(&joined, "out-a"),
+        ring_before,
+        "joining display mirrors the live ring, not an empty one"
+    );
+    assert_eq!(view_of(&joined, "out-b").as_deref(), Some(current.as_str()));
+    assert_eq!(
+        view_of(&joined, "out-a").as_deref(),
+        Some(current.as_str()),
+        "joining display shows the shared current workspace"
+    );
+    assert_eq!(
+        tiling_of(&joined, "out-a", &current),
+        Some(TilingMode::Floating),
+        "floating mode survives the join on the joining display"
+    );
+    assert_eq!(
+        tiling_of(&joined, "out-b", &current),
+        Some(TilingMode::Floating)
+    );
+    assert_eq!(
+        tiling_of(&joined, "out-a", &ring_before[0]),
+        Some(TilingMode::Tiled),
+        "the tiled workspace stays tiled on the joining display"
+    );
+    assert_eq!(
+        home_of(&joined, "win-b1"),
+        Some(("out-b".to_owned(), ring_before[0].clone())),
+        "window on the tiled workspace keeps its home"
+    );
+    assert!(allocation_of(&joined, "win-b1").is_some());
+    assert_eq!(
+        home_of(&joined, "win-b2"),
+        Some(("out-b".to_owned(), current.clone())),
+        "window on the former trailing workspace keeps its home"
+    );
+    assert_eq!(
+        allocation_of(&joined, "win-b2"),
+        None,
+        "floating workspace issues no tiling allocation after the join"
+    );
+    let win_a1_row = joined
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a1")
+        .expect("joining display window is present in the join reply");
+    assert_eq!(
+        win_a1_row.workspace, current,
+        "joining display window homes on the shared current workspace"
+    );
+    assert_eq!(
+        allocation_of(&joined, "win-a1"),
+        None,
+        "joining display window is floating on the join report"
+    );
+}
+
+/// A first-sorted display returning after the shared ring changed
+/// while it was away (new occupied workspaces appended, shown
+/// workspace moved, tiling toggled) must not overwrite the live ring
+/// with its stale copy: the ring built while away, the linked shown
+/// workspace, the tiling modes and the windows on the new workspaces
+/// survive the return, and the shared Previous history recorded
+/// while away still resolves afterwards.
+#[test]
+fn shared_returning_first_sorted_display_preserves_live_ring_and_history() {
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let disp_a = screen("disp-a", 0, 800, 600);
+    let disp_b = screen("disp-b", 800, 800, 600);
+    let win_a = fact("win-a", "disp-a", rect(0, 0, 400, 300));
+    let win_b1 = fact("win-b1", "disp-b", rect(800, 0, 400, 300));
+    let win_b2 = fact("win-b2", "disp-b", rect(800, 0, 400, 300));
+    let win_b3 = fact("win-b3", "disp-b", rect(800, 0, 400, 300));
+    let select_trailing = |output: &str| WorldCommand::SelectTrailing {
+        output: Some(OutputId(output.to_owned())),
+    };
+
+    let _ = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![disp_a.clone(), disp_b.clone()],
+            vec![win_a.clone(), win_b1.clone()],
+            vec![],
+            vec![],
+            "win-b1",
+            None,
+            None,
+        ),
+    );
+    // disp-a disconnects; the survivor builds two more occupied
+    // workspaces and moves the shown workspace twice.
+    let _ = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![disp_b.clone()],
+            vec![win_b1.clone()],
+            vec![],
+            vec![],
+            "win-b1",
+            None,
+            None,
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![disp_b.clone()],
+            vec![win_b1.clone()],
+            vec![],
+            vec![],
+            "win-b1",
+            Some(11),
+            Some(select_trailing("disp-b")),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![disp_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            vec![],
+            vec![],
+            "win-b2",
+            None,
+            None,
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![disp_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            vec![],
+            vec![],
+            "win-b2",
+            Some(12),
+            Some(select_trailing("disp-b")),
+        ),
+    );
+    let away = accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![disp_b.clone()],
+            vec![win_b1.clone(), win_b2.clone(), win_b3.clone()],
+            vec![],
+            vec![],
+            "win-b3",
+            None,
+            None,
+        ),
+    );
+    let current = view_of(&away, "disp-b").expect("shared current while away");
+    let toggled = accepted(
+        &mut engine,
+        &report(
+            7,
+            vec![disp_b.clone()],
+            vec![win_b1.clone(), win_b2.clone(), win_b3.clone()],
+            vec![],
+            vec![],
+            "win-b3",
+            Some(13),
+            Some(toggle_cmd("disp-b", &current)),
+        ),
+    );
+    let ring_before = ring_of(&toggled, "disp-b");
+    assert_eq!(
+        ring_before.len(),
+        4,
+        "two occupied workspaces built while away plus spares"
+    );
+    let previous = ring_before[1].clone();
+    assert_eq!(current, ring_before[2]);
+
+    // disp-a returns; it sorts first and its retained mirror is stale.
+    let all_windows = vec![win_a, win_b1, win_b2, win_b3];
+    let returned = accepted(
+        &mut engine,
+        &report(
+            8,
+            vec![disp_a.clone(), disp_b.clone()],
+            all_windows.clone(),
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        ring_of(&returned, "disp-b"),
+        ring_before,
+        "live ring survives a first-sorted return"
+    );
+    assert_eq!(
+        ring_of(&returned, "disp-a"),
+        ring_before,
+        "returning display mirrors the live ring, not its stale copy"
+    );
+    assert_eq!(
+        view_of(&returned, "disp-b").as_deref(),
+        Some(current.as_str())
+    );
+    assert_eq!(
+        view_of(&returned, "disp-a").as_deref(),
+        Some(current.as_str()),
+        "returning display shows the shared current workspace"
+    );
+    assert_eq!(
+        tiling_of(&returned, "disp-a", &current),
+        Some(TilingMode::Floating),
+        "floating mode set while away survives the return"
+    );
+    assert_eq!(
+        tiling_of(&returned, "disp-a", &previous),
+        Some(TilingMode::Tiled)
+    );
+    assert_eq!(
+        home_of(&returned, "win-b1"),
+        Some(("disp-b".to_owned(), ring_before[0].clone()))
+    );
+    assert!(allocation_of(&returned, "win-b1").is_some());
+    assert_eq!(
+        home_of(&returned, "win-b2"),
+        Some(("disp-b".to_owned(), previous.clone())),
+        "window on the first workspace built while away keeps its home"
+    );
+    assert!(allocation_of(&returned, "win-b2").is_some());
+    assert_eq!(
+        home_of(&returned, "win-b3"),
+        Some(("disp-b".to_owned(), current.clone())),
+        "window on the workspace that would be lost keeps its home"
+    );
+    assert_eq!(
+        allocation_of(&returned, "win-b3"),
+        None,
+        "floating workspace issues no tiling allocation after the return"
+    );
+    assert_eq!(
+        home_of(&returned, "win-a"),
+        Some(("disp-a".to_owned(), current.clone())),
+        "the returning display's window homes on its own display's shown workspace"
+    );
+    assert_eq!(
+        allocation_of(&returned, "win-a"),
+        None,
+        "the returning window adopts the floating shown workspace, so it is not tiled"
+    );
+
+    // The shared history recorded while disp-a was away persists:
+    // Previous from the survivor toggles every display back to the
+    // workspace shown before the last away select.
+    let previous_reply = accepted(
+        &mut engine,
+        &report(
+            9,
+            vec![disp_a, disp_b],
+            all_windows,
+            vec![],
+            vec![],
+            "win-a",
+            Some(14),
+            Some(WorldCommand::SelectPrevious {
+                output: Some(OutputId("disp-b".to_owned())),
+            }),
+        ),
+    );
+    assert_eq!(
+        view_of(&previous_reply, "disp-b").as_deref(),
+        Some(previous.as_str()),
+        "shared Previous still resolves after the return"
+    );
+    assert_eq!(
+        view_of(&previous_reply, "disp-a").as_deref(),
+        Some(previous.as_str()),
+        "Previous fans out to the returning display"
+    );
+    assert_eq!(ring_of(&previous_reply, "disp-a"), ring_before);
+    assert_eq!(ring_of(&previous_reply, "disp-b"), ring_before);
+}
+
+/// A window homed on a display that disconnects keeps that home
+/// while the display is away - whether its fact is absent, still
+/// names the lost output, sticky, or minimised - instead of losing
+/// its row (or, minimised, rejecting the whole report). The mirror
+/// is equalised to the live ring, never discarded, because retained
+/// homes anchor on it.
+#[test]
+fn shared_window_on_lost_display_keeps_its_home_while_away() {
+    let win_b = || fact("win-b", "out-b", rect(800, 0, 400, 560));
+    let away = |window: WindowFact| (vec![screen("out-b", 800, 800, 600)], vec![win_b(), window]);
+    let cases: Vec<(&str, WindowFact)> = vec![
+        (
+            "fact still naming the lost output",
+            fact("win-a", "out-a", rect(0, 0, 400, 560)),
+        ),
+        (
+            "sticky",
+            WindowFact {
+                sticky: Some(true),
+                ..fact("win-a", "out-a", rect(0, 0, 400, 560))
+            },
+        ),
+        (
+            "minimised",
+            WindowFact {
+                minimized: Some(true),
+                ..fact("win-a", "out-a", rect(0, 0, 400, 560))
+            },
+        ),
+    ];
+    for (label, win_a_away) in cases {
+        let mut engine = synthetic_engine(WorkspaceMode::Shared);
+        let first = accepted(
+            &mut engine,
+            &report(
+                1,
+                two_screens(),
+                vec![win_a_away.clone(), win_b()],
+                vec![],
+                vec![],
+                "win-b",
+                None,
+                None,
+            ),
+        );
+        let home_ws = ring_of(&first, "out-b")[0].clone();
+        assert_eq!(
+            home_of(&first, "win-a"),
+            Some(("out-a".to_owned(), home_ws.clone())),
+            "{label}: premise home before the disconnect"
+        );
+        let (screens, windows) = away(win_a_away.clone());
+        let reply = accepted(
+            &mut engine,
+            &report(2, screens, windows, vec![], vec![], "win-b", None, None),
+        );
+        assert_eq!(
+            home_of(&reply, "win-a"),
+            Some(("out-a".to_owned(), home_ws.clone())),
+            "{label}: retained home survives the disconnect report"
+        );
+        assert_eq!(
+            allocation_of(&reply, "win-a"),
+            None,
+            "{label}: no allocation is issued on a lost display"
+        );
+        // Return leg: when the lost display comes back the window
+        // rows home on its own display again, never on the survivor.
+        let returned = accepted(
+            &mut engine,
+            &report(
+                3,
+                two_screens(),
+                vec![win_a_away, win_b()],
+                vec![],
+                vec![],
+                "win-b",
+                None,
+                None,
+            ),
+        );
+        assert_eq!(
+            home_of(&returned, "win-a"),
+            Some(("out-a".to_owned(), home_ws)),
+            "{label}: after the display returns the window is on out-a"
+        );
+    }
+
+    // Absent-fact leg: the window's fact is gone while its display
+    // is away, then present again on the return report.
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 560));
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![win_a.clone(), win_b()],
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let home_ws = ring_of(&first, "out-b")[0].clone();
+    let away_reply = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-b", 800, 800, 600)],
+            vec![win_b()],
+            vec![],
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        home_of(&away_reply, "win-a"),
+        Some(("out-a".to_owned(), home_ws.clone())),
+        "absent window keeps its retained home while its display is away"
+    );
+    let returned_arc = accepted(
+        &mut engine,
+        &report(
+            3,
+            two_screens(),
+            vec![win_a, win_b()],
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        home_of(&returned_arc, "win-a"),
+        Some(("out-a".to_owned(), home_ws)),
+        "returning window homes on its own display, not the survivor"
+    );
+    let alloc = allocation_of(&returned_arc, "win-a")
+        .expect("returning window is allocated in its retained home");
+    assert!(
+        alloc.x < 800 && alloc.x + alloc.w <= 800,
+        "returning window is allocated inside out-a's work area, got {alloc:?}"
+    );
+}
+
+/// A detached fullscreen window on a lost display keeps its
+/// retained home while the display is away.
+#[test]
+fn shared_detached_window_on_lost_display_keeps_its_home_while_away() {
+    use tiler_core::ids::DetachedSurfaceId;
+    use tiler_core::world_report::{DetachedRef, NativeObservation as NativeRow, NativeOccupancy};
+
+    fn native_row(output: &str) -> NativeRow {
+        NativeRow {
+            output: OutputId(output.to_owned()),
+            native_order: vec!["native-1".to_owned()],
+            current_native: Some("native-1".to_owned()),
+            occupancy: vec![NativeOccupancy {
+                native: "native-1".to_owned(),
+                count: None,
+            }],
+            current_known: true,
+            detached_current: None,
+        }
+    }
+    fn hosted(window: &str, output: &str, frame: Rect) -> WindowFact {
+        WindowFact {
+            fullscreen_exitable: Some(true),
+            native_workspace: NativeWorkspaceFact::Value("native-1".to_owned()),
+            ..fact(window, output, frame)
+        }
+    }
+
+    let mut engine = engine_with(
+        Some(WorkspaceMode::Shared),
+        HostCapabilities {
+            host_owned: true,
+            detached_fullscreen_view: true,
+            fullscreen: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+    );
+    let win_b = hosted("win-b", "out-b", rect(800, 0, 400, 560));
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![
+                hosted("win-a", "out-a", rect(0, 0, 400, 560)),
+                win_b.clone(),
+            ],
+            vec![native_row("out-a"), native_row("out-b")],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let home_ws = ring_of(&first, "out-b")[0].clone();
+    let detached = WindowFact {
+        fullscreen: Some(true),
+        native_workspace: NativeWorkspaceFact::Null,
+        detached_surface: Some(DetachedRef {
+            output: OutputId("out-a".to_owned()),
+            surface: DetachedSurfaceId::parse("surface-fs").expect("surface id"),
+        }),
+        ..fact("win-a", "out-a", rect(0, 0, 800, 600))
+    };
+    let _ = accepted(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            vec![detached.clone(), win_b.clone()],
+            vec![native_row("out-a"), native_row("out-b")],
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    let reply = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![screen("out-b", 800, 800, 600)],
+            vec![win_b.clone(), detached.clone()],
+            vec![native_row("out-b")],
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        home_of(&reply, "win-a"),
+        Some(("out-a".to_owned(), home_ws.clone())),
+        "detached window keeps its retained home while its display is away"
+    );
+    assert_eq!(allocation_of(&reply, "win-a"), None);
+    // Return leg: when the lost display comes back the detached
+    // window rows home on its own display again, never on the survivor.
+    let returned = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            vec![detached, win_b],
+            vec![native_row("out-a"), native_row("out-b")],
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        home_of(&returned, "win-a"),
+        Some(("out-a".to_owned(), home_ws)),
+        "after the display returns the detached window is on out-a"
+    );
+}
+
+/// A workspace whose only occupant is on the lost display and
+/// which the survivor unshows and empties while it is away is
+/// pruned from the live ring; when the display returns the
+/// workspace stays pruned (no resurrection from the retained
+/// mirror) and its window adopts the shown workspace on its own
+/// display.
+#[test]
+fn shared_workspace_pruned_while_owner_away_stays_pruned_on_return() {
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 560));
+    let win_b = fact("win-b", "out-b", rect(800, 0, 400, 560));
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            two_screens(),
+            vec![win_a.clone(), win_b.clone()],
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let pruned_ws = ring_of(&first, "out-b")[0].clone();
+    // Survivor moves to the trailing workspace, then empties.
+    let _ = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-b", 800, 800, 600)],
+            vec![win_b],
+            vec![],
+            vec![],
+            "win-b",
+            Some(7),
+            Some(WorldCommand::SelectTrailing {
+                output: Some(OutputId("out-b".to_owned())),
+            }),
+        ),
+    );
+    let emptied = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![screen("out-b", 800, 800, 600)],
+            vec![],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    let live_ring = ring_of(&emptied, "out-b");
+    assert!(
+        !live_ring.contains(&pruned_ws),
+        "premise: the emptied workspace is pruned while its owner is away, ring {live_ring:?}"
+    );
+    let shown_ws = live_ring[0].clone();
+    assert_eq!(
+        home_of(&emptied, "win-a"),
+        Some(("out-a".to_owned(), pruned_ws.clone())),
+        "the absent window keeps its retained home on the away report"
+    );
+
+    let returned_arc = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            vec![win_a],
+            vec![],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        ring_of(&returned_arc, "out-a"),
+        ring_of(&returned_arc, "out-b"),
+        "both displays mirror the live ring after the return"
+    );
+    assert!(
+        !ring_of(&returned_arc, "out-a").contains(&pruned_ws),
+        "the pruned workspace is not resurrected from the retained mirror"
+    );
+    assert_eq!(
+        home_of(&returned_arc, "win-a"),
+        Some(("out-a".to_owned(), shown_ws)),
+        "the returning window adopts the shown workspace on its own display"
+    );
+    let alloc = allocation_of(&returned_arc, "win-a")
+        .expect("the returning window is allocated on the shown workspace");
+    assert!(
+        alloc.x < 800 && alloc.x + alloc.w <= 800,
+        "the returning window is allocated inside out-a's work area, got {alloc:?}"
+    );
+}
