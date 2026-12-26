@@ -10,6 +10,14 @@
 - Status: active, 2026-10-30; generalized retained request implemented in core/protocol; coordinated adapter adoption and native acceptance incomplete (Windows positive-close adoption - tiling-off spend, moved-foreground spend-once with terminal feedback - pending, see backlog); close-candidate rule amended User 2026-12-25
 - Evidence: [review R5, F10](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md); [design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md).
 
+### New windows while a fullscreen window is focused
+- Decision (User 2026-12-26): While a fullscreen window is focused, core doesn't move focus to a new window on any display. If the desktop focuses the new window, core accepts that and doesn't end fullscreen.
+- Why: the desktop sees launch tokens and activity times; core isn't told how a window was opened, so focusing every new window would let a background window take the keyboard.
+- Rejected: focusing every new window, as COSMIC does; focusing only new windows that ask, because many launched apps never ask.
+- Assumes / revisit if: with a fullscreen window focused, an app launched by the user and a window opened by the fullscreen app itself both get focus from the desktop, without ending fullscreen. Live checks on KDE and GNOME are outstanding. If either fails, have the host report user launches, or add a same-app exception.
+- Tier 1: even split, see [Tier 1 divergences](tier1-divergences.md).
+- Status: active, 2026-12-26
+
 ### Send without follow cancels pending focus on the sent window
 - Decision (User 2026-12-25): Sending the focused window away without following also cancels any focus still pending for it (modal dialogs homed with the sent root move with it and cancel the same way); focus stays on the source workspace. Core rule, all hosts and displays, including when the destination workspace is already shown. The logical focus cursor likewise stops naming the sent window, and a pending cursor warp to the sent window is cancelled with it. Send with follow is unchanged: focus follows the window as before. A refused send cancels nothing.
 - Timing: cancellation happens at command acceptance, when the accepted send commits the move, not when the transfer is later proved. Acceptance is the earliest point that cannot leave a cancelled focus behind a refused send (the refusal path cancels nothing and restores the pre-command state); waiting for proof would keep publishing the stale request, and letting it freeze into roster plans, until arrival.
