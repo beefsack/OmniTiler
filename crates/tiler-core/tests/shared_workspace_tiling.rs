@@ -285,6 +285,109 @@ fn shared_tiling_toggle_applies_across_displays_and_join() {
     );
 }
 
+/// A window arriving on a display that joins a floating shared
+/// workspace must be floating on that very join report: the shared
+/// tiling mirror copied later in the same cycle must not be the first
+/// thing that makes the new display's scope floating.
+#[test]
+fn shared_joining_display_window_is_floating_on_join_report() {
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 300));
+    let first = accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![screen("out-a", 0, 800, 600)],
+            vec![win_a.clone()],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    let shared_ws = view_of(&first, "out-a").expect("shared view");
+
+    let toggled = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![screen("out-a", 0, 800, 600)],
+            vec![win_a.clone()],
+            vec![],
+            vec![],
+            "",
+            Some(11),
+            Some(toggle_cmd("out-a", &shared_ws)),
+        ),
+    );
+    assert_eq!(
+        tiling_of(&toggled, "out-a", &shared_ws),
+        Some(TilingMode::Floating),
+        "toggle floats the shared workspace"
+    );
+
+    // out-c sorts after out-a and carries a window on its first report.
+    let win_c = fact("win-c", "out-c", rect(1600, 0, 400, 300));
+    let joined = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                screen("out-a", 0, 800, 600),
+                screen("out-c", 1600, 800, 600),
+            ],
+            vec![win_a, win_c],
+            vec![],
+            vec![],
+            "win-c",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        tiling_of(&joined, "out-c", &shared_ws),
+        Some(TilingMode::Floating),
+        "joining display inherits the floating mode"
+    );
+    assert_eq!(
+        allocation_of(&joined, "win-c"),
+        None,
+        "join-report window on a floating shared workspace must not be tiled, row: {:?}",
+        joined.windows.iter().find(|row| row.lifetime.0 == "win-c")
+    );
+    let win_c_row = joined
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-c")
+        .expect("win-c row");
+    assert!(
+        win_c_row.floating,
+        "win-c is classified floating on the join report"
+    );
+    assert_eq!(win_c_row.workspace, shared_ws);
+    assert_eq!(
+        win_c_row.output.0, "out-c",
+        "win-c homes on the joining display"
+    );
+    let scope = joined
+        .scopes
+        .iter()
+        .find(|status| {
+            matches!(
+                &status.scope,
+                tiler_core::world_report::AuthorityScope::Workspace { output, workspace }
+                if output.0 == "out-c" && workspace.0 == shared_ws
+            )
+        })
+        .expect("joining display workspace scope row");
+    assert_eq!(
+        scope.authority,
+        tiler_core::world_report::ScopeAuthority::Untouched,
+        "floating joining scope is adapter-owned (untouched), not controlled tiling"
+    );
+}
+
 fn allocation_of(reply: &WorldReplyV4, window: &str) -> Option<Rect> {
     reply
         .windows

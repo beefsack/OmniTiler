@@ -215,11 +215,21 @@ impl WorldTransaction<'_> {
                         continue;
                     };
                     for output in &ordered {
-                        self.world
+                        let key = ws_key(output);
+                        let actual = *self
+                            .world
                             .workspace
                             .tiling
-                            .entry(ws_key(output))
+                            .entry(key.clone())
                             .or_insert(mode);
+                        // Keep the scope set in step: it was rebuilt
+                        // before this mirror ran, so a mode filled here
+                        // must land in (or leave) the set this report.
+                        if actual == TilingMode::Floating {
+                            self.world.floating_scopes.insert(key);
+                        } else {
+                            self.world.floating_scopes.remove(&key);
+                        }
                     }
                 }
                 if let Some(observed) = self.effective_view(&OutputId(first.clone())) {
@@ -1257,23 +1267,47 @@ impl WorldTransaction<'_> {
         } else {
             TilingMode::Floating
         };
-        // In Shared mode a workspace with a differing explicit entry on
-        // another output stays unseeded here so the shared mirror can
-        // fill it instead of a fresh default winning by seeding order.
+        // In Shared mode a workspace with an explicit entry on another
+        // output inherits that mode here (first live output in sorted
+        // order, mirroring the post-convergence fill), so a joining
+        // display's scope is already floating/tiled correctly when
+        // `floating_scopes` is rebuilt later this report. Leaving the
+        // key unseeded until the post fill tiled windows on a joining
+        // display in the same report the mirror later marked floating.
         let shared = matches!(
             self.connection.workspace_mode_setting(),
             crate::workspace_scope::WorkspaceMode::Shared
         );
+        let mut shared_ordered = live.clone();
+        shared_ordered.sort();
         for key in ringed {
-            let inherited = shared
-                && self.world.workspace.tiling.iter().any(|(existing, mode)| {
-                    existing.workspace == key.workspace
-                        && existing.output != key.output
-                        && *mode != seed
-                });
-            if !inherited {
-                self.world.workspace.tiling.entry(key).or_insert(seed);
-            }
+            let inherited = (shared)
+                .then(|| {
+                    shared_ordered
+                        .iter()
+                        .filter(|output| *output != &key.output.0)
+                        .find_map(|output| {
+                            self.world.workspace.tiling.get(&DomainKey {
+                                output: OutputId(output.clone()),
+                                workspace: key.workspace.clone(),
+                            })
+                        })
+                        .copied()
+                        .or_else(|| {
+                            self.world
+                                .workspace
+                                .tiling
+                                .iter()
+                                .find_map(|(existing, mode)| {
+                                    (existing.workspace == key.workspace
+                                        && existing.output != key.output)
+                                        .then_some(*mode)
+                                })
+                        })
+                })
+                .flatten();
+            let mode = inherited.unwrap_or(seed);
+            self.world.workspace.tiling.entry(key).or_insert(mode);
         }
         // View sanity: invalid views use the known-echo fallback.
         for output in &live {
