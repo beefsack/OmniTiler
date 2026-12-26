@@ -167,23 +167,45 @@ impl WorldTransaction<'_> {
                 message: MSG_TILING_TARGET,
             };
         }
-        let key = DomainKey {
+        // Shared mode: the workspace is one backing workspace shown on
+        // every display carrying it, so the toggle applies to each such
+        // (output, workspace) key, not only the addressed display.
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
+        let mut keys = vec![DomainKey {
             output: output.clone(),
             workspace: crate::directional::WorkspaceId(workspace.to_owned()),
-        };
+        }];
+        if shared {
+            for (other, ring) in &self.world.workspace.mapping {
+                if other != &output.0 && ring.iter().any(|id| id == workspace) {
+                    keys.push(DomainKey {
+                        output: OutputId(other.clone()),
+                        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+                    });
+                }
+            }
+        }
         let mode = if tiled {
             TilingMode::Tiled
         } else {
             TilingMode::Floating
         };
-        self.world.workspace.tiling.insert(key.clone(), mode);
+        for key in &keys {
+            self.world.workspace.tiling.insert(key.clone(), mode);
+        }
         if tiled {
-            self.world.floating_scopes.remove(&key);
+            for key in &keys {
+                self.world.floating_scopes.remove(key);
+            }
         } else {
-            self.world.floating_scopes.insert(key.clone());
-            // Release retained state: the adapter owns floating geometry.
-            self.world.layout.drop_domain(&key);
-            // Newer input wins: window transfers touching the scope settle.
+            for key in &keys {
+                self.world.floating_scopes.insert(key.clone());
+                // Release retained state: the adapter owns floating geometry.
+                self.world.layout.drop_domain(key);
+            }
+            // Newer input wins: window transfers touching any toggled
+            // scope settle.
             self.world
                 .settlement
                 .retained
@@ -195,9 +217,11 @@ impl WorldTransaction<'_> {
                                 r.target.target_workspace.clone(),
                             ),
                         };
-                        target_key != key
-                            && !(r.source_output == key.output
-                                && r.source_workspace == key.workspace.0)
+                        !keys.contains(&target_key)
+                            && !keys.iter().any(|key| {
+                                r.source_output == key.output
+                                    && r.source_workspace == key.workspace.0
+                            })
                     }
                     TransferKind::View | TransferKind::Migration => true,
                 });

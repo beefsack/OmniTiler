@@ -197,6 +197,31 @@ impl WorldTransaction<'_> {
                         .mapping
                         .insert(output.clone(), canonical.clone());
                 }
+                // Shared tiling mode is per backing workspace: fill any
+                // live output lacking an explicit entry with the first
+                // explicit entry in sorted output order, so a display
+                // joining after a toggle inherits it (absent everywhere
+                // keeps the Tiled default). Outputs keeping their own
+                // entry keep it: no winner is imposed where entries
+                // conflict.
+                for workspace in &canonical {
+                    let ws_key = |output: &String| DomainKey {
+                        output: OutputId(output.clone()),
+                        workspace: WorkspaceId(workspace.clone()),
+                    };
+                    let Some(mode) = ordered.iter().find_map(|output| {
+                        self.world.workspace.tiling.get(&ws_key(output)).copied()
+                    }) else {
+                        continue;
+                    };
+                    for output in &ordered {
+                        self.world
+                            .workspace
+                            .tiling
+                            .entry(ws_key(output))
+                            .or_insert(mode);
+                    }
+                }
                 if let Some(observed) = self.effective_view(&OutputId(first.clone())) {
                     self.world
                         .workspace
@@ -1232,8 +1257,23 @@ impl WorldTransaction<'_> {
         } else {
             TilingMode::Floating
         };
+        // In Shared mode a workspace with a differing explicit entry on
+        // another output stays unseeded here so the shared mirror can
+        // fill it instead of a fresh default winning by seeding order.
+        let shared = matches!(
+            self.connection.workspace_mode_setting(),
+            crate::workspace_scope::WorkspaceMode::Shared
+        );
         for key in ringed {
-            self.world.workspace.tiling.entry(key).or_insert(seed);
+            let inherited = shared
+                && self.world.workspace.tiling.iter().any(|(existing, mode)| {
+                    existing.workspace == key.workspace
+                        && existing.output != key.output
+                        && *mode != seed
+                });
+            if !inherited {
+                self.world.workspace.tiling.entry(key).or_insert(seed);
+            }
         }
         // View sanity: invalid views use the known-echo fallback.
         for output in &live {
@@ -1721,7 +1761,8 @@ impl WorldTransaction<'_> {
         if self.world.staged.domains.iter().any(|domain| {
             domain.key == target_key
                 && domain.windows.iter().any(|window| {
-                    window.window != target && (window.fullscreen || window.maximized)
+                    window.window != target
+                        && (window.fullscreen || window.maximized)
                 })
         }) {
             self.world
