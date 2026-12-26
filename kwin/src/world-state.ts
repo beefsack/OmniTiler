@@ -170,10 +170,22 @@ export class WorldAdapterState {
     // so one stable operation actuates at most once per generation. The
     // recorded raw attempt rows ride until the bound reply consumes them;
     // the core owns every outcome (confirmation, refusal, supersession) and
-    // retires its transfers through subsequent replies. Never cleared
-    // except on generation rotation: a stale core repeat holds silently
-    // rather than fighting the user with a second native write.
+    // retires its transfers through subsequent replies. Retired at apply
+    // start only on proven ends (see pruneSpentForReply): an op absent
+    // from every reply lane with no outstanding evidence and no proven
+    // applied target has been settled or superseded core-side and is
+    // never republished (operation ids are never reused), so a stale
+    // repeat can never arrive for it, except an unproven standalone
+    // view op (see unprovenViewOps). Generation rotation clears all.
     dispatchedOps = new Set<string>();
+    // Standalone view ops dispatched but not yet proven applied: the
+    // core omits a static standalone view from transfers, so once its
+    // attempt is acknowledged neither a reply lane nor attempt
+    // evidence references the op, and lane-absence pruning would drop
+    // its fence - a primary-display change republishing it would then
+    // re-actuate it. Retained here until a proven applied view target
+    // records the op (noteAppliedViewTarget) or the generation rotates.
+    unprovenViewOps = new Set<string>();
     // Bounded retained focus-request accounting (at most one current record
     // plus a monotonic retired-revision fence, both canonical): the latest
     // publication adopts, older tuples retire into the fence, and a null
@@ -186,7 +198,13 @@ export class WorldAdapterState {
     // operation id (`frame_op`): the row token places exactly once, never
     // again for the same operation across duplicate or unrelated later
     // replies. Rows without the token (ordinary floats) never place.
+    // Ends only on core terminal settlement (`operationSettled` float
+    // rows) or proven window end: the core withholds the token while a
+    // float is outstanding (receipt staged, held, or suppressed), so
+    // lane absence alone never retires a spend. `floatSpentWin` maps
+    // each spent op to its window lifetime for the window-end prune.
     floatSpent = new Set<string>();
+    floatSpentWin = new Map<string, string>();
     // Automatic maximize-clear dispatches spent for the current accepted
     // revision (cleared on generation rotation and when acceptReply advances
     // to a strictly newer accepted revision; independent of outbound
@@ -204,6 +222,9 @@ export class WorldAdapterState {
     // Explicit native creation desires spent at most once per stable core
     // op (`op-native-<serial>`): spent BEFORE the native call so reentrant
     // invalidation (synchronous KWin signals) never double-executes.
+    // Retires only once the receipt has bound (attempt retired) and the
+    // desire is no longer published; an outstanding attempt or deferred
+    // receipt retains the spend even while the desire is suppressed.
     creationSpent = new Set<string>();
     // Raw creation receipts preserved across reports until the core
     // incorporates them (a bound row for the logical) or the generation
@@ -277,9 +298,14 @@ export class WorldAdapterState {
     // A recorded op never re-dispatches this generation (at-most-once
     // native actuation per stable operation). The armed raw attempt rows
     // ride the report lane until the bound reply consumes them; the core
-    // owns settlement. Never cleared except on generation rotation.
-    markDispatched(op: string): void {
+    // owns settlement. Retired by pruneSpentForReply on proven ends.
+    // `isView` additionally keeps the fence until the view proves
+    // applied (see unprovenViewOps).
+    markDispatched(op: string, isView = false): void {
         this.dispatchedOps.add(op);
+        if (isView) {
+            this.unprovenViewOps.add(op);
+        }
         this.dirty = true;
     }
 
@@ -394,13 +420,159 @@ export class WorldAdapterState {
     // setter. Returns false when this exact property operation already
     // placed (never double-place, including across duplicate replies and
     // unrelated later replies still carrying the retained token). Rows
-    // without the token (ordinary floats) never place.
-    markFloatSpent(key: string): boolean {
+    // without the token (ordinary floats) never place. The window
+    // lifetime, when the caller knows it, binds the spend to the
+    // proven-window-end prune.
+    markFloatSpent(key: string, win?: string): boolean {
         if (this.floatSpent.has(key)) {
             return false;
         }
         this.floatSpent.add(key);
+        if (win !== undefined && !this.floatSpentWin.has(key)) {
+            this.floatSpentWin.set(key, win);
+        }
         return true;
+    }
+
+    // Retire spent guards whose operation or window provably ended.
+    // Runs at apply start on the accepted reply only (stale, duplicate,
+    // reordered, or foreign replies never reach apply, so they prune
+    // nothing). Retention is layered, strongest first: every op the
+    // reply still publishes (transfers and their parents, frame tokens,
+    // creation desires, the frozen focus afterShown op, roster plan
+    // ops) stays fenced, as does any op with outstanding local evidence
+    // (attempt rows, creation receipts) or a proven applied target
+    // (an unproven standalone view op is fenced until its view applies).
+    // Float spends end only on core terminal settlement or proven
+    // window end (explicit close here; proven-gone lifetimes via
+    // pruneSpentForDeadWindows), never on token absence alone. Callers
+    // pass the observation's explicit closed lifetimes.
+    pruneSpentForReply(reply: WorldReply, closedWins: ReadonlyArray<string>): void {
+        if (closedWins.length > 0) {
+            const closed = new Set(closedWins);
+            for (const win of closed) {
+                this.appliedWindowTarget.delete(win);
+            }
+            for (const [op, win] of [...this.floatSpentWin]) {
+                if (closed.has(win)) {
+                    this.floatSpent.delete(op);
+                    this.floatSpentWin.delete(op);
+                }
+            }
+        }
+        for (const row of reply.operationSettled) {
+            if (row.kind === "float") {
+                this.floatSpent.delete(row.op);
+                this.floatSpentWin.delete(row.op);
+            }
+        }
+        if (this.dispatchedOps.size === 0 && this.creationSpent.size === 0) {
+            return;
+        }
+        const liveOps = new Set<string>();
+        for (const transfer of reply.transfers) {
+            liveOps.add(transfer.op);
+            if (transfer.parent !== null) {
+                liveOps.add(transfer.parent);
+            }
+        }
+        for (const row of reply.windows) {
+            if (row.frame_op !== "") {
+                liveOps.add(row.frame_op);
+            }
+        }
+        const creationOps = new Set<string>();
+        for (const desire of reply.nativeCreations) {
+            liveOps.add(desire.op);
+            creationOps.add(desire.op);
+        }
+        const afterShownOp = reply.focusRequest?.afterShown?.op;
+        if (afterShownOp !== undefined && afterShownOp !== "") {
+            liveOps.add(afterShownOp);
+        }
+        if (reply.rosterPlan !== undefined) {
+            const plan = reply.rosterPlan;
+            liveOps.add(plan.op);
+            for (const member of plan.members) {
+                liveOps.add(member.step);
+                for (const dep of member.deps) {
+                    liveOps.add(dep);
+                }
+            }
+            for (const view of plan.views) {
+                liveOps.add(view.step);
+                for (const dep of view.deps) {
+                    liveOps.add(dep);
+                }
+            }
+            for (const removal of plan.removals) {
+                liveOps.add(removal.step);
+                for (const dep of removal.deps) {
+                    liveOps.add(dep);
+                }
+            }
+            for (const slot of plan.slots) {
+                if (slot.kind === "append") {
+                    liveOps.add(slot.step);
+                }
+            }
+        }
+        for (const key of this.memberAttempts.keys()) {
+            liveOps.add(key.slice(0, key.indexOf("\u0000")));
+        }
+        for (const key of this.viewAttempts.keys()) {
+            liveOps.add(key.slice(0, key.indexOf("\u0000")));
+        }
+        for (const attempt of this.frameAttempts.values()) {
+            if (attempt.purpose.kind === "float-placement") {
+                liveOps.add(attempt.purpose.op);
+            }
+        }
+        for (const op of this.creationAttempts.keys()) {
+            liveOps.add(op);
+            creationOps.add(op);
+        }
+        for (const op of this.creationPending.keys()) {
+            liveOps.add(op);
+            creationOps.add(op);
+        }
+        for (const target of this.appliedWindowTarget.values()) {
+            liveOps.add(target.op);
+        }
+        for (const target of this.appliedViewTarget.values()) {
+            liveOps.add(target.op);
+        }
+        for (const op of this.unprovenViewOps) {
+            liveOps.add(op);
+        }
+        for (const op of this.dispatchedOps) {
+            if (!liveOps.has(op)) {
+                this.dispatchedOps.delete(op);
+            }
+        }
+        for (const op of this.creationSpent) {
+            if (!creationOps.has(op)) {
+                this.creationSpent.delete(op);
+            }
+        }
+    }
+
+    // Retire window-keyed guards for lifetimes proven gone from a
+    // complete full native roster: applied window targets and the
+    // float spends mapped to those windows. Unmapped float spends
+    // (no lifetime recorded) are untouched here.
+    pruneSpentForDeadWindows(liveWins: ReadonlySet<string>): void {
+        for (const win of [...this.appliedWindowTarget.keys()]) {
+            if (!liveWins.has(win)) {
+                this.appliedWindowTarget.delete(win);
+            }
+        }
+        for (const [op, win] of [...this.floatSpentWin]) {
+            if (!liveWins.has(win)) {
+                this.floatSpent.delete(op);
+                this.floatSpentWin.delete(op);
+            }
+        }
     }
 
     noteAppliedWindowTarget(win: string, op: string, out: string, ws: string): void {
@@ -409,6 +581,9 @@ export class WorldAdapterState {
 
     noteAppliedViewTarget(out: string, op: string, ws: string): void {
         this.appliedViewTarget.set(out, { op, ws });
+        // Proven application ends the unproven-view retention; the
+        // applied target above then retains the fence itself.
+        this.unprovenViewOps.delete(op);
     }
 
     recordClock(clock: string): void {
@@ -1043,9 +1218,11 @@ export class WorldAdapterState {
         this.lastAcceptedRev = "0";
         this.nextClientCmd = "1";
         this.dispatchedOps.clear();
+        this.unprovenViewOps.clear();
         this.focusCurrent = null;
         this.focusRetiredRev = "0";
         this.floatSpent.clear();
+        this.floatSpentWin.clear();
         this.autoClearSpent.clear();
         this.appliedWindowTarget.clear();
         this.appliedViewTarget.clear();

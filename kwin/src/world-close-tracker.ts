@@ -84,6 +84,7 @@ export function createWorldCloseTracker(): WorldCloseTracker {
     const lifetime = {};
     const live = new Set<string>();
     const closed: string[] = [];
+    const closedIds = new Set<string>();
     let pending = false;
     return {
         noteRemovedEvent: (): void => {
@@ -97,8 +98,9 @@ export function createWorldCloseTracker(): WorldCloseTracker {
             if (pending) {
                 const present = new Set(fresh.ids);
                 for (const id of live) {
-                    if (!present.has(id) && !closed.includes(id) && closed.length < MAX_TRACKED_CLOSED) {
+                    if (!present.has(id) && !closedIds.has(id) && closed.length < MAX_TRACKED_CLOSED) {
                         closed.push(id);
+                        closedIds.add(id);
                     }
                 }
                 pending = false;
@@ -140,6 +142,7 @@ export function createWorldCloseTracker(): WorldCloseTracker {
                 const id = closed[readIdx] as string;
                 if (delivered.has(id)) {
                     retired += 1;
+                    closedIds.delete(id);
                 } else {
                     closed[writeIdx] = id;
                     writeIdx += 1;

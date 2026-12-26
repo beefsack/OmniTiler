@@ -710,6 +710,45 @@ describe("world float placement", () => {
         assert.deepEqual(raceWorld.frames.get("win-a"), { x: 70, y: 80, w: 320, h: 210 }, "manual frame stands");
     });
 
+    it("retires the float spend on core settlement without re-placing", () => {
+        const reply = loadReply();
+        const world: FakeWorld = {
+            frames: new Map([
+                ["win-a", { x: 10, y: 10, w: 100, h: 100 }],
+                ["win-b", { x: 0, y: 0, w: 800, h: 600 }],
+            ]),
+            sets: [],
+            gesture: false,
+        };
+        reply.windows.find((w) => w.win === "win-b")!.frame = [0, 0, 800, 600];
+        reply.windows.find((w) => w.win === "win-b")!.alloc = [0, 0, 800, 600];
+        const state = freshState(reply);
+        applyWorldReply({ dispatchWatermark: state.currentInvalid, takeResult: null,
+            ...makeEnv(state, world),
+            observation: makeObservation(world),
+            reply,
+        });
+        assert.deepEqual(world.sets.filter((c) => c.startsWith("win-a@")), ["win-a@162,122,475,355"]);
+        assert.equal(state.floatSpent.has(OP), true, "placement spends the token");
+        // A later accepted reply carries the core terminal settlement
+        // for the same op while still publishing the token lane: the
+        // spend retires, the dispatch fence stays, nothing re-places.
+        const settled: WorldReply = {
+            ...reply,
+            operationSettled: [{ win: "win-a", kind: "float", op: OP, outcome: "float-frame-proven", cause: "" }],
+        };
+        const later = acceptLater(state, settled, "req-3");
+        const again = applyWorldReply({ dispatchWatermark: state.currentInvalid, takeResult: null,
+            ...makeEnv(state, world),
+            observation: makeObservation(world),
+            reply: later,
+        });
+        assert.equal(again.geometryWrites, 0, "settled op never re-places");
+        assert.deepEqual(world.sets.filter((c) => c.startsWith("win-a@")), ["win-a@162,122,475,355"]);
+        assert.equal(state.floatSpent.has(OP), false, "core settlement retires the float spend");
+        assert.equal(state.isDispatched(OP), true, "published token lane keeps the dispatch fence");
+    });
+
     it("a never-converging tiled row never suppresses the explicit float target", () => {
         const reply = loadReply();
         const world: FakeWorld = {

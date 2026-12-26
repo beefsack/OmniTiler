@@ -5022,6 +5022,14 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                                 } catch (error) {
                                     void error;
                                 }
+                                // Window-keyed spent guards end on the same
+                                // proven-gone lifetimes: applied targets and
+                                // mapped float spends absent the full roster.
+                                try {
+                                    state.pruneSpentForDeadWindows(fullLive);
+                                } catch (error) {
+                                    void error;
+                                }
                                 let runtimeCleared = false;
                                 for (const id of [...nativePreimageStore.snapshot().map((r) => r.win)]) {
                                     if (!fullLive.has(id)) {
@@ -5088,13 +5096,15 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         if (debugLogging) log(`omnitiler:world:warp-desired ignored x=${parsed.warpRequest.point[0]} y=${parsed.warpRequest.point[1]}`);
                     }
                     // Core-published retained-operation settlement rides the
-                    // reply for core-side consumers only: the adapter never
-                    // mirrors it into local dispatch state. Local dispatch
-                    // records clear only on generation rotation; transfers
-                    // retire through subsequent replies, and raw attempt
-                    // rows plus fresh native facts are the only evidence
-                    // the adapter reports. Unknown ops change nothing and
-                    // never actuate.
+                    // reply for core-side consumers only: it never
+                    // authorizes a setter or a dispatch. Local dispatch
+                    // records retire at apply start only on proven ends
+                    // (settled/superseded ops, ended windows; see
+                    // pruneSpentForReply); generation rotation clears
+                    // all of them, and raw attempt rows plus fresh
+                    // native facts are the only evidence the adapter
+                    // reports. Unknown ops change nothing and never
+                    // actuate.
                     // Trace-preserving geometry base: the trace probe wraps
                     // the host setter when armed (one-shot observation), so
                     // the homing suppression below wraps the traced setter

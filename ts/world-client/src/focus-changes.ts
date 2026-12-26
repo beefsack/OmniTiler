@@ -162,5 +162,16 @@ export class FocusChangesTracker {
         this.after = rev;
         this.incorporated = Math.max(this.incorporated, cut.through);
         this.events = this.events.filter(({ serial }) => serial > this.incorporated);
+        // Incorporated serials can never be proved into a later cut
+        // (their rows are gone and serials are never reused), so a
+        // provisional row a wrapper forgot retires here. Rows past the
+        // incorporated watermark stay: a synchronous setter wrapper may
+        // still prove them (incorporate itself only runs from a reply
+        // callback, never inside a wrapper stack).
+        for (const serial of this.provisional.keys()) {
+            if (serial <= this.incorporated) {
+                this.provisional.delete(serial);
+            }
+        }
     }
 }

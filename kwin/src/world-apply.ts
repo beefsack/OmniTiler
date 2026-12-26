@@ -884,6 +884,12 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
     // this dispatch fence, never against the dirty flag (self-sent dirty
     // must not stop multi-window geometry/membership).
     const entryObs = env.dispatchWatermark;
+    // Spent-guard retirement on proven ends only (see
+    // WorldAdapterState.pruneSpentForReply): ops the accepted reply
+    // still publishes, outstanding evidence, and proven applied
+    // targets keep their fences, so a late or duplicate repeat of a
+    // live operation can never re-dispatch from an absent window.
+    state.pruneSpentForReply(reply, observation.closed);
     // False-clamp fence pruning: a held deferred-commit entry lasts only
     // while its window keeps a layout row (frame_op "") at the same
     // target size. Held tiles still publish one; floating, float-placement,
@@ -1309,7 +1315,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             // Window gone (or no placement rect): spend the operation so a
             // removed lifetime never wedges later replies. The core settles
             // closed lifetimes from explicit close observation.
-            state.markFloatSpent(op);
+            state.markFloatSpent(op, row.win);
             continue;
         }
         const rect: [number, number, number, number] = row.frame;
@@ -1356,7 +1362,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             liveRect = null;
         }
         if (liveRect !== null && sameRect(liveRect, [target.x, target.y, target.w, target.h])) {
-            state.markFloatSpent(op);
+            state.markFloatSpent(op, row.win);
             state.noteAppliedWindowTarget(row.win, op, row.out, row.ws);
             state.noteFollowup();
             continue;
@@ -1385,7 +1391,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             if (appliedMem !== undefined && appliedMem.op === op &&
                 (observed.rect.x !== target.x || observed.rect.y !== target.y ||
                     observed.rect.w !== target.w || observed.rect.h !== target.h)) {
-                state.markFloatSpent(op);
+                state.markFloatSpent(op, row.win);
                 state.noteFollowup();
                 continue;
             }
@@ -1399,7 +1405,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
         }
         // Spend the one-shot token only after the final gate, immediately
         // before the native dispatch: a vetoed reply spends nothing.
-        if (!state.markFloatSpent(op)) {
+        if (!state.markFloatSpent(op, row.win)) {
             // Already placed for this operation (including across duplicate
             // replies): never double-place.
             continue;
@@ -2019,7 +2025,9 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             result.stoppedMidApply = true;
             break;
         }
-        state.markDispatched(t.op);
+        // Recorded as a view op: an unproven standalone view stays
+        // fenced until applied (see unprovenViewOps).
+        state.markDispatched(t.op, true);
         let threw = false;
         let ok = false;
         try {

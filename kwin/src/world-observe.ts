@@ -1424,8 +1424,10 @@ export function captureWorldObservation(env: ObserveEnv): WorldObservation | nul
     // Native lifecycle closes observed on enumerated-but-gone objects join
     // the explicit lane here, so both the mirror below and the top-level
     // v2 `closed` carry them exactly once.
+    const closedSeen = new Set(closedTop);
     for (const id of deletedIds) {
-        if (!closedTop.includes(id)) {
+        if (!closedSeen.has(id)) {
+            closedSeen.add(id);
             closedTop.push(id);
         }
     }
