@@ -14,16 +14,18 @@ import type { WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import type { RuntimeState } from "../src/runtime-state";
 import { __flushGlue } from "./gjs/GLib";
-import { __fireOverview, __resetMain, layoutManager, overview } from "./gjs/main";
+import { __fireOverview, __resetMain, __setPagerSurfacePresent, layoutManager, overview, panel } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import {
     acceptCapture,
+    bindShortcutLane,
     bootOwnedParked,
     cleanGlobal,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
+    pressToggleWorkspaceTiling,
     shortcutSettings,
 } from "./support/shell-harness";
 
@@ -72,9 +74,12 @@ function captureCount(): number {
     return gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
 }
 
-async function setup(monitors: 1 | 2): Promise<Rig> {
+async function setup(monitors: 1 | 2, opts?: { readonly pager?: boolean }): Promise<Rig> {
     gjsFake.reset();
     __resetMain();
+    if (opts?.pager === true) {
+        __setPagerSurfacePresent(true);
+    }
     layoutManager.monitors = monitors === 2 ? [{}, {}] : [{}];
     gjsFake.settings = shortcutSettings();
     const manager = new FakeManager(1);
@@ -927,6 +932,77 @@ describe("owned send settlement", () => {
             assert.equal(rig.state.replyHomes.has("73"), true);
         } finally {
             rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("owned toggle-workspace-tiling shortcut resolves the accepted core view for the focused output", async () => {
+        const rig = await setup(2);
+        try {
+            await answerBaseline(rig);
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
+            // Focused winSolo(73) lives on monitor 1 while every
+            // accepted workspace row is unbound (bind:""), so the
+            // scope must come from the accepted reply's output
+            // view for the focused window's output, never a native
+            // binding join.
+            const focused = await pressToggleWorkspaceTiling();
+            assert.deepEqual(focused, { op: "toggle-workspace-tiling", out: rig.outB, ws: WS_B });
+            await answerPending(rig, settleReply(rig));
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("owned toggle-workspace-tiling shortcut resolves the accepted primary view when unfocused", async () => {
+        const rig = await setup(2);
+        try {
+            await answerBaseline(rig);
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
+            rig.display.focus = null;
+            const empty = await pressToggleWorkspaceTiling();
+            assert.deepEqual(empty, { op: "toggle-workspace-tiling", out: rig.outA, ws: WS_A });
+            await answerPending(rig, settleReply(rig));
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("owned app-menu toggle and checked row resolve the accepted core view", async () => {
+        const rig = await setup(2, { pager: true });
+        try {
+            await answerBaseline(rig);
+            type MenuItemLike = {
+                label?: { text: string };
+                ornament?: number;
+                params?: Record<string, unknown>;
+                __fireActivate?: () => void;
+            };
+            const entry = panel.statusArea["omnitiler-pager"] as unknown as {
+                menu: { items: MenuItemLike[] };
+            } | undefined;
+            assert.ok(entry !== undefined, "pager panel entry present");
+            const item = entry.menu.items.find((candidate) => candidate.label?.text === "Tile current workspace");
+            assert.ok(item !== undefined, `current-workspace menu row missing: ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
+            assert.equal(item.params?.["reactive"], true, "current row enabled when the accepted mode is known");
+            assert.equal(item.ornament, 2, "CHECK ornament when the accepted current workspace is tiled");
+            item.__fireActivate?.();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.ok(hasPendingCapture(), "menu toggle queued a capture");
+            const body = pendingPlannerBody("DescribeWorld");
+            const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+            assert.deepEqual(inline?.[0], { op: "toggle-workspace-tiling", out: rig.outB, ws: WS_B });
+            await answerPending(rig, settleReply(rig));
+        } finally {
+            rig.ext.disable();
+            __setPagerSurfacePresent(false);
             cleanGlobal(rig.scope);
         }
     });

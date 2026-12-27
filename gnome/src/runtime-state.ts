@@ -531,6 +531,14 @@ export interface RuntimeState {
     // from here only behind the resolver's own generation and
     // binding proofs; cleared together with the bindings.
     workspaceModes: Map<string, "tiled" | "floating">;
+    // (out) -> accepted core logical view id from the same accepted
+    // reply publication as the bindings/modes above (capture-loop
+    // owns the write). Owned-mode workspace rows carry no native
+    // bind, so the tiling-toggle resolver reads its scope from
+    // here (proved against the live row census) instead of the
+    // native binding snapshot; the bindings generation stamp
+    // fences it and clearRetained retires it with the bindings.
+    workspaceViews: Map<string, string>;
     // Pager menu re-render entry, installed by extension.ts once
     // the panel surface exists. Capture/binder lanes call it
     // after their own transitions so status and conflict rows
@@ -739,6 +747,7 @@ export function createState(): RuntimeState {
         workspaceRowIdentities: new Set<string>(),
         workspaceBindingsGeneration: -1,
         workspaceModes: new Map<string, "tiled" | "floating">(),
+        workspaceViews: new Map<string, string>(),
         menuRefresh: null,
         pagerVisibilityRefresh: null,
         stripTeardown: null,
@@ -867,6 +876,7 @@ export function clearRetained(state: RuntimeState): void {
     state.workspaceRowIdentities.clear();
     state.workspaceBindingsGeneration = -1;
     state.workspaceModes.clear();
+    state.workspaceViews.clear();
     // Generation loss: overlays strict-hide and the pager
     // projection clears with the retained lanes above.
     state.presentation?.dropGeneration();

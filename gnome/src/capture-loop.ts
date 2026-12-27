@@ -825,7 +825,12 @@ export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerW
 // active-workspace view on the primary output (the empty-workspace
 // case). Both native reads are roster-proved by the apply host;
 // the returned scope is always the core logical id joined through
-// the accepted-reply binding snapshot, never a native id. Any
+// the accepted-reply binding snapshot, never a native id. In
+// owned mode the rows carry no native bind, so the output keeps
+// the same derivation (focused window's output, else proved
+// primary) but the scope is that output's accepted core logical
+// view, proved against the same publication's live row census -
+// the native workspace id never names the scope there. Any
 // unproved fact - dead generation, unaccepted settings,
 // unreadable focus, or an unbound native - fails closed. The
 // binder pause lane gates the shortcut caller only (its chords
@@ -848,6 +853,13 @@ export function resolveToggleWorkspaceTilingTarget(
             const logical = state.workspaceBindings.get(workspaceBindingKey(out, native));
             return logical === undefined || logical === "" ? null : logical;
         };
+        const logicalViewOf = (out: string): string | null => {
+            const view = state.workspaceViews.get(out);
+            if (view === undefined || view === "") {
+                return null;
+            }
+            return state.workspaceRowIdentities.has(workspaceBindingKey(out, view)) ? view : null;
+        };
         const host = applyHost(state);
         const focus = global.display.get_focus_window();
         if (focus !== null && focus !== undefined) {
@@ -861,12 +873,24 @@ export function resolveToggleWorkspaceTilingTarget(
             if (membership === null) {
                 return null;
             }
+            if (state.ownedMode === true) {
+                const scope = logicalViewOf(membership.out);
+                return scope === null ? null : { out: membership.out, scope };
+            }
             const scope = logicalOf(membership.out, membership.ws);
             return scope === null ? null : { out: membership.out, scope };
         }
         const view = host.readLiveView();
         if (view === null) {
             return null;
+        }
+        if (state.ownedMode === true) {
+            // Only the proved primary output rides from the native
+            // read; its native workspace never implies the logical
+            // view changed, so the scope is the retained accepted
+            // view for that output.
+            const scope = logicalViewOf(view.out);
+            return scope === null ? null : { out: view.out, scope };
         }
         const scope = logicalOf(view.out, view.ws);
         return scope === null ? null : { out: view.out, scope };
@@ -2357,6 +2381,18 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 state.workspaceModes = new Map(
                     value.reply.workspaces.map((row) => [workspaceBindingKey(row.out, row.id), row.mode] as const),
                 );
+                // Accepted output views publish at the same point:
+                // owned-mode rows carry no native bind, so their
+                // logical identity for the toggle/menu resolver is
+                // this reply's view per output, never a native read.
+                if (state.ownedMode) {
+                    state.workspaceViews.clear();
+                    for (const { out, view } of value.reply.outputs) {
+                        if (view !== "") {
+                            state.workspaceViews.set(out, view);
+                        }
+                    }
+                }
                 // Arm the click scope only for this synchronous
                 // apply, and only when this committed reply is the
                 // click's own (exact cut + positional outcomes).
