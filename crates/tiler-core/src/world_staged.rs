@@ -173,6 +173,19 @@ pub(crate) struct StagedReport {
     /// `execution_subject` refuses focus-unknown for the rest of the
     /// batch instead of falling back to it. Cleared at batch end.
     pub(crate) batch_cursor_invalidated: bool,
+    /// Homes committed by commands earlier in this run (send
+    /// acceptance, migration/swap rekey), keyed by window. Membership
+    /// reconcile only runs at finish, so during commands this map is
+    /// the only current home for a moved window; absent an entry,
+    /// staged homing/facts (this report) lead retained membership
+    /// (last report). Cleared at finish alongside the batch flags;
+    /// refusal restores it with the pre-command world image.
+    pub(crate) batch_committed_homes: BTreeMap<WindowId, DomainKey>,
+    /// Recording gate for the map above: false until the command
+    /// phase opens, so settlement-time member moves (swap rollback
+    /// rekeys, hotplug converge rekeys) never record a home here -
+    /// only commands executed this run do. Reset with the map.
+    pub(crate) batch_committed_homes_live: bool,
 }
 
 impl StagedReport {

@@ -271,33 +271,20 @@ impl WorldTransaction<'_> {
             })
     }
 
-    /// Click-route subject display: committed membership home first
-    /// (same-batch sends commit it at acceptance, while facts and
-    /// staged homing still describe pre-batch placement), then the
-    /// reported fact output (a brand-new window's staged homing may
-    /// fresh-home it to the latched display instead), then staged
-    /// homing. `focus_subject_output` stays fact-first for
+    /// Click-route subject display: a home committed by an earlier
+    /// command this run first (send acceptance and rekey commit
+    /// membership immediately, while facts/homing describe
+    /// pre-batch placement), then this report's fact output (lead
+    /// over staged homing so a brand-new window's fresh-home to the
+    /// latched display cannot steal it), then staged homing, then
+    /// retained membership (last report's home, pre-reconcile).
+    /// `focus_subject_output` stays fact-first for
     /// `guarded_focus_subject`, which relies on the reported display.
     pub(crate) fn committed_subject_output(&self, window: &WindowId) -> Option<&OutputId> {
-        self.world
-            .workspace
-            .members
-            .get(window)
-            .map(|member| &member.home.output)
-            .or_else(|| {
-                self.world
-                    .staged
-                    .facts
-                    .get(window)
-                    .and_then(|fact| fact.output.as_ref())
-            })
-            .or_else(|| {
-                self.world
-                    .staged
-                    .homing
-                    .get(window)
-                    .map(|home| &home.output)
-            })
+        if let Some(home) = self.world.staged.batch_committed_homes.get(window) {
+            return Some(&home.output);
+        }
+        self.focus_subject_output(window)
     }
 
     pub(crate) fn guarded_focus_subject(&self, window: &WindowId) -> bool {
@@ -1446,6 +1433,29 @@ impl WorldTransaction<'_> {
             output: pending.output.clone(),
             workspace: WorkspaceId(pending.workspace.clone()),
         };
+        // A request frozen to an output this report no longer shows
+        // (unplugged) can never complete there; retained membership
+        // and homing still name it until finish-time reconcile. A
+        // held output is still connected with an unusable report:
+        // its absence from the valid screens is unproven, so it
+        // must not retire the request.
+        if !self
+            .world
+            .staged
+            .screens
+            .iter()
+            .any(|screen| screen.output == pending.output)
+            && !self
+                .world
+                .staged
+                .held_screens
+                .iter()
+                .any(|held| held.output == pending.output)
+        {
+            self.world.focus.pending_focus = None;
+            self.world.focus.logical_focus_cursor = self.observed_focus_subject();
+            return;
+        }
         // Newcomer admission (and hover/explicit on a fresh lifetime) has
         // no retained member until `reconcile_members` runs after
         // publication: staged homing is the truthful scope at mint. Close

@@ -1090,6 +1090,212 @@ fn shared_pending_selection() -> (WorldEngine, Vec<WindowFact>) {
     (engine, windows)
 }
 
+#[test]
+fn shared_unplug_retires_explicit_pending_for_the_missing_output_same_report() {
+    // Shared mode: an explicit selection pending on out-b must not
+    // survive the report that unplugs out-b. Converge does not
+    // displace the unplugged output in Shared mode and membership
+    // pruning waits for finish, so without the screens check the
+    // frozen request is re-emitted for a display that is gone.
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+    }
+    member(&mut engine, "win-home-a", "out-a", "ws-home");
+    member(&mut engine, "win-home-b", "out-b", "ws-home");
+    member(&mut engine, "win-away-a", "out-a", "ws-away");
+    member(&mut engine, "win-away-b", "out-b", "ws-away");
+    let mut home_a = fact("win-home-a", "out-a", 0);
+    home_a.native_workspace = NativeWorkspaceFact::Value("n-home".to_owned());
+    let mut home_b = fact("win-home-b", "out-b", 800);
+    home_b.native_workspace = NativeWorkspaceFact::Value("n-home".to_owned());
+    let mut away_a = fact("win-away-a", "out-a", 100);
+    away_a.native_workspace = NativeWorkspaceFact::Value("n-away".to_owned());
+    let mut away_b = fact("win-away-b", "out-b", 900);
+    away_b.native_workspace = NativeWorkspaceFact::Value("n-away".to_owned());
+    let all_windows = || {
+        vec![
+            home_a.clone(),
+            home_b.clone(),
+            away_a.clone(),
+            away_b.clone(),
+        ]
+    };
+    let both_native = || {
+        vec![
+            native_row("out-a", &["n-home", "n-away"], "n-home"),
+            native_row("out-b", &["n-home", "n-away"], "n-home"),
+        ]
+    };
+    // Calm report first so retained layout leaves name the members.
+    let _ = accepted(
+        &mut engine,
+        &observation_report(
+            9,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            all_windows(),
+            both_native(),
+        ),
+    );
+    // A real select on out-b publishes the explicit pending request.
+    let _ = accepted(
+        &mut engine,
+        &command_report(
+            10,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            all_windows(),
+            both_native(),
+            "out-b",
+            "ws-away",
+        ),
+    );
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("real select publishes an explicit pending on out-b");
+    assert_eq!(pending.output.0, "out-b");
+    assert_eq!(
+        pending.cause,
+        crate::world_report::FocusRequestCause::ExplicitCommand
+    );
+
+    // Unplug out-b: retained membership still homes the pending
+    // target on out-b until finish-time reconcile, so only the
+    // screens check can retire it on this report.
+    let reply = accepted(
+        &mut engine,
+        &observation_report(
+            11,
+            vec![screen("out-a", 0)],
+            vec![home_a.clone(), away_a.clone()],
+            vec![native_row("out-a", &["n-home", "n-away"], "n-home")],
+        ),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "no focus request for the unplugged display"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "pending retired on the unplug report itself"
+    );
+}
+
+#[test]
+fn shared_held_output_keeps_explicit_pending_until_valid_again() {
+    // A held output (still connected, report unusable) is not an
+    // unplug: its absence from the valid screens proves nothing, so
+    // the explicit pending on it survives the held report and is
+    // still there when a valid report shows the output again.
+    let mut engine = detached_engine(true);
+    for output in ["out-a", "out-b"] {
+        ring(&mut engine, output, &["ws-home", "ws-away"]);
+        view(&mut engine, output, "ws-home");
+        native_binding(&mut engine, output, "n-home", "ws-home");
+        native_binding(&mut engine, output, "n-away", "ws-away");
+    }
+    member(&mut engine, "win-home-a", "out-a", "ws-home");
+    member(&mut engine, "win-home-b", "out-b", "ws-home");
+    member(&mut engine, "win-away-a", "out-a", "ws-away");
+    member(&mut engine, "win-away-b", "out-b", "ws-away");
+    let mut home_a = fact("win-home-a", "out-a", 0);
+    home_a.native_workspace = NativeWorkspaceFact::Value("n-home".to_owned());
+    let mut home_b = fact("win-home-b", "out-b", 800);
+    home_b.native_workspace = NativeWorkspaceFact::Value("n-home".to_owned());
+    let mut away_a = fact("win-away-a", "out-a", 100);
+    away_a.native_workspace = NativeWorkspaceFact::Value("n-away".to_owned());
+    let mut away_b = fact("win-away-b", "out-b", 900);
+    away_b.native_workspace = NativeWorkspaceFact::Value("n-away".to_owned());
+    let all_windows = || {
+        vec![
+            home_a.clone(),
+            home_b.clone(),
+            away_a.clone(),
+            away_b.clone(),
+        ]
+    };
+    let both_native = || {
+        vec![
+            native_row("out-a", &["n-home", "n-away"], "n-home"),
+            native_row("out-b", &["n-home", "n-away"], "n-home"),
+        ]
+    };
+    let _ = accepted(
+        &mut engine,
+        &observation_report(
+            9,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            all_windows(),
+            both_native(),
+        ),
+    );
+    let _ = accepted(
+        &mut engine,
+        &command_report(
+            10,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            all_windows(),
+            both_native(),
+            "out-b",
+            "ws-away",
+        ),
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|pending| pending.output.0.as_str()),
+        Some("out-b"),
+        "real select publishes the explicit pending on out-b"
+    );
+
+    // Held report: out-b missing from valid screens but held.
+    let mut held_report = observation_report(
+        11,
+        vec![screen("out-a", 0)],
+        vec![home_a.clone(), away_a.clone()],
+        vec![native_row("out-a", &["n-home", "n-away"], "n-home")],
+    );
+    held_report.held_screens.push(held_screen_row("out-b"));
+    let _ = accepted(&mut engine, &held_report);
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|pending| pending.output.0.as_str()),
+        Some("out-b"),
+        "held output must not retire the pending request"
+    );
+
+    // Valid again: the request is still live for out-b.
+    let valid_again = accepted(
+        &mut engine,
+        &observation_report(
+            12,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            all_windows(),
+            both_native(),
+        ),
+    );
+    assert_eq!(
+        valid_again
+            .focus_request
+            .as_ref()
+            .map(|request| request.output.0.as_str()),
+        Some("out-b"),
+        "pending request still publishes once the output is valid again"
+    );
+}
+
 fn seed_swap_scene(
     engine: &mut WorldEngine,
     active_view: &str,

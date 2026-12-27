@@ -2145,6 +2145,87 @@ fn global_unique_swap_partial_failure_never_previous_equals_current() {
     );
 }
 
+/// A refused swap leg rolls back during settlement, before commands
+/// run, rekeying its members home. That settlement move is not a
+/// command-made home: when a rolled-back member natively moved to
+/// the other display in the same report, a workspace click in that
+/// report must judge the window by this report's placement (staged
+/// homing), not by the rollback's rekeyed home.
+#[test]
+fn refused_swap_rollback_home_does_not_override_native_move_for_click() {
+    let (mut engine, ring_a, ring_b, _windows) = swap_history_scene();
+    accepted(
+        &mut engine,
+        &report(
+            31,
+            31,
+            two_screens(),
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+            vec![],
+            "",
+            Some(40),
+            Some(swap_command("out-a", &ring_b[0])),
+        ),
+    );
+    // Admit win-a2 on out-b while the swap is in flight: membership
+    // homes it in the workspace out-b now shows, but the retained
+    // swap flight (frozen at commit) does not carry it.
+    let mut admitted_a2 = fact("win-a2", "out-b", 800);
+    admitted_a2.rect = Some(rect(0, 0, 40, 90));
+    let _ = accepted(
+        &mut engine,
+        &report(
+            32,
+            32,
+            two_screens(),
+            vec![
+                fact("win-a", "out-a", 0),
+                admitted_a2.clone(),
+                fact("win-b", "out-b", 800),
+            ],
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    // swap-a refuses and rolls back: win-a proves at the source, so
+    // the rollback rekeys every ws_a member back to out-a - including
+    // win-a2, which the host reports natively on out-b (focused) in
+    // this same report. The arrived peer win-b sits on out-a, which
+    // keeps showing ring_b[0].
+    let mut failed = report(
+        33,
+        33,
+        two_screens(),
+        vec![
+            fact("win-a", "out-a", 0),
+            admitted_a2,
+            fact("win-b", "out-a", 0),
+        ],
+        vec![],
+        "win-a2",
+        Some(41),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(ring_b[0].clone()),
+        }),
+    );
+    failed.member_attempts = vec![member_refused_swap(
+        "op-40-swap-a",
+        "win-a",
+        "out-a",
+        "out-b",
+        &ring_a[0],
+    )];
+    let reply = accepted(&mut engine, &failed);
+    let request = reply
+        .focus_request
+        .expect("click takes effect: focus is natively on out-b");
+    assert_eq!(request.target.0, "win-b");
+    assert_eq!(request.cmd_seq, Some(41));
+}
+
 /// A user select issued after the swap owns its output: when the swap
 /// then refuses, rollback restores ring membership but must not
 /// discard the newer select's view or logical toggle. Intake refuses

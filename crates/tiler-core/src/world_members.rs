@@ -134,12 +134,19 @@ impl WorldTransaction<'_> {
             })
             .cloned()
             .collect();
+        let mut committed = Vec::new();
         for (window, state) in self.world.workspace.members.iter_mut() {
             if sticky.contains(window) {
                 continue;
             }
             if state.home.output.0 == from_output && state.home.workspace.0 == workspace {
                 state.home.output = OutputId(to_output.to_owned());
+                committed.push((window.clone(), state.home.clone()));
+            }
+        }
+        if self.world.staged.batch_committed_homes_live {
+            for (window, home) in committed {
+                self.world.staged.batch_committed_homes.insert(window, home);
             }
         }
     }
@@ -189,6 +196,12 @@ impl WorldTransaction<'_> {
         }
         if let Some(source) = stale_slot {
             self.world.layout.forget_minimized_slot(&source, window);
+        }
+        if self.world.staged.batch_committed_homes_live {
+            self.world
+                .staged
+                .batch_committed_homes
+                .insert(window.clone(), target.clone());
         }
     }
 

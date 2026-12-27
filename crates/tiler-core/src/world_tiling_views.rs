@@ -1607,6 +1607,33 @@ impl WorldTransaction<'_> {
                 restored: true,
             })
         };
+        // Effective current home for the committed-home rule below: a
+        // home an earlier command this run committed first, else
+        // this report's staged homing (native moves already landed
+        // there; retained membership still holds last report's home
+        // until finish-time reconcile), else retained membership.
+        let committed_elsewhere = |window: &WindowId, sticky: bool| {
+            let effective = self
+                .world
+                .staged
+                .batch_committed_homes
+                .get(window)
+                .or_else(|| self.world.staged.homing.get(window))
+                .or_else(|| {
+                    self.world
+                        .workspace
+                        .members
+                        .get(window)
+                        .map(|member| &member.home)
+                });
+            effective.is_some_and(|home| {
+                if sticky {
+                    home.output != target.output
+                } else {
+                    home != target
+                }
+            })
+        };
         if let Some(window) = self.world.focus.last_active_window.get(target).cloned() {
             // Canonical memory carries tile/float/sticky without
             // preference: only an unexplained fit-excluded carrier
@@ -1627,20 +1654,8 @@ impl WorldTransaction<'_> {
                 } else {
                     homing == target
                 };
-                // A same-batch send commits the mover's membership
-                // home at acceptance while staged homing still
-                // describes pre-batch placement: a slot window whose
-                // committed home is no longer the target must not be
-                // named for it. Sticky membership rides its own
-                // workspace, so only its output is compared (its
-                // send lane refuses anyway).
-                let committed_home = match self.world.workspace.members.get(&window) {
-                    Some(member) if row.sticky => member.home.output == target.output,
-                    Some(member) => member.home == *target,
-                    None => true,
-                };
                 homed
-                    && committed_home
+                    && !committed_elsewhere(&window, row.sticky)
                     && (!row.restored
                         || self.remembered_focus_showable(
                             &window,
@@ -1687,16 +1702,11 @@ impl WorldTransaction<'_> {
             {
                 continue;
             }
-            // Same committed-home rule as the slot lane: a window an
-            // earlier batch command sent out of the target is no
-            // longer this domain's to name, whatever its stale leaf.
-            if self
-                .world
-                .workspace
-                .members
-                .get(&window)
-                .is_some_and(|member| member.home != *target)
-            {
+            // Same committed-home rule as the slot lane: a window no
+            // longer homed at the target (sent out earlier this run,
+            // or natively moved out this report) is not this domain's
+            // to name, whatever its stale leaf.
+            if committed_elsewhere(&window, row.sticky) {
                 continue;
             }
             return Some(window);
@@ -1727,13 +1737,7 @@ impl WorldTransaction<'_> {
             if self.world.staged.homing.get(&window) != Some(target) {
                 continue;
             }
-            if self
-                .world
-                .workspace
-                .members
-                .get(&window)
-                .is_some_and(|member| member.home != *target)
-            {
+            if committed_elsewhere(&window, row.sticky) {
                 continue;
             }
             if row.sticky || row.floating {
@@ -1746,6 +1750,59 @@ impl WorldTransaction<'_> {
                 continue;
             }
             return Some(window);
+        }
+        // Staged-domain fallback, last resort only, click route
+        // only: retained layout leaves and slots predate a native
+        // move this report, so a window that arrived on the target
+        // this report is visible only in the staged domain built
+        // from this report's facts. The switch/swap callers must
+        // keep the lane answer: a staged-only hit there would mint
+        // a focus effect for a window no retained lane names, and
+        // view settlements that prove focusless never complete.
+        if !switches_view {
+            for row in &staged.windows {
+                let window = &row.window;
+                // Same D9 live-row rule as the carrier lanes, read from
+                // the staged row itself: a window that arrived this
+                // report may have no retained layout row in `by_id` yet.
+                if self
+                    .world
+                    .staged
+                    .facts
+                    .get(window)
+                    .is_some_and(|fact| fact.minimized == Some(true))
+                {
+                    continue;
+                }
+                if committed_elsewhere(window, row.sticky) {
+                    continue;
+                }
+                let homed = if row.sticky {
+                    self.world
+                        .staged
+                        .homing
+                        .get(window)
+                        .is_some_and(|home| home.output == target.output)
+                } else {
+                    self.world.staged.homing.get(window) == Some(target)
+                };
+                if !homed {
+                    continue;
+                }
+                if row.fit_excluded && !row.floating && !row.fullscreen && !row.maximized {
+                    continue;
+                }
+                let restored = self.world.staged.facts.get(window).is_some_and(|fact| {
+                    fact.visibility.visible == Some(false)
+                        && fact.visibility.suppression_owned == Some(true)
+                });
+                if restored
+                    && !self.remembered_focus_showable(window, target, held_scopes, switches_view)
+                {
+                    continue;
+                }
+                return Some(window.clone());
+            }
         }
         None
     }

@@ -620,6 +620,12 @@ impl WorldTransaction<'_> {
             // execution subject. It cannot cancel an adjudicated request or
             // leave an abandoned logical target in the FIFO cursor.
             self.refresh_detached_cursor_guards(report.foreground_known);
+            // Retire a request this report already invalidated
+            // (minimised, moved off its frozen scope, vetoed, output
+            // gone) before seeding, so commands resolve against live
+            // focus instead of the dead target. Publish re-validates
+            // requests minted during the run.
+            self.validate_pending_focus();
             self.seed_focus_cursor();
         }
         // Deferred first-command subject re-resolution: the pre-observation
@@ -654,6 +660,10 @@ impl WorldTransaction<'_> {
             self.world.layout.forget_minimized_slot(&key, &window);
         }
         self.world.command_result = None;
+        // Command phase opens: member moves from here on are
+        // command-committed homes and may record into the batch map.
+        // Settlement/converge rekeys earlier in this run never did.
+        self.world.staged.batch_committed_homes_live = true;
         match self.gesture_act(issue, &mut held_scopes) {
             GestureOutcome::Absent | GestureOutcome::Held => {}
             GestureOutcome::Settled { committed, .. } => {
@@ -1198,6 +1208,8 @@ impl WorldTransaction<'_> {
         self.world.focus.batch_command_focus.clear();
         self.world.staged.batch_focus_issued = false;
         self.world.staged.batch_cursor_invalidated = false;
+        self.world.staged.batch_committed_homes.clear();
+        self.world.staged.batch_committed_homes_live = false;
         self.prune_lifetime_state();
         self.note_focused_output();
         self.reconcile_members();

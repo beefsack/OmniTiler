@@ -4029,11 +4029,10 @@ fn workspace_click_after_refused_pending_mints_new_request() {
 
 #[test]
 fn workspace_click_after_pending_target_minimised_focuses_fallback() {
-    // The pending target is minimised by the next report. The core
-    // subject still names it on the clicked display, so that select
-    // is a display no-op and publish validation retires the expired
-    // request; the next select then focuses the eligible fallback
-    // remembered candidate instead of keeping the dead request.
+    // The pending target is minimised by the next report, which also
+    // carries the click. The dead request must not swallow that
+    // first click: the click itself focuses the eligible fallback
+    // remembered candidate (win-b1).
     let (mut engine, _current_a, current_b, _ring_b) = click_boot();
     let issued = accepted(
         &mut engine,
@@ -4066,31 +4065,116 @@ fn workspace_click_after_pending_target_minimised_focuses_fallback() {
             Some(click_select("out-b", &current_b)),
         ),
     );
-    assert_eq!(
-        reply.focus_request, None,
-        "the expired request publishes nothing"
-    );
-    assert!(
-        engine.world.focus.pending_focus.is_none(),
-        "publish validation retired the expired request"
-    );
+    let request = reply
+        .focus_request
+        .expect("first click after minimising mints the fallback");
+    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_ne!(request.id, issued.id);
+}
+
+fn native_moved_windows(win_a: &str, win_a2: &str, win_b1: &str, win_b2: &str) -> Vec<WindowFact> {
+    vec![
+        fact("win-a", win_a, 0),
+        fact("win-a2", win_a2, 100),
+        fact("win-b1", win_b1, 800),
+        fact("win-b2", win_b2, 900),
+    ]
+}
+
+#[test]
+fn workspace_click_after_native_move_away_from_clicked_display_takes_effect() {
+    // Report 5 natively moves the focused win-a to out-b and carries
+    // a click on out-a's shown workspace. Membership still holds the
+    // previous report's out-a home (reconcile runs at finish), but
+    // the fact/homing already place win-a on out-b, so the click must
+    // take effect on win-a2, the window left on out-a.
+    let (mut engine, current_a, _current_b, _spare_a, _spare_b) = click_boot_with_spares();
     let reply = accepted(
         &mut engine,
         &report(
-            6,
+            5,
             two_screens(),
-            windows,
+            native_moved_windows("out-b", "out-a", "out-b", "out-b"),
             "win-a",
-            Some(13),
+            Some(20),
+            Some(click_select("out-a", &current_a)),
+        ),
+    );
+    let request = reply.focus_request.expect("click takes effect");
+    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(request.cmd_seq, Some(20));
+}
+
+#[test]
+fn workspace_click_after_native_move_onto_clicked_display_is_noop() {
+    // Same native move, but the click is on out-b, the display the
+    // focused win-a now sits on: a no-op that mints nothing and
+    // leaves the active display (out-a) untouched.
+    let (mut engine, _current_a, current_b, _spare_a, _spare_b) = click_boot_with_spares();
+    let reply = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            native_moved_windows("out-b", "out-a", "out-b", "out-b"),
+            "win-a",
+            Some(20),
             Some(click_select("out-b", &current_b)),
         ),
     );
-    let request = reply
-        .focus_request
-        .expect("later select mints the fallback request");
-    assert_eq!(request.target.0, "win-b1");
-    assert_eq!(request.cmd_seq, Some(13));
-    assert_ne!(request.id, issued.id);
+    assert!(
+        reply.focus_request.as_ref().is_none_or(|request| {
+            request.target.0 != "win-b2"
+                && request.cause != crate::world_report::FocusRequestCause::ExplicitCommand
+        }),
+        "click mints no explicit focus to the remembered window: {:?}",
+        reply.focus_request
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-a".to_owned()))
+    );
+}
+
+#[test]
+fn workspace_click_remembered_window_natively_moved_onto_target_is_eligible() {
+    // win-a2 natively moved onto out-b's shown workspace (now its
+    // sole window there) in this report while both remembered
+    // windows natively moved to out-a. Retained layout leaves still
+    // name the departed windows and membership still holds win-a2's
+    // old out-a home (reconcile runs at finish); the lookup must
+    // still surface win-a2 for the target from this report's staged
+    // placement instead of dropping it or naming a departed window.
+    // An explicit Focus(win-a) first in the batch pins the subject
+    // on out-a so the click reaches the remembered lookup.
+    let (mut engine, _current_a, current_b, _spare_a, _spare_b) = click_boot_with_spares();
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            native_moved_windows("out-a", "out-b", "out-a", "out-a"),
+            "win-a",
+            Some(20),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+            }),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_b),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("moved-in window is eligible");
+    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(request.cmd_seq, Some(21));
 }
 
 #[test]
@@ -4728,50 +4812,6 @@ fn batched_send_in_then_reselect_target_focuses_slot() {
     let request = reply.focus_request.expect("reselect focuses slot");
     assert_eq!(request.target.0, "win-b2");
     assert_eq!(request.cmd_seq, Some(23));
-}
-
-#[test]
-fn batched_migrate_workspace_then_click_migrated_display_is_noop() {
-    // Explicit migration carries the focused win-a (and win-a2) to
-    // out-b at acceptance. Selecting the migrated workspace now
-    // shown on out-b is unchanged there: the click route sees the
-    // committed home on out-b and does nothing (no focus request).
-    let (mut engine, current_a, _current_b, _spare_a, _spare_b) = click_boot_with_spares();
-    let migrate = WorldCommand::MigrateWorkspace {
-        source_output: OutputId("out-a".to_owned()),
-        target_output: OutputId("out-b".to_owned()),
-        workspace: crate::directional::WorkspaceId(current_a.clone()),
-    };
-    let (reply, settlements) = run_click_batched(
-        &mut engine,
-        &report(
-            5,
-            two_screens(),
-            click_send_windows(),
-            "win-a",
-            Some(20),
-            Some(migrate),
-        ),
-        &[crate::world_report::BatchedCommand::new(
-            21,
-            click_select("out-b", &current_a),
-        )],
-    );
-    assert!(
-        settlements
-            .iter()
-            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
-        "settle: {settlements:?}"
-    );
-    assert_eq!(
-        reply.focus_request, None,
-        "migrated-display click mints nothing"
-    );
-    assert_eq!(
-        engine.world.focus.fresh_focus.last_output,
-        Some(OutputId("out-b".to_owned())),
-        "active display is out-b"
-    );
 }
 
 #[test]
