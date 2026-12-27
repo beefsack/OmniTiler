@@ -131,6 +131,19 @@ fixture server before closing the nested Shell. Nested runs do not prove
 physical chords, performance or real-session acceptance. The fixture-only
 bundle omits foreign window observations and is not a gaming test venue.
 
+To change an extension setting in a running devkit session, write it with
+the same backend the nested Shell uses: the launcher exports
+`GSETTINGS_BACKEND=keyfile`, so the Shell reads its settings from a keyfile
+under the runroot config directory, not from dconf. A plain `gsettings set`
+or `dconf write` uses the default dconf backend and lands in a store the
+nested Shell never reads (it still reads back correctly on the command
+line, which makes the mistake easy to miss). Instead, point
+`GSETTINGS_BACKEND=keyfile`, `XDG_CONFIG_HOME` at the runroot config
+directory and `GSETTINGS_SCHEMA_DIR` at the staged extension schemas, then
+`gsettings set org.gnome.shell.extensions.omnitiler <key> <value>`. Give the
+write a few seconds to reach the Shell before launching anything that
+depends on it, and set the key back afterwards.
+
 ### Two-Output Devkit
 
 The devkit can run with a second virtual output, so multi-output bugs can be
