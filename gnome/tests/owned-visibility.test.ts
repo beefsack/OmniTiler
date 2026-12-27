@@ -2857,3 +2857,228 @@ describe("intent-lane transport failure (F4)", () => {
         }
     });
 });
+
+// A ledger-hidden window that loses managed status - it leaves
+// the capture snapshot as a proven non-candidate
+// (notify::window-type, observe's candidate boundary), so core
+// never homes it and never publishes a controlled row for it
+// again - must still be released. The release rides the reply
+// turn that applies its covering capture, never the signal turn
+// that reported the type change, and it releases the whole
+// ledger-connected modal family exactly once: a hidden dialog
+// under a shown ancestor is the section 5 crash shape. An
+// unreadable window (incomplete snapshot) is not excluded and
+// stays hidden.
+describe("owned hidden window becoming excluded", () => {
+    const TOOLTIP = 11;
+    let obsSeq = 7000;
+
+    function recordUninhibits(rig: Rig): string[] {
+        const seen: string[] = [];
+        for (const win of [rig.depP, rig.depD]) {
+            const original = win.uninhibit_mapped.bind(win);
+            win.uninhibit_mapped = (): void => {
+                seen.push(`uninhibit:${win.stableSequence}`);
+                original();
+            };
+        }
+        return seen;
+    }
+
+    function arrRows(rig: Rig): WorldReply["windows"] {
+        return [
+            visRow("71", rig.out, rig.ws, true, [0, 0, 200, 200]),
+            visRow("72", rig.out, rig.ws, true, [210, 0, 100, 100]),
+        ];
+    }
+
+    // Await the capture the structural signal itself started.
+    // (trigger() would advance the invalid floor past its send
+    // and stale the reply before it could apply.)
+    async function awaitSignalCapture(rig: Rig): Promise<void> {
+        for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+            await flushMicrotasks();
+            __flushGlue();
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+        }
+        assert.ok(hasPendingCapture(), "the structural signal started a capture");
+        scopeFromPending(rig);
+    }
+
+    function wsRows(rig: Rig): Pick<WorldReply, "workspaces" | "outputs"> {
+        return {
+            workspaces: [
+                { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+        };
+    }
+
+    it("excluded modal root releases the whole hidden family exactly once, outside the signal turn", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const seen = recordUninhibits(rig);
+            // The root becomes a proven non-candidate: observe
+            // excludes it from every later snapshot, so core
+            // publishes no controlled row for the family (its
+            // dialog's root owner is unmanaged).
+            rig.depP.windowType = TOOLTIP;
+            rig.depP.fire("notify::window-type");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "no show inside the signal turn");
+            await awaitSignalCapture(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "no show before the covering reply lands");
+            await acceptCapture({ windows: arrRows(rig), ...wsRows(rig), obs: String(obsSeq += 1) });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "excluded root releases its whole ledger family");
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"], "deepest-first, each exactly once");
+            // The adapter-only release carries no reply row, so
+            // it owes a follow-up capture through the coalesced
+            // wake: core must observe the suppression ownership
+            // change (the dialog now rides unsuppressed).
+            __flushGlue();
+            await flushMicrotasks();
+            assert.ok(hasPendingCapture(), "adapter-only release owes a follow-up capture");
+            await acceptCapture({ windows: arrRows(rig), ...wsRows(rig), obs: String(obsSeq += 1) });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "release is stable, never re-inhibited or re-released");
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"]);
+            await drainIfPending();
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"]);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("excluded release waits under the overview fence and converges on overview-hidden", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            overview.visible = true;
+            rig.depP.windowType = TOOLTIP;
+            rig.depP.fire("notify::window-type");
+            await awaitSignalCapture(rig);
+            await acceptCapture({ windows: arrRows(rig), ...wsRows(rig), obs: String(obsSeq += 1) });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "exclusion release deferred under the overview fence");
+            overview.visible = false;
+            __fireOverview("hidden");
+            await awaitSignalCapture(rig);
+            await acceptCapture({ windows: arrRows(rig), ...wsRows(rig), obs: String(obsSeq += 1) });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "release lands once the fence clears");
+            await drainIfPending();
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            overview.visible = false;
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("excluded modal dialog is released exactly once; its still-managed root stays core-controlled", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const seen = recordUninhibits(rig);
+            rig.depD.windowType = TOOLTIP;
+            rig.depD.fire("notify::window-type");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "no show inside the signal turn");
+            await awaitSignalCapture(rig);
+            // Core still manages the root off-view and repeats
+            // its level-triggered hide; the excluded dialog has
+            // no row.
+            await acceptCapture({
+                windows: [...arrRows(rig), visRow("73", rig.out, rig.ws, false, null)],
+                ...wsRows(rig),
+                obs: String(obsSeq += 1),
+            });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(rig.depD.mappedInhibitCount, 0, "excluded dialog released");
+            assert.equal(rig.state.visibility?.isLedgered(rig.depD as unknown as WindowLike), false, "excluded dialog leaves the ledger");
+            assert.equal(seen.filter((label) => label === "uninhibit:74").length, 1, "dialog released exactly once");
+            // The dialog's live type is proven non-modal, so
+            // connectedTargets excludes the parent link and the
+            // leaf releases alone: the still-managed parent is
+            // never released (no release/reacquire cycle) and
+            // keeps its core-controlled hide untouched.
+            assert.equal(rig.depP.mappedInhibitCount, 1, "still-managed root keeps its hide");
+            assert.equal(rig.state.visibility?.isLedgered(rig.depP as unknown as WindowLike), true, "root stays ledger-owned by core's row");
+            assert.equal(seen.filter((label) => label === "uninhibit:73").length, 0, "parent never released");
+            await drainIfPending();
+            assert.equal(rig.depD.mappedInhibitCount, 0, "excluded dialog stays released");
+            assert.equal(seen.filter((label) => label === "uninhibit:74").length, 1, "no second release");
+            assert.equal(seen.filter((label) => label === "uninhibit:73").length, 0, "parent still never released");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("scoped-out hidden root releases its whole hidden family exactly once, outside the signal turn", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            // The real-enable scope is baked at build time; the
+            // rig flips the same state field the binder sets, so
+            // observe and apply read the scoped lane from here.
+            rig.state.scope = ["App"];
+            const seen = recordUninhibits(rig);
+            // Wm-class leaves the baked scope: observe proves
+            // the root out of scope and excludes it from every
+            // later snapshot; core never homes the family again.
+            rig.depP.appId = "Other";
+            rig.depP.fire("notify::wm-class");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "no show inside the signal turn");
+            await awaitSignalCapture(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "no show before the covering reply lands");
+            await acceptCapture({ windows: arrRows(rig), ...wsRows(rig), obs: String(obsSeq += 1) });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "scoped-out root releases its whole ledger family");
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"], "deepest-first, each exactly once");
+            await drainIfPending();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "release is stable, never re-inhibited or re-released");
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"]);
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.state.scope = [];
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("an unreadable hidden window is not excluded: incomplete snapshots keep it hidden", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            // Actor gone without an unmanaged signal: liveness
+            // fails, the snapshot goes incomplete, and proven
+            // exclusion never lands - the hide must stand.
+            rig.depD.destroyed = true;
+            await trigger(rig);
+            await acceptCapture({
+                windows: [...arrRows(rig), visRow("73", rig.out, rig.ws, false, null)],
+                ...wsRows(rig),
+                obs: String(obsSeq += 1),
+            });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "unreadable keeps the known family hidden");
+            await drainIfPending();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+});

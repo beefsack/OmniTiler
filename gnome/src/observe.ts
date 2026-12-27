@@ -492,6 +492,22 @@ export function windowMatchesScope(win: WindowLike, scope: readonly string[]): b
     return appId !== null && scope.includes(appId);
 }
 
+// The one proven-exclusion rule, shared by the capture loop's
+// exclusion skip and the owned visibility release: a readable
+// non-candidate type, or a readable app id outside the baked
+// scope. Unreadable evidence (candidate null, app id null)
+// proves nothing and never excludes.
+export function provenExcludedWindow(
+    candidate: boolean | null,
+    appId: string | null,
+    scope: readonly string[],
+): boolean {
+    if (candidate === false) {
+        return true;
+    }
+    return scope.length > 0 && appId !== null && !scope.includes(appId);
+}
+
 function readWorkArea(ws: WorkspaceLike | null, monitor: number): { x: number; y: number; w: number; h: number } | null {
     try {
         if (ws === null || typeof ws.get_work_area_for_monitor !== "function") {
@@ -751,27 +767,29 @@ export function captureObservation(
             complete = false;
             continue;
         }
+        let scopedAppId: string | null = null;
         if (scoped) {
             // An unreadable app id cannot prove the window is out
             // of scope: hold the whole inventory incomplete
             // instead of silently omitting a possibly in-scope
             // window from a complete report (core would read the
             // omission as a departure and abandon its bindings).
-            const appId = appIdFor(win);
-            if (appId === null) {
+            scopedAppId = appIdFor(win);
+            if (scopedAppId === null) {
                 complete = false;
                 continue;
             }
-            if (!scope.includes(appId)) {
+            // Scope arm first: proven out-of-scope skips before
+            // any window-type read, as before.
+            if (provenExcludedWindow(null, scopedAppId, scope)) {
                 continue;
             }
         }
         // Candidate boundary before identity/geometry/monitor reads
-        // (KWin parity): readable non-candidates need not expose
-        // usable facts and must not hold ordinary candidates. An
+        // (KWin parity): a readable non-candidate is excluded; an
         // unreadable type cannot prove non-candidacy, so it holds.
         const kind = windowTypeFor(win);
-        if (kind.candidate === false) {
+        if (provenExcludedWindow(kind.candidate, scopedAppId, scope)) {
             continue;
         }
         if (kind.candidate === null) {

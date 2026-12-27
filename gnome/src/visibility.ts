@@ -590,6 +590,42 @@ export class GnomeVisibility {
         return true;
     }
 
+    // Proven-exclusion release: judge only ledger entries
+    // (callback is a pure live read; dead entries never release),
+    // then show each proven anchor's connected family exactly
+    // once. True only when a release dropped an entry.
+    releaseLedgeredWhere(excluded: (win: WindowLike) => boolean): boolean {
+        if (this.disposed || !this.available || this.ledger.size === 0) {
+            return false;
+        }
+        let anchors: WindowLike[] | null = null;
+        for (const win of this.ledger) {
+            if (!this.dead.has(win) && excluded(win) === true) {
+                anchors ??= [];
+                anchors.push(win);
+            }
+        }
+        if (anchors === null) {
+            return false;
+        }
+        let released = false;
+        for (const win of anchors) {
+            if (!this.ledger.has(win) || this.dead.has(win)) {
+                continue;
+            }
+            const before = this.ledger.size;
+            try {
+                this.showFamilyContaining(win);
+            } catch (error) {
+                void error;
+            }
+            if (this.ledger.size < before) {
+                released = true;
+            }
+        }
+        return released;
+    }
+
     // Release every ledgered window connected to the anchor
     // through modal links, even with an unreadable root above.
     showFamilyContaining(anchor: WindowLike): boolean {

@@ -16,7 +16,7 @@ import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, compareU64, type WorldCr
 import { resolveSettingsAppInfo } from "../settings-launcher.js";
 import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
-import { provedMonitorCount, stableSequenceId, windowLivenessOk, windowMatchesScope, type ObservedWindowFact, type ObserveSnapshot } from "./observe";
+import { appIdFor, provedMonitorCount, provenExcludedWindow, stableSequenceId, windowLivenessOk, windowMatchesScope, windowTypeFor, type ObservedWindowFact, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
 import type { ApplyOutcome } from "./apply-lane-types";
 import { applyHost, liveStaticProof, shellHost } from "./shell-host";
@@ -2736,6 +2736,41 @@ function cancelOwnedPhase2(state: RuntimeState): void {
     }
 }
 
+// Proven-exclusion release: core's release lane needs a homed,
+// represented window, so observe-excluded ledger windows (and
+// dialogs of excluded roots) strand without this. Reply-turn
+// only, never the signal turn; absence alone proves nothing.
+function releaseExcludedLedgered(state: RuntimeState, snapshot: ObserveSnapshot): void {
+    const visibility = state.visibility;
+    // Ordinary releases wait for overview/grab to end, like arrivals.
+    // Teardown and fatal releases use their own paths.
+    if (visibility === null || ownedVisibilityDeferred(state) !== null) {
+        return;
+    }
+    // Live proof first (liveness, then the exclusion predicate);
+    // the snapshot scan runs only for a proven candidate, and a
+    // closing/unmapped object never reaches a native show.
+    const released = visibility.releaseLedgeredWhere((win): boolean => {
+        if (!windowLivenessOk(win)) {
+            return false;
+        }
+        if (!provenExcludedWindow(
+            windowTypeFor(win).candidate,
+            state.scope.length > 0 ? appIdFor(win) : null,
+            state.scope,
+        )) {
+            return false;
+        }
+        const id = stableSequenceId(win);
+        return id !== null && !snapshot.windows.some((w) => w.win === id);
+    });
+    if (released) {
+        // No reply row carries an adapter-only release: owe one
+        // follow-up capture so core observes the ownership change.
+        scheduleCaptureWake(state);
+    }
+}
+
 // Owned two-phase apply (section 5): a controlled visibility
 // target splits the apply across one redraw. Phase 1 (inside
 // the intent gate, so nothing writes before the intent write
@@ -2759,6 +2794,7 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
         cancelOwnedPhase2(state);
     }
     if (state.ownedMode === true && state.visibilityArmed === true && state.visibility !== null) {
+        releaseExcludedLedgered(state, snapshot);
         // Split on live ledger state, not row presence: core
         // republishes a controlled target for every window on
         // every publication, so row presence alone would phase
