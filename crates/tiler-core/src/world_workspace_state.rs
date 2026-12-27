@@ -45,11 +45,14 @@ pub(crate) struct WorkspaceState {
     pub(crate) last_shared_carrier: Option<String>,
     /// Per-output selection revision: bumped by every executed
     /// view-changing selection on that output (the logical rotation
-    /// point in `retain_view_planned`). Swap rollback snapshots these
+    /// point in `retain_view_planned`) and by every proved external
+    /// native adoption on that output. Swap rollback snapshots these
     /// at swap commit (typed on the swap flights) to tell a
     /// still-valid newer selection from the swap-committed view after
     /// the newer selection's own binding has settled; views written
-    /// by settlement itself (rollback, echo adoption) never bump.
+    /// by settlement itself (rollback, genuine refusal) never bump.
+    /// Entries for outputs that are neither live nor referenced by a
+    /// retained swap flight prune at topology retention.
     pub(crate) select_revisions: BTreeMap<String, u64>,
     /// Planner-owned per-workspace tiling mode (absent means Tiled).
     pub(crate) tiling: BTreeMap<DomainKey, TilingMode>,

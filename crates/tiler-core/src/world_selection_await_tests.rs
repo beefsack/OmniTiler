@@ -17098,3 +17098,177 @@ fn focused_return_host_never_moves_window_republishes_same_op() {
         }
     }
 }
+
+/// The last shared carrier is Shared-session state. A requested
+/// mode token flip is restart-gated (the running engine keeps its
+/// startup scope), so the only live leave path is a caps-forced
+/// transition committing `settings.workspace_mode` (see
+/// `SettingsState::commit_prepared`); this test writes that field
+/// directly to simulate the committed transition, then drives
+/// ordinary reports. A report processed outside Shared must clear
+/// the carrier, so returning to Shared canonicalizes from the
+/// first live output instead of the stale carrier.
+#[test]
+fn shared_carrier_cleared_by_reports_outside_shared() {
+    let mut engine = shared_engine();
+    let screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    let windows = || vec![sfact("w1", "out-a", 0), sfact("w3", "out-b", 800)];
+    let boot = accepted(
+        &mut engine,
+        &report_multi(
+            1,
+            windows(),
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            screens.clone(),
+        ),
+    );
+    let ring: Vec<String> = boot
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    assert!(ring.len() >= 2, "shared ring: {ring:?}");
+    // Elect out-b as carrier: it alone survives a report and moves
+    // the shared view to the trailing workspace.
+    accepted(
+        &mut engine,
+        &report_multi(
+            2,
+            vec![sfact("w3", "out-b", 800)],
+            vec![],
+            Some(2),
+            Some(WorldCommand::SelectTrailing {
+                output: Some(OutputId("out-b".to_owned())),
+            }),
+            vec![],
+            "",
+            vec![screen("out-b", 800)],
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.last_shared_carrier.as_deref(),
+        Some("out-b"),
+        "premise: out-b elected carrier in the earlier Shared session"
+    );
+    // Caps-forced leave (see doc comment), then a both-live report
+    // processed outside Shared.
+    engine.connection.settings.workspace_mode =
+        crate::workspace_scope::WorkspaceMode::PerOutputLocal;
+    accepted(
+        &mut engine,
+        &report_multi(
+            3,
+            windows(),
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            screens.clone(),
+        ),
+    );
+    assert_eq!(
+        engine.world.workspace.last_shared_carrier, None,
+        "a report outside Shared clears the stale carrier"
+    );
+    // Diverge per-output views: out-a back to the ring head.
+    let selected = accepted(
+        &mut engine,
+        &report_multi(
+            4,
+            windows(),
+            vec![],
+            Some(4),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: WorkspaceId(ring[0].clone()),
+            }),
+            vec![],
+            "",
+            screens.clone(),
+        ),
+    );
+    let view = |reply: &crate::world_report::WorldReplyV4, output: &str| {
+        reply
+            .outputs
+            .iter()
+            .find(|row| row.output.0 == output)
+            .and_then(|row| row.logical_view.clone())
+    };
+    assert_eq!(view(&selected, "out-a").as_deref(), Some(ring[0].as_str()));
+    assert_eq!(view(&selected, "out-b").as_deref(), Some(ring[1].as_str()));
+    accepted(
+        &mut engine,
+        &report_multi(
+            5,
+            windows(),
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            screens.clone(),
+        ),
+    );
+    // Return to Shared and let convergence run twice.
+    engine.connection.settings.workspace_mode = crate::workspace_scope::WorkspaceMode::Shared;
+    accepted(
+        &mut engine,
+        &report_multi(
+            6,
+            windows(),
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            screens.clone(),
+        ),
+    );
+    let shared_reply = accepted(
+        &mut engine,
+        &report_multi(
+            7,
+            windows(),
+            vec![],
+            None,
+            None,
+            vec![],
+            "",
+            screens.clone(),
+        ),
+    );
+    assert_eq!(
+        view(&shared_reply, "out-a").as_deref(),
+        Some(ring[0].as_str()),
+        "first live output supplies the shared view on return"
+    );
+    // Canonicalization is asserted on the retained views: the
+    // reply's per-output logical_view still carries the retained
+    // selection flight from the simulated interval, which is a
+    // separate publication lane from carrier canonicalization.
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-b")
+            .map(String::as_str),
+        Some(ring[0].as_str()),
+        "stale carrier must not bias canonical selection on return"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(ring[0].as_str())
+    );
+}

@@ -792,24 +792,41 @@ impl WorldTransaction<'_> {
             // Settle to observed; the retained logical mapping persists
             // (rolled back above for the wholly-unarrived case).
             // Terminal settlement always retires this leg's refill
-            // child; only a rollback retires the swap's parent View
-            // flight (arrival leaves it to the view-proof lane). The
-            // rollback records its typed parent in scratch so the
-            // View retires on this report whether it already sits in
-            // `keep` (removed here) or is processed later in the pass
-            // (dropped on the record in settle_rest): one causal
-            // event, no retained-vector order assumption.
+            // child; only a rollback that actually reverted the
+            // swap's parent target output away from the parent
+            // target workspace retires the parent View flight (and
+            // the swap pending focus). When the arrived peer stays
+            // shown on that output, the parent View must stay so
+            // the host is still asked to switch to it and focus
+            // can follow; a sibling leg rolling back later in the
+            // same pass re-evaluates after its own view restore.
+            // A retiring rollback records its typed parent in
+            // scratch so the View retires on this report whether it
+            // already sits in `keep` (removed here) or is processed
+            // later in the pass (dropped on the record in
+            // settle_rest): one causal event, no retained-vector
+            // order assumption.
             let rolled_back =
                 arrived == 0 && !retained.migration_initial_empty && !pruned.is_empty();
             let swap_parent_op = retained
                 .swap
                 .as_ref()
                 .map(|flight| flight.parent_op.clone());
+            let parent_still_shown = retained.swap.as_ref().is_some_and(|flight| {
+                self.world
+                    .workspace
+                    .views
+                    .get(&flight.parent_target_output.0)
+                    .is_some_and(|view| view == &flight.parent_target_workspace)
+            });
             keep.retain(|r| {
                 !(matches!(&r.target.kind, TransferKind::View)
                     && r.migration_parent_op.as_deref() == Some(op.as_str()))
             });
-            if rolled_back && let Some(parent) = &swap_parent_op {
+            if rolled_back
+                && !parent_still_shown
+                && let Some(parent) = &swap_parent_op
+            {
                 self.scratch.swap_rollbacks.insert(parent.clone());
                 keep.retain(|r| {
                     !(matches!(&r.target.kind, TransferKind::View)

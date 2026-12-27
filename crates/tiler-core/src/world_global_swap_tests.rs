@@ -2564,29 +2564,13 @@ fn global_unique_swap_partial_failure_async_arrival_stays_visible() {
 #[test]
 fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
     for empty_a in [true, false] {
-        let (mut engine, ring_a, ring_b, mut windows) = swap_history_scene();
-        // Occupy both Previous spares with real windows homed there
-        // (member homes seeded as admission-while-shown leaves them),
-        // so the trailing lifecycle keeps their ring rows occupied
-        // through the swap lag instead of pruning interior empties.
-        for (window, output, x, spare) in [
-            ("win-sa", "out-a", 100, &ring_a[1]),
-            ("win-sb", "out-b", 900, &ring_b[1]),
-        ] {
-            engine.world.workspace.members.insert(
-                WindowId(window.to_owned()),
-                crate::world_members::MemberState {
-                    home: crate::session::DomainKey {
-                        output: OutputId(output.to_owned()),
-                        workspace: crate::directional::WorkspaceId(spare.clone()),
-                    },
-                    floating: false,
-                    minimized: false,
-                    geometry: None,
-                },
-            );
-            windows.push(fact(window, output, x));
-        }
+        let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+        // Occupy both Previous spares through production admission
+        // (select the spare, admit its window while shown, select
+        // home back), so the trailing lifecycle keeps their ring
+        // rows occupied through the swap lag instead of pruning
+        // interior empties.
+        let windows = occupy_history_spares(&mut engine, &ring_a, &ring_b, &windows, 9);
         let closed_window = if empty_a { "win-a" } else { "win-b" };
         let remaining: Vec<WindowFact> = windows
             .iter()
@@ -2594,8 +2578,8 @@ fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
             .cloned()
             .collect();
         let mut close_report = report(
-            9,
-            9,
+            15,
+            15,
             two_screens(),
             remaining.clone(),
             vec![],
@@ -2623,8 +2607,8 @@ fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
         let swapped = accepted(
             &mut engine,
             &report(
-                10,
-                10,
+                16,
+                16,
                 two_screens(),
                 remaining.clone(),
                 vec![],
@@ -2653,8 +2637,8 @@ fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
         accepted(
             &mut engine,
             &report(
-                11,
-                11,
+                17,
+                17,
                 two_screens(),
                 remaining.clone(),
                 vec![],
@@ -2680,8 +2664,8 @@ fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
         }
         // Refusal of the single occupied flight.
         let mut failed = report(
-            12,
-            12,
+            18,
+            18,
             two_screens(),
             remaining.clone(),
             vec![],
@@ -2730,7 +2714,7 @@ fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
         }
         // Exercise Previous on both outputs: each resolves its
         // restored toggle to the occupied spare that survived the lag.
-        for (seq, (output, spare)) in (13..).zip([("out-a", &ring_a[1]), ("out-b", &ring_b[1])]) {
+        for (seq, (output, spare)) in (19..).zip([("out-a", &ring_a[1]), ("out-b", &ring_b[1])]) {
             let toggled = accepted(
                 &mut engine,
                 &report(
@@ -2740,7 +2724,7 @@ fn global_unique_half_empty_swap_refusal_restores_both_previous_toggles() {
                     remaining.clone(),
                     vec![],
                     "",
-                    Some(20 + seq - 12),
+                    Some(20 + seq - 18),
                     Some(WorldCommand::SelectPrevious {
                         output: Some(OutputId(output.to_owned())),
                     }),
@@ -3431,6 +3415,1124 @@ fn global_unique_swap_overlap_disjoint_four_way_first_refusal_restores() {
         assert_eq!(
             occurrences, 1,
             "{home} ringed {occurrences}x after disjoint refusal"
+        );
+    }
+}
+
+/// Occupy both history spares through production admission: select
+/// the spare, admit its window while the spare is shown (so the
+/// window homes there), then select home back. Returns every window
+/// fact including the spare windows. Report seqs start at
+/// `first_seq`; command seqs stay below the swap command (20) the
+/// callers issue next.
+fn occupy_history_spares(
+    engine: &mut WorldEngine,
+    ring_a: &[String],
+    ring_b: &[String],
+    windows: &[WindowFact],
+    first_seq: u64,
+) -> Vec<WindowFact> {
+    let mut windows = windows.to_vec();
+    let mut seq = first_seq;
+    for (window, output, x, spare, home) in [
+        ("win-sa", "out-a", 100, &ring_a[1], &ring_a[0]),
+        ("win-sb", "out-b", 900, &ring_b[1], &ring_b[0]),
+    ] {
+        let cmd = |seq: u64| 13 + (seq - first_seq) + 1;
+        accepted(
+            engine,
+            &report(
+                seq,
+                seq,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                Some(cmd(seq)),
+                Some(swap_command(output, spare)),
+            ),
+        );
+        seq += 1;
+        windows.push(fact(window, output, x));
+        accepted(
+            engine,
+            &report(
+                seq,
+                seq,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+        let member = engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId(window.to_owned()))
+            .unwrap_or_else(|| panic!("{window} member missing after admission"));
+        assert_eq!(
+            (
+                member.home.output.0.as_str(),
+                member.home.workspace.0.as_str()
+            ),
+            (output, spare.as_str()),
+            "{window} must home on the still-shown spare {spare}"
+        );
+        seq += 1;
+        accepted(
+            engine,
+            &report(
+                seq,
+                seq,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                Some(cmd(seq)),
+                Some(swap_command(output, home)),
+            ),
+        );
+        seq += 1;
+    }
+    windows
+}
+
+fn host_owned_two_natives(
+    current_a: &str,
+    current_b: &str,
+) -> Vec<crate::world_report::NativeObservation> {
+    vec![
+        host_owned_native_row("out-a", &["native-a-0", "native-a-1"], current_a),
+        host_owned_native_row("out-b", &["native-b-0", "native-b-1"], current_b),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_owned_member_attempt(
+    op: &str,
+    window: &str,
+    target_output: &str,
+    target_workspace: &str,
+    refused: bool,
+    pre_output: &str,
+    pre_native: &str,
+    post_output: &str,
+    post_native: &str,
+) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition: if refused {
+            FrameSetter::Refused.into()
+        } else {
+            FrameSetter::Accepted.into()
+        },
+        pre: Some(native_ref(pre_output, pre_native)),
+        post: Some(native_ref(post_output, post_native)),
+        attempt_ms: 5,
+    }
+}
+
+/// Native switch on the swap command output after the swap commits:
+/// the user pager-switches out-a to its own spare desktop while the
+/// swap is in flight. Settlement adopts that proved external view
+/// and retires the parent View; when a swap leg then refuses, the
+/// rollback must not overwrite the user's native switch back to
+/// the pre-swap view.
+#[test]
+fn global_unique_host_owned_swap_refusal_preserves_native_switch_on_out_a() {
+    let (mut engine, view_a, view_b) = host_owned_swap_scene();
+    let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        3,
+        3,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    let swapped = accepted(&mut engine, &swap);
+    assert_eq!(view_of(&swapped, "out-a").as_deref(), Some(view_b.as_str()));
+    let rev_after_swap = engine.world.workspace.select_revisions["out-a"];
+    // User natively switches out-a to its spare desktop.
+    let natives1 = host_owned_two_natives("native-a-1", "native-b-0");
+    let mut switched = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    switched.native = natives1.clone();
+    let reply = accepted(&mut engine, &switched);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "premise: native switch on out-a adopted"
+    );
+    assert_ne!(
+        engine.world.workspace.select_revisions["out-a"], rev_after_swap,
+        "premise: proved external adoption bumps out-a selection revision"
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-20"),
+        "premise: external adoption retires the swap parent View"
+    );
+    // Swap-a refuses with its member still on out-a.
+    let mut failed = report(
+        5,
+        5,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.native = natives1.clone();
+    failed.member_attempts = vec![host_owned_member_attempt(
+        "op-20-swap-a",
+        "win-a",
+        "out-b",
+        &view_a,
+        true,
+        "out-a",
+        "native-a-0",
+        "out-a",
+        "native-a-0",
+    )];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "rollback must not clobber the user's native switch on out-a"
+    );
+    assert!(
+        engine.world.workspace.mapping["out-a"].contains(&view_a),
+        "refused unit still restores to out-a ring: {:?}",
+        engine.world.workspace.mapping["out-a"]
+    );
+    let mut calm = report(6, 6, two_screens(), home_windows, vec![], "", None, None);
+    calm.native = natives1;
+    let reply = accepted(&mut engine, &calm);
+    assert_eq!(view_of(&reply, "out-a").as_deref(), Some(spare_a.as_str()));
+}
+
+/// Half-empty swap, idle native switch on the peer output: the sole
+/// leg targets the command output, so no flight owns the peer and
+/// idle adoption takes the user's pager switch on out-b while the
+/// swap is in flight. When the sole leg then refuses, its rollback
+/// restores ring membership but must not overwrite that switch.
+#[test]
+fn global_unique_host_owned_half_empty_swap_refusal_preserves_native_switch_on_out_b() {
+    let mut engine = host_owned_swap_engine();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let mut first = report(1, 1, two_screens(), vec![], vec![], "", None, None);
+    first.native = natives0.clone();
+    let reply = accepted(&mut engine, &first);
+    let view_a = view_of(&reply, "out-a").expect("view a");
+    let view_b = view_of(&reply, "out-b").expect("view b");
+    let mut second = report(
+        2,
+        2,
+        two_screens(),
+        vec![host_owned_window("win-b", "out-b", "native-b-0", 800)],
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    second.native = natives0.clone();
+    accepted(&mut engine, &second);
+    let spare_b = engine.world.workspace.mapping["out-b"][1].clone();
+    let windows = vec![host_owned_window("win-b", "out-b", "native-b-0", 800)];
+    let mut swap = report(
+        3,
+        3,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    let swapped = accepted(&mut engine, &swap);
+    assert_eq!(
+        swapped
+            .transfers
+            .iter()
+            .filter(|t| matches!(t.kind, TransferKind::Migration))
+            .map(|t| t.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["op-20-swap-b"],
+        "premise: only the occupied peer mints a flight"
+    );
+    let rev_after_swap = engine.world.workspace.select_revisions["out-b"];
+    // User natively switches out-b to its spare desktop.
+    let natives1 = host_owned_two_natives("native-a-0", "native-b-1");
+    let mut switched = report(4, 4, two_screens(), windows.clone(), vec![], "", None, None);
+    switched.native = natives1.clone();
+    let reply = accepted(&mut engine, &switched);
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(spare_b.as_str()),
+        "premise: idle native switch on out-b adopted"
+    );
+    assert_ne!(
+        engine.world.workspace.select_revisions["out-b"], rev_after_swap,
+        "premise: idle adoption bumps out-b selection revision"
+    );
+    // The sole leg refuses.
+    let mut failed = report(5, 5, two_screens(), windows, vec![], "", None, None);
+    failed.native = natives1;
+    failed.member_attempts = vec![host_owned_member_attempt(
+        "op-20-swap-b",
+        "win-b",
+        "out-a",
+        &view_b,
+        true,
+        "out-b",
+        "native-b-0",
+        "out-b",
+        "native-b-0",
+    )];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(spare_b.as_str()),
+        "rollback must not clobber the user's native switch on out-b"
+    );
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_a.as_str()),
+        "sole-leg rollback restores the peer workspace to out-a"
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-20"),
+        "sole-leg rollback reverted the parent target: parent View must retire"
+    );
+}
+
+fn host_owned_focused_swap_scene() -> (WorldEngine, String, String) {
+    let mut engine = host_owned_swap_engine();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let mut first = report(1, 1, two_screens(), vec![], vec![], "", None, None);
+    first.native = natives0.clone();
+    let reply = accepted(&mut engine, &first);
+    let view_a = view_of(&reply, "out-a").expect("view a");
+    let view_b = view_of(&reply, "out-b").expect("view b");
+    let windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut second = report(
+        2,
+        2,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    second.native = natives0.clone();
+    accepted(&mut engine, &second);
+    let mut third = report(
+        3,
+        3,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        "win-b",
+        None,
+        None,
+    );
+    third.native = natives0.clone();
+    accepted(&mut engine, &third);
+    (engine, view_a, view_b)
+}
+
+/// Partial swap refusal, host-owned: the parent View flight and the
+/// swap pending focus retire only when the rollback actually
+/// reverts the parent target output away from the parent target
+/// workspace. When the refused leg's peer has arrived and stays
+/// shown on the command output (both settling orders), the parent
+/// View stays to switch that output and focus still follows.
+/// When the mirror leg refuses, the parent target workspace leaves
+/// the command output, so both retire.
+#[test]
+fn global_unique_host_owned_partial_swap_refusal_keeps_parent_only_when_peer_stays_shown() {
+    for refuse_a in [true, false] {
+        for order in [0u8, 1, 2] {
+            let label = format!("refuse_a={refuse_a} order={order}");
+            let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+            let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+            let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+            let spare_b = engine.world.workspace.mapping["out-b"][1].clone();
+            let home_windows = vec![
+                host_owned_window("win-a", "out-a", "native-a-0", 0),
+                host_owned_window("win-b", "out-b", "native-b-0", 800),
+            ];
+            let mut swap = report(
+                4,
+                4,
+                two_screens(),
+                home_windows.clone(),
+                vec![],
+                "",
+                Some(20),
+                Some(swap_command("out-a", &view_b)),
+            );
+            swap.native = natives0.clone();
+            accepted(&mut engine, &swap);
+            let pending = engine.world.focus.pending_focus.clone();
+            assert_eq!(
+                pending.as_ref().and_then(|p| p.cmd_seq),
+                Some(20),
+                "{label}: premise swap pending focus"
+            );
+            let (arrived_windows, refused_attempt, arrived_attempt) = if refuse_a {
+                (
+                    vec![
+                        host_owned_window("win-a", "out-a", "native-a-0", 0),
+                        host_owned_window("win-b", "out-a", "native-a-0", 800),
+                    ],
+                    host_owned_member_attempt(
+                        "op-20-swap-a",
+                        "win-a",
+                        "out-b",
+                        &view_a,
+                        true,
+                        "out-a",
+                        "native-a-0",
+                        "out-a",
+                        "native-a-0",
+                    ),
+                    host_owned_member_attempt(
+                        "op-20-swap-b",
+                        "win-b",
+                        "out-a",
+                        &view_b,
+                        false,
+                        "out-b",
+                        "native-b-0",
+                        "out-a",
+                        "native-a-0",
+                    ),
+                )
+            } else {
+                (
+                    vec![
+                        host_owned_window("win-a", "out-b", "native-b-0", 0),
+                        host_owned_window("win-b", "out-b", "native-b-0", 800),
+                    ],
+                    host_owned_member_attempt(
+                        "op-20-swap-b",
+                        "win-b",
+                        "out-a",
+                        &view_b,
+                        true,
+                        "out-b",
+                        "native-b-0",
+                        "out-b",
+                        "native-b-0",
+                    ),
+                    host_owned_member_attempt(
+                        "op-20-swap-a",
+                        "win-a",
+                        "out-b",
+                        &view_a,
+                        false,
+                        "out-a",
+                        "native-a-0",
+                        "out-b",
+                        "native-b-0",
+                    ),
+                )
+            };
+            let mut seq = 5u64;
+            let mut refusal_focus_kept = false;
+            if order == 1 {
+                let mut arrived = report(
+                    seq,
+                    seq,
+                    two_screens(),
+                    arrived_windows.clone(),
+                    vec![],
+                    "",
+                    None,
+                    None,
+                );
+                arrived.native = natives0.clone();
+                arrived.member_attempts = vec![arrived_attempt.clone()];
+                accepted(&mut engine, &arrived);
+                seq += 1;
+            } else if order == 2 {
+                // Refusal first: the peer has not arrived yet, so the
+                // ordinary arrival-equality lane cannot retire the
+                // pending focus. It must survive this report (and
+                // republish) exactly when the parent target stays
+                // shown on the command output.
+                let mut refused = report(
+                    seq,
+                    seq,
+                    two_screens(),
+                    home_windows.clone(),
+                    vec![],
+                    "",
+                    None,
+                    None,
+                );
+                refused.native = natives0.clone();
+                refused.member_attempts = vec![refused_attempt.clone()];
+                let reply = accepted(&mut engine, &refused);
+                refusal_focus_kept = engine
+                    .world
+                    .focus
+                    .pending_focus
+                    .as_ref()
+                    .is_some_and(|p| p.cmd_seq == Some(20) && p.target.0 == "win-b")
+                    && reply.focus_request.as_ref().and_then(|f| f.cmd_seq) == Some(20);
+                if !refuse_a {
+                    assert!(
+                        engine.world.focus.pending_focus.is_none(),
+                        "{label}: refusal-first mirror refusal clears pending focus"
+                    );
+                }
+                seq += 1;
+            }
+            let mut failed = report(
+                seq,
+                seq,
+                two_screens(),
+                arrived_windows.clone(),
+                vec![],
+                "",
+                None,
+                None,
+            );
+            failed.native = natives0.clone();
+            let mut attempts = vec![refused_attempt];
+            if order == 0 {
+                attempts.push(arrived_attempt);
+            }
+            failed.member_attempts = attempts;
+            let reply = accepted(&mut engine, &failed);
+            let parent_retained = engine
+                .world
+                .settlement
+                .retained
+                .iter()
+                .any(|r| r.target.operation_id == "op-20");
+            let parent_published = reply.transfers.iter().any(|t| t.operation_id == "op-20");
+            if refuse_a {
+                assert_eq!(
+                    view_of(&reply, "out-a").as_deref(),
+                    Some(view_b.as_str()),
+                    "{label}: arrived peer stays shown on out-a"
+                );
+                assert_eq!(
+                    view_of(&reply, "out-b").as_deref(),
+                    Some(spare_b.as_str()),
+                    "{label}: refused side falls back to its ring head"
+                );
+                assert!(
+                    parent_retained,
+                    "{label}: parent View must stay while its target stays shown"
+                );
+                assert!(
+                    parent_published,
+                    "{label}: refusal reply must still publish the parent View switch: {:?}",
+                    reply.transfers
+                );
+                // In same-report and arrival-first orders the pending
+                // focus retires through the ordinary arrival-equality
+                // lane once the peer arrives (the request already
+                // published with the swap); the refusal-first order
+                // above is where rollback clearing is observable.
+                if order == 2 {
+                    assert!(
+                        refusal_focus_kept,
+                        "{label}: swap focus must survive the refusal while its peer has not arrived"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    view_of(&reply, "out-b").as_deref(),
+                    Some(view_a.as_str()),
+                    "{label}: arrived peer stays shown on out-b"
+                );
+                assert_eq!(
+                    view_of(&reply, "out-a").as_deref(),
+                    Some(spare_a.as_str()),
+                    "{label}: parent target reverts to the out-a ring head"
+                );
+                assert!(
+                    !parent_retained,
+                    "{label}: parent View must retire when its target leaves out-a"
+                );
+                assert!(
+                    !parent_published,
+                    "{label}: refusal reply must not republish the retired parent"
+                );
+                assert!(
+                    engine.world.focus.pending_focus.is_none(),
+                    "{label}: focus must not follow a workspace that is no longer shown"
+                );
+            }
+            seq += 1;
+            let mut calm = report(
+                seq,
+                seq,
+                two_screens(),
+                arrived_windows,
+                vec![],
+                "",
+                None,
+                None,
+            );
+            calm.native = natives0;
+            let reply = accepted(&mut engine, &calm);
+            if refuse_a {
+                assert_eq!(
+                    view_of(&reply, "out-a").as_deref(),
+                    Some(view_b.as_str()),
+                    "{label}: arrived peer still shown after calm report"
+                );
+                assert!(
+                    engine
+                        .world
+                        .settlement
+                        .retained
+                        .iter()
+                        .any(|r| r.target.operation_id == "op-20"),
+                    "{label}: parent View still retained after calm report"
+                );
+            } else {
+                assert_eq!(
+                    view_of(&reply, "out-b").as_deref(),
+                    Some(view_a.as_str()),
+                    "{label}: arrived peer still shown after calm report"
+                );
+            }
+        }
+    }
+}
+
+/// Native-free partial refusal focus: when the arrived peer stays
+/// shown on the command output, the swap pending focus publishes
+/// in the refusal reply; when the mirror leg refuses and the
+/// parent target leaves that output, it does not.
+#[test]
+fn global_unique_swap_partial_refusal_focus_follows_only_when_peer_stays_shown() {
+    for refuse_a in [true, false] {
+        let mut engine = global_unique_engine();
+        let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+        let first = accepted(
+            &mut engine,
+            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+        );
+        let home_a = view_of(&first, "out-a").expect("home a");
+        let home_b = view_of(&first, "out-b").expect("home b");
+        accepted(
+            &mut engine,
+            &report(
+                2,
+                2,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        accepted(
+            &mut engine,
+            &report(
+                3,
+                3,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "win-b",
+                None,
+                None,
+            ),
+        );
+        accepted(
+            &mut engine,
+            &report(4, 4, two_screens(), windows.clone(), vec![], "", None, None),
+        );
+        accepted(
+            &mut engine,
+            &report(
+                5,
+                5,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                Some(20),
+                Some(swap_command("out-a", &home_b)),
+            ),
+        );
+        assert_eq!(
+            engine
+                .world
+                .focus
+                .pending_focus
+                .as_ref()
+                .and_then(|p| p.cmd_seq),
+            Some(20),
+            "refuse_a={refuse_a}: premise swap pending focus"
+        );
+        let (arrived_windows, refused_attempt) = if refuse_a {
+            (
+                vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 0)],
+                member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &home_a),
+            )
+        } else {
+            (
+                vec![fact("win-a", "out-b", 800), fact("win-b", "out-b", 800)],
+                member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &home_b),
+            )
+        };
+        let mut failed = report(6, 6, two_screens(), arrived_windows, vec![], "", None, None);
+        failed.member_attempts = vec![refused_attempt];
+        let reply = accepted(&mut engine, &failed);
+        if refuse_a {
+            assert_eq!(view_of(&reply, "out-a").as_deref(), Some(home_b.as_str()));
+            // Same-report native-free: the arrived peer proves the
+            // parent target in this pass and the pending focus
+            // retires through the arrival-equality lane; the
+            // rollback-clearing discriminator is the refusal-first
+            // block below, where neither lane can fire yet.
+        } else {
+            assert_eq!(view_of(&reply, "out-b").as_deref(), Some(home_a.as_str()));
+            assert_ne!(view_of(&reply, "out-a").as_deref(), Some(home_b.as_str()));
+            assert_ne!(
+                reply.focus_request.as_ref().and_then(|f| f.cmd_seq),
+                Some(20),
+                "focus must not follow a parent target that left the command output"
+            );
+            assert!(engine.world.focus.pending_focus.is_none());
+        }
+    }
+    // Refusal first (native-free): leg-a refuses while win-b is
+    // still on out-b. The parent target workspace stays shown on
+    // out-a, so the pending focus must survive the refusal report
+    // and republish; the arrival-equality lane cannot fire yet.
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+    );
+    let home_a = view_of(&first, "out-a").expect("home a");
+    let home_b = view_of(&first, "out-b").expect("home b");
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(4, 4, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &home_b)),
+        ),
+    );
+    let mut refused = report(6, 6, two_screens(), windows.clone(), vec![], "", None, None);
+    refused.member_attempts = vec![member_refused_swap(
+        "op-20-swap-a",
+        "win-a",
+        "out-a",
+        "out-b",
+        &home_a,
+    )];
+    let reply = accepted(&mut engine, &refused);
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .and_then(|p| p.cmd_seq),
+        Some(20),
+        "pending focus survives a refusal whose peer stays shown"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().and_then(|f| f.cmd_seq),
+        Some(20),
+        "focus republishes in the refusal reply"
+    );
+    // The native-free parent View settles from the logical view in
+    // this same pass, so retention is not observable here (the
+    // host-owned test above asserts retention and publication);
+    // the pending focus above is the native-free discriminator.
+    let arrived = report(
+        7,
+        7,
+        two_screens(),
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 0)],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    let reply = accepted(&mut engine, &arrived);
+    assert_eq!(view_of(&reply, "out-a").as_deref(), Some(home_b.as_str()));
+}
+
+/// Both occupied legs refuse: views and Previous toggles restore
+/// on both outputs, and SelectPrevious resolves each restored
+/// toggle to its occupied spare. (Restored coverage for the
+/// pre-rollback both-refuse toggle path.)
+#[test]
+fn global_unique_swap_both_occupied_refusal_restores_previous_toggles() {
+    let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+    let windows = occupy_history_spares(&mut engine, &ring_a, &ring_b, &windows, 9);
+    accepted(
+        &mut engine,
+        &report(
+            15,
+            15,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &ring_b[0])),
+        ),
+    );
+    let mut failed = report(
+        16,
+        16,
+        two_screens(),
+        windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.member_attempts = vec![
+        member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &ring_a[0]),
+        member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &ring_b[0]),
+    ];
+    let rolled = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&rolled, "out-a").as_deref(),
+        Some(ring_a[0].as_str())
+    );
+    assert_eq!(
+        view_of(&rolled, "out-b").as_deref(),
+        Some(ring_b[0].as_str())
+    );
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-20"),
+        "both-refuse rollback must retire the parent View"
+    );
+    for (output, spare) in [("out-a", &ring_a[1]), ("out-b", &ring_b[1])] {
+        assert_eq!(
+            engine.world.workspace.history.logical_previous(output),
+            Some(spare.clone()),
+            "{output} Previous toggle restored after both-refuse rollback"
+        );
+        let seq = if output == "out-a" { 17 } else { 19 };
+        let toggled = accepted(
+            &mut engine,
+            &report(
+                seq,
+                seq,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                Some(20 + seq - 16),
+                Some(WorldCommand::SelectPrevious {
+                    output: Some(OutputId(output.to_owned())),
+                }),
+            ),
+        );
+        assert_eq!(
+            view_of(&toggled, output).as_deref(),
+            Some(spare.as_str()),
+            "{output} SelectPrevious toggles to the restored spare"
+        );
+        accepted(
+            &mut engine,
+            &report(
+                seq + 1,
+                seq + 1,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+    }
+}
+
+/// Selection revisions are per-output swap-rollback guards: entries
+/// for disconnected outputs with no retained swap referencing them
+/// prune on disconnect, while a retained (held) swap keeps the
+/// entry its rollback snapshot still needs.
+#[test]
+fn select_revisions_pruned_on_disconnect_unless_retained_swap_references_output() {
+    // No retained swap: the disconnected output entry prunes.
+    {
+        let mut engine = global_unique_engine();
+        let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+        accepted(
+            &mut engine,
+            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+        );
+        accepted(
+            &mut engine,
+            &report(
+                2,
+                2,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        accepted(
+            &mut engine,
+            &report(
+                3,
+                3,
+                two_screens(),
+                windows.clone(),
+                vec![],
+                "",
+                Some(10),
+                Some(WorldCommand::SelectTrailing {
+                    output: Some(OutputId("out-b".to_owned())),
+                }),
+            ),
+        );
+        assert!(
+            engine
+                .world
+                .workspace
+                .select_revisions
+                .contains_key("out-b"),
+            "premise: out-b selection recorded a revision"
+        );
+        accepted(
+            &mut engine,
+            &report(
+                4,
+                4,
+                vec![screen("out-a", 0)],
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+        assert!(
+            !engine
+                .world
+                .workspace
+                .select_revisions
+                .contains_key("out-b"),
+            "disconnected output revision pruned: {:?}",
+            engine.world.workspace.select_revisions
+        );
+    }
+    // Retained swap referencing the disconnected target: entry kept
+    // while the leg holds, pruned after it settles.
+    {
+        let mut engine = global_unique_engine();
+        let first = accepted(
+            &mut engine,
+            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+        );
+        let home_a = view_of(&first, "out-a").expect("home a");
+        let home_b = view_of(&first, "out-b").expect("home b");
+        accepted(
+            &mut engine,
+            &report(
+                2,
+                2,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        accepted(
+            &mut engine,
+            &report(
+                3,
+                3,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                "",
+                Some(20),
+                Some(swap_command("out-a", &home_b)),
+            ),
+        );
+        assert!(
+            engine
+                .world
+                .workspace
+                .select_revisions
+                .contains_key("out-b")
+        );
+        let mut unplugged = report(
+            4,
+            4,
+            vec![screen("out-a", 0)],
+            vec![fact("win-a", "out-a", 0)],
+            vec![],
+            "",
+            None,
+            None,
+        );
+        unplugged.member_attempts = vec![member_refused_swap(
+            "op-20-swap-a",
+            "win-a",
+            "out-a",
+            "out-b",
+            &home_a,
+        )];
+        accepted(&mut engine, &unplugged);
+        assert!(
+            engine
+                .world
+                .settlement
+                .retained
+                .iter()
+                .any(|r| r.target.operation_id == "op-20-swap-a"),
+            "premise: sole leg held across the disconnect"
+        );
+        assert!(
+            engine
+                .world
+                .workspace
+                .select_revisions
+                .contains_key("out-b"),
+            "retained swap keeps its target revision: {:?}",
+            engine.world.workspace.select_revisions
+        );
+        let restored = accepted(
+            &mut engine,
+            &report(
+                5,
+                5,
+                two_screens(),
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+        assert_eq!(
+            view_of(&restored, "out-a").as_deref(),
+            Some(home_a.as_str()),
+            "held rollback restores on return"
+        );
+        assert_eq!(
+            view_of(&restored, "out-b").as_deref(),
+            Some(home_b.as_str())
+        );
+        accepted(
+            &mut engine,
+            &report(
+                6,
+                6,
+                vec![screen("out-a", 0)],
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                "",
+                None,
+                None,
+            ),
+        );
+        assert!(
+            !engine
+                .world
+                .workspace
+                .select_revisions
+                .contains_key("out-b"),
+            "settled swap no longer retains the disconnected revision"
         );
     }
 }

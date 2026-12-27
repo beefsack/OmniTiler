@@ -539,6 +539,14 @@ impl WorldTransaction<'_> {
                 .workspace
                 .views
                 .insert(output.clone(), candidate.clone());
+            // Proved external selection: bump so a pending swap
+            // rollback does not overwrite this native switch.
+            *self
+                .world
+                .workspace
+                .select_revisions
+                .entry(output.clone())
+                .or_default() += 1;
             let ring = self
                 .world
                 .workspace

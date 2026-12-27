@@ -2327,15 +2327,20 @@ fn step_held(
 /// before the readable out-b screen, but Shared selection fans out
 /// only over real screens. The held mirror must not become the
 /// canonical carrier and undo the same-report select in post.
+/// Post convergence runs before commands on the select report, so
+/// the carrier election at the end of that report is what the
+/// following held report exercises: without the real-screen-only
+/// election the held out-a mirror wins carrier and overrides the
+/// executed select there.
 #[test]
 fn shared_held_row_does_not_override_same_report_select() {
     let (mut engine, _out_a, out_b, _win_a, win_b, ring0) = shared_pair();
     let reply = step_held(
         &mut engine,
         2,
-        vec![out_b],
+        vec![out_b.clone()],
         vec![held_row("out-a", 0)],
-        vec![win_b],
+        vec![win_b.clone()],
         Some(trailing_cmd("out-b")),
     );
     assert_eq!(ring_of(&reply, "out-b"), ring0);
@@ -2343,6 +2348,19 @@ fn shared_held_row_does_not_override_same_report_select() {
         view_of(&reply, "out-b").as_deref(),
         Some(ring0[1].as_str()),
         "select executed on the readable screen wins over the held mirror"
+    );
+    let held = step_held(
+        &mut engine,
+        3,
+        vec![out_b],
+        vec![held_row("out-a", 0)],
+        vec![win_b],
+        None,
+    );
+    assert_eq!(
+        view_of(&held, "out-b").as_deref(),
+        Some(ring0[1].as_str()),
+        "carrier elected on the select report must not revert to the held mirror"
     );
 }
 

@@ -87,12 +87,12 @@ impl WorldTransaction<'_> {
                 && let Some(logical) = self.native_logical(out, workspace.as_str())
                 && self.known_workspace(out, &logical)
             {
-                self.record_proved_observed_view_and_reconcile_logical(out, &logical);
+                self.record_proved_observed_view_and_reconcile_logical(out, &logical, false);
             } else if let crate::world_report::ViewRef::Detached(surface) = pre
                 && let Some(logical) = self.unique_detached_member_home(surface)
                 && self.known_workspace(out, &logical)
             {
-                self.record_proved_observed_view_and_reconcile_logical(out, &logical);
+                self.record_proved_observed_view_and_reconcile_logical(out, &logical, false);
             }
         }
     }

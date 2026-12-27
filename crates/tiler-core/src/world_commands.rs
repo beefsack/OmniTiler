@@ -653,6 +653,8 @@ impl WorldTransaction<'_> {
                                 detached_destination: None,
                                 swap: Some(SwapFlight {
                                     parent_op: swap_parent.clone(),
+                                    parent_target_output: out_a.clone(),
+                                    parent_target_workspace: plan.target.clone(),
                                     peer_workspace: plan.target.clone(),
                                     source_select_seq: select_seq_a,
                                     target_select_seq: select_seq_b,
@@ -692,6 +694,8 @@ impl WorldTransaction<'_> {
                                 detached_destination: None,
                                 swap: Some(SwapFlight {
                                     parent_op: swap_parent.clone(),
+                                    parent_target_output: out_a.clone(),
+                                    parent_target_workspace: plan.target.clone(),
                                     peer_workspace: plan.active_current.clone(),
                                     source_select_seq: select_seq_b,
                                     target_select_seq: select_seq_a,

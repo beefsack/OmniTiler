@@ -71,20 +71,22 @@ impl ViewPredecessor {
 /// fought indefinitely, and a steady capture never authorizes a retry.
 pub(crate) const MAX_LIFETIME_RECOVERY_RETRIES: u8 = 3;
 
-/// Typed identity of one GlobalUnique swap leg (and of the swap's
-/// parent `View` flight): the parent operation whose selection
-/// binding and View flight a rollback must revoke, the peer workspace
-/// swapped into this flight's source output, and the per-output
-/// selection revisions captured at swap commit. A select executed
-/// after the swap bumps its output's revision (see
-/// `WorkspaceState::select_revisions`), so rollback can tell a
-/// still-valid newer selection from the swap-committed view even
+/// Typed identity of one GlobalUnique swap migration leg: the
+/// swap's parent operation (whose `View` flight a rollback may
+/// revoke), the parent `View`'s target output and workspace, the
+/// peer workspace swapped into this flight's source output, and
+/// the per-output selection revisions captured at swap commit. A
+/// select executed after the swap bumps its output's revision
+/// (see `WorkspaceState::select_revisions`), so rollback can tell
+/// a still-valid newer selection from the swap-committed view even
 /// after the newer selection's own binding has settled. Ordinary
 /// transfers carry no swap fact; settlement never derives swap
 /// identity from operation-id spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SwapFlight {
     pub(crate) parent_op: String,
+    pub(crate) parent_target_output: OutputId,
+    pub(crate) parent_target_workspace: String,
     pub(crate) peer_workspace: String,
     pub(crate) source_select_seq: u64,
     pub(crate) target_select_seq: u64,
@@ -162,8 +164,9 @@ pub(crate) struct RetainedTransfer {
     /// member the adapter was granted. `None` on every other flight
     /// (policy, swap, refill, follow, migration, capability-false host).
     pub(crate) detached_destination: Option<crate::world_report::DetachedDestination>,
-    /// Typed GlobalUnique swap identity: `Some` only on swap migration
-    /// legs and the swap's parent View flight, `None` everywhere else.
+    /// Typed GlobalUnique swap identity: `Some` only on swap
+    /// migration legs. The swap's parent `View` flight carries
+    /// `None` here; only these legs name it.
     pub(crate) swap: Option<SwapFlight>,
 }
 

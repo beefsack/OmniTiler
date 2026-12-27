@@ -57,6 +57,11 @@ impl WorldTransaction<'_> {
             {
                 workspace.last_shared_carrier = Some(carrier.clone());
             }
+        } else {
+            // The carrier is Shared-session state: a report processed
+            // outside Shared clears it so a later return canonicalizes
+            // from the first live output, not a stale earlier session.
+            self.world.workspace.last_shared_carrier = None;
         }
         let mut fresh: BTreeMap<String, Rect> = BTreeMap::new();
         let mut complete = !self.world.staged.screens.is_empty();
@@ -82,6 +87,30 @@ impl WorldTransaction<'_> {
         } else {
             self.world.workspace.live_topology.clear();
         }
+        // Bound selection revisions: an entry is only needed while
+        // its output is live (including held) or a retained swap
+        // flight still snapshots it on either leg output.
+        let live: BTreeSet<String> =
+            Self::live_output_order(&self.world.staged.screens, &self.world.staged.held_screens)
+                .into_iter()
+                .collect();
+        let referenced: BTreeSet<String> = self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .filter(|retained| retained.swap.is_some())
+            .flat_map(|retained| {
+                [
+                    retained.source_output.0.clone(),
+                    retained.target.target_output.0.clone(),
+                ]
+            })
+            .collect();
+        self.world
+            .workspace
+            .select_revisions
+            .retain(|output, _| live.contains(output) || referenced.contains(output));
     }
 
     /// Live FULL rectangles as shared selector entries, in stable output

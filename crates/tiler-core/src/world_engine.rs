@@ -800,6 +800,14 @@ impl WorldEngine {
                 self.world
                     .layout
                     .set_fresh_placement(self.connection.settings.fresh_placement);
+                // The shared carrier is Shared-session state: leaving
+                // Shared clears it so a later return canonicalizes by
+                // the first live output, not a stale earlier session.
+                if self.connection.workspace_mode_setting()
+                    != crate::workspace_scope::WorkspaceMode::Shared
+                {
+                    self.world.workspace.last_shared_carrier = None;
+                }
             }
             // A committed accepted transition may release the retained
             // proof gate (awaiting-proof only; revision floor inside).
