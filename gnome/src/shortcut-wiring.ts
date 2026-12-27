@@ -146,12 +146,17 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
                 callback();
                 return (): void => undefined;
             }
-            const scheduledId = id;
             return (): void => {
-                try {
-                    GLib.source_remove(scheduledId);
-                } catch (error) {
-                    void error;
+                // Only remove while still pending: firing nulls `id`, so
+                // stale/repeated cancels cannot remove a recycled id.
+                if (id !== null) {
+                    const pendingId = id;
+                    id = null;
+                    try {
+                        GLib.source_remove(pendingId);
+                    } catch (error) {
+                        void error;
+                    }
                 }
             };
         },
@@ -180,12 +185,17 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
                 callback();
                 return (): void => undefined;
             }
-            const scheduledId = id;
             return (): void => {
-                try {
-                    GLib.source_remove(scheduledId);
-                } catch (error) {
-                    void error;
+                // Only remove while still pending: firing nulls `id`, so
+                // stale/repeated cancels cannot remove a recycled id.
+                if (id !== null) {
+                    const pendingId = id;
+                    id = null;
+                    try {
+                        GLib.source_remove(pendingId);
+                    } catch (error) {
+                        void error;
+                    }
                 }
             };
         },
