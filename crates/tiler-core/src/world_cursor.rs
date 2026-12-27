@@ -180,6 +180,11 @@ pub(crate) fn maybe_push_focus_follows(
     held_scopes: &BTreeSet<DomainKey>,
     effects: &mut Vec<OneShotEffect>,
 ) {
+    // A same-batch empty keyboard selection owns the subject with no
+    // window until a later focus effect supersedes it.
+    if engine.scratch.empty_selection_focus_decision {
+        return;
+    }
     if effects
         .iter()
         .any(|effect| effect.kind == EffectKind::Focus)

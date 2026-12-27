@@ -72,7 +72,6 @@ fixtures, Callgrind report-cost gate, and `unsafe_guardrail` all green.
 
 - **Portable settings, `tiler-core::shortcuts` & shared observability (`D6.3`, `D8.4`, `GN2`, `S1`, `S4`)**:
   - `[host: any]` Define `apps.rules`, `update_check` and platform-section JSON v2 persistence shapes when Wave 2 consumers adopt v2.
-  - `[host: any]` Keep a keyboard selection of an empty workspace logically unfocused throughout the command batch: supersede earlier focus and warp, refuse trailing implicit window commands, and let a later explicit focus decision win. Include a refused intervening command with cursor entry; its automatic focus pass must not recreate the command subject.
   - `[host: kde]` Restore both displays when the host refuses to swap two empty workspaces in `global-unique` mode: undo the crossed workspace lists and views without overwriting a newer selection, and retire the refused view transfer.
   - `[host: kde]` Report zero-size and out-of-range live frames as unknown in attempt readbacks and arrival brackets, as GNOME does, so one bad rectangle cannot make the broker reject the whole report.
   - `[host: kde]` Hold only the affected screen when its monitor or work area has invalid bounds, as GNOME does: check whether one bad rectangle can make the broker reject the whole report.

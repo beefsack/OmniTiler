@@ -5747,3 +5747,108 @@ fn keyboard_numbered_current_stays_noop_and_empty_switch_focusless() {
         Some(empty_a.as_str())
     );
 }
+#[test]
+fn batch_empty_exact_return_keyboard_selection_keeps_focus_unknown() {
+    // A changed keyboard selection (relative) back to the empty
+    // workspace the host already echoes is the redundant exact
+    // return: no post and no binding is frozen for it, but the
+    // logical view still lands on the empty workspace, so same-batch
+    // focus decisions made earlier in the batch must not survive it
+    // and a trailing implicit-memory command stays unfocused.
+    let (mut engine, current_a, _current_b, _ring_b) = click_boot_host_owned();
+    let probe = accepted(&mut engine, &host_report(4, "win-a", None, None));
+    let ring_a: Vec<String> = probe
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != current_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let pos = |workspace: &str| {
+        ring_a
+            .iter()
+            .position(|id| id == workspace)
+            .expect("ring member")
+    };
+    let step = |from: &str, to: &str| ((pos(to) + ring_a.len() - pos(from)) % ring_a.len()) as i32;
+    // Adopt the empty workspace as out-a's shown view by observation
+    // alone (no flight is published for it), so the batch below starts
+    // converged on it with no live predecessor.
+    let mut adopt = host_report(5, "win-a", None, None);
+    adopt.native[0].current_native = Some("native-a2".to_owned());
+    let prior = accepted(&mut engine, &adopt);
+    assert_eq!(
+        click_view(&prior, "out-a").as_deref(),
+        Some(empty_a.as_str())
+    );
+    let mut report = host_report(
+        6,
+        "win-a",
+        Some(20),
+        Some(WorldCommand::SelectRelative {
+            output: Some(OutputId("out-a".to_owned())),
+            delta: step(&empty_a, &current_a),
+        }),
+    );
+    // The host already echoes the empty workspace: returning to it
+    // needs no post.
+    report.native[0].current_native = Some("native-a2".to_owned());
+    let queued = vec![
+        crate::world_report::BatchedCommand::new(
+            21,
+            WorldCommand::SelectRelative {
+                output: Some(OutputId("out-a".to_owned())),
+                delta: step(&current_a, &empty_a),
+            },
+        ),
+        crate::world_report::BatchedCommand::new(
+            22,
+            WorldCommand::ToggleMaximize {
+                window: crate::directional::WindowSubject::CurrentFocus,
+            },
+        ),
+    ];
+    let (reply, settlements) = run_click_batched(&mut engine, &report, &queued);
+    assert!(
+        matches!(
+            settlements[0].disposition,
+            crate::world_report::CommandDisposition::Executed(_)
+        ),
+        "first relative select settles: {:?}",
+        settlements[0]
+    );
+    assert!(
+        matches!(
+            settlements[1].disposition,
+            crate::world_report::CommandDisposition::Executed(_)
+        ),
+        "exact return settles executed without a post: {:?}",
+        settlements[1]
+    );
+    assert_eq!(
+        settlements[2].disposition,
+        crate::world_report::CommandDisposition::Refused(
+            crate::world_report::CommandRejectKind::FocusUnknown
+        ),
+        "exact return to the empty workspace leaves no focus subject"
+    );
+    assert!(reply.focus_request.is_none());
+    // The exact return freezes no selection binding for op-21 (its
+    // retained flight row may still publish and settles with no post).
+    assert_eq!(
+        click_view(&reply, "out-a").as_deref(),
+        Some(empty_a.as_str())
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| binding.parent_op != "op-21")
+    );
+}

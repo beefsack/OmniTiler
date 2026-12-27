@@ -1123,6 +1123,9 @@ impl WorldTransaction<'_> {
                 .iter()
                 .any(|existing| existing.kind == EffectKind::Focus);
         }
+        let effect_is_focus = effect
+            .as_ref()
+            .is_some_and(|effect| effect.kind == EffectKind::Focus);
         if let Some(effect) = effect {
             if effect.kind == EffectKind::Focus {
                 if let Some(home) = self.world.staged.homing.get(&effect.target) {
@@ -1177,6 +1180,19 @@ impl WorldTransaction<'_> {
             self.world.staged.batch_focus_issued = effects
                 .iter()
                 .any(|existing| existing.kind == EffectKind::Focus);
+        }
+        // An empty keyboard selection this batch decided no window is
+        // focused: drop earlier focus effects at this FIFO point. The
+        // superseded slots were cleared once at the decision; the flag
+        // stays set to block hover until a later focus effect wins.
+        if self.scratch.empty_selection_focus_decision {
+            if effect_is_focus {
+                self.scratch.empty_selection_focus_decision = false;
+                self.world.staged.batch_cursor_invalidated = false;
+            } else {
+                effects.retain(|existing| existing.kind != EffectKind::Focus);
+                self.world.staged.batch_focus_issued = false;
+            }
         }
         crate::world_cursor::maybe_push_focus_follows(self, held_scopes, effects);
         if effects

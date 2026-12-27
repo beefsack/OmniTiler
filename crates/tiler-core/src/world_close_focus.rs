@@ -402,6 +402,9 @@ impl WorldTransaction<'_> {
         if let Some(cursor) = self.world.focus.logical_focus_cursor.clone() {
             return Some(cursor);
         }
+        if self.scratch.empty_selection_focus_decision {
+            return None;
+        }
         if self.world.staged.batch_focus_issued {
             return None;
         }
@@ -456,10 +459,61 @@ impl WorldTransaction<'_> {
             && !self.world.staged.excluded.contains(window)
     }
 
+    /// Positive evidence the target is empty or minimized-only: a
+    /// readable, unheld staged domain with no live members. The
+    /// minimized lane also carries suppression-hidden and foreign-hidden
+    /// members, so every member there must positively report
+    /// `fact.minimized == Some(true)`. Anything else (held,
+    /// floating-scope, unreadable, or occupied by focus-ineligible
+    /// windows) is ambiguous here and keeps the existing latch/return
+    /// behaviour with no supersession. (`readable` already implies no
+    /// hold and no unreadable members in both production constructors.)
+    pub(crate) fn positively_readable_empty_target(
+        &self,
+        target: &DomainKey,
+        held_scopes: &std::collections::BTreeSet<DomainKey>,
+    ) -> bool {
+        if held_scopes.contains(target) || self.world.floating_scopes.contains(target) {
+            return false;
+        }
+        let Some(staged) = self.world.staged.domains.iter().find(|d| d.key == *target) else {
+            return false;
+        };
+        staged.readable
+            && staged.windows.is_empty()
+            && staged.minimized.iter().all(|window| {
+                self.world
+                    .staged
+                    .facts
+                    .get(window)
+                    .is_some_and(|fact| fact.minimized == Some(true))
+            })
+    }
+
+    /// Record the batch-local decision of a keyboard selection landing
+    /// on an empty workspace: clear pending focus/warp and the cursor
+    /// once, invalidate the staged foreground for this batch. The tail
+    /// drops earlier focus effects; the next report re-seeds normally
+    /// and no clear-focus effect is minted.
+    pub(crate) fn note_empty_selection_focus_decision(&mut self) {
+        self.world.focus.pending_focus = None;
+        self.world.focus.pending_warp = None;
+        self.world.focus.logical_focus_cursor = None;
+        self.world.staged.batch_cursor_invalidated = true;
+        self.world.staged.batch_focus_issued = false;
+        self.scratch.empty_selection_focus_decision = true;
+    }
+
     /// Seed the FIFO subject after incorporation. Native foreground owns
     /// the cursor unless an unsettled, available request owns it. Clearing
     /// an unavailable target preserves the narrow execution-subject exception.
     pub(crate) fn seed_focus_cursor(&mut self) {
+        // An empty-selection decision this batch owns the subject:
+        // seeding would resurrect the window it replaced.
+        if self.scratch.empty_selection_focus_decision {
+            self.world.focus.logical_focus_cursor = None;
+            return;
+        }
         if let Some(pending) = self.world.focus.pending_focus.as_ref() {
             self.world.focus.logical_focus_cursor = self
                 .available_focus_subject(&pending.target)

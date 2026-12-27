@@ -4648,3 +4648,501 @@ fn implicit_command_refuses_when_focus_genuinely_unknown() {
         disposition_of(&settlements, 10)
     );
 }
+
+fn batch_empty_engine(focus_follows: bool, warp: bool) -> WorldEngine {
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            maximize: true,
+            fullscreen: true,
+            native_sticky: true,
+            above: true,
+            window_suppression: true,
+            warp,
+            ..HostCapabilities::default()
+        },
+        vec![
+            (
+                "focusFollowsCursor".to_owned(),
+                RawSettingValue::Bool(focus_follows),
+            ),
+            ("cursorWarp".to_owned(), RawSettingValue::Bool(warp)),
+        ],
+    )
+    .expect("valid generation")
+}
+
+fn batch_empty_windows() -> Vec<WindowFact> {
+    vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)]
+}
+
+fn two_screen_report(
+    seq: u64,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+) -> WorldReportV4 {
+    let mut report = report(seq, batch_empty_windows(), focused, command_seq, command);
+    report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    report
+}
+
+/// Boot win-a on out-a and win-b on out-b with the cursor resting on
+/// win-a, returning the engine plus out-a's ring and shown workspace.
+fn batch_empty_boot(focus_follows: bool, warp: bool) -> (WorldEngine, Vec<String>, String) {
+    let mut engine = batch_empty_engine(focus_follows, warp);
+    let mut boot = two_screen_report(1, "win-a", None, None);
+    boot.cursor = Some((10, 10));
+    boot.cursor_hit = Some(WindowId("win-a".to_owned()));
+    let (reply, _) = run_batched(&mut engine, &boot, &[]);
+    let ring_a: Vec<String> = reply
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .collect();
+    let shown_a = reply
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("out-a logical view");
+    assert!(ring_a.len() >= 2, "ring_a needs a spare: {ring_a:?}");
+    (engine, ring_a, shown_a)
+}
+
+fn numbered_select(output: &str, ring: &[String], workspace: &str) -> WorldCommand {
+    WorldCommand::SelectNumbered {
+        output: Some(OutputId(output.to_owned())),
+        index: (ring
+            .iter()
+            .position(|id| id == workspace)
+            .expect("workspace in ring")
+            + 1) as u8,
+    }
+}
+
+fn relative_select(output: &str, ring: &[String], from: &str, to: &str) -> WorldCommand {
+    let pos = |workspace: &str| {
+        ring.iter()
+            .position(|id| id == workspace)
+            .expect("workspace in ring")
+    };
+    WorldCommand::SelectRelative {
+        output: Some(OutputId(output.to_owned())),
+        delta: ((pos(to) + ring.len() - pos(from)) % ring.len()) as i32,
+    }
+}
+
+fn refused_send_unknown() -> WorldCommand {
+    WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-zzz".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: crate::directional::WorkspaceId("ws-1".to_owned()),
+        follow: false,
+    }
+}
+
+/// B: a keyboard switch to an empty workspace supersedes the retained
+/// pending focus and its warp from an earlier report. The reply carries
+/// neither a focus request nor a warp (no clear-focus instruction is
+/// invented), and a trailing implicit window command refuses
+/// focus-unknown instead of acting on the superseded target.
+#[test]
+fn batch_empty_keyboard_selection_supersedes_pending_warp_and_refuses_trailing_implicit() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    // Earlier report: explicit cross-output focus on win-b mints the
+    // retained pending request and its warp.
+    let mut focus_report = two_screen_report(2, "win-a", Some(11), Some(focus_cmd("win-b")));
+    focus_report.cursor = Some((10, 10));
+    focus_report.cursor_hit = Some(WindowId("win-a".to_owned()));
+    focus_report.pointer_activity = Some(4);
+    let (minted, _) = run_batched(&mut engine, &focus_report, &[]);
+    assert_eq!(
+        minted
+            .focus_request
+            .as_ref()
+            .map(|req| req.target.0.as_str()),
+        Some("win-b"),
+        "setup: pending focus on win-b"
+    );
+    assert!(
+        minted.warp_request.is_some(),
+        "setup: warp retained for win-b: {minted:?}"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "setup: pending slot"
+    );
+    assert!(
+        engine.world.focus.pending_warp.is_some(),
+        "setup: warp slot"
+    );
+    // Same batch: relative switch of out-a to its empty spare, then an
+    // implicit window command. Native foreground still names win-a and
+    // the pointer baseline is unchanged, so absent the empty-selection
+    // decision the old pending/warp would republish and the implicit
+    // command would act on win-b.
+    let mut batch = two_screen_report(
+        3,
+        "win-a",
+        Some(20),
+        Some(relative_select("out-a", &ring_a, &shown_a, &empty_a)),
+    );
+    batch.cursor = Some((10, 10));
+    batch.cursor_hit = Some(WindowId("win-a".to_owned()));
+    batch.pointer_activity = Some(4);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &batch,
+        &[BatchedCommand::new(21, toggle_max_current())],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "empty relative select");
+    assert!(
+        reply.focus_request.is_none(),
+        "empty keyboard selection supersedes earlier pending focus; got {:?}",
+        reply.focus_request
+    );
+    assert!(
+        reply.warp_request.is_none(),
+        "empty keyboard selection supersedes earlier warp; got {:?}",
+        reply.warp_request
+    );
+    assert!(
+        matches!(
+            disposition_of(&settlements, 21),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "trailing implicit after empty keyboard selection must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 21)
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "pending slot superseded, not merely unpublished"
+    );
+    assert!(
+        engine.world.focus.pending_warp.is_none(),
+        "warp slot superseded, not merely unpublished"
+    );
+    assert!(
+        engine.world.focus.logical_focus_cursor.is_none(),
+        "logical cursor names nothing after the empty selection"
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a").cloned(),
+        Some(empty_a),
+        "the empty switch itself stands"
+    );
+}
+
+/// B: an explicit focus earlier in the same batch is superseded by a
+/// later keyboard switch to an empty workspace in that batch.
+#[test]
+fn batch_empty_keyboard_selection_supersedes_same_batch_focus() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let mut batch = two_screen_report(2, "win-a", Some(20), Some(focus_cmd("win-b")));
+    batch.cursor = Some((10, 10));
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &batch,
+        &[
+            BatchedCommand::new(21, numbered_select("out-a", &ring_a, &empty_a)),
+            BatchedCommand::new(22, toggle_max_current()),
+        ],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "same-batch focus B");
+    assert_not_rejected(disposition_of(&settlements, 21), "empty numbered select");
+    assert!(
+        reply.focus_request.is_none(),
+        "later empty selection supersedes the same-batch focus effect; got {:?}",
+        reply.focus_request
+    );
+    assert!(
+        matches!(
+            disposition_of(&settlements, 22),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "trailing implicit after empty selection must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 22)
+    );
+}
+
+/// B: a refused intervening command runs the automated focus-follows
+/// pass; the empty-selection decision blocks it. The batch report is a
+/// genuine cursor entry into win-b (moved, previous hit win-a), proven
+/// live by the control arm where the refused command alone mints the
+/// hover focus on win-b.
+#[test]
+fn batch_empty_keyboard_selection_blocks_refused_hover_pass() {
+    fn run_arm(empty_first: bool) -> (Option<String>, Vec<BatchDisposition>) {
+        let (mut engine, ring_a, shown_a) = batch_empty_boot(true, false);
+        let empty_a = ring_a
+            .iter()
+            .find(|id| **id != shown_a)
+            .expect("empty spare on out-a")
+            .clone();
+        let mut batch = two_screen_report(
+            2,
+            "win-a",
+            Some(20),
+            Some(if empty_first {
+                relative_select("out-a", &ring_a, &shown_a, &empty_a)
+            } else {
+                refused_send_unknown()
+            }),
+        );
+        batch.cursor = Some((810, 10));
+        batch.cursor_hit = Some(WindowId("win-b".to_owned()));
+        let mut queued = Vec::new();
+        if empty_first {
+            queued.push(BatchedCommand::new(21, refused_send_unknown()));
+            queued.push(BatchedCommand::new(22, toggle_max_current()));
+        }
+        let (reply, settlements) = run_batched(&mut engine, &batch, &queued);
+        (reply.focus_request.map(|req| req.target.0), settlements)
+    }
+    let (control, control_settlements) = run_arm(false);
+    assert!(
+        matches!(
+            disposition_of(&control_settlements, 20),
+            CommandDisposition::Refused(_)
+        ),
+        "control: intervening move refuses; got {:?}",
+        disposition_of(&control_settlements, 20)
+    );
+    assert_eq!(
+        control,
+        Some("win-b".to_owned()),
+        "control: genuine cursor entry mints hover focus at the refused pass"
+    );
+    let (treatment, settlements) = run_arm(true);
+    assert_not_rejected(disposition_of(&settlements, 20), "empty relative select");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 21),
+            CommandDisposition::Refused(_)
+        ),
+        "intervening move refuses; got {:?}",
+        disposition_of(&settlements, 21)
+    );
+    assert_eq!(
+        treatment, None,
+        "empty selection blocks the refused command's hover pass"
+    );
+    assert!(
+        matches!(
+            disposition_of(&settlements, 22),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "trailing implicit must refuse, not act on the hover target; got {:?}",
+        disposition_of(&settlements, 22)
+    );
+}
+
+/// B protection: later explicit commands win over the empty-selection
+/// decision in the same batch - an explicit-by-ID window command acts
+/// on its named window while the cursor is empty, and a later explicit
+/// focus by ID re-owns the subject for trailing implicit commands.
+#[test]
+fn batch_empty_keyboard_selection_later_explicit_focus_and_by_id_win() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let mut batch = two_screen_report(
+        2,
+        "win-a",
+        Some(20),
+        Some(relative_select("out-a", &ring_a, &shown_a, &empty_a)),
+    );
+    batch.cursor = Some((10, 10));
+    let explicit_max_a = WorldCommand::ToggleMaximize {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+    };
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &batch,
+        &[
+            BatchedCommand::new(21, explicit_max_a),
+            BatchedCommand::new(22, focus_cmd("win-b")),
+            BatchedCommand::new(23, toggle_max_current()),
+        ],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "empty relative select");
+    assert_maximize_on(
+        disposition_of(&settlements, 21),
+        "win-a",
+        "explicit-by-ID maximize after empty selection",
+    );
+    assert_not_rejected(disposition_of(&settlements, 22), "later explicit focus B");
+    assert_maximize_on(
+        disposition_of(&settlements, 23),
+        "win-b",
+        "implicit after later explicit focus acts on the explicit target",
+    );
+    assert_eq!(
+        reply
+            .focus_request
+            .as_ref()
+            .map(|req| req.target.0.as_str()),
+        Some("win-b"),
+        "later explicit focus wins the retained request"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().and_then(|req| req.cmd_seq),
+        Some(22),
+        "retained request is the later explicit focus"
+    );
+}
+
+/// B boundary: the empty-selection decision is batch-local. In the
+/// next report the user clicks the old window, which the host still
+/// reports natively focused (no clear-focus was ever issued): the
+/// boundary admits that foreground evidence, so the click is not
+/// ignored and an implicit command acts on the old window - neither
+/// the superseded pending target nor a persisting empty block.
+#[test]
+fn batch_empty_keyboard_selection_boundary_allows_next_report_foreground_click() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let mut focus_report = two_screen_report(2, "win-a", Some(11), Some(focus_cmd("win-b")));
+    focus_report.cursor = Some((10, 10));
+    focus_report.cursor_hit = Some(WindowId("win-a".to_owned()));
+    focus_report.pointer_activity = Some(4);
+    let (minted, _) = run_batched(&mut engine, &focus_report, &[]);
+    assert!(minted.focus_request.is_some(), "setup: pending win-b");
+    assert!(minted.warp_request.is_some(), "setup: warp for win-b");
+    // Batch report: cursor leaves win-a (no hit), empty select on out-a.
+    let mut batch = two_screen_report(
+        3,
+        "win-a",
+        Some(20),
+        Some(relative_select("out-a", &ring_a, &shown_a, &empty_a)),
+    );
+    batch.cursor = Some((20, 10));
+    batch.cursor_hit = None;
+    batch.pointer_activity = Some(4);
+    let (reply, _) = run_batched(&mut engine, &batch, &[]);
+    assert!(
+        reply.focus_request.is_none() && reply.warp_request.is_none(),
+        "setup: empty batch supersedes pending and warp"
+    );
+    // Next report: the user clicks win-a - cursor genuinely enters it
+    // (moved from the batch sample, previous hit none) while the host
+    // still reports win-a as the native foreground.
+    let mut click = two_screen_report(4, "win-a", None, None);
+    click.cursor = Some((10, 10));
+    click.cursor_hit = Some(WindowId("win-a".to_owned()));
+    click.pointer_activity = Some(5);
+    let (_, settlements) = run_batched(
+        &mut engine,
+        &click,
+        &[BatchedCommand::new(30, toggle_max_current())],
+    );
+    assert_maximize_on(
+        disposition_of(&settlements, 30),
+        "win-a",
+        "next-report click on the still-foreground old window is not ignored",
+    );
+}
+
+/// B guard: an occupied spare whose only window fact is unreadable is
+/// not positively empty, so a keyboard switch to it keeps the focusless
+/// latch behaviour but must not supersede a live pending focus/warp.
+#[test]
+fn batch_empty_keyboard_selection_unreadable_occupied_target_keeps_pending() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let with_spare_window = |seq: u64,
+                             focused: &str,
+                             cmd_seq: Option<u64>,
+                             command: Option<WorldCommand>,
+                             readable: bool| {
+        let mut windows = batch_empty_windows();
+        let mut spare = fact("win-m", "out-a", 100);
+        if !readable {
+            spare.rect = None;
+        }
+        windows.push(spare);
+        let mut report = report(seq, windows, focused, cmd_seq, command);
+        report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        report
+    };
+    run_batched(
+        &mut engine,
+        &two_screen_report(
+            2,
+            "win-a",
+            Some(10),
+            Some(relative_select("out-a", &ring_a, &shown_a, &empty_a)),
+        ),
+        &[],
+    );
+    // Introduce win-m framed while the spare is shown so it homes
+    // there, then drop its rect: retained homing stages it unreadable.
+    // Unfocused introduction reports keep win-a out of the spare's
+    // last-active memory.
+    run_batched(
+        &mut engine,
+        &with_spare_window(3, "", None, None, true),
+        &[],
+    );
+    run_batched(
+        &mut engine,
+        &with_spare_window(
+            4,
+            "",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(shown_a.clone()),
+            }),
+            false,
+        ),
+        &[],
+    );
+    let batch = with_spare_window(5, "win-a", Some(20), Some(focus_cmd("win-b")), false);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &batch,
+        &[BatchedCommand::new(
+            21,
+            relative_select("out-a", &ring_a, &shown_a, &empty_a),
+        )],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "focus B");
+    assert_not_rejected(disposition_of(&settlements, 21), "select unreadable spare");
+    assert_eq!(
+        reply
+            .focus_request
+            .as_ref()
+            .map(|req| req.target.0.as_str()),
+        Some("win-b"),
+        "unreadable occupied target keeps the live pending focus"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().and_then(|req| req.cmd_seq),
+        Some(20)
+    );
+}

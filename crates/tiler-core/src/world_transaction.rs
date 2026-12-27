@@ -43,6 +43,10 @@ pub(crate) struct TransactionScratch {
     /// same-batch focus effects; refusal rollback restores it with the
     /// pre-command image, so a refused send records nothing.
     pub(crate) send_cancelled_focus: Vec<WindowId>,
+    /// A keyboard selection this batch landed on an empty workspace:
+    /// no window is focused until a later focus effect supersedes it.
+    /// Per-run scratch only; the next report seeds normally.
+    pub(crate) empty_selection_focus_decision: bool,
     pub(crate) pending_policy_selections: Vec<PendingSelection>,
     /// Retention-widened return view flights minted this report: the
     /// settlement hold for same-report policy flights applies only to
