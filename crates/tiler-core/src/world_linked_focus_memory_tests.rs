@@ -3708,16 +3708,31 @@ fn workspace_click_latched_display_with_nothing_focused_focuses_remembered() {
 
 #[test]
 fn workspace_click_other_display_focuses_remembered_despite_unmanaged_fact_focus() {
-    // Brand-new lifetime on out-a: a staged fact, no retained homing
-    // yet, natively focused. Proven focus on the other output does not
-    // veto focusing out-b's remembered window.
+    // Genuine managed focus once lived on out-b (the retained latch),
+    // then a brand-new lifetime on out-a (a staged fact, no retained
+    // homing yet) took focus natively. Proven focus on the other
+    // output does not veto focusing out-b's remembered window, and
+    // the stale latch alone never proves out-b active here. The fact
+    // is minimised so fresh placement, which follows the retained
+    // latch, cannot make it out-b's remembered window.
     let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    accepted(
+        &mut engine,
+        &report(4, two_screens(), click_windows(), "win-b2", None, None),
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "genuine managed focus on out-b latched it active"
+    );
     let mut windows = click_windows();
-    windows.push(fact("win-unmanaged-a", "out-a", 100));
+    let mut unmanaged = fact("win-unmanaged-a", "out-a", 100);
+    unmanaged.minimized = Some(true);
+    windows.push(unmanaged);
     let reply = accepted(
         &mut engine,
         &report(
-            4,
+            5,
             two_screens(),
             windows,
             "win-unmanaged-a",

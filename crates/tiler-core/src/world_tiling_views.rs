@@ -41,7 +41,9 @@ enum ViewIntent {
     /// unchanged cross-display target takes the same route and stages
     /// the same flight; the click intent remains distinct only where
     /// a click is the sole authority (the static-secondary focus
-    /// route) and for the empty-selection latch on a changed switch.
+    /// route). The empty-selection latch covers every non-ordinary
+    /// selection (click, numbered, relative, previous, trailing),
+    /// changed switch or not.
     WorkspaceClick,
 }
 
