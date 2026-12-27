@@ -9,30 +9,41 @@ import assert from "node:assert/strict";
 
 import OmnitilerPreferences from "../prefs.js";
 import { gjsFake } from "./gjs/state";
-import { __appearPlanner, __fireMutterChanged, __vanishPlanner } from "./gjs/Gio";
+import Gio, { __appearPlanner, __fireMutterChanged, __vanishPlanner } from "./gjs/Gio";
 import { ActionRow, PreferencesPage } from "./gjs/Adw";
 import { Button, Image, __resetGtkShim } from "./gjs/Gtk";
-import { __firePrefsChanged } from "./gjs/extensionPrefs";
+import { FakePrefsSettings, __firePrefsChanged } from "./gjs/extensionPrefs";
 
 const SETTINGS_ID = "com.omnitiler.Settings.desktop";
 
 class FakeWindow {
     readonly pages: PreferencesPage[] = [];
     private readonly closeHandlers: Array<() => boolean> = [];
+    private readonly destroyHandlers: Array<() => void> = [];
 
     add(page: PreferencesPage): void {
         assert.ok(page instanceof PreferencesPage, "preferences window requires an Adw.PreferencesPage");
         this.pages.push(page);
     }
 
-    connect(signal: string, callback: () => boolean): number {
-        assert.equal(signal, "close-request");
-        return this.closeHandlers.push(callback);
+    connect(signal: string, callback: (() => boolean) | (() => void)): number {
+        assert.ok(signal === "close-request" || signal === "destroy", `unexpected window signal ${signal}`);
+        if (signal === "close-request") {
+            return this.closeHandlers.push(callback as () => boolean);
+        }
+        this.destroyHandlers.push(callback as () => void);
+        return this.destroyHandlers.length;
     }
 
     close(): void {
         for (const cb of this.closeHandlers) {
             assert.equal(cb(), false, "the close request must reach the default handler");
+        }
+    }
+
+    destroy(): void {
+        for (const cb of [...this.destroyHandlers]) {
+            cb();
         }
     }
 }
@@ -67,6 +78,55 @@ function openButton(): Button {
     const button = Button.instances[0];
     assert.ok(button !== undefined, "settings button missing");
     return button;
+}
+
+interface CleanupCalls {
+    unwatched: number[];
+    prefsDisconnected: number[];
+    mutterDisconnected: number[];
+    restore: () => void;
+}
+
+function recordCleanupCalls(): CleanupCalls {
+    const unwatched: number[] = [];
+    const prefsDisconnected: number[] = [];
+    const mutterDisconnected: number[] = [];
+    const originalUnwatch = Gio.bus_unwatch_name;
+    Gio.bus_unwatch_name = (id: number): void => {
+        unwatched.push(id);
+        originalUnwatch(id);
+    };
+    const originalPrefsDisconnect = FakePrefsSettings.prototype.disconnect;
+    FakePrefsSettings.prototype.disconnect = function (id: number): void {
+        prefsDisconnected.push(id);
+        originalPrefsDisconnect.call(this, id);
+    };
+    const originalMutterDisconnect = Gio.Settings.prototype.disconnect;
+    Gio.Settings.prototype.disconnect = function (id: number): void {
+        mutterDisconnected.push(id);
+        originalMutterDisconnect.call(this, id);
+    };
+    return {
+        unwatched,
+        prefsDisconnected,
+        mutterDisconnected,
+        restore: (): void => {
+            Gio.bus_unwatch_name = originalUnwatch;
+            FakePrefsSettings.prototype.disconnect = originalPrefsDisconnect;
+            Gio.Settings.prototype.disconnect = originalMutterDisconnect;
+        },
+    };
+}
+
+function assertCleanupCounts(
+    calls: CleanupCalls,
+    watchId: number,
+): void {
+    assert.deepEqual(calls.unwatched, [watchId]);
+    assert.deepEqual(gjsFake.watches, []);
+    assert.equal(calls.prefsDisconnected.length, 5);
+    assert.equal(new Set(calls.prefsDisconnected).size, 5);
+    assert.equal(calls.mutterDisconnected.length, 1);
 }
 
 describe("preferences window", () => {
@@ -229,5 +289,30 @@ describe("preferences window", () => {
         gjsFake.prefsSettingValues.set("gaps-inner", 33);
         __firePrefsChanged("gaps-inner");
         assert.equal(rowByTitle(window, "Inner gaps").subtitle, "12");
+    });
+
+    it("tears down the watch and settings handlers exactly once on destroy", () => {
+        for (const signals of [["destroy"], ["close", "destroy"]] as const) {
+            const calls = recordCleanupCalls();
+            try {
+                const window = setupWindow();
+                const watch = gjsFake.watches[0];
+                assert.ok(watch !== undefined, "planner watch missing");
+                assert.equal(gjsFake.watches.length, 1);
+                for (const signal of signals) {
+                    if (signal === "close") {
+                        window.close();
+                    } else {
+                        window.destroy();
+                    }
+                }
+                assertCleanupCounts(calls, watch.id);
+                gjsFake.prefsSettingValues.set("gaps-inner", 33);
+                __firePrefsChanged("gaps-inner");
+                assert.equal(rowByTitle(window, "Inner gaps").subtitle, "12");
+            } finally {
+                calls.restore();
+            }
+        }
     });
 });

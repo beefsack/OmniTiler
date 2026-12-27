@@ -46,7 +46,10 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
         const handlerIds = [];
         let watchId = 0;
         let closed = false;
-        window.connect("close-request", () => {
+        const cleanup = () => {
+            if (closed) {
+                return;
+            }
             closed = true;
             if (watchId !== 0) {
                 try { Gio.bus_unwatch_name(watchId); } catch (error) { void error; }
@@ -56,7 +59,13 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
                 try { settings.disconnect(id); } catch (error) { void error; }
             }
             handlerIds.length = 0;
+        };
+        window.connect("close-request", () => {
+            cleanup();
             return false;
+        });
+        window.connect("destroy", () => {
+            cleanup();
         });
 
         const statusRow = new Adw.ActionRow({ title: "Planner service", subtitle: "Checking..." });
