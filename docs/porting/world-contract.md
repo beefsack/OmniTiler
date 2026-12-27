@@ -1881,9 +1881,11 @@ v2 presentation relay are unchanged.
   complete-inventory newcomer selection, keeping the last non-withheld newcomer
   per batch and spending withheld automatic-fixed newcomers, with no repair,
   eviction or alternate-anchor focus. Focus-follows-cursor requests originate
-  from a genuine observed cursor hit/movement or hover transition while the
-  setting is on. Positive-close requests freeze the pre-close source-domain
-  tiled MRU survivor before ingesting native fallback, excluding the whole
+  only when the pointer enters a window while the setting is on: the pointer
+  has moved and the window under it differs from the previous accepted report.
+  Movement within one window, or a window appearing under a resting pointer,
+  never originates a request. Positive-close requests freeze the pre-close
+  source-domain tiled MRU survivor before ingesting native fallback, excluding the whole
   close cohort; ordinary float close uses the same tiled survivor policy, with
   no float/sticky/fullscreen candidate expansion. Bare absence, incomplete
   inventory and off-current omission never originate a request. Survivor reflow
