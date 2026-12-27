@@ -803,25 +803,62 @@ describe("gnome pager strip", () => {
         rig.strip.dispose();
     });
 
-    it("repaints a focused-rectangle highlight change exactly once per change", () => {
+    it("restyles focused bins on a highlight change with no Cairo repaint", () => {
         resetStrip();
         const rig = makeStrip();
         bindAll(rig);
         const area = attachMapped(rig);
+        const top = topOf(rig.strip);
         rig.strip.setHighlightStyle("#ff0000");
         rig.strip.updatePresentation(presentation(twoOutputRows(true), "101", "win-9"));
         const requests = area.repaintRequests;
-        const topRequests = topOf(rig.strip).repaintRequests;
+        const topRequests = top.repaintRequests;
+        const contexts = area.contexts.length;
+        const topContexts = top.contexts.length;
         rig.strip.setHighlightStyle("#00ff00");
-        assert.equal(area.repaintRequests, requests + 1);
-        assert.equal(topOf(rig.strip).repaintRequests, topRequests + 1);
+        // Neither Cairo layer consumes the stored highlight
+        // (the base accent is the native theme colour): the
+        // change queues and paints nothing on either layer.
+        assert.equal(area.repaintRequests, requests, "highlight queues no base repaint");
+        assert.equal(top.repaintRequests, topRequests, "highlight queues no top repaint");
+        assert.equal(area.contexts.length, contexts);
+        assert.equal(top.contexts.length, topContexts);
         // The focused bin restyles in place: green border under
         // the dimmed green fill; no Cairo colour carries it.
         const bins = binsOf(rig.strip);
         assert.equal(bins.length, 1);
         assert.equal((bins[0] as Widget).style, "background-color: rgb(0, 102, 0); border: 1px solid rgb(0, 255, 0);");
+        // The displayed stamp is untouched: presses still
+        // carry its revision.
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "101");
         rig.strip.setHighlightStyle("#00ff00");
-        assert.equal(area.repaintRequests, requests + 1);
+        assert.equal(area.repaintRequests, requests, "identical highlight stays a no-op");
+        assert.equal(top.repaintRequests, topRequests);
+        rig.strip.dispose();
+    });
+
+    it("restyles bins for a highlight change while a stamp is pending, queueing no repaint", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        rig.strip.setHighlightStyle("#ff0000");
+        holdPaint(area, true);
+        rig.strip.updatePresentation(presentation(twoOutputRows(true), "101", "win-9"));
+        assert.equal(area.contexts.length, 0, "held repaint: stamp pending");
+        const requests = area.repaintRequests;
+        const topRequests = top.repaintRequests;
+        rig.strip.setHighlightStyle("#00ff00");
+        assert.equal(area.repaintRequests, requests, "pending highlight change queues no base repaint");
+        assert.equal(top.repaintRequests, topRequests, "pending highlight change queues no top repaint");
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.equal(bin.style, "background-color: rgb(0, 102, 0); border: 1px solid rgb(0, 255, 0);", "pending layout bins restyle at once");
+        holdPaint(area, false);
+        flushPaint(area);
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "101", "pending stamp promotes under its own revision");
         rig.strip.dispose();
     });
 
@@ -994,7 +1031,7 @@ describe("gnome pager strip", () => {
         rig.strip.dispose();
     });
 
-    it("drops painted authority on unmap and repaints a hidden highlight change on remap", () => {
+    it("drops painted authority on unmap and restyles a hidden highlight change on remap", () => {
         resetStrip();
         const rig = makeStrip();
         bindAll(rig);
@@ -1009,16 +1046,20 @@ describe("gnome pager strip", () => {
         assert.equal(rig.submitted.length, 1, "stale painted stamp must not dispatch after unmap");
         const requestsAtUnmap = area.repaintRequests;
         const contextsAtUnmap = area.contexts.length;
+        const topContextsAtUnmap = topOf(rig.strip).contexts.length;
         rig.strip.setHighlightStyle("#00ff00");
         assert.equal(area.repaintRequests, requestsAtUnmap, "no repaint work while unmapped");
         assert.equal(area.contexts.length, contextsAtUnmap);
         container.setMapped(true);
-        // The remap repaint carries the hidden highlight change
-        // in the focused bin's CSS.
+        // The remap restyles the focused bin with the hidden
+        // highlight change and repaints both layers from the
+        // retained projection (unmap dropped the buffers, so
+        // no displayed-layer proof survives the edge).
         const bins = binsOf(rig.strip);
         assert.equal(bins.length, 1);
         assert.equal((bins[0] as Widget).style, "background-color: rgb(0, 102, 0); border: 1px solid rgb(0, 255, 0);");
-        assert.ok(area.contexts.length > contextsAtUnmap);
+        assert.ok(area.contexts.length > contextsAtUnmap, "remap repaints the base layer");
+        assert.ok(topOf(rig.strip).contexts.length > topContextsAtUnmap, "remap repaints the top layer");
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 2);
         rig.strip.dispose();
@@ -1565,11 +1606,16 @@ describe("gnome pager strip", () => {
         const oldBin = binsOf(rig.strip)[0] as Widget;
         const oldIcon = oldBin.children[0] as Icon;
         const contexts = area.contexts.length;
+        const requests = area.repaintRequests;
+        const topRequests = topOf(rig.strip).repaintRequests;
         rig.strip.updatePresentation(presentation(iconRows([["win-2", [0, 0, 1280, 720]]], "win-2"), "102", "win-2"));
-        // Same pixels, new window: membership changed, so the
-        // layout is unequal - a repaint happens, the new stamp
-        // carries the new revision, and the old slot is destroyed.
-        assert.ok(area.contexts.length > contexts);
+        // Same Cairo inputs, new window: neither layer consumes
+        // miniature identity (the bins carry the artwork), so
+        // no repaint happens - the new stamp adopts in place
+        // under the new revision and the old slot is destroyed.
+        assert.equal(area.contexts.length, contexts, "window identity reaches no Cairo layer");
+        assert.equal(area.repaintRequests, requests);
+        assert.equal(topOf(rig.strip).repaintRequests, topRequests);
         assert.equal(oldBin.destroyed, true);
         assert.equal(oldIcon.destroyed, true);
         const bins = binsOf(rig.strip);
@@ -1723,7 +1769,7 @@ describe("gnome pager strip", () => {
         rig.strip.dispose();
     });
 
-    it("carries a completed layer proof across an equivalent revision and retries the owed layer", () => {
+    it("carries a completed layer proof across an equivalent revision and retries only the owed layer", () => {
         resetStrip();
         const rig = makeStrip();
         bindAll(rig);
@@ -1735,11 +1781,17 @@ describe("gnome pager strip", () => {
         assert.equal(top.contexts.length, 0, "top held");
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 0, "partial paint arms nothing");
-        // Equivalent revision: the base layer's completed proof
-        // carries to the new stamp; the owed top retries on this
-        // update and still cannot paint while held.
+        const baseRequests = area.repaintRequests;
+        const topRequests = top.repaintRequests;
+        // Equivalent revision: the base layer already displays
+        // this stamp's base inputs, so its proof carries without
+        // a repaint; only the owed top is queued, and it still
+        // cannot paint while held.
         rig.strip.updatePresentation(presentation(twoOutputRows(), "102"));
-        assert.equal(area.contexts.length, 2, "retry repaints the base under the new stamp");
+        assert.equal(area.contexts.length, 1, "completed base layer is not repainted under the new stamp");
+        assert.equal(area.repaintRequests, baseRequests, "no base repaint queued for the carried layer");
+        assert.equal(top.repaintRequests, topRequests + 1, "only the owed top layer is queued");
+        assert.equal(top.contexts.length, 0, "top still held");
         pressCell(area, 1);
         assert.equal(rig.submitted.length, 0);
         top.holdRepaint = false;
@@ -2219,6 +2271,14 @@ describe("gnome pager strip", () => {
         assert.equal(area.repaintRequests, requests);
         pressCell(area, 0);
         assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        // The next unchanged update re-resolves nothing either:
+        // destroying the departed slot must not dirty the
+        // retained resolutions.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "104"));
+        assert.equal(rig.calls.icon, 2, "departure keeps valid resolutions for the next unchanged update");
+        assert.equal(area.repaintRequests, requests);
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "104");
         rig.strip.dispose();
     });
 
@@ -2686,6 +2746,305 @@ describe("gnome pager strip", () => {
         assert.deepEqual([bin.positionX, bin.positionY, bin.widthValue, bin.heightValue], [1, 1, 46, 26]);
         assert.equal((bin.children[0] as Icon).gicon, "icon-a");
         assert.equal((bin.children[0] as Icon).visible, true);
+        rig.strip.dispose();
+    });
+
+    it("queues no Cairo repaint for miniature-only or focused-only changes, tagging presses with the new revision", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        rig.apps.set("win-2", new FakeApp("icon-b"));
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        const frames = (win2Frame: [number, number, number, number]): Array<[string, [number, number, number, number]]> => [
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", win2Frame],
+        ];
+        rig.strip.updatePresentation(presentation(iconRows(frames([0, 0, 640, 360]), "win-1"), "101", "win-1"));
+        assert.equal(rig.calls.icon, 2);
+        assert.equal(binsOf(rig.strip).length, 2);
+        const baseRequests = area.repaintRequests;
+        const topRequests = top.repaintRequests;
+        const baseContexts = area.contexts.length;
+        const topContexts = top.contexts.length;
+        // Miniature-only: win-2's frame moves, so its miniature
+        // and icon rects change while every Cairo input (cells,
+        // separators, size, scale, theme colours) stays put.
+        rig.strip.updatePresentation(presentation(iconRows(frames([640, 0, 640, 360]), "win-1"), "102", "win-1"));
+        assert.equal(area.repaintRequests, baseRequests, "miniature move queues no base repaint");
+        assert.equal(top.repaintRequests, topRequests, "miniature move queues no top repaint");
+        assert.equal(area.contexts.length, baseContexts);
+        assert.equal(top.contexts.length, topContexts);
+        assert.equal(rig.calls.icon, 2, "miniature move re-resolves nothing");
+        const movedBin = binsOf(rig.strip)[1] as Widget;
+        assert.deepEqual([movedBin.positionX, movedBin.positionY, movedBin.widthValue, movedBin.heightValue], [24, 1, 23, 13], "bin follows the moved miniature");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102", "press carries the newly displayed revision");
+        // Focused-only: the foreground token empties, unfocusing
+        // win-1's miniature (bin CSS only).
+        rig.strip.updatePresentation(presentation(iconRows(frames([640, 0, 640, 360]), "win-1"), "103", ""));
+        assert.equal(area.repaintRequests, baseRequests, "focus change queues no base repaint");
+        assert.equal(top.repaintRequests, topRequests, "focus change queues no top repaint");
+        assert.equal(area.contexts.length, baseContexts);
+        assert.equal(top.contexts.length, topContexts);
+        assert.equal(rig.calls.icon, 2);
+        assert.equal((binsOf(rig.strip)[0] as Widget).style, "background-color: rgb(168, 168, 168); border: 1px solid rgb(215, 215, 215);", "unfocused bin restyles to the gray pair");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        rig.strip.dispose();
+    });
+
+    it("repaints only the base layer for a current-only change and only the top layer for a number-only change", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        // Current-only: the current mark moves from ws-a to
+        // ws-b. Cell x/number, separators and size are unchanged,
+        // so only the base layer (current fills) repaints.
+        const moved = twoOutputRows();
+        (moved[0]?.workspaces[0] as PagerWorkspace).current = false;
+        (moved[0]?.workspaces[1] as PagerWorkspace).current = true;
+        rig.strip.updatePresentation(presentation(moved, "102"));
+        assert.equal(area.repaintRequests, 2, "current change queues the base layer");
+        assert.equal(area.contexts.length, 2, "current change repaints the base layer");
+        assert.equal(top.repaintRequests, 1, "current change queues no top repaint");
+        assert.equal(top.contexts.length, 1, "current change paints no top layer");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102", "base-only repaint promotes the new revision");
+        // Number-only: ws-b's ordinal moves. Cell x/current and
+        // separators are unchanged, so only the top layer
+        // (workspace numbers) repaints.
+        const renumbered = twoOutputRows();
+        (renumbered[0]?.workspaces[0] as PagerWorkspace).current = false;
+        (renumbered[0]?.workspaces[1] as PagerWorkspace).current = true;
+        (renumbered[0]?.workspaces[1] as PagerWorkspace).ordinal = 7;
+        (renumbered[0]?.workspaces[1] as PagerWorkspace).label = "7";
+        rig.strip.updatePresentation(presentation(renumbered, "103"));
+        assert.equal(top.repaintRequests, 2, "number change queues the top layer");
+        assert.equal(top.contexts.length, 2, "number change repaints the top layer");
+        assert.equal(area.repaintRequests, 2, "number change queues no base repaint");
+        assert.equal(area.contexts.length, 2, "number change paints no base layer");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.ws, "ws-b");
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103", "top-only repaint promotes the new revision");
+        rig.strip.dispose();
+    });
+
+    it("repaints only the base layer on a native style change, not on a theme-context palette drop alone", () => {
+        resetStrip();
+        gjsFake.stripAccentColor = { red: 255, green: 0, blue: 0, alpha: 255 };
+        const live = installThemeContext(1);
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        rig.strip.setHighlightStyle("#ff0000");
+        const rows = (): WorldPresentationPagerOutput[] => twoOutputRows(true);
+        rig.strip.updatePresentation(presentation(rows(), "101", "win-9"));
+        const bin = binsOf(rig.strip)[0] as Widget;
+        assert.ok((bin.style ?? "").includes("box-shadow"), "highlight equals accent: halo present");
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        // Same-scale theme-context change: the palette drops
+        // and the lane itself queues nothing. The next equal
+        // update restyles the bins from the fresh palette but
+        // queues no Cairo repaint: native accent/foreground
+        // changes reach the base through the style-changed
+        // lane (StDrawingArea queues its own base repaint),
+        // not through a second theme sampling protocol here.
+        gjsFake.stripAccentColor = { red: 0, green: 0, blue: 255, alpha: 255 };
+        live.fireChanged();
+        assert.equal(area.repaintRequests, 1, "theme-context lane queues no base repaint itself");
+        assert.equal(top.repaintRequests, 1);
+        rig.strip.updatePresentation(presentation(rows(), "102", "win-9"));
+        assert.equal(area.repaintRequests, 1, "palette drop alone queues no base repaint");
+        assert.equal(top.repaintRequests, 1, "palette drop alone queues no top repaint");
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        assert.equal(bin.style, "background-color: rgb(102, 0, 0); border: 1px solid rgb(255, 0, 0);", "halo gone: highlight no longer equals the accent");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102", "adopted stamp arms under its revision");
+        // The native style change: Shell restyles the base area
+        // and queues its own base repaint only. That callback
+        // paints the current stamp with the new accent; the top
+        // layer is never queued.
+        area.emitStyleChanged();
+        assert.equal(area.repaintRequests, 2, "style lane queues the base layer");
+        assert.equal(area.contexts.length, 2, "style lane repaints the base layer");
+        assert.equal(top.repaintRequests, 1, "style lane queues no top repaint");
+        assert.equal(top.contexts.length, 1, "style lane paints no top layer");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "102");
+        rig.strip.dispose();
+    });
+
+    it("does not reuse a painted layer signature overwritten by an intermediate pending draw", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        const rows = (frame: [number, number, number, number]): WorldPresentationPagerOutput[] => {
+            const next = twoOutputRows(true);
+            (next[0]?.workspaces[0]?.windows[0] as { frame: [number, number, number, number] }).frame = frame;
+            return next;
+        };
+        rig.strip.updatePresentation(presentation(rows([0, 0, 1280, 720]), "101", "win-9"));
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        top.holdRepaint = true;
+        // Rev 102 changes both Cairo layers (current mark and
+        // ws-b number): its base lands while the top is held,
+        // overwriting the painted base framebuffer.
+        const intermediate = rows([0, 0, 1280, 720]);
+        (intermediate[0]?.workspaces[0] as PagerWorkspace).current = false;
+        (intermediate[0]?.workspaces[1] as PagerWorkspace).current = true;
+        (intermediate[0]?.workspaces[1] as PagerWorkspace).ordinal = 7;
+        rig.strip.updatePresentation(presentation(intermediate, "102", "win-9"));
+        assert.equal(area.contexts.length, 2, "intermediate base draw lands");
+        assert.equal(top.contexts.length, 1, "intermediate top draw is held");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "101", "partially painted rev 102 arms nothing new");
+        const baseRequests = area.repaintRequests;
+        const topRequests = top.repaintRequests;
+        // Rev 103 reverts both Cairo inputs to rev 101's (only
+        // the miniature frame moves). The top framebuffer still
+        // shows rev 101's matching top, so that proof carries;
+        // the base framebuffer shows rev 102's draw, so the old
+        // painted base signature must not be reused.
+        rig.strip.updatePresentation(presentation(rows([0, 0, 640, 720]), "103", "win-9"));
+        assert.equal(area.repaintRequests, baseRequests + 1, "overwritten base layer is requeued");
+        assert.equal(top.repaintRequests, topRequests, "carried top layer is not requeued");
+        assert.equal(area.contexts.length, 3, "base repaints under rev 103");
+        assert.equal(top.contexts.length, 1, "top still shows the matching painted numbers");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103", "presses carry the newly displayed revision");
+        rig.strip.dispose();
+    });
+
+    it("adopts a superseding stamp matching the displayed layers when no intermediate draw landed", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        holdPaint(area, true);
+        // Rev 102 (current moves) is queued but held: no draw
+        // lands, so both framebuffers still show rev 101.
+        const moved = twoOutputRows();
+        (moved[0]?.workspaces[0] as PagerWorkspace).current = false;
+        (moved[0]?.workspaces[1] as PagerWorkspace).current = true;
+        rig.strip.updatePresentation(presentation(moved, "102"));
+        assert.equal(area.repaintRequests, 2, "held rev 102 queues the base layer");
+        assert.equal(top.repaintRequests, 1, "held rev 102 queues no top layer");
+        assert.equal(area.contexts.length, 1, "held draw lands nothing");
+        // Rev 103 reverts the current mark to rev 101's inputs:
+        // both displayed layers already match, so the stamp
+        // adopts in place with nothing queued.
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "103"));
+        assert.equal(area.repaintRequests, 2, "reverted stamp queues no base repaint");
+        assert.equal(top.repaintRequests, 1, "reverted stamp queues no top repaint");
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103", "adopted stamp arms under its revision before the held draw lands");
+        holdPaint(area, false);
+        flushPaint(area);
+        assert.equal(area.contexts.length, 2, "late held draw repaints the matching base harmlessly");
+        assert.equal(top.contexts.length, 2, "late held draw repaints the matching top harmlessly");
+        pressCell(area, 1);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        rig.strip.dispose();
+    });
+
+    it("keeps retained icon resolutions valid after an emitted window departs", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        rig.apps.set("win-1", new FakeApp("icon-a"));
+        rig.apps.set("win-2", new FakeApp("icon-b"));
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        rig.strip.updatePresentation(presentation(iconRows([
+            ["win-1", [0, 0, 1280, 720]],
+            ["win-2", [640, 360, 640, 360]],
+        ]), "101"));
+        assert.equal(rig.calls.icon, 2, "both emitted windows resolved once");
+        assert.equal(binsOf(rig.strip).length, 2);
+        const departedIcon = Icon.instances[1] as Icon;
+        const baseRequests = area.repaintRequests;
+        const topRequests = top.repaintRequests;
+        // win-2 departs: its slot and icon are destroyed, the
+        // remaining resolution stays valid, and the miniature
+        // removal reaches no Cairo layer.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "102"));
+        assert.equal(departedIcon.destroyed, true, "departed slot icon destroyed");
+        assert.equal(rig.calls.icon, 2, "departure re-resolves nothing");
+        assert.equal(binsOf(rig.strip).length, 1);
+        assert.equal(area.repaintRequests, baseRequests, "miniature removal queues no base repaint");
+        assert.equal(top.repaintRequests, topRequests, "miniature removal queues no top repaint");
+        // The next unchanged update resolves nothing: the
+        // departed icon's destruction must not have dirtied
+        // the retained win-1 resolution.
+        rig.strip.updatePresentation(presentation(iconRows([["win-1", [0, 0, 1280, 720]]]), "103"));
+        assert.equal(rig.calls.icon, 2, "next unchanged update re-resolves nothing");
+        pressCell(area, 0);
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        rig.strip.dispose();
+    });
+
+    it("settles the requested size when a held narrower stamp is superseded back to the displayed width", () => {
+        resetStrip();
+        const rig = makeStrip();
+        bindAll(rig);
+        const area = attachMapped(rig);
+        const top = topOf(rig.strip);
+        const wideWidth = 3 * PAGER_CELL_WIDTH + PAGER_SEPARATOR_GAP;
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "101"));
+        assert.equal(area.widthValue, wideWidth, "rev 101 allocates the wide strip");
+        assert.equal(top.widthValue, wideWidth);
+        assert.equal(area.contexts.length, 1);
+        assert.equal(top.contexts.length, 1);
+        holdPaint(area, true);
+        // Rev 102 drops the second output: a narrower strip.
+        // Its size request lands (held repaints cannot emit),
+        // but no draw overwrites either framebuffer.
+        const narrow: WorldPresentationPagerOutput[] = [twoOutputRows()[0] as WorldPresentationPagerOutput];
+        rig.strip.updatePresentation(presentation(narrow, "102"));
+        assert.equal(area.widthValue, 2 * PAGER_CELL_WIDTH, "held rev 102 requested the narrow width");
+        assert.equal(top.widthValue, 2 * PAGER_CELL_WIDTH);
+        assert.equal(area.contexts.length, 1, "held rev 102 drew no base");
+        assert.equal(top.contexts.length, 1, "held rev 102 drew no top");
+        const baseRequests = area.repaintRequests;
+        const topRequests = top.repaintRequests;
+        // Rev 103 returns to rev 101's inputs: both displayed
+        // layers match, so no Cairo layer is queued - but the
+        // requested size must still settle back to the wide
+        // allocation the adopted stamp lays out at.
+        rig.strip.updatePresentation(presentation(twoOutputRows(), "103"));
+        assert.equal(area.widthValue, wideWidth, "adopted rev 103 settles the wide base width");
+        assert.equal(top.widthValue, wideWidth, "adopted rev 103 settles the wide top width");
+        assert.equal(area.heightValue, PAGER_HEIGHT);
+        assert.equal(area.repaintRequests, baseRequests, "returning to displayed inputs queues no base repaint");
+        assert.equal(top.repaintRequests, topRequests, "returning to displayed inputs queues no top repaint");
+        assert.equal(area.contexts.length, 1, "no base draw landed");
+        assert.equal(top.contexts.length, 1, "no top draw landed");
+        pressCell(area, 2);
+        assert.equal(rig.submitted.at(-1)?.out, OUT_B, "adopted wide stamp routes the third cell");
+        assert.equal(rig.submitted.at(-1)?.rendererInput.rev, "103");
+        holdPaint(area, false);
+        flushPaint(area);
+        assert.equal(area.contexts.length, 2, "late held draw repaints the matching base harmlessly");
+        assert.equal(top.contexts.length, 2, "late held draw repaints the matching top harmlessly");
         rig.strip.dispose();
     });
 });

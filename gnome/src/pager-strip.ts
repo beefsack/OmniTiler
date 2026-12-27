@@ -275,6 +275,19 @@ export class GnomePagerStrip {
     private emittedOrder: readonly string[] = [];
     private layerBaseDone: StripStamp | null = null;
     private layerTopDone: StripStamp | null = null;
+    // The last stamp each Cairo layer successfully painted,
+    // written only in its repaint callback (never at queue
+    // time): a merely queued intermediate draw cannot stale
+    // a carried proof, while a landed one replaces the record
+    // it overwrote. Native base colours are not sampled for
+    // gating - a theme/style change makes the base area queue
+    // its own repaint (st-drawing-area.c), and that callback
+    // paints the current stamp; allocate/resource-scale and
+    // the mapped invalidation (which clears these records)
+    // likewise repaint upstream, so no surface reads happen
+    // here: width/height ride in the layout comparison.
+    private displayedBase: StripStamp | null = null;
+    private displayedTop: StripStamp | null = null;
     private attached = false;
     private disposed = false;
     private highlightColor: string | null = null;
@@ -465,6 +478,8 @@ export class GnomePagerStrip {
                 this.pending = null;
                 this.layerBaseDone = null;
                 this.layerTopDone = null;
+                this.displayedBase = null;
+                this.displayedTop = null;
                 // Hidden gate: no icon actor stays alive in the
                 // stage-attached subtree while off (StIcon can
                 // start loads on theme changes without a mapped
@@ -822,9 +837,15 @@ export class GnomePagerStrip {
         }
     }
 
-    // Stored highlight push: identical values are no-ops; a
-    // change queues a repaint only when a focused rectangle
-    // would change colour (and only once mapped).
+    // Stored highlight push: identical values are no-ops. The
+    // highlight reaches only the focused miniature bins (CSS
+    // fill/border/halo via the palette); neither Cairo layer
+    // consumes it - the base accent is the native theme colour,
+    // never the stored highlight. A change therefore restyles
+    // the active bins in place and queues no repaint, leaving
+    // the pending/painted stamp identity (and press revisions)
+    // untouched. While hidden or unmapped the palette drop
+    // alone lands the restyle on the next remap process.
     setHighlightStyle(color: string): void {
         if (this.disposed || this.highlightColor === color) {
             return;
@@ -838,15 +859,9 @@ export class GnomePagerStrip {
         if (!this.pagerEnabled) {
             return;
         }
-        if (this.pending === null) {
-            this.pending = this.painted;
+        if (this.viewport !== null && this.viewport.mapped) {
+            this.safeSyncBins(stamp.layout, stamp.scaleFactor);
         }
-        // Focused miniature boxes are bin CSS, not Cairo: restyle
-        // them here so the new highlight lands with the repaint.
-        if (this.viewport !== null && this.viewport.mapped && this.pending !== null) {
-            this.safeSyncBins(this.pending.layout, this.pending.scaleFactor);
-        }
-        this.queueRepaint();
     }
 
     clear(): void {
@@ -858,6 +873,8 @@ export class GnomePagerStrip {
         this.painted = null;
         this.layerBaseDone = null;
         this.layerTopDone = null;
+        this.displayedBase = null;
+        this.displayedTop = null;
         if (this.viewport.mapped && this.pagerEnabled) {
             this.process(EMPTY_INPUT);
         }
@@ -874,6 +891,8 @@ export class GnomePagerStrip {
         this.painted = null;
         this.layerBaseDone = null;
         this.layerTopDone = null;
+        this.displayedBase = null;
+        this.displayedTop = null;
         const viewport = this.viewport;
         const base = this.base;
         const top = this.top;
@@ -940,14 +959,13 @@ export class GnomePagerStrip {
     // refreshed only on rows-membership change or invalidation,
     // then miniature actors sync (retained slots move/resize/
     // rescale; no actor is created for an unchanged membership).
-    // Pixel-identical layouts queue nothing: a pending stamp
-    // adopts the new identity for the owed paint; a painted
-    // stamp adopts it in place because the screen already shows
-    // those pixels (artwork-only changes still sync above, so
-    // the adopted stamp stays truthful for clicks). When the
-    // last successful sync already matches this layout and scale
-    // factor, the palette is live and membership changed nothing,
-    // the sync itself is skipped.
+    // Each Cairo layer is then gated by its own inputs against
+    // what its framebuffer actually displays (see settleStamp):
+    // miniature-only, focused-only and identity-only changes
+    // queue nothing, because the bins - synced above - carry
+    // those pixels. When the last successful sync already
+    // matches this layout and scale factor, the palette is live
+    // and membership changed nothing, the sync itself is skipped.
     private process(input: StripInput): void {
         if (!this.pagerEnabled) {
             return;
@@ -983,41 +1001,119 @@ export class GnomePagerStrip {
         if (!alreadySynced) {
             this.safeSyncBins(layout, scaleFactor);
         }
-        const base = this.pending ?? this.painted;
-        if (base !== null && pagerLayoutsEqual(base.layout, layout)) {
-            if (this.pending !== null) {
-                // Equal layout, fresher identity: carry any
-                // completed-layer proof forward to the new stamp
-                // (the pixels are identical). If both layers
-                // already painted, promote now; otherwise retry
-                // the owed layer(s) on this valid update - no
-                // timer, no self-queue loop.
-                const oldPending = this.pending;
-                this.pending = stamp;
-                if (this.layerBaseDone === oldPending) {
-                    this.layerBaseDone = stamp;
-                }
-                if (this.layerTopDone === oldPending) {
-                    this.layerTopDone = stamp;
-                }
-                if (this.layerBaseDone === stamp && this.layerTopDone === stamp) {
-                    this.painted = stamp;
-                    this.pending = null;
-                    this.layerBaseDone = null;
-                    this.layerTopDone = null;
-                } else {
-                    this.queueRepaint();
-                }
-            } else {
-                this.painted = stamp;
-            }
+        this.settleStamp(stamp);
+    }
+
+    // Gate one stamp against what each layer's framebuffer
+    // actually displays. The base consumes the separators,
+    // height, per-cell x/current, the scale factor and the
+    // strip width; the top consumes height, per-cell
+    // x/number, scale and width. Neither consumes miniatures,
+    // window identity, focus or the stored highlight (the
+    // bins carry those). The base's native accent/foreground
+    // are painted from the theme node at repaint time and
+    // change only through the style-changed lane, which
+    // queues the base repaint upstream - they are never
+    // sampled here for gating. A layer whose displayed
+    // inputs match the stamp needs no repaint: its proof
+    // carries to the stamp even across a superseded pending
+    // stamp, but only when no intermediate draw overwrote
+    // its framebuffer - the displayed records update solely
+    // in the repaint callback, so a landed intermediate draw
+    // replaces the record a later stamp is compared against.
+    // When both layers match, the stamp adopts as painted in
+    // place (fresh revision/actionability, identical pixels);
+    // otherwise it pends with only the mismatched layers
+    // queued. Paints arriving for a superseded stamp never
+    // mark the new one done: the callback paints the current
+    // pending stamp, and the done check re-reads identity.
+    private settleStamp(stamp: StripStamp): void {
+        const baseMatches = this.baseDisplayedMatches(stamp);
+        const topMatches = this.topDisplayedMatches(stamp);
+        if (baseMatches && topMatches) {
+            // Settle the requested size even when adopting: a
+            // superseded held stamp may have requested a
+            // different width without ever drawing, and the
+            // layers must not be left at that size. No Cairo
+            // layer is queued for the matching stamp (the
+            // allocate repaint upstream owns any realloc).
+            this.requestSize(stamp.layout.width, stamp.layout.height);
+            this.painted = stamp;
+            this.pending = null;
+            this.layerBaseDone = null;
+            this.layerTopDone = null;
             return;
         }
         this.pending = stamp;
-        this.layerBaseDone = null;
-        this.layerTopDone = null;
-        this.requestSize(layout.width, layout.height);
-        this.queueRepaint();
+        this.layerBaseDone = baseMatches ? stamp : null;
+        this.layerTopDone = topMatches ? stamp : null;
+        this.requestSize(stamp.layout.width, stamp.layout.height);
+        if (this.layerBaseDone !== stamp) {
+            this.queueLayerRepaint("base");
+        }
+        // A synchronous base paint may already have promoted
+        // this stamp (carried top) or a re-entrant update may
+        // have superseded it; only queue the top while this
+        // stamp is still the pending one.
+        if (this.pending === stamp && this.layerTopDone !== stamp) {
+            this.queueLayerRepaint("top");
+        }
+    }
+
+    private baseDisplayedMatches(stamp: StripStamp): boolean {
+        const displayed = this.displayedBase;
+        return displayed !== null && this.baseInputsEqual(displayed, stamp);
+    }
+
+    private topDisplayedMatches(stamp: StripStamp): boolean {
+        const displayed = this.displayedTop;
+        return displayed !== null && this.topInputsEqual(displayed, stamp);
+    }
+
+    private baseInputsEqual(shown: StripStamp, stamp: StripStamp): boolean {
+        if (shown === stamp) {
+            return true;
+        }
+        const shownLayout = shown.layout;
+        const layout = stamp.layout;
+        if (shownLayout.width !== layout.width || shownLayout.height !== layout.height
+            || shown.scaleFactor !== stamp.scaleFactor
+            || shownLayout.separators.length !== layout.separators.length
+            || shownLayout.cells.length !== layout.cells.length) {
+            return false;
+        }
+        for (const [index, separator] of shownLayout.separators.entries()) {
+            if (separator !== layout.separators[index]) {
+                return false;
+            }
+        }
+        for (const [index, cell] of shownLayout.cells.entries()) {
+            const wanted = layout.cells[index];
+            if (wanted === undefined || cell.x !== wanted.x || cell.current !== wanted.current) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private topInputsEqual(shown: StripStamp, stamp: StripStamp): boolean {
+        if (shown === stamp) {
+            return true;
+        }
+        const shownLayout = shown.layout;
+        const layout = stamp.layout;
+        if (shownLayout.width !== layout.width || shownLayout.height !== layout.height
+            || shown.scaleFactor !== stamp.scaleFactor
+            || shownLayout.cells.length !== layout.cells.length) {
+            return false;
+        }
+        for (const [index, cell] of shownLayout.cells.entries()) {
+            const wanted = layout.cells[index];
+            if (wanted === undefined || cell.x !== wanted.x || cell.number !== wanted.number) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private onMapped(): void {
@@ -1036,6 +1132,8 @@ export class GnomePagerStrip {
             this.painted = null;
             this.layerBaseDone = null;
             this.layerTopDone = null;
+            this.displayedBase = null;
+            this.displayedTop = null;
             this.destroySlotIcons();
             return;
         }
@@ -1053,18 +1151,25 @@ export class GnomePagerStrip {
             this.pending = null;
             this.layerBaseDone = null;
             this.layerTopDone = null;
+            this.displayedBase = null;
+            this.displayedTop = null;
             return;
         }
+        let processed = false;
         if (this.retained !== null) {
             this.process(this.retained);
+            processed = true;
         } else if (this.pending !== null) {
             this.safeSyncBins(this.pending.layout, this.pending.scaleFactor);
             this.requestSize(this.pending.layout.width, this.pending.layout.height);
         }
-        // Owed paints (retained layout, highlight-only changes
-        // made while hidden) paint now that a buffer exists.
-        if (this.pending !== null) {
-            this.queueRepaint();
+        // Owed paints paint now that a buffer exists. The
+        // retained path already settled its fresh stamp in
+        // process; only the pending-only path still owes its
+        // per-layer gate here (unmap cleared the displayed
+        // records, so both layers queue).
+        if (!processed && this.pending !== null) {
+            this.settleStamp(this.pending);
         }
     }
 
@@ -1090,10 +1195,18 @@ export class GnomePagerStrip {
     }
 
     // The repaint signal carries only the actor; pull the
-    // context. Each layer paints its own slice of the pending
-    // stamp; the stamp arms only once both layers painted it.
-    // A failed paint in either layer fails closed: painted
-    // authority is dropped, never armed over a cleared buffer.
+    // context. Each layer paints its own slice of the current
+    // pending (or painted) stamp - never a captured older one,
+    // so a late callback paints the newest inputs and cannot
+    // mark a superseded stamp done; the stamp arms only once
+    // both layers display it (painted here, or carried proof
+    // from settleStamp). A successful paint records what the
+    // framebuffer now shows, even when the painted stamp was
+    // superseded mid-paint: that record is the truth the next
+    // gate compares against. A failed paint in either layer
+    // fails closed: painted authority dropped, that layer's
+    // displayed record invalidated, never armed over a
+    // cleared buffer.
     private onLayerRepaint(layer: "base" | "top", area: DrawingAreaLike): void {
         const viewport = this.viewport;
         if (this.disposed || viewport === null || !viewport.mapped || !this.pagerEnabled) {
@@ -1116,6 +1229,11 @@ export class GnomePagerStrip {
             this.painted = null;
             this.layerBaseDone = null;
             this.layerTopDone = null;
+            if (layer === "base") {
+                this.displayedBase = null;
+            } else {
+                this.displayedTop = null;
+            }
         } finally {
             if (cr !== null) {
                 try {
@@ -1125,7 +1243,15 @@ export class GnomePagerStrip {
                 }
             }
         }
-        if (!paintedOk || stamp === null || stamp !== this.pending) {
+        if (!paintedOk) {
+            return;
+        }
+        if (layer === "base") {
+            this.displayedBase = stamp;
+        } else {
+            this.displayedTop = stamp;
+        }
+        if (stamp === null || stamp !== this.pending) {
             return;
         }
         if (layer === "base") {
@@ -1311,19 +1437,14 @@ export class GnomePagerStrip {
         }
     }
 
-    private queueRepaint(): void {
+    private queueLayerRepaint(layer: "base" | "top"): void {
         const viewport = this.viewport;
         if (viewport === null || !viewport.mapped || !this.pagerEnabled) {
             return;
         }
+        const area = layer === "base" ? this.base : this.top;
         try {
-            this.base?.queue_repaint();
-        } catch (error) {
-            void error;
-            this.logger.warn("event=pager-strip-repaint-failed");
-        }
-        try {
-            this.top?.queue_repaint();
+            area?.queue_repaint();
         } catch (error) {
             void error;
             this.logger.warn("event=pager-strip-repaint-failed");
@@ -1411,7 +1532,6 @@ export class GnomePagerStrip {
                 }
             }
         }
-        this.iconResolutionsDirty = false;
         for (const win of this.iconResolutions.keys()) {
             if (!seen.has(win)) {
                 changed = true;
@@ -1423,6 +1543,15 @@ export class GnomePagerStrip {
                 }
             }
         }
+        // Clear after the departure teardown, not before it:
+        // destroying a departed slot marks resolutions dirty
+        // (destroySlotIcon), but the departed resolution was
+        // just deleted, so the retained cached resolutions are
+        // still valid - the next unchanged update re-resolves
+        // nothing. No tracker invalidation can land during
+        // this synchronous loop (actor destruction does not
+        // untrack windows), so clearing here loses nothing.
+        this.iconResolutionsDirty = false;
         return changed;
     }
 
