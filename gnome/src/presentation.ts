@@ -147,16 +147,17 @@ export function cssPxFromActorUnits(value: number, scaleFactor: number): string 
 function applyBorderStyle(
     actor: NativeOverlayActorLike,
     border: WorldPresentation["border"],
-    stage: unknown,
+    scaleFactor: number,
     color: string,
 ): void {
     const widget = actor as unknown as StWidgetLike;
     const width = typeof border.width === "number" && border.width >= 0 ? border.width : 0;
     const radius = typeof border.radius === "number" && border.radius >= 0 ? border.radius : 0;
-    const factor = themeScaleFactor(stage);
+    // The caller passes the one sample its style key was built
+    // from; rendering never resamples the stage scale here.
     setWidgetStyle(
         widget,
-        `border: ${cssPxFromActorUnits(width, factor)} solid ${color}; border-radius: ${cssPxFromActorUnits(radius, factor)}; background-color: rgba(0, 0, 0, 0);`,
+        `border: ${cssPxFromActorUnits(width, scaleFactor)} solid ${color}; border-radius: ${cssPxFromActorUnits(radius, scaleFactor)}; background-color: rgba(0, 0, 0, 0);`,
     );
 }
 
@@ -641,6 +642,9 @@ export class GnomePresentationAdapter {
     private cachedAppearance: GnomeAppearance | null = null;
     private cachedUnderlayStyle = "";
     private cachedPreviewStyle = "";
+    // Scale changes arrive here and enter the paint-only restyle.
+    private themeContext: unknown = null;
+    private themeContextHandlerId: number | null = null;
 
     constructor(
         port: PresentationAdapterPort,
@@ -685,7 +689,7 @@ export class GnomePresentationAdapter {
                 }
             },
             acceptUnderlay: (): boolean => UNDERLAY_LIVE_TRIAL_ENABLED,
-            applyBorderStyle: (actor, border): void => {
+            borderStyleScale: (): number => {
                 let stage: unknown = null;
                 try {
                     stage = port.stage();
@@ -693,7 +697,10 @@ export class GnomePresentationAdapter {
                     void error;
                     stage = null;
                 }
-                applyBorderStyle(actor, border, stage, this.currentAppearance().colors.border);
+                return themeScaleFactor(stage);
+            },
+            applyBorderStyle: (actor, border, scaleFactor): void => {
+                applyBorderStyle(actor, border, scaleFactor, this.currentAppearance().colors.border);
             },
             kindStyle: (kind: GnomeOverlayKind): string | null => {
                 const appearance = this.currentAppearance();
@@ -715,6 +722,7 @@ export class GnomePresentationAdapter {
         this.renderer = options.createRenderer !== undefined
             ? options.createRenderer(host)
             : new GnomeOverlayRenderer(host);
+        this.connectThemeContext();
     }
 
     isDisposed(): boolean {
@@ -1112,6 +1120,7 @@ export class GnomePresentationAdapter {
         if (this.disposed) {
             return;
         }
+        this.disconnectThemeContext();
         this.disposed = true;
         try {
             this.renderer.destroy();
@@ -1137,6 +1146,63 @@ export class GnomePresentationAdapter {
         this.lastResult = null;
         this.pendingWitness = null;
         this.suspendedOutput = null;
+    }
+
+    // Pager-strip precedent: one "changed" subscription, silent
+    // when the stage/context surface is unreadable. A scale change
+    // repaints the retained border via the paint-only restyle.
+    private connectThemeContext(): void {
+        if (this.disposed || this.themeContextHandlerId !== null) {
+            return;
+        }
+        try {
+            const stage = this.port.stage();
+            const themeContext = (St as unknown as StModuleLike).ThemeContext;
+            if (stage === null || stage === undefined
+                || themeContext === null || themeContext === undefined
+                || typeof themeContext.get_for_stage !== "function") {
+                return;
+            }
+            const context: unknown = themeContext.get_for_stage(stage);
+            const connect = context !== null
+                && (typeof context === "object" || typeof context === "function")
+                && "connect" in context
+                ? context.connect
+                : undefined;
+            if (typeof connect !== "function") {
+                return;
+            }
+            const id = (connect as (signal: string, callback: () => void) => unknown).call(context, "changed", (): void => {
+                if (!this.disposed) {
+                    this.restyleAppearance();
+                }
+            });
+            if (typeof id === "number" && Number.isSafeInteger(id)) {
+                this.themeContext = context;
+                this.themeContextHandlerId = id;
+            }
+        } catch (error) {
+            void error;
+            this.themeContext = null;
+            this.themeContextHandlerId = null;
+        }
+    }
+
+    private disconnectThemeContext(): void {
+        const context = this.themeContext;
+        const id = this.themeContextHandlerId;
+        this.themeContext = null;
+        this.themeContextHandlerId = null;
+        if (context !== null && id !== null && (typeof context === "object" || typeof context === "function") && "disconnect" in context) {
+            try {
+                const disconnect: unknown = context.disconnect;
+                if (typeof disconnect === "function") {
+                    (disconnect as (handlerId: number) => void).call(context, id);
+                }
+            } catch (error) {
+                void error;
+            }
+        }
     }
 
     private currentAppearance(): GnomeAppearance {

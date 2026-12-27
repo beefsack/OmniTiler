@@ -63,11 +63,14 @@ class FakeSignalTarget {
 
 class FakeGroup extends FakeSignalTarget implements NativeWindowGroupLike {
     readonly childrenArr: NativeActorLike[] = [];
+    // Models an unreadable/destroyed group uniformly: both the
+    // whole-list read and sibling-chain reads fail closed.
     getChildrenThrows = false;
     failBelowPin = false;
     failAbovePin = false;
     pinCalls = 0;
     getChildrenCalls = 0;
+    previousSiblingCalls = 0;
 
     get_children(): readonly NativeActorLike[] {
         this.getChildrenCalls += 1;
@@ -75,6 +78,15 @@ class FakeGroup extends FakeSignalTarget implements NativeWindowGroupLike {
             throw new Error("group unreadable");
         }
         return [...this.childrenArr];
+    }
+
+    previousSiblingOf(child: NativeActorLike): NativeActorLike | null {
+        this.previousSiblingCalls += 1;
+        if (this.getChildrenThrows) {
+            throw new Error("group unreadable");
+        }
+        const index = this.childrenArr.indexOf(child);
+        return index > 0 ? (this.childrenArr[index - 1] as NativeActorLike) : null;
     }
 
     get_parent(): NativeActorLike | null {
@@ -167,9 +179,21 @@ class FakeGroup extends FakeSignalTarget implements NativeWindowGroupLike {
 
 abstract class FakeActorBase extends FakeSignalTarget implements NativeActorLike {
     parent: NativeActorLike | null = null;
+    previousSiblingReads = 0;
 
     get_parent(): NativeActorLike | null {
         return this.parent;
+    }
+
+    // ClutterActor.get_previous_sibling (stable on GNOME 48+):
+    // the sibling before this actor in its parent's child list,
+    // or null at the bottom / without a group parent.
+    get_previous_sibling(): NativeActorLike | null {
+        this.previousSiblingReads += 1;
+        if (this.parent instanceof FakeGroup) {
+            return this.parent.previousSiblingOf(this);
+        }
+        return null;
     }
 
     detachFromParent(): void {
@@ -376,7 +400,8 @@ interface Harness {
     readonly otherGroup: FakeGroup;
     readonly tokens: Map<string, WindowEntry>;
     readonly created: Record<GnomeOverlayKind, FakeOverlayActor[]>;
-    readonly borderStyles: Array<{ width: number | null; radius: number | null }>;
+    readonly borderStyles: Array<{ width: number | null; radius: number | null; scaleFactor: number | null }>;
+    borderScale: number;
     overview: boolean;
     kindStyles: Record<GnomeOverlayKind, string | null>;
     previewEnabled: boolean;
@@ -402,8 +427,9 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     const tokens = new Map<string, WindowEntry>();
     const created: Record<GnomeOverlayKind, FakeOverlayActor[]> = { border: [], underlay: [], preview: [] };
     const paintGate = new Map<string, boolean>();
-    const borderStyles: Array<{ width: number | null; radius: number | null }> = [];
+    const borderStyles: Array<{ width: number | null; radius: number | null; scaleFactor: number | null }> = [];
     const state = {
+        borderScale: 1,
         overview: false,
         kindStyles: {
             border: options.kindStyles?.border ?? null,
@@ -454,9 +480,10 @@ function makeHarness(options: HarnessOptions = {}): Harness {
                     // tests below via setUnderlayAccepted on the harness.
                     acceptUnderlay: true,
                 }),
-        applyBorderStyle: (_actor: NativeOverlayActorLike, border: WorldPresentationBorder): void => {
-            borderStyles.push({ width: border.width, radius: border.radius });
+        applyBorderStyle: (_actor: NativeOverlayActorLike, border: WorldPresentationBorder, scaleFactor?: number): void => {
+            borderStyles.push({ width: border.width, radius: border.radius, scaleFactor: scaleFactor ?? null });
         },
+        borderStyleScale: (): number => state.borderScale,
         kindStyle: (kind: GnomeOverlayKind): string | null => {
             if (state.kindStyleThrows[kind]) {
                 throw new Error("kind style unreadable");
@@ -472,6 +499,12 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         tokens,
         created,
         borderStyles,
+        get borderScale(): number {
+            return state.borderScale;
+        },
+        set borderScale(value: number) {
+            state.borderScale = value;
+        },
         get overview(): boolean {
             return state.overview;
         },
@@ -645,7 +678,7 @@ describe("GnomeOverlayRenderer border", () => {
         assert.equal("is_destroyed" in border, false);
         assert.ok(border.events.indexOf("hide") >= 0 && border.events.indexOf("hide") < border.events.indexOf("show"));
         assert.equal(border.visibleFlag, true);
-        assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4 }]);
+        assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4, scaleFactor: 1 }]);
     });
 
     it("sizes from the live Meta frame (never actor shadow bounds) and follows movement signals", () => {
@@ -897,6 +930,67 @@ describe("GnomeOverlayRenderer border", () => {
         entryA.window.frame = { x: 0, y: 0, width: 50, height: 50 };
         entryA.window.emit("position-changed");
         assert.deepEqual(border.pos, [294, 294]);
+    });
+
+    it("F13: adjacent sibling proof tracks geometry synchronously with zero whole-list reads", () => {
+        const harness = makeHarness();
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        const border = harness.overlay("border");
+
+        harness.group.getChildrenCalls = 0;
+        harness.group.previousSiblingCalls = 0;
+        entryA.window.frame = { x: 150, y: 120, width: 700, height: 500 };
+        entryA.window.emit("position-changed");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.equal(harness.group.getChildrenCalls, 0);
+        assert.equal(harness.group.previousSiblingCalls, 1);
+    });
+
+    it("F13: intervening covering actor hides synchronously; restack re-pins directly above the subject", () => {
+        const harness = makeHarness();
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A);
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        const border = harness.overlay("border");
+        assert.deepEqual(border.pos, [94, 94]);
+
+        // Unannounced between geometry signals: B is raised directly
+        // above the subject, between subject and border, covering it.
+        harness.group.set_child_above_sibling(entryB.actor, entryA.actor);
+        entryA.window.frame = { x: 150, y: 120, width: 700, height: 500 };
+        harness.group.getChildrenCalls = 0;
+        harness.group.previousSiblingCalls = 0;
+        entryA.window.emit("position-changed");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(border.pos, [94, 94]);
+        assert.equal(harness.group.getChildrenCalls, 0);
+        assert.equal(harness.group.previousSiblingCalls, 1);
+        assert.equal(entryA.window.handlerCount(), 0);
+        assert.equal(entryA.actor.handlerCount(), 0);
+
+        // Restack re-pins directly above the subject (not merely
+        // somewhere above it) and lands the live frame.
+        const recovered = harness.renderer.restack();
+        assert.equal(recovered.borderShown, true);
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.equal(
+            harness.group.childrenArr.indexOf(border),
+            harness.group.childrenArr.indexOf(entryA.actor) + 1,
+        );
+
+        // Subject raised above the border likewise hides on signal.
+        harness.group.moveToTop(entryA.actor);
+        entryA.window.frame = { x: 160, y: 130, width: 700, height: 500 };
+        entryA.window.emit("position-changed");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.equal(harness.renderer.restack().borderShown, true);
+        assert.equal(
+            harness.group.childrenArr.indexOf(border),
+            harness.group.childrenArr.indexOf(entryA.actor) + 1,
+        );
     });
 });
 
@@ -1642,6 +1736,38 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         assert.equal(entry.window.handlerCount(), 0);
     });
 
+    it("F16.2: external border destroy synchronously detaches all anchor signals and resets the style key", () => {
+        const harness = makeHarness({ kindStyles: { border: "#111111" } });
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        const first = harness.overlay("border");
+        assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4, scaleFactor: 1 }]);
+        assert.equal(entry.window.handlerCount(), 3);
+        assert.equal(entry.actor.handlerCount(), 8);
+
+        // External destroy: every anchor signal is gone in the
+        // same synchronous dispatch, before any later signal.
+        first.destroy();
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+        assert.equal(first.visibleFlag, false);
+
+        entry.window.frame = { x: 150, y: 120, width: 700, height: 500 };
+        entry.window.emit("position-changed");
+        assert.equal(first.visibleFlag, false);
+        assert.deepEqual(first.pos, [94, 94]);
+
+        // The replacement actor carries no style yet: even with
+        // unchanged style inputs it is styled on restack.
+        const restacked = harness.renderer.restack();
+        assert.equal(restacked.borderShown, true);
+        assert.equal(harness.created.border.length, 2);
+        assert.notEqual(harness.overlay("border"), first);
+        assert.deepEqual(harness.overlay("border").pos, [144, 114]);
+        assert.equal(harness.borderStyles.length, 2);
+        assert.deepEqual(harness.borderStyles.at(-1), { width: 6, radius: 4, scaleFactor: 1 });
+    });
+
     it("restyle repaints stored kind styles in place without a new accept", () => {
         const harness = makeHarness({
             kindStyles: {
@@ -1747,6 +1873,66 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         assert.equal(border.styleCalls, 0);
         assert.equal(border.style, null);
         assert.ok(harness.borderStyles.length > 0);
+    });
+
+    it("F16.1: keys border style on width, radius, colour and sampled scale only", () => {
+        const harness = makeHarness({ kindStyles: { border: "#111111" } });
+        harness.borderScale = 1;
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4, scaleFactor: 1 }]);
+
+        // Covering accept with identical style inputs: no reapply.
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        assert.equal(harness.borderStyles.length, 1);
+
+        // Stage scale change, same subject, no focus change: the
+        // paint-only restyle lane reapplies with the new sample.
+        harness.borderScale = 2;
+        const restyled = harness.renderer.restyle();
+        assert.equal(restyled.borderShown, true);
+        assert.equal(harness.borderStyles.length, 2);
+        assert.deepEqual(harness.borderStyles.at(-1), { width: 6, radius: 4, scaleFactor: 2 });
+        // Unchanged inputs again: restyle writes nothing more.
+        harness.renderer.restyle();
+        assert.equal(harness.borderStyles.length, 2);
+
+        // Subject and outsets change (geometry), style inputs do
+        // not: the reused actor keeps its declaration, no reapply.
+        const border = harness.overlay("border");
+        const onB = harness.renderer.accept(acceptInput(projection({
+            foreground: "win-b",
+            border: borderDescriptor({
+                subject: "win-b",
+                outsets: [2, 2, 2, 2],
+                witness: { win: "win-b", obs: "2", frame: [0, 0, 1, 1], foreground: "win-b" },
+            }),
+        })));
+        assert.equal(onB.borderShown, true);
+        assert.deepEqual(border.pos, [298, 298]);
+        assert.equal(harness.borderStyles.length, 2);
+
+        // Width is an actual style input: reapply once, sampled scale.
+        const narrower = harness.renderer.accept(acceptInput(projection({
+            foreground: "win-b",
+            border: borderDescriptor({
+                subject: "win-b",
+                outsets: [2, 2, 2, 2],
+                width: 3,
+                witness: { win: "win-b", obs: "3", frame: [0, 0, 1, 1], foreground: "win-b" },
+            }),
+        })));
+        assert.equal(narrower.borderShown, true);
+        assert.equal(harness.borderStyles.length, 3);
+        assert.deepEqual(harness.borderStyles.at(-1), { width: 3, radius: 4, scaleFactor: 2 });
+
+        // Colour is an actual style input, refreshed paint-only.
+        harness.kindStyles = { border: "#222222", underlay: null, preview: null };
+        harness.renderer.restyle();
+        assert.equal(harness.borderStyles.length, 4);
+        assert.deepEqual(harness.borderStyles.at(-1), { width: 3, radius: 4, scaleFactor: 2 });
     });
 
     it("re-shows cached underlay/preview with the current colour after invalidate()", () => {

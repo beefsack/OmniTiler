@@ -137,6 +137,17 @@ export class FakeWindowActor {
         return this.parent;
     }
 
+    // ClutterActor.get_previous_sibling: the sibling before this
+    // actor in its parent group, or null at the bottom.
+    get_previous_sibling(): unknown {
+        if (this.parent instanceof FakeWindowGroup) {
+            const siblings = this.parent.childrenArr;
+            const index = siblings.indexOf(this);
+            return index > 0 ? siblings[index - 1] : null;
+        }
+        return null;
+    }
+
     get_translation(): readonly [number, number] {
         return [0, 0];
     }

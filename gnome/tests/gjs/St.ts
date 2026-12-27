@@ -97,6 +97,20 @@ export class Widget {
         return this.parent;
     }
 
+    // ClutterActor.get_previous_sibling: the sibling before this
+    // actor in its parent's child list (a Widget container's
+    // `children` or the window-group fake's `childrenArr`), or
+    // null at the bottom / without a parent.
+    get_previous_sibling(): unknown {
+        const parent = this.parent as { children?: unknown; childrenArr?: unknown } | null;
+        const siblings = parent?.childrenArr ?? parent?.children;
+        if (!Array.isArray(siblings)) {
+            return null;
+        }
+        const index = siblings.indexOf(this);
+        return index > 0 ? siblings[index - 1] : null;
+    }
+
     show(): void {
         this.showCalls += 1;
         this.visible = true;

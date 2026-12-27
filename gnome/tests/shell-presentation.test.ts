@@ -10,7 +10,8 @@ import assert from "node:assert/strict";
 
 import type { WorkspaceLike } from "gi://Meta";
 import { completePendingCreations, mergeCreationAttempt, retireDelivered, type CreationLaneState, type PendingCreationState } from "../src/capture-loop";
-import type { LiveWindowJoin } from "../src/overlays";
+import type { GnomeOverlayHost, LiveWindowJoin, NativeOverlayActorLike } from "../src/overlays";
+import { Widget } from "./gjs/St";
 import { cssPxFromActorUnits, deriveHiddenWorkspace, deriveMoveWindow, derivePagerFrames, derivePagerOrder, GnomePresentationAdapter, themeScaleFactor, type PresentationAdapterPort } from "../src/presentation";
 import { FALLBACK_APPEARANCE, resolveGnomeAppearance, type GnomeAppearance } from "../src/appearance";
 import type { ActiveGrabFacts } from "../src/input";
@@ -88,6 +89,86 @@ function makePreviewHarness(): {
 function previewWorkspaceRow(id: string, out: string, bind: string, order = 0, exist = true): WorldReply["workspaces"][number] {
     return {
         id, out, bind, scope: { kind: "output", out }, order, mode: "tiled", exist, hold: "", trailing: false,
+    };
+}
+
+// Install the fake St.ThemeContext singleton at a live factor;
+// flip `scale_factor` and fireChanged() to model a Shell scale
+// change (st-theme-context.c emits "changed" on scale-factor
+// changes), mirroring the pager-strip installer.
+function installThemeContext(factor: number): {
+    scale_factor: number;
+    fireChanged(): void;
+    handlerCount(): number;
+} {
+    const handlers = new Map<number, () => void>();
+    let nextId = 1;
+    const context = {
+        scale_factor: factor,
+        connect(_signal: string, callback: () => void): number {
+            const id = nextId;
+            nextId += 1;
+            handlers.set(id, callback);
+            return id;
+        },
+        disconnect(id: number): void {
+            handlers.delete(id);
+        },
+        fireChanged(): void {
+            for (const callback of [...handlers.values()]) {
+                callback();
+            }
+        },
+        handlerCount(): number {
+            return handlers.size;
+        },
+    };
+    gjsFake.themeContext = context;
+    return context;
+}
+
+// Recording-renderer adapter over a stageful port: captures the
+// overlay host the adapter builds so scale sampling/rendering is
+// observable at the real seam.
+function makeStagefulAdapter(): {
+    adapter: GnomePresentationAdapter;
+    renderer: FakeOverlayRenderer;
+    capturedHost: () => GnomeOverlayHost;
+} {
+    const renderer = new FakeOverlayRenderer();
+    let host: GnomeOverlayHost | null = null;
+    const port: PresentationAdapterPort = {
+        windowGroup: (): unknown => null,
+        current: (): LiveWindowJoin | null => null,
+        liveHome: (): { out: string; ws: string } | null => null,
+        outputPaintable: (): boolean => true,
+        activeGrab: (): ActiveGrabFacts | null => null,
+        focusedWindow: (): string | null => "71",
+        invalidWatermark: (): string => "1",
+        structuralWatermark: (): string => "0",
+        tokenOfActor: (): string | null => null,
+        stage: (): unknown => ({ fakeStage: true }),
+        appearance: (): GnomeAppearance => FALLBACK_APPEARANCE,
+        log: {
+            debug: (): void => undefined,
+            info: (): void => undefined,
+            warn: (): void => undefined,
+            error: (): void => undefined,
+        } as unknown as PresentationAdapterPort["log"],
+    };
+    const adapter = new GnomePresentationAdapter(port, null, {
+        createRenderer: (candidate: GnomeOverlayHost): FakeOverlayRenderer => {
+            host = candidate;
+            return renderer;
+        },
+    });
+    return {
+        adapter,
+        renderer,
+        capturedHost: (): GnomeOverlayHost => {
+            assert.ok(host !== null, "adapter host captured");
+            return host;
+        },
     };
 }
 
@@ -1128,6 +1209,67 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(themeScaleFactor(null), 1);
         assert.equal(gnomeCapabilities(false, false, true).nonOverlayPager, true);
         assert.equal(gnomeCapabilities(false, false).nonOverlayPager, false);
+    });
+
+    it("M3 F16.1: border style host renders with the one sampled scale, not a resample", () => {
+        const context = installThemeContext(2);
+        const { adapter, capturedHost } = makeStagefulAdapter();
+        try {
+            const host = capturedHost();
+            assert.equal(host.borderStyleScale?.(), 2);
+            const border = visibleBorderPresentation({ win: "71", obs: "1", frame: [10, 20, 200, 150], foreground: "71" }).border;
+            const actor = new Widget();
+            // width 2 / radius 6 actor units at sampled factor 2.
+            host.applyBorderStyle?.(actor as unknown as NativeOverlayActorLike, border, 2);
+            assert.equal(
+                actor.style,
+                `border: 1px solid ${FALLBACK_APPEARANCE.colors.border}; border-radius: 3px; background-color: rgba(0, 0, 0, 0);`,
+            );
+            // The live factor moves on: rendering still honours the
+            // sampled factor passed in, while a fresh sample reads 4.
+            context.scale_factor = 4;
+            host.applyBorderStyle?.(actor as unknown as NativeOverlayActorLike, border, 2);
+            assert.equal(
+                actor.style,
+                `border: 1px solid ${FALLBACK_APPEARANCE.colors.border}; border-radius: 3px; background-color: rgba(0, 0, 0, 0);`,
+            );
+            assert.equal(host.borderStyleScale?.(), 4);
+        } finally {
+            adapter.dispose();
+            gjsFake.themeContext = null;
+        }
+    });
+
+    it("M3 F16.1: a stage theme scale change restyles the retained border without a focus change or a new accept", () => {
+        const context = installThemeContext(1);
+        const { adapter, renderer } = makeStagefulAdapter();
+        try {
+            const manager = new FakeManager(1);
+            const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+            const snap = adapterSnapshot([win], win, manager);
+            const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+            assert.ok(material !== null && material.witness !== null);
+            adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+            assert.equal(renderer.accepts.length, 1);
+            assert.equal(renderer.restyleCount, 0);
+            assert.equal(context.handlerCount(), 1);
+
+            // Same subject, no focus change, no new reply: the
+            // theme-context "changed" lane enters the existing
+            // paint-only restyle, never a covering accept.
+            context.scale_factor = 2;
+            context.fireChanged();
+            assert.equal(renderer.restyleCount, 1);
+            assert.equal(renderer.accepts.length, 1);
+
+            adapter.dispose();
+            assert.equal(context.handlerCount(), 0);
+            context.fireChanged();
+            assert.equal(renderer.restyleCount, 1);
+        } finally {
+            adapter.dispose();
+            gjsFake.themeContext = null;
+        }
     });
 
     it("M3 lifecycle: border paints on matching witness, hides on overview/fullscreen/restack, dies on disable", async () => {

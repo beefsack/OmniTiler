@@ -77,6 +77,12 @@ export interface NativeRectLike {
 
 export interface NativeActorLike {
     get_parent(): NativeActorLike | null;
+    // ClutterActor.get_previous_sibling: stable since long before
+    // GNOME 48 (mutter 48.0 clutter-actor.h), unlike the sibling
+    // walk over get_children() marshalling. Optional member so
+    // foreign structural values fail border proofs closed below
+    // rather than being condemned at the type seam.
+    get_previous_sibling?(): NativeActorLike | null;
 }
 
 // Meta.WindowActor as GJS exposes it (ClutterActor transform surface).
@@ -164,7 +170,13 @@ export interface GnomeOverlayHost {
     // Underlay live-proof verdict (Overview/scanout proof owned by
     // integration). Omitted means unproven: fail closed.
     readonly acceptUnderlay?: boolean | ((underlay: FoundUnderlay) => boolean);
-    readonly applyBorderStyle?: (actor: NativeOverlayActorLike, border: WorldPresentationBorder) => void;
+    // The renderer samples the stage scale once per border style
+    // decision and passes that exact sample to applyBorderStyle,
+    // so the style key and the rendered CSS lengths always agree.
+    // Omitted/invalid samples resolve to the unscaled factor 1,
+    // matching the presentation host's themeScaleFactor fallback.
+    readonly borderStyleScale?: () => number;
+    readonly applyBorderStyle?: (actor: NativeOverlayActorLike, border: WorldPresentationBorder, scaleFactor: number) => void;
     // Stored-colour style for underlay/preview actors, read fresh
     // at creation and on restyle(). Omitted means unstyled. For
     // "border" this returns only the resolved border colour,
@@ -377,7 +389,8 @@ export class GnomeOverlayRenderer {
     }
 
     // Border leg of the paint-only restyle: re-apply the full
-    // border declaration only when the resolved colour moved.
+    // border declaration only when an actual style input moved
+    // (width, radius, colour, or the sampled stage scale).
     // A throwing colour read or style application fails this
     // kind closed (anchor dropped, border hidden); other kinds
     // are untouched. Reads retained shape fields only.
@@ -402,12 +415,13 @@ export class GnomeOverlayRenderer {
             fail();
             return;
         }
-        const styleKey = `${border.subject}|${border.width}|${border.radius}|${border.outsets.join(",")}|${borderColor}`;
+        const scaleFactor = this.borderStyleScaleFactor();
+        const styleKey = this.borderStyleKey(border, borderColor, scaleFactor);
         if (styleKey === this.appliedBorderStyleKey) {
             return;
         }
         try {
-            this.host.applyBorderStyle?.(existing, border);
+            this.host.applyBorderStyle?.(existing, border, scaleFactor);
         } catch (error) {
             void error;
             fail();
@@ -576,6 +590,14 @@ export class GnomeOverlayRenderer {
                     this.actors[kind] = null;
                 }
                 this.appliedRects[kind] = null;
+                if (kind === "border") {
+                    // External border destroy detaches every anchor
+                    // signal synchronously and drops the style key:
+                    // the dead actor's declaration must never be
+                    // skipped on a replacement actor.
+                    this.appliedBorderStyleKey = null;
+                    this.disconnectAnchor();
+                }
                 this.clearShown(kind);
                 this.disconnectOverlayWatch(kind, actor);
             }) as (...args: never[]) => void);
@@ -784,6 +806,36 @@ export class GnomeOverlayRenderer {
         return siblingIndex >= 0 && requiredIndex >= 0 && childIndex > Math.max(siblingIndex, requiredIndex);
     }
 
+    // Border-only adjacency proof: actor and subject are live
+    // group members and the subject is the actor's immediate
+    // previous sibling. One sibling read, no whole-list read;
+    // any intervening actor (covering the subject from above)
+    // fails closed. Synchronous on every call.
+    private proveBorderAbove(actor: NativeOverlayActorLike, sibling: NativeActorLike): boolean {
+        if (!this.overlayAlive(actor) || sibling === actor || !this.groupAlive()) {
+            return false;
+        }
+        const group = this.host.windowGroup;
+        try {
+            if (actor.get_parent() !== group || sibling.get_parent() !== group) {
+                return false;
+            }
+        } catch (error) {
+            void error;
+            return false;
+        }
+        const previousSibling = actor.get_previous_sibling;
+        if (typeof previousSibling !== "function") {
+            return false;
+        }
+        try {
+            return previousSibling.call(actor) === sibling;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    }
+
     // Order proof against an existing child-order snapshot: no
     // native get_children() read. The underlay verifies every member
     // against one snapshot/index pass, plus one post-pin snapshot.
@@ -875,8 +927,35 @@ export class GnomeOverlayRenderer {
         this.appliedRects[kind] = null;
         this.watchOverlayDestroy(kind, created);
         this.appliedKindStyles[kind] = null;
+        if (kind === "border") {
+            // A fresh actor has no declaration yet: never skip its
+            // first style application on the predecessor's key.
+            this.appliedBorderStyleKey = null;
+        }
         // Underlay/preview styling is gated by the evaluate full paths.
         return created;
+    }
+
+    // One sampled stage scale per border style decision, shared
+    // by the style key and the apply call below. Unreadable or
+    // invalid samples resolve to 1, the presentation host's
+    // established unscaled-stage fallback.
+    private borderStyleScaleFactor(): number {
+        let raw: number | undefined;
+        try {
+            raw = this.host.borderStyleScale?.();
+        } catch (error) {
+            void error;
+            return 1;
+        }
+        return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 1;
+    }
+
+    // Only the declaration's actual inputs: width, radius, the
+    // resolved colour, and the sampled scale. Subject identity and
+    // outsets steer geometry/anchoring, never the CSS text.
+    private borderStyleKey(border: WorldPresentationBorder, color: string, scaleFactor: number): string {
+        return `${border.width}|${border.radius}|${color}|${scaleFactor}`;
     }
 
     // Apply the host's current stored-colour style when it differs
@@ -1094,7 +1173,7 @@ export class GnomeOverlayRenderer {
             fail();
             return;
         }
-        if (!this.proveAbove(actor, subjectJoin.actor)) {
+        if (!this.proveBorderAbove(actor, subjectJoin.actor)) {
             fail();
             return;
         }
@@ -1170,7 +1249,8 @@ export class GnomeOverlayRenderer {
             void error;
             return fail();
         }
-        const styleKey = `${border.subject}|${border.width}|${border.radius}|${border.outsets.join(",")}|${borderColor}`;
+        const scaleFactor = this.borderStyleScaleFactor();
+        const styleKey = this.borderStyleKey(border, borderColor, scaleFactor);
         // Stable fast path (accept or restack): same exact join,
         // order already proves - keep the live anchor connections
         // and actor, refresh geometry in place, no stack setter,
@@ -1186,12 +1266,12 @@ export class GnomeOverlayRenderer {
             if (
                 existing !== null &&
                 this.overlayAlive(existing) &&
-                this.proveAbove(existing, subjectJoin.actor) &&
+                this.proveBorderAbove(existing, subjectJoin.actor) &&
                 applyBorderGeometry(existing, frame, border.outsets, subjectJoin.actor)
             ) {
                 if (this.appliedBorderStyleKey !== styleKey) {
                     try {
-                        this.host.applyBorderStyle?.(existing, border);
+                        this.host.applyBorderStyle?.(existing, border, scaleFactor);
                     } catch (error) {
                         void error;
                         return fail();
@@ -1212,14 +1292,19 @@ export class GnomeOverlayRenderer {
         if (!applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor)) {
             return fail();
         }
-        try {
-            this.host.applyBorderStyle?.(actor, border);
-        } catch (error) {
-            void error;
-            return fail();
+        // Same reused actor with unchanged style inputs keeps its
+        // declaration across subjects and hide/show cycles; a new
+        // actor had its key reset in ensureActor, so it is styled.
+        if (this.appliedBorderStyleKey !== styleKey) {
+            try {
+                this.host.applyBorderStyle?.(actor, border, scaleFactor);
+            } catch (error) {
+                void error;
+                return fail();
+            }
+            this.appliedBorderStyleKey = styleKey;
         }
-        this.appliedBorderStyleKey = styleKey;
-        if (!this.pinAbove(actor, subjectJoin.actor) || !this.proveAbove(actor, subjectJoin.actor)) {
+        if (!this.pinAbove(actor, subjectJoin.actor) || !this.proveBorderAbove(actor, subjectJoin.actor)) {
             return fail();
         }
         if (!this.connectAnchor(subjectJoin, border.subject)) {
