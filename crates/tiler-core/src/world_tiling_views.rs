@@ -1233,12 +1233,17 @@ impl WorldTransaction<'_> {
             self.known_echo(&target_key.output).as_deref() == Some(workspace)
                 && self.world.staged.observation.focused_global == window.0
         });
+        let resolved_none = resolved.is_none();
         let Some(window) = resolved.filter(|_| !focus_suppressed) else {
-            if intent == ViewIntent::WorkspaceClick {
-                // A clicked empty (or no-eligible-window) display
-                // becomes the active display with nothing focused: the
-                // latch governs fresh placement and implicit shortcuts
-                // once the host leaves nothing focused there.
+            if intent != ViewIntent::Ordinary && resolved_none {
+                // Selecting (click, numbered, relative, previous, or
+                // trailing) an empty (or no-eligible-window) workspace
+                // on a display makes that display the active one with
+                // nothing focused, changed switch or not: the latch
+                // governs fresh placement and implicit shortcuts once
+                // the host leaves nothing focused there. A resolved
+                // but suppressed window is already the genuine focus
+                // there, so the latch needs no help from here.
                 self.world.focus.fresh_focus.last_output = Some(output.clone());
                 self.scratch.click_output_latched = true;
             }

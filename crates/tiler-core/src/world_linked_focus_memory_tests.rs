@@ -3979,6 +3979,138 @@ fn keyboard_numbered_other_display_current_implicit_latches_without_focus() {
     );
 }
 
+#[test]
+fn keyboard_numbered_other_display_empty_switch_latches_active() {
+    // A numbered select that *changes* the other display to an empty
+    // workspace makes that display active (the latch), exactly like
+    // clicking the empty workspace through the pager.
+    let (mut engine, _current_a, current_b, ring_b) = click_boot();
+    let empty_b = ring_b
+        .iter()
+        .find(|id| **id != current_b)
+        .expect("empty spare on out-b")
+        .clone();
+    let index_b = (ring_b
+        .iter()
+        .position(|id| *id == empty_b)
+        .expect("empty in ring")
+        + 1) as u8;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectNumbered {
+                output: Some(OutputId("out-b".to_owned())),
+                index: index_b,
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty switch invents no focus"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(empty_b.as_str()),
+        "numbered select switches out-b to its empty workspace"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "keyboard switch to an empty workspace latches that display active"
+    );
+}
+
+#[test]
+fn keyboard_relative_other_display_empty_switch_latches_active() {
+    // Relative +1 (wrapping) from out-b's populated workspace lands on
+    // an empty spare: that display becomes active with no focus, like
+    // the numbered form.
+    let (mut engine, _current_a, current_b, ring_b) = click_boot();
+    let cur_pos = ring_b
+        .iter()
+        .position(|id| *id == current_b)
+        .expect("current in ring");
+    let empty_b = ring_b[(cur_pos + 1) % ring_b.len()].clone();
+    assert_ne!(empty_b, current_b, "relative step changes the workspace");
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectRelative {
+                output: Some(OutputId("out-b".to_owned())),
+                delta: 1,
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty switch invents no focus"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(empty_b.as_str()),
+        "relative select switches out-b to its empty workspace"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "relative switch to an empty workspace latches that display active"
+    );
+}
+
+#[test]
+fn keyboard_previous_other_display_empty_switch_latches_active() {
+    // Previous naming an empty workspace on out-b: switching there
+    // makes that display active with no focus, like numbered/relative.
+    let (mut engine, _current_a, current_b, ring_b) = click_boot();
+    let empty_b = ring_b
+        .iter()
+        .find(|id| **id != current_b)
+        .expect("empty spare on out-b")
+        .clone();
+    engine
+        .world
+        .workspace
+        .history
+        .record_logical_change("out-b", &empty_b, &current_b, &ring_b);
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::SelectPrevious {
+                output: Some(OutputId("out-b".to_owned())),
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "empty switch invents no focus"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(empty_b.as_str()),
+        "previous select switches out-b to its empty workspace"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "previous switch to an empty workspace latches that display active"
+    );
+}
+
 /// Normalized reply publication for parity comparisons: every retained
 /// transfer's correlation and the focus request's frozen scope. Reply
 /// ids/revisions are excluded so identical boots compare equal; the
