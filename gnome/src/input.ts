@@ -75,6 +75,7 @@
 // produced for it in the new generation).
 
 import type { WorldGestureIngress } from "../../ts/world-client/src/report";
+import { isCarriedRect } from "../../ts/world-client/src/seq";
 
 export type GesturePointTuple = readonly [number, number];
 type GestureStartTuple = WorldGestureIngress["start"];
@@ -236,7 +237,14 @@ function roundedRect(value: unknown): GestureStartTuple | null {
     if (x === null || y === null || width === null || height === null) {
         return null;
     }
-    return Object.freeze([Math.round(x), Math.round(y), Math.round(width), Math.round(height)] as const);
+    // KWin parity: an uncarried grab-start frame offers no ingress
+    // row (the grab still tracks locally on the ordinary lane); the
+    // shared encoder would otherwise refuse the whole capture.
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    const rw = Math.round(width);
+    const rh = Math.round(height);
+    return isCarriedRect(rx, ry, rw, rh) ? Object.freeze([rx, ry, rw, rh] as const) : null;
 }
 
 function invokeMember(target: object, name: string): unknown {

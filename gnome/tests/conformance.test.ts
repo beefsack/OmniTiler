@@ -25,6 +25,7 @@ import {
     type ApplicationIdentity,
     type HostCapabilities,
     type WorldCommand,
+    type WorldFrameAttempt,
     type WorldReply,
     type WorldReportV4Input,
 } from "../../ts/world-client/src/index";
@@ -41,7 +42,7 @@ import {
 } from "../src/presentation";
 import { FakeOverlayRenderer } from "./support/shell-harness";
 import { applyWorldReply } from "../src/apply";
-import { FakeManager, FakeWindow, applyHost, observedFact } from "./support/shell-fakes";
+import { FakeManager, FakeWindow, applyHost, observedFact, replyShell } from "./support/shell-fakes";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 
 function repoRoot(): string {
@@ -780,6 +781,55 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 windows: [{ ...win, rectV4: { x: 0, y: 0, w: 800, h: Number.NaN } }],
             };
             assert.equal(buildWorldReportV4InnerJson(nanForeground), null, "NaN foreground rect fails closed");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    // F6: a frame attempt whose immediate readback is a zero native
+    // rect must ride readback:null through the real broker decoder,
+    // never the uncarried tuple the strict decode refuses whole.
+    it("captures an uncarried frame readback through the real broker decoder", async () => {
+        const transport = BrokerEvalTransport.start();
+        try {
+            const client = await boundClient(transport);
+            const manager = new FakeManager(1);
+            const win = new FakeWindow(
+                1,
+                "org.example.App",
+                { x: 0, y: 0, width: 100, height: 100 },
+                manager.workspaces[0] as WorkspaceLike,
+            );
+            const windows = new Map<string, WindowLike>([["win-a", win]]);
+            const origFrame = win.get_frame_rect.bind(win);
+            win.get_frame_rect = (): { x: number; y: number; width: number; height: number } => ({ x: 0, y: 0, width: 0, height: 0 });
+            let frames: WorldFrameAttempt[];
+            try {
+                const outcome = applyWorldReply(
+                    applyHost({ windows, focused: null, scope: [] }),
+                    replyShell([{
+                        win: "win-a", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
+                        frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+                        frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                        visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
+                    }]),
+                    new Map([["win-a", observedFact("win-a", { x: 0, y: 0, w: 100, h: 100 })]]),
+                    false,
+                );
+                frames = outcome.frames;
+            } finally {
+                win.get_frame_rect = origFrame;
+            }
+            assert.equal(frames.length, 1);
+            assert.equal(frames[0]?.readback, null, "zero readback nulls at the producer");
+            const inner = buildWorldReportV4InnerJson({ ...reportInput(), frameAttempts: frames });
+            assert.ok(inner !== null);
+            assert.ok(inner.includes('"readback":null'), "unreadable readback rides null on the wire");
+            const cap = await client.capture(inner);
+            assert.equal(cap.status, "ok", JSON.stringify(cap));
+            if (cap.status === "ok") {
+                assert.equal(cap.value.reply.ready, true);
+            }
         } finally {
             await transport.close();
         }

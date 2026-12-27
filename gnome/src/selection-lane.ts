@@ -17,7 +17,7 @@ import type {
     WorldVisibilitySample,
 } from "../../ts/world-client/src/index";
 import { compareU64, isCanonicalU64 } from "../../ts/world-client/src/index";
-import { compatActivateWorkspace, compatActivateWorkspaceWithFocus, readRawHidden } from "./compat";
+import { carriedRectTuple, compatActivateWorkspace, compatActivateWorkspaceWithFocus, readRawHidden } from "./compat";
 import { stableSequenceId, type ObservedWindowFact } from "./observe";
 import type { ApplyHost, ApplyOutcome } from "./apply-lane-types";
 
@@ -366,12 +366,7 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
         }
         let frame: [number, number, number, number] | null = null;
         try {
-            const live = host.readLiveFrame(win);
-            frame = live !== null
-                && Number.isInteger(live.x) && Number.isInteger(live.y)
-                && Number.isInteger(live.w) && Number.isInteger(live.h)
-                ? [live.x, live.y, live.w, live.h]
-                : null;
+            frame = carriedRectTuple(host.readLiveFrame(win));
         } catch (error) {
             void error;
             frame = null;

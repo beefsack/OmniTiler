@@ -6,6 +6,7 @@
 import Mtk from "gi://Mtk";
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
+import { isCarriedRect } from "../../ts/world-client/src/seq";
 
 export type MaximizeFlagsValue = 0 | 1 | 2 | 3;
 
@@ -252,6 +253,26 @@ export function rectOf(value: unknown): { x: number; y: number; w: number; h: nu
         return null;
     }
     return { x: r.x as number, y: r.y as number, w: r.width as number, h: r.height as number };
+}
+
+function isCarriedIntRect(rect: { x: number; y: number; w: number; h: number }): boolean {
+    return Number.isSafeInteger(rect.x) && Number.isSafeInteger(rect.y)
+        && Number.isSafeInteger(rect.w) && Number.isSafeInteger(rect.h)
+        && isCarriedRect(rect.x, rect.y, rect.w, rect.h);
+}
+
+// Tuple form for the nullable window attempt lanes (frame readback
+// and float-placement prewrite, arrival-bracket frame): an
+// uncarried native rect reads null because those fields are
+// nullable evidence, never an invented or clamped rect. Inventory
+// window reads stay on the lenient rectOf path: the decoder holds
+// that row itself, and the extant window must keep riding.
+export function carriedRectTuple(
+    rect: { x: number; y: number; w: number; h: number } | null,
+): [number, number, number, number] | null {
+    return rect !== null && isCarriedIntRect(rect)
+        ? [rect.x, rect.y, rect.w, rect.h]
+        : null;
 }
 
 // Size hints: Meta's GIR declares

@@ -23,7 +23,7 @@ import {
     type WorldMemberRef,
     type WorldReply,
 } from "../../ts/world-client/src/index";
-import { compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, isNativeWaylandClient, readFrameRect, readRawHidden } from "./compat";
+import { carriedRectTuple, compatChangeWindowWorkspace, compatMaximize, compatMoveWindowToMonitor, compatUnmaximize, isNativeWaylandClient, readFrameRect, readRawHidden } from "./compat";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { windowLivenessOk, type ObservedWindowFact } from "./observe";
 import { applyFollowAndStandaloneViews, spendFocusRequest, type SelectionLaneContext } from "./selection-lane";
@@ -506,7 +506,7 @@ export function applyWorldReply(
                     }
                     try {
                         const after = host.readLiveFrame(win) ?? readFrameRect(win);
-                        readback = after === null ? null : [after.x, after.y, after.w, after.h];
+                        readback = carriedRectTuple(after);
                     } catch (error) {
                         void error;
                         readback = null;
@@ -545,7 +545,7 @@ export function applyWorldReply(
                         dpiAfter: null,
                         attemptId: host.nextFrameAttemptId(),
                         attemptMs,
-                        purpose: row.frame_op !== "" ? { kind: "float-placement", op: row.frame_op, pre } : { kind: "layout" },
+                        purpose: row.frame_op !== "" ? { kind: "float-placement", op: row.frame_op, pre: carriedRectTuple(liveNow) } : { kind: "layout" },
                     });
                 }
             } else {
@@ -863,7 +863,7 @@ export function applyWorldReply(
         }
         try {
             const after = host.readLiveFrame(win) ?? readFrameRect(win);
-            readback = after === null ? null : [after.x, after.y, after.w, after.h];
+            readback = carriedRectTuple(after);
         } catch (error) {
             void error;
             readback = null;
