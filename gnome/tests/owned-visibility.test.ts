@@ -2296,6 +2296,186 @@ describe("owned new-window hold (section 5)", () => {
             cleanGlobal(scope);
         }
     });
+
+    // F1: a held standalone newcomer must not be released by
+    // mapped or the deadline once a landed hide covers it.
+    async function answerShowNewcomer(rig: Rig, extraId: string): Promise<void> {
+        const { out, ws } = rig;
+        const obs = String(obsSeq += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", out, ws, true, [10, 10, 300, 300]),
+                visRow("73", out, ws, false, null),
+                visRow(extraId, out, ws, true, [401, 1, 150, 150]),
+            ],
+            workspaces: [
+                { id: ws, out, bind: "", scope: { kind: "output", out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [{ out, view: ws, mode: "tiled", hold: "" }],
+            obs,
+            intentDesired: [],
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
+    function splitRows(rig: Rig, extraId: string): Parameters<typeof acceptCapture>[0] {
+        const { out, ws } = rig;
+        return {
+            windows: [
+                visRow("71", out, ws, true, [10, 10, 300, 300]),
+                visRow("73", out, ws, false, null),
+                visRow(extraId, out, ws, false, null),
+            ],
+            workspaces: [
+                { id: ws, out, bind: "", scope: { kind: "output", out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [{ out, view: ws, mode: "tiled", hold: "" }],
+            obs: String(obsSeq += 1),
+            intentDesired: [],
+        };
+    }
+
+    // Production landing: in-flight reply, spawn, stale first
+    // answer, ticketed second round, then phase 2 lands the
+    // hide. Held-only mode skips the reverse split, so the
+    // newcomer takeover is the reply's only visibility work.
+    // No glue flush before the landing, so the timer cannot
+    // fire first.
+    async function landHeldStandaloneHide(rig: Rig, id: number, heldOnly = false): Promise<FakeWindow> {
+        await convergeHidden(rig);
+        if (!heldOnly) {
+            await trigger(rig);
+            await answerReverse(rig);
+            await drainFollowup(rig);
+        }
+        await trigger(rig);
+        const win = spawn(rig, id);
+        assert.equal(win.mappedInhibitCount, 1, "held at window-created");
+        assert.equal(held(rig, win), true);
+        await acceptCapture(splitRows(rig, String(id)));
+        for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+            await flushMicrotasks();
+        }
+        assert.ok(hasPendingCapture(), "ticketed second capture in flight");
+        await acceptCapture(splitRows(rig, String(id)));
+        assert.equal(rig.arrP.mappedInhibitCount, 0, "arriving family shown");
+        if (!heldOnly) {
+            assert.equal(rig.depP.mappedInhibitCount, 0, "phase 2 has not hidden the departing family yet");
+            assert.equal(held(rig, win), true, "still held when phase 2 runs");
+        }
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+        assert.equal(rig.depP.mappedInhibitCount, 1, "departing family hidden");
+        assert.equal(win.mappedInhibitCount, 1, "phase 2 landed the hide on the newcomer");
+        assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), true);
+        return win;
+    }
+
+    it("F1 mapped after a landed family hide keeps a held standalone newcomer hidden, then returns on show", async () => {
+        const rig = await setup();
+        try {
+            const win = await landHeldStandaloneHide(rig, 99);
+            fireMapped(win);
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 1, "mapped after the landed hide does not release it");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), true, "the newcomer stands in the family ledger");
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerShowNewcomer(rig, "99");
+            assert.equal(win.mappedInhibitCount, 0, "shown with its family on the return");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), false);
+            assert.equal(held(rig, win), false);
+            assert.deepEqual(win.moveCalls, [[false, 401, 1, 150, 150]], "framed on its own workspace after the return");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F1 deadline after a landed family hide keeps a held standalone newcomer hidden, then returns on show", async () => {
+        const rig = await setup();
+        try {
+            const win = await landHeldStandaloneHide(rig, 100);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 1, "deadline after the landed hide does not release it");
+            assert.equal(held(rig, win), false, "the hold expired into the family ledger");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), true, "still ledger-hidden with its family");
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerShowNewcomer(rig, "100");
+            assert.equal(win.mappedInhibitCount, 0, "shown with its family on the return");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), false);
+            assert.deepEqual(win.moveCalls, [[false, 401, 1, 150, 150]], "framed on its own workspace after the return");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F1 held-only hidden reply lands the takeover, then mapped and deadline keep it hidden", async () => {
+        const rig = await setup();
+        try {
+            const win = await landHeldStandaloneHide(rig, 103, true);
+            fireMapped(win);
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 1, "mapped after the held-only landing does not release it");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 1, "deadline after the held-only landing does not release it");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), true, "still ledger-hidden");
+            await drainCreation(rig);
+            await trigger(rig);
+            await answerShowNewcomer(rig, "103");
+            assert.equal(win.mappedInhibitCount, 0, "shown on the return");
+            assert.equal(rig.state.visibility?.isLedgered(win as unknown as WindowLike), false);
+            assert.deepEqual(win.moveCalls, [[false, 401, 1, 150, 150]], "framed on its own workspace after the return");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F1 a rolled-back family hide leaves the held newcomer to its deadline", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            const win = spawn(rig, 101);
+            assert.equal(win.mappedInhibitCount, 1, "held at creation");
+            const child = spawn(rig, 102, {
+                type: 4,
+                parent: win,
+                beforeFire: (childWin): void => { refuseNextInhibit(childWin); },
+            });
+            assert.equal(child.mappedInhibitCount, 0, "the child's hold inhibit was refused");
+            assert.equal(held(rig, child), true, "a refusal entry bounds the child");
+            child.inhibit_mapped = (): void => { throw new Error("inhibit refused"); };
+            // Injected-only branch: hide fails on the child and rolls back.
+            assert.equal(
+                rig.state.visibility?.hideFamilyContaining(win as unknown as WindowLike),
+                false,
+                "family hide refused on the child and rolled back",
+            );
+            assert.equal(held(rig, win), true, "rollback kept the held entry and its bound");
+            assert.equal(win.mappedInhibitCount, 1, "the hold count itself was not rolled back");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(win.mappedInhibitCount, 0, "the deadline released the newcomer after the rolled-back hide");
+            assert.equal(held(rig, win), false);
+            assert.equal(child.mappedInhibitCount, 0);
+            assert.equal(rig.depP.mappedInhibitCount, 1, "unrelated hidden family untouched");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
 });
 
 // F4: intent-lane RPC failures must take the same transport

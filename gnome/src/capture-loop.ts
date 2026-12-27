@@ -2734,7 +2734,8 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
                 continue;
             }
             const suppressed = suppressedByUs(win);
-            if ((row.visibility.shown === true && suppressed) || (row.visibility.shown === false && !suppressed)) {
+            // A newcomer hold is not yet a landed workspace hide.
+            if (row.visibility.shown ? suppressed : !suppressed || visibility.isHeldNewcomer(win)) {
                 needsPhase = true;
                 break;
             }

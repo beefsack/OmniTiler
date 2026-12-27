@@ -547,12 +547,13 @@ export class GnomeVisibility {
         const inhibitedNow = new Set<WindowLike>();
         for (const member of members) {
             if (this.dead.has(member) || this.ledger.has(member)) {
-                // Family hide takes over a held newcomer: cancel
-                // only its deferred mapped release so it cannot
-                // show the family back. The hold entry stays: a
-                // landed hide expires it into the ledger at the
-                // deadline as before, and a rolled-back hide
-                // still releases the newcomer there, bounded.
+                // Family hide is taking over a held newcomer:
+                // cancel only its deferred mapped release so it
+                // cannot show the family back mid-attempt. The
+                // hold entry stays for now: a rolled-back hide
+                // still releases the newcomer at its deadline,
+                // bounded, and only a landed hide converts it
+                // (below).
                 const heldEntry = this.held.get(member);
                 if (heldEntry !== undefined) {
                     this.cancelDeferredRelease(heldEntry);
@@ -574,6 +575,16 @@ export class GnomeVisibility {
             if (outcome === "maybe") {
                 this.releasePass(inhibitedNow, false);
                 return false;
+            }
+        }
+        // Landed: held members now stand ledger-hidden by this
+        // hide, so drop their hold entries (count untouched).
+        // Mapped and the deadline judge ancestors only and
+        // would release a standalone root just hidden here.
+        // Rolled-back hides returned earlier, bound intact.
+        for (const member of members) {
+            if (!this.dead.has(member) && this.held.has(member)) {
+                this.dropHeld(member);
             }
         }
         return true;
