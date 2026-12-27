@@ -18,19 +18,32 @@
 //! established lazily on the first call, reused, and dropped after a
 //! transport failure so the next call reconnects; a failed call is never
 //! silently retried, and calls are serialized so at most one is
-//! outstanding on the connection.
+//! outstanding on the connection. Each call runs on a worker thread
+//! under one deadline covering connection setup and the reply wait;
+//! on timeout a reaper thread closes the handed connection clone so
+//! the parked worker returns and joins it, and calls fail
+//! fast as `Transport` while that abandoned worker is still alive
+//! instead of stacking another one.
 
 use super::*;
 
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const SERVICE: &str = "com.omnitiler.Planner";
 const OBJECT_PATH: &str = "/com/omnitiler/Planner";
 const INTERFACE: &str = "com.omnitiler.Planner1";
 
-/// Bound for one blocking method call, matching the diagnostics reader in
-/// the Linux binary. Every control operation is a short local round trip.
+/// Bound for one whole control operation, matching the diagnostics
+/// reader in the Linux binary. Every control operation is a short
+/// local round trip. The bound is enforced by
+/// [`DBusDaemonControlClient::call`] itself because
+/// `Proxy::call_with_flags` honours no timeout in `zbus` 5.19: it
+/// bypasses the connection path that applies `method_timeout`, and
+/// connection setup (connect, authentication, `Hello`) has no
+/// timeout either.
 const METHOD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Health envelope schema written by the broker's `GetHealthSnapshot`.
@@ -42,6 +55,9 @@ pub struct DBusDaemonControlClient {
     address: String,
     connection: Mutex<Option<zbus::blocking::Connection>>,
     call_lock: Mutex<()>,
+    /// Set while a timed-out call worker has not been joined yet.
+    /// Calls fail fast as `Transport` in that window (see `call`).
+    abandoned: Arc<AtomicBool>,
 }
 
 impl DBusDaemonControlClient {
@@ -68,26 +84,33 @@ impl DBusDaemonControlClient {
             address: address.to_owned(),
             connection: Mutex::new(None),
             call_lock: Mutex::new(()),
+            abandoned: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    fn ensure_connection(&self) -> Result<zbus::blocking::Connection, DaemonControlError> {
-        let mut slot = self
+    fn cached_connection(&self) -> Result<Option<zbus::blocking::Connection>, DaemonControlError> {
+        let slot = self
             .connection
             .lock()
             .map_err(|_| DaemonControlError::Transport)?;
-        if let Some(connection) = slot.as_ref()
-            && !connection.inner().is_closed()
-        {
-            return Ok(connection.clone());
+        Ok(slot
+            .as_ref()
+            .filter(|connection| !connection.inner().is_closed())
+            .cloned())
+    }
+
+    fn store_connection(&self, connection: zbus::blocking::Connection) {
+        if let Ok(mut slot) = self.connection.lock() {
+            *slot = Some(connection);
         }
-        let connection = zbus::blocking::connection::Builder::address(self.address.as_str())
+    }
+
+    fn build_connection(address: &str) -> Result<zbus::blocking::Connection, DaemonControlError> {
+        zbus::blocking::connection::Builder::address(address)
             .map_err(|_| DaemonControlError::Transport)?
             .method_timeout(METHOD_TIMEOUT)
             .build()
-            .map_err(|_| DaemonControlError::Transport)?;
-        *slot = Some(connection.clone());
-        Ok(connection)
+            .map_err(|_| DaemonControlError::Transport)
     }
 
     /// Drop the cached connection when it is still the one that just
@@ -105,17 +128,169 @@ impl DBusDaemonControlClient {
         }
     }
 
-    fn call<A, T>(&self, method: &'static str, args: &A) -> Result<T, DaemonControlError>
+    fn call<A, T>(&self, method: &'static str, args: A) -> Result<T, DaemonControlError>
     where
-        A: serde::Serialize + zbus::zvariant::Type,
-        T: serde::de::DeserializeOwned + zbus::zvariant::Type,
+        A: serde::Serialize + zbus::zvariant::Type + Send + 'static,
+        T: serde::de::DeserializeOwned + zbus::zvariant::Type + Send + 'static,
     {
         let _call_guard = self
             .call_lock
             .lock()
             .map_err(|_| DaemonControlError::Transport)?;
-        let connection = self.ensure_connection()?;
-        let proxy = zbus::blocking::Proxy::new(&connection, SERVICE, OBJECT_PATH, INTERFACE)
+        if self.abandoned.load(Ordering::SeqCst) {
+            // A previous call timed out and its worker has not been
+            // joined yet. Fail straight away instead of starting
+            // another worker that would park the same way; the
+            // reaper below clears this once the worker is joined.
+            // This matters because callers repeat: health polls, and
+            // capture-lease renewals every 4 seconds while recording.
+            return Err(DaemonControlError::Transport);
+        }
+        let handed = self.cached_connection()?;
+        let close_handle = handed.clone();
+        let address = self.address.clone();
+        let (ready_sender, ready_receiver) = mpsc::channel::<zbus::blocking::Connection>();
+        let (done_sender, done_receiver) = mpsc::channel::<(
+            Result<T, DaemonControlError>,
+            Option<zbus::blocking::Connection>,
+        )>();
+        let worker_abandoned = Arc::clone(&self.abandoned);
+        let deadline = Instant::now() + METHOD_TIMEOUT;
+        let handle = thread::Builder::new()
+            .name("daemon-control-call".to_owned())
+            .spawn(move || {
+                let connection = match handed {
+                    Some(connection) => connection,
+                    None => match Self::build_connection(&address) {
+                        Ok(connection) => {
+                            // Hand the caller a clone before calling
+                            // so a timeout can close the connection
+                            // and unpark this worker. If the caller
+                            // has already given up (send refused, or
+                            // the abandoned flag set), do not start the call.
+                            if ready_sender.send(connection.clone()).is_err()
+                                || worker_abandoned.load(Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                            connection
+                        }
+                        Err(error) => {
+                            let _ = done_sender.send((Err(error), None));
+                            return;
+                        }
+                    },
+                };
+                let result = Self::call_on(&connection, method, &args);
+                let _ = done_sender.send((result, Some(connection)));
+            })
+            .map_err(|_| DaemonControlError::Transport)?;
+        // The deadline covers connection setup and the reply wait
+        // alike: take the hand-off first, then the reply, both
+        // against the same instant.
+        let handed_connection = match close_handle {
+            Some(connection) => Some(connection),
+            None => {
+                let remaining = deadline.checked_duration_since(Instant::now());
+                match remaining {
+                    Some(remaining) => ready_receiver.recv_timeout(remaining).ok(),
+                    None => None,
+                }
+            }
+        };
+        let remaining = deadline.checked_duration_since(Instant::now());
+        let done = match remaining {
+            Some(remaining) => done_receiver.recv_timeout(remaining),
+            None => Err(mpsc::RecvTimeoutError::Timeout),
+        };
+        match done {
+            Ok((Ok(reply), Some(connection))) => {
+                let _ = handle.join();
+                self.store_connection(connection);
+                Ok(reply)
+            }
+            Ok((Err(error), Some(connection))) => {
+                let _ = handle.join();
+                if error == DaemonControlError::Transport {
+                    self.forget_connection(&connection);
+                } else {
+                    self.store_connection(connection);
+                }
+                Err(error)
+            }
+            Ok((Err(error), None)) => {
+                let _ = handle.join();
+                Err(error)
+            }
+            Ok((Ok(_), None)) => {
+                let _ = handle.join();
+                Err(DaemonControlError::Transport)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                Err(DaemonControlError::Transport)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // End the abandoned work instead of leaving it
+                // parked: flag first (so a worker still building
+                // aborts before calling, and repeats fail fast),
+                // then a reaper closes the handed connection so a
+                // parked reply wait returns, and joins the worker.
+                // Neither close nor join runs on this caller (see
+                // the reaper spawn below).
+                self.abandoned.store(true, Ordering::SeqCst);
+                let to_close = handed_connection
+                    .or_else(|| ready_receiver.try_recv().ok())
+                    .or_else(|| self.cached_connection().ok().flatten());
+                if let Some(connection) = &to_close {
+                    self.forget_connection(connection);
+                }
+                // Close and join run on the reaper, never here:
+                // close() can block past the deadline. In zbus
+                // 5.19, `Connection::send` holds the socket-write
+                // lock across the awaited write of the whole
+                // message, so a peer that stops reading parks the
+                // worker inside that write holding the lock, and
+                // `close()` awaits the same lock. The reaper
+                // closing first unparks the worker in the normal
+                // reply-wait case; if the worker is parked in
+                // send, close and join wait with it, the flag stays
+                // set, repeats fail fast, and threads stay bounded
+                // at one worker plus one reaper per client.
+                let abandoned = Arc::clone(&self.abandoned);
+                let reaped = thread::Builder::new()
+                    .name("daemon-control-reaper".to_owned())
+                    .spawn(move || {
+                        if let Some(connection) = to_close {
+                            let _ = connection.close();
+                        }
+                        let _ = handle.join();
+                        abandoned.store(false, Ordering::SeqCst);
+                    })
+                    .is_ok();
+                if !reaped {
+                    // Thread creation failed (exhaustion): starting
+                    // more workers would fail the same way, so the
+                    // flag deliberately stays set and repeats fail
+                    // fast instead of stacking parked workers. A
+                    // fresh client recovers.
+                    debug_assert!(self.abandoned.load(Ordering::SeqCst));
+                }
+                Err(DaemonControlError::Transport)
+            }
+        }
+    }
+
+    fn call_on<A, T>(
+        connection: &zbus::blocking::Connection,
+        method: &'static str,
+        args: &A,
+    ) -> Result<T, DaemonControlError>
+    where
+        A: serde::Serialize + zbus::zvariant::Type,
+        T: serde::de::DeserializeOwned + zbus::zvariant::Type,
+    {
+        let proxy = zbus::blocking::Proxy::new(connection, SERVICE, OBJECT_PATH, INTERFACE)
             .map_err(|_| DaemonControlError::Transport)?;
         match proxy.call_with_flags::<_, _, T>(
             method,
@@ -124,20 +299,14 @@ impl DBusDaemonControlClient {
         ) {
             Ok(Some(reply)) => Ok(reply),
             Ok(None) => Err(DaemonControlError::ProtocolMismatch),
-            Err(error) => {
-                let mapped = map_dbus_error(&error);
-                if mapped == DaemonControlError::Transport {
-                    self.forget_connection(&connection);
-                }
-                Err(mapped)
-            }
+            Err(error) => Err(map_dbus_error(&error)),
         }
     }
 }
 
 impl DaemonControlClient for DBusDaemonControlClient {
     fn get_health_snapshot(&self) -> Result<DaemonHealthSnapshot, DaemonControlError> {
-        let text: String = self.call("GetHealthSnapshot", &())?;
+        let text: String = self.call("GetHealthSnapshot", ())?;
         parse_health_envelope(&text)
     }
 
@@ -154,7 +323,7 @@ impl DaemonControlClient for DBusDaemonControlClient {
         ttl_ms: u32,
     ) -> Result<CapturePauseMode, DaemonControlError> {
         validate_capture_pause_ttl(ttl_ms)?;
-        let mode: String = self.call("BeginCapturePause", &(client_pid, lease_id.get(), ttl_ms))?;
+        let mode: String = self.call("BeginCapturePause", (client_pid, lease_id.get(), ttl_ms))?;
         parse_capture_pause_mode(&mode)
     }
 
@@ -164,24 +333,24 @@ impl DaemonControlClient for DBusDaemonControlClient {
         ttl_ms: u32,
     ) -> Result<(), DaemonControlError> {
         validate_capture_pause_ttl(ttl_ms)?;
-        self.call("RenewCapturePause", &(lease_id.get(), ttl_ms))
+        self.call("RenewCapturePause", (lease_id.get(), ttl_ms))
     }
 
     fn end_capture_pause(&self, lease_id: NonZeroU64) -> Result<(), DaemonControlError> {
-        self.call("EndCapturePause", &(lease_id.get(),))
+        self.call("EndCapturePause", (lease_id.get(),))
     }
 
     fn set_log_level(&self, level: ActiveLogLevel) -> Result<ActiveLogLevel, DaemonControlError> {
-        let applied: String = self.call("SetLogLevel", &(log_level_token(level),))?;
+        let applied: String = self.call("SetLogLevel", (log_level_token(level),))?;
         parse_log_level(&applied)
     }
 
     fn get_sanitized_world_summary(&self) -> Result<String, DaemonControlError> {
-        self.call("GetSanitizedWorldSummary", &())
+        self.call("GetSanitizedWorldSummary", ())
     }
 
     fn restore_shortcut_preimage(&self) -> Result<(), DaemonControlError> {
-        self.call("RestoreShortcutPreimage", &())
+        self.call("RestoreShortcutPreimage", ())
     }
 }
 
@@ -443,6 +612,10 @@ mod tests {
         None
     }
 
+    type BusBuilderFactory = std::sync::Arc<
+        dyn Fn(&str) -> zbus::Result<zbus::blocking::connection::Builder> + Send + Sync,
+    >;
+
     struct PrivateBus {
         child: Child,
         socket_dir: std::path::PathBuf,
@@ -493,22 +666,70 @@ mod tests {
             }
         }
 
-        fn session(&self) -> zbus::blocking::Connection {
-            let start = Instant::now();
+        /// Connect to the private bus within one overall deadline.
+        ///
+        /// Each attempt runs on its own thread because a single
+        /// `zbus` connection build has no timeout of its own: the
+        /// connect, authentication, and `Hello` exchange complete
+        /// before any `method_timeout` exists. The receive deadline
+        /// bounds the attempt either way; an attempt that outlives it
+        /// stays parked in its build until the bus dies in `Drop`,
+        /// which closes its socket. `make_builder` is called once per
+        /// attempt with the bus address.
+        fn connect(&self, make_builder: BusBuilderFactory) -> zbus::blocking::Connection {
+            // 10 seconds, not 3: on a loaded single-core runner the
+            // daemon startup plus build can exceed 3 seconds. The
+            // bound still fails the test instead of hanging it.
+            const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+            let deadline = Instant::now() + CONNECT_TIMEOUT;
             loop {
-                match zbus::blocking::connection::Builder::address(self.address.as_str())
-                    .and_then(|builder| builder.build())
-                {
-                    Ok(connection) => return connection,
-                    Err(_) if start.elapsed() < Duration::from_secs(3) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    let log = std::fs::read_to_string(&self.log_path)
+                        .map(|log| log.trim().to_owned())
+                        .unwrap_or_default();
+                    panic!(
+                        "private bus connect timed out after {CONNECT_TIMEOUT:?} at {}; log: {}",
+                        self.address,
+                        if log.is_empty() {
+                            "<empty>"
+                        } else {
+                            log.as_str()
+                        }
+                    );
+                };
+                let address = self.address.clone();
+                let make_builder = std::sync::Arc::clone(&make_builder);
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = make_builder(&address)
+                        .and_then(|builder| builder.method_timeout(METHOD_TIMEOUT).build());
+                    let _ = sender.send(result);
+                });
+                match receiver.recv_timeout(remaining) {
+                    Ok(Ok(connection)) => return connection,
+                    Ok(Err(_)) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         let log = std::fs::read_to_string(&self.log_path)
                             .map(|log| log.trim().to_owned())
                             .unwrap_or_default();
                         panic!(
-                            "private bus daemon never listened at {}: {err}; log: {}",
+                            "private bus connect failed at {}: {err}; log: {}",
+                            self.address,
+                            if log.is_empty() {
+                                "<empty>"
+                            } else {
+                                log.as_str()
+                            }
+                        );
+                    }
+                    Err(_) => {
+                        let log = std::fs::read_to_string(&self.log_path)
+                            .map(|log| log.trim().to_owned())
+                            .unwrap_or_default();
+                        panic!(
+                            "private bus connect attempt timed out at {}; log: {}",
                             self.address,
                             if log.is_empty() {
                                 "<empty>"
@@ -525,7 +746,19 @@ mod tests {
     impl Drop for PrivateBus {
         fn drop(&mut self) {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            // Bound the wait: a killed daemon exits at once, and a
+            // daemon that somehow does not must not hang the test
+            // binary on the way out.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok(None) => break,
+                }
+            }
             let _ = std::fs::remove_dir_all(&self.socket_dir);
         }
     }
@@ -689,15 +922,24 @@ mod tests {
         bus: &PrivateBus,
         state: std::sync::Arc<FakeState>,
     ) -> zbus::blocking::Connection {
-        let connection = bus.session();
-        connection
-            .object_server()
-            .at(OBJECT_PATH, FakePlanner { state })
-            .expect("serve fake planner");
-        connection
-            .request_name(SERVICE)
-            .expect("claim planner name on private bus");
-        connection
+        // Build the fake through the builder instead of registering
+        // it after connecting: `serve_at` completes connection setup
+        // only once the object-server dispatch channel is subscribed
+        // and the interface is in place, and the name is requested
+        // after that, inside the same bounded build. Registering
+        // afterwards with `at` raced the first client call: a call
+        // that reached the socket reader before the dispatch channel
+        // subscribed was skipped and its serial never answered.
+        bus.connect(std::sync::Arc::new(move |address: &str| {
+            zbus::blocking::connection::Builder::address(address)?
+                .serve_at(
+                    OBJECT_PATH,
+                    FakePlanner {
+                        state: state.clone(),
+                    },
+                )?
+                .name(SERVICE)
+        }))
     }
 
     fn lease(value: u64) -> NonZeroU64 {
@@ -889,5 +1131,220 @@ mod tests {
             client.get_health_snapshot(),
             Err(DaemonControlError::Transport)
         );
+    }
+
+    // -- A service that never answers --
+
+    type Gate = std::sync::Arc<(StdMutex<bool>, std::sync::Condvar)>;
+    type Entered = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+    /// Health service that parks inside the method until the gate
+    /// opens. `entered` counts how many calls reached the handler:
+    /// every timed-out client call that was not failed fast locally
+    /// adds one.
+    struct BlockingPlanner {
+        gate: Gate,
+        entered: Entered,
+        health_text: String,
+    }
+
+    #[zbus::interface(name = "com.omnitiler.Planner1")]
+    impl BlockingPlanner {
+        #[zbus(name = "GetHealthSnapshot")]
+        fn get_health_snapshot(&self) -> Result<String, FakeError> {
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (lock, condvar) = &*self.gate;
+            let mut answered = lock.lock().expect("blocking planner gate lock");
+            while !*answered {
+                answered = condvar.wait(answered).expect("blocking planner gate wait");
+            }
+            Ok(self.health_text.clone())
+        }
+    }
+
+    fn serve_blocking(
+        bus: &PrivateBus,
+        gate: Gate,
+        entered: Entered,
+        health_text: String,
+    ) -> zbus::blocking::Connection {
+        bus.connect(std::sync::Arc::new(move |address: &str| {
+            zbus::blocking::connection::Builder::address(address)?
+                .serve_at(
+                    OBJECT_PATH,
+                    BlockingPlanner {
+                        gate: gate.clone(),
+                        entered: entered.clone(),
+                        health_text: health_text.clone(),
+                    },
+                )?
+                .name(SERVICE)
+        }))
+    }
+
+    fn blocking_setup() -> (PrivateBus, Gate, Entered, DaemonHealthSnapshot) {
+        let gate = std::sync::Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let health = crate::daemon_control::test_support::sample_health();
+        let bus = PrivateBus::start();
+        (bus, gate, entered, health)
+    }
+
+    #[test]
+    fn never_answering_service_times_out_as_transport() {
+        let (bus, gate, entered, health) = blocking_setup();
+        let _server = serve_blocking(
+            &bus,
+            gate.clone(),
+            entered.clone(),
+            sample_envelope(&health),
+        );
+        let client = DBusDaemonControlClient::connect_at(&bus.address).expect("client ctor");
+        let start = Instant::now();
+        assert_eq!(
+            client.get_health_snapshot(),
+            Err(DaemonControlError::Transport)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "call against a never-answering service was not bounded: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn repeated_calls_against_never_answering_service_do_not_stack_workers() {
+        let (bus, gate, entered, health) = blocking_setup();
+        let _server = serve_blocking(
+            &bus,
+            gate.clone(),
+            entered.clone(),
+            sample_envelope(&health),
+        );
+        let client = DBusDaemonControlClient::connect_at(&bus.address).expect("client ctor");
+        assert_eq!(
+            client.get_health_snapshot(),
+            Err(DaemonControlError::Transport)
+        );
+        // Repeats run back to back with no pause. While the first
+        // worker has not been joined yet they must fail fast locally
+        // as Transport: each stays inside the limit and none reaches
+        // the service, so the handler entry count stays at one and
+        // no second parked worker (or connection) is created. That
+        // is what keeps a polling caller - health checks, capture
+        // renewals every 4 seconds - from accumulating one parked
+        // thread per attempt against a wedged planner.
+        for _ in 0..4 {
+            let start = Instant::now();
+            assert_eq!(
+                client.get_health_snapshot(),
+                Err(DaemonControlError::Transport)
+            );
+            assert!(
+                start.elapsed() < METHOD_TIMEOUT,
+                "repeat call was not failed fast: {:?}",
+                start.elapsed()
+            );
+        }
+        assert_eq!(
+            entered.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "repeat calls reached the service instead of failing fast"
+        );
+    }
+
+    #[test]
+    fn call_recovers_once_service_answers_again() {
+        let (bus, gate, entered, health) = blocking_setup();
+        let _server = serve_blocking(
+            &bus,
+            gate.clone(),
+            entered.clone(),
+            sample_envelope(&health),
+        );
+        let client = DBusDaemonControlClient::connect_at(&bus.address).expect("client ctor");
+        assert_eq!(
+            client.get_health_snapshot(),
+            Err(DaemonControlError::Transport)
+        );
+        let (lock, condvar) = &*gate;
+        *lock.lock().expect("blocking planner gate lock") = true;
+        condvar.notify_all();
+        // The first retry may still fail fast while the abandoned
+        // worker is being joined; keep retrying briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match client.get_health_snapshot() {
+                Ok(snapshot) => {
+                    assert_eq!(snapshot, health);
+                    break;
+                }
+                Err(DaemonControlError::Transport) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "call did not recover once the service answered again"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => panic!("unexpected error after recovery: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn silent_bus_times_out_as_transport_without_stacking_builds() {
+        use std::io::Read as _;
+        // A listener that accepts the connection and then never
+        // speaks: connection setup (Hello) never completes, so there
+        // is no connection handle to close on timeout.
+        let dir = std::env::temp_dir().join(format!(
+            "omnitiler-settings-silent-bus-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("create silent bus dir");
+        let path = dir.join("bus.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("bind silent bus listener");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0_u8; 64];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+        let client = DBusDaemonControlClient::connect_at(&format!("unix:path={}", path.display()))
+            .expect("client ctor");
+        let start = Instant::now();
+        assert_eq!(
+            client.get_health_snapshot(),
+            Err(DaemonControlError::Transport)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "call against a silent bus was not bounded: {:?}",
+            start.elapsed()
+        );
+        // The build worker is still stuck in Hello. A repeat call
+        // must fail fast instead of starting a second build worker.
+        let start = Instant::now();
+        assert_eq!(
+            client.get_health_snapshot(),
+            Err(DaemonControlError::Transport)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "repeat call against a silent bus was not failed fast: {:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
