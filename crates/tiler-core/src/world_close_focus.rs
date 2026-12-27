@@ -271,6 +271,35 @@ impl WorldTransaction<'_> {
             })
     }
 
+    /// Click-route subject display: committed membership home first
+    /// (same-batch sends commit it at acceptance, while facts and
+    /// staged homing still describe pre-batch placement), then the
+    /// reported fact output (a brand-new window's staged homing may
+    /// fresh-home it to the latched display instead), then staged
+    /// homing. `focus_subject_output` stays fact-first for
+    /// `guarded_focus_subject`, which relies on the reported display.
+    pub(crate) fn committed_subject_output(&self, window: &WindowId) -> Option<&OutputId> {
+        self.world
+            .workspace
+            .members
+            .get(window)
+            .map(|member| &member.home.output)
+            .or_else(|| {
+                self.world
+                    .staged
+                    .facts
+                    .get(window)
+                    .and_then(|fact| fact.output.as_ref())
+            })
+            .or_else(|| {
+                self.world
+                    .staged
+                    .homing
+                    .get(window)
+                    .map(|home| &home.output)
+            })
+    }
+
     pub(crate) fn guarded_focus_subject(&self, window: &WindowId) -> bool {
         self.focus_subject_output(window)
             .is_some_and(|output| self.world.focus.detached_cursor_guards.contains_key(output))

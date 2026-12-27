@@ -4329,6 +4329,384 @@ fn workspace_click_pending_float_on_same_display_keeps_request() {
     );
 }
 
+fn click_send_windows() -> Vec<WindowFact> {
+    vec![
+        fact("win-a", "out-a", 0),
+        fact("win-a2", "out-a", 100),
+        fact("win-b1", "out-b", 800),
+        fact("win-b2", "out-b", 900),
+    ]
+}
+
+/// Boot with two windows per display: out-a remembers win-a2 then
+/// genuine focus returns to win-a; out-b remembers win-b2.
+fn click_boot_send() -> (WorldEngine, String, String) {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let first = accepted(
+        &mut engine,
+        &report(1, two_screens(), click_send_windows(), "win-a", None, None),
+    );
+    let current_a = click_view(&first, "out-a").expect("view a");
+    let current_b = click_view(&first, "out-b").expect("view b");
+    accepted(
+        &mut engine,
+        &report(2, two_screens(), click_send_windows(), "win-b2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(3, two_screens(), click_send_windows(), "win-a2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(4, two_screens(), click_send_windows(), "win-a", None, None),
+    );
+    (engine, current_a, current_b)
+}
+
+fn click_send_right(window: &str, follow: bool) -> WorldCommand {
+    // Production cross-output lane: direction-only send resolves the
+    // strict topology neighbour (out-b, to the right) and its current
+    // view; plain Send is the same-output lane.
+    WorldCommand::SendDirectional {
+        window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
+        direction: crate::directional::Direction::Right,
+        follow,
+    }
+}
+
+#[test]
+fn batched_send_follow_then_click_source_display_takes_effect() {
+    // The batch sends the focused win-a to out-b with follow, so the
+    // display that has focus is out-b (its committed home), not the
+    // out-a its pre-batch fact reported. Clicking out-a's shown
+    // workspace therefore takes effect instead of keeping the send's
+    // win-a request: focus goes to win-a2, the window left on out-a,
+    // because the remembered lookup no longer names win-a for the
+    // domain its committed home has left.
+    let (mut engine, current_a, _current_b) = click_boot_send();
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(click_send_right("win-a", true)),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-a", &current_a),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("click mints after follow-send");
+    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(request.cmd_seq, Some(21));
+}
+
+#[test]
+fn batched_send_follow_then_click_target_display_keeps_focus() {
+    // Same follow-send, then clicking out-b's shown workspace: the
+    // focused display is the target the send committed, so the click
+    // is a no-op keeping the send's win-a request and sequence.
+    let (mut engine, current_a, current_b) = click_boot_send();
+    assert_ne!(current_a, current_b);
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(click_send_right("win-a", true)),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_b),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("follow-send request kept");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cmd_seq, Some(20));
+}
+
+#[test]
+fn batched_send_stay_then_click_source_display_keeps_survivor() {
+    // Without follow, sending the focused win-a away promotes the
+    // source survivor win-a2 as the batch subject on out-a, so
+    // clicking out-a's shown workspace is a no-op keeping the
+    // survivor request the send minted.
+    let (mut engine, current_a, _current_b) = click_boot_send();
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(click_send_right("win-a", false)),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-a", &current_a),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("survivor request kept");
+    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(request.cmd_seq, Some(20));
+}
+
+#[test]
+fn batched_send_stay_then_click_target_display_mints_remembered() {
+    // Without follow the subject is the out-a survivor, so clicking
+    // out-b's shown workspace takes effect and focuses out-b's
+    // remembered win-b2.
+    let (mut engine, current_a, current_b) = click_boot_send();
+    assert_ne!(current_a, current_b);
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(click_send_right("win-a", false)),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_b),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("click mints win-b2");
+    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(request.cmd_seq, Some(21));
+}
+
+fn click_boot_with_spares() -> (WorldEngine, String, String, String, String) {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let first = accepted(
+        &mut engine,
+        &report(1, two_screens(), click_send_windows(), "win-a", None, None),
+    );
+    let current_a = click_view(&first, "out-a").expect("view a");
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let spare = |output: &str, current: &str| {
+        first
+            .workspaces
+            .iter()
+            .filter(|row| row.output.0 == output)
+            .map(|row| row.id.clone())
+            .find(|id| id != current)
+            .expect("spare")
+    };
+    let spare_a = spare("out-a", &current_a);
+    let spare_b = spare("out-b", &current_b);
+    accepted(
+        &mut engine,
+        &report(2, two_screens(), click_send_windows(), "win-b2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(3, two_screens(), click_send_windows(), "win-a2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(4, two_screens(), click_send_windows(), "win-a", None, None),
+    );
+    (engine, current_a, current_b, spare_a, spare_b)
+}
+
+#[test]
+fn batched_same_display_send_out_then_select_source_focuses_leftover() {
+    // Workspace-switch caller of the remembered lookup: the moved
+    // remembered window (win-a, slot of the source workspace) is sent
+    // to another workspace on the same display, then the source
+    // workspace is selected (changed). Focus must land on win-a2, the
+    // window left in the source, not on win-a over in the spare.
+    let (mut engine, current_a, _current_b, spare_a, _spare_b) = click_boot_with_spares();
+    let send = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+        target_output: OutputId("out-a".to_owned()),
+        target_workspace: crate::directional::WorkspaceId(spare_a.clone()),
+        follow: true,
+    };
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(send),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-a", &current_a),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("switch focuses leftover");
+    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(request.cmd_seq, Some(21));
+    assert_eq!(request.output.0, "out-a");
+}
+
+#[test]
+fn batched_send_in_then_reselect_target_focuses_slot() {
+    // Reverse direction (guard): win-a2 is focused, then sent (stay)
+    // into out-b's shown workspace earlier in the batch. Selecting
+    // out-b's spare and back is a changed switch back to the shown
+    // workspace; the remembered lookup still names the slot win-b2
+    // (the sent-in window does not steal the slot in the same batch,
+    // and no wrong window is named).
+    let (mut engine, _current_a, current_b, _spare_a, spare_b) = click_boot_with_spares();
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a2".to_owned())),
+            }),
+        ),
+        &[
+            crate::world_report::BatchedCommand::new(21, click_send_right("win-a2", false)),
+            crate::world_report::BatchedCommand::new(22, click_select("out-b", &spare_b)),
+            crate::world_report::BatchedCommand::new(23, click_select("out-b", &current_b)),
+        ],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("reselect focuses slot");
+    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(request.cmd_seq, Some(23));
+}
+
+#[test]
+fn batched_migrate_workspace_then_click_migrated_display_is_noop() {
+    // Explicit migration carries the focused win-a (and win-a2) to
+    // out-b at acceptance. Selecting the migrated workspace now
+    // shown on out-b is unchanged there: the click route sees the
+    // committed home on out-b and does nothing (no focus request).
+    let (mut engine, current_a, _current_b, _spare_a, _spare_b) = click_boot_with_spares();
+    let migrate = WorldCommand::MigrateWorkspace {
+        source_output: OutputId("out-a".to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        workspace: crate::directional::WorkspaceId(current_a.clone()),
+    };
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(migrate),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_a),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "settle: {settlements:?}"
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "migrated-display click mints nothing"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "active display is out-b"
+    );
+}
+
+#[test]
+fn batched_migrate_workspace_then_click_source_latches_without_focus() {
+    // Migration carried win-a/win-a2 to out-b, so the display with
+    // focus is out-b. Clicking out-a's now-shown spare takes effect:
+    // it has no remembered window, so out-a becomes the active
+    // display with nothing focused (latch, no focus request).
+    let (mut engine, current_a, _current_b, spare_a, _spare_b) = click_boot_with_spares();
+    let migrate = WorldCommand::MigrateWorkspace {
+        source_output: OutputId("out-a".to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        workspace: crate::directional::WorkspaceId(current_a.clone()),
+    };
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_send_windows(),
+            "win-a",
+            Some(20),
+            Some(migrate),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-a", &spare_a),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "settle: {settlements:?}"
+    );
+    assert_eq!(reply.focus_request, None, "source click mints no focus");
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-a".to_owned())),
+        "out-a is the active display with nothing focused"
+    );
+}
+
 #[test]
 fn workspace_click_unknown_workspace_refused() {
     let (mut engine, _current_a, _current_b, _ring_b) = click_boot();

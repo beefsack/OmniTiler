@@ -585,7 +585,7 @@ impl WorldTransaction<'_> {
             .managed_focused_output(&ctx)
             .or_else(|| self.focused_output(&ctx));
         let focused_display = if let Some(subject) = self.execution_subject() {
-            self.focus_subject_output(&subject).cloned()
+            self.committed_subject_output(&subject).cloned()
         } else if self.world.staged.batch_focus_issued || self.world.staged.batch_cursor_invalidated
         {
             // A batch decision owns the subject without a window for
@@ -1618,7 +1618,20 @@ impl WorldTransaction<'_> {
                 } else {
                     homing == target
                 };
+                // A same-batch send commits the mover's membership
+                // home at acceptance while staged homing still
+                // describes pre-batch placement: a slot window whose
+                // committed home is no longer the target must not be
+                // named for it. Sticky membership rides its own
+                // workspace, so only its output is compared (its
+                // send lane refuses anyway).
+                let committed_home = match self.world.workspace.members.get(&window) {
+                    Some(member) if row.sticky => member.home.output == target.output,
+                    Some(member) => member.home == *target,
+                    None => true,
+                };
                 homed
+                    && committed_home
                     && (!row.restored
                         || self.remembered_focus_showable(
                             &window,
@@ -1665,6 +1678,18 @@ impl WorldTransaction<'_> {
             {
                 continue;
             }
+            // Same committed-home rule as the slot lane: a window an
+            // earlier batch command sent out of the target is no
+            // longer this domain's to name, whatever its stale leaf.
+            if self
+                .world
+                .workspace
+                .members
+                .get(&window)
+                .is_some_and(|member| member.home != *target)
+            {
+                continue;
+            }
             return Some(window);
         }
         // Suppression-hidden fallback (item 12b): while the workspace
@@ -1691,6 +1716,15 @@ impl WorldTransaction<'_> {
                 continue;
             };
             if self.world.staged.homing.get(&window) != Some(target) {
+                continue;
+            }
+            if self
+                .world
+                .workspace
+                .members
+                .get(&window)
+                .is_some_and(|member| member.home != *target)
+            {
                 continue;
             }
             if row.sticky || row.floating {
