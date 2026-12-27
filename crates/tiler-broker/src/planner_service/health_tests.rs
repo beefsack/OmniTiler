@@ -35,6 +35,7 @@ fn private_bus_get_health_snapshot_reports_tied_shell_version() {
         .object_server()
         .at("/org/gnome/Shell", FakeShell47)
         .expect("serve fake Shell");
+    prove_dispatch_registered(&shell);
     shell
         .request_name("org.gnome.Shell")
         .expect("claim org.gnome.Shell on private bus");

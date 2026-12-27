@@ -1446,3 +1446,59 @@ fn workspaces_field_label_and_read_failure_severity() {
         .expect("scope health item on read failure");
     assert_eq!(item.severity, HealthSeverity::Advisory);
 }
+
+#[test]
+fn extension_build_slot_is_owned_and_cleared_by_the_worker() {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::sync::mpsc;
+    // A build worker gated by the test: it cannot finish, send, or
+    // clear the slot until the gate opens. No sleeps anywhere:
+    // every synchronisation point is a channel whose state is
+    // determined by the gate.
+    let (started_sender, started_receiver) = mpsc::channel::<()>();
+    let (gate_sender, gate_receiver) = mpsc::channel::<()>();
+    let receiver = spawn_extension_build(Instant::now() + Duration::from_secs(30), move || {
+        started_sender.send(()).expect("started signal");
+        // Release is a send or the gate sender dropping.
+        gate_receiver.recv().ok();
+        7_u8
+    })
+    .expect("spawn gated build");
+    started_receiver.recv().expect("worker started");
+    // The slot was claimed before the spawn returned.
+    assert!(EXTENSION_BUILD_IN_FLIGHT.load(AtomicOrdering::SeqCst));
+    // The caller deadline expiring now (try_recv empty: the gated
+    // worker cannot have sent) must not touch the slot. In the old
+    // ordering the caller stored `true` on timeout and, if the
+    // worker had just cleared it, the flag stuck forever.
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    // A concurrent caller waits for the in-flight build instead of
+    // getting a false no-discovery result.
+    let (claimed_sender, claimed_receiver) = mpsc::channel::<bool>();
+    let waiter = std::thread::spawn(move || {
+        let claimed = claim_extension_build(Instant::now() + Duration::from_secs(30));
+        claimed_sender.send(claimed).expect("claimed signal");
+    });
+    assert!(matches!(
+        claimed_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    drop(gate_sender);
+    assert_eq!(receiver.recv().expect("build result"), 7);
+    assert!(claimed_receiver.recv().expect("waiter claim"));
+    waiter.join().expect("waiter thread");
+    // The waiter now holds the slot with no worker behind it; give
+    // it back for other tests.
+    EXTENSION_BUILD_IN_FLIGHT.store(false, AtomicOrdering::SeqCst);
+    // A panicking worker still clears the slot (drop guard drops
+    // before the sender, so the disconnect below happens after).
+    let panicking = spawn_extension_build(Instant::now() + Duration::from_secs(30), || -> u8 {
+        panic!("extension build boom")
+    })
+    .expect("spawn panicking build");
+    assert!(matches!(panicking.recv(), Err(mpsc::RecvError)));
+    assert!(!EXTENSION_BUILD_IN_FLIGHT.load(AtomicOrdering::SeqCst));
+}

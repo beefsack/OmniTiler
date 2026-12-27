@@ -11,7 +11,7 @@ use zbus::blocking::Connection;
 use crate::broker_log::{BrokerFault, BrokerSession};
 use crate::host::Host;
 use crate::serving_auth::ServingAuth;
-use crate::test_private_bus::PrivateBus;
+use crate::test_private_bus::{PrivateBus, prove_dispatch_registered};
 use crate::world_service::{WORLD_SERVICE_MAX_REPLY, WorldService};
 
 use super::admission::*;
@@ -53,6 +53,10 @@ fn serve_intent_endpoint(server: &Connection, endpoint: PlannerEndpoint) {
         .object_server()
         .at(OBJECT, endpoint)
         .expect("serve intent endpoint");
+    // `at` subscribes the dispatch channel asynchronously; prove
+    // registration before claiming the name so no client call can
+    // arrive at a connection whose dispatch is not yet live.
+    prove_dispatch_registered(server);
     server
         .request_name(SERVICE)
         .expect("request planner name on private bus");

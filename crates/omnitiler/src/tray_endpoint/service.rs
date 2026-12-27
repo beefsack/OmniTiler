@@ -882,7 +882,7 @@ mod tests {
         watcher_lost_line, watcher_query_failed_line, watcher_registered_line,
         watcher_registration_failed_line,
     };
-    use crate::test_private_bus::PrivateBus;
+    use crate::test_private_bus::{PrivateBus, prove_dispatch_registered};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
@@ -1348,6 +1348,7 @@ mod tests {
                 },
             )
             .expect("fake planner registers");
+        prove_dispatch_registered(&planner);
         planner
             .request_name_with_flags(
                 "com.omnitiler.Planner",

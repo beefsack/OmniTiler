@@ -43,9 +43,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tiler_core::settings_catalog::{self as catalog, FieldDef, FieldType, SettingValue};
@@ -187,6 +185,69 @@ fn extension_path_from_info(info: &HashMap<String, zbus::zvariant::OwnedValue>) 
     Some(PathBuf::from(path))
 }
 
+/// Extension-info build slot: held from before a build worker is
+/// spawned until that worker exits. Only the worker clears it (via
+/// [`ExtensionBuildGuard`], so panic exits clear it too), or the
+/// spawn helper when spawning itself fails. The caller that times
+/// out waiting for the result never stores to it: a caller-side
+/// store raced the worker's clear and could stick at `true`
+/// forever, disabling discovery until restart.
+static EXTENSION_BUILD_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct ExtensionBuildGuard;
+
+impl Drop for ExtensionBuildGuard {
+    fn drop(&mut self) {
+        EXTENSION_BUILD_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Claim the single build slot, waiting for any in-flight build to
+/// finish until `deadline`. A concurrent caller therefore waits
+/// for a healthy in-flight build and then builds itself, instead
+/// of getting a false no-discovery result; only a build still in
+/// flight at the deadline makes this return `false` (no second
+/// build worker is ever stacked).
+fn claim_extension_build(deadline: Instant) -> bool {
+    loop {
+        if !EXTENSION_BUILD_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Claim the build slot and spawn `work` on a worker that owns the
+/// slot until it exits. Returns `None` if another build is still
+/// in flight at `deadline`, or if spawning fails (the slot is
+/// cleared in that case: no worker exists to clear it).
+fn spawn_extension_build<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<std::sync::mpsc::Receiver<T>> {
+    if !claim_extension_build(deadline) {
+        return None;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("extension-info-connect".to_owned())
+        .spawn(move || {
+            let _guard = ExtensionBuildGuard;
+            let _ = sender.send(work());
+        });
+    match spawned {
+        Ok(_) => Some(receiver),
+        Err(_) => {
+            EXTENSION_BUILD_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+}
+
 pub struct DBusExtensionInfoResolver;
 
 impl ExtensionInfoResolver for DBusExtensionInfoResolver {
@@ -207,11 +268,28 @@ impl DBusExtensionInfoResolver {
     }
 
     fn extension_path_inner(&self, gate: &dyn Fn() -> bool) -> Result<Option<PathBuf>, ()> {
+        const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
         if !gate() {
             return Err(());
         }
-        let Ok(connection) = zbus::blocking::Connection::session() else {
+        // Bound the session build: a `zbus` build has no timeout of
+        // its own, so it runs on a worker under a receive deadline
+        // and owns the build slot until it exits (a caller timeout
+        // here only stops waiting; the worker clears the slot). The
+        // connection then carries a method timeout, so the
+        // `GetExtensionInfo` call below is bounded too. This runs at
+        // backend load and per gated reapply, not on a polling path.
+        let deadline = Instant::now() + DBUS_TIMEOUT;
+        let Some(receiver) = spawn_extension_build(deadline, move || {
+            zbus::blocking::connection::Builder::session()
+                .and_then(|builder| builder.method_timeout(DBUS_TIMEOUT).build())
+                .map_err(|_| ())
+        }) else {
             return Ok(None);
+        };
+        let connection = match receiver.recv_timeout(DBUS_TIMEOUT) {
+            Ok(Ok(connection)) => connection,
+            _ => return Ok(None),
         };
         if !gate() {
             return Err(());

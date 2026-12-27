@@ -405,7 +405,7 @@ mod tests {
     use tiler_settings::daemon_control::DaemonHealthSnapshot as WireSnapshot;
     use zbus::blocking::Connection;
 
-    use crate::test_private_bus::PrivateBus;
+    use crate::test_private_bus::{PrivateBus, prove_dispatch_registered};
 
     #[test]
     fn health_builder_uses_only_representable_evidence() {
@@ -511,6 +511,7 @@ mod tests {
             .object_server()
             .at(SHELL_OBJECT_PATH, shell)
             .expect("serve fake Shell");
+        prove_dispatch_registered(&connection);
         connection
             .request_name(SHELL_INTERFACE)
             .expect("claim org.gnome.Shell on private bus");
@@ -615,6 +616,7 @@ mod tests {
         bare.object_server()
             .at(SHELL_OBJECT_PATH, FakeShellWithoutVersion)
             .expect("serve bare fake Shell");
+        prove_dispatch_registered(&bare);
         bare.request_name(SHELL_INTERFACE)
             .expect("claim org.gnome.Shell on private bus");
         assert_eq!(

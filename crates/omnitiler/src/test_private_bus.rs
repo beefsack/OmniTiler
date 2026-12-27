@@ -9,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zbus::blocking::Connection;
@@ -106,22 +107,69 @@ impl PrivateBus {
 
     /// Connects to the private bus, waiting briefly for daemon startup.
     /// Panics with the daemon's own diagnostics when it never listens.
+    ///
+    /// Each attempt runs on its own thread under the overall
+    /// deadline because a single `zbus` build has no timeout of its
+    /// own (connect, authentication, and `Hello` all precede any
+    /// `method_timeout`). Connections carry a 60 second method
+    /// timeout so later calls on them are bounded too: finite, so a
+    /// wedged call fails the test instead of hanging the binary,
+    /// but loose enough that a handler doing file I/O on a loaded
+    /// single-core runner still answers in time. (2 and even 10
+    /// seconds were exceeded there in practice; this bound is an
+    /// anti-hang backstop for tests, not a responsiveness check -
+    /// the production client keeps its own 2 second limit.)
     pub(crate) fn session(&self) -> Connection {
-        let start = Instant::now();
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+        const METHOD_TIMEOUT: Duration = Duration::from_secs(60);
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
         loop {
-            match zbus::blocking::connection::Builder::address(self.address.as_str())
-                .and_then(|builder| builder.build())
-            {
-                Ok(connection) => return connection,
-                Err(_) if start.elapsed() < Duration::from_secs(3) => {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let log = std::fs::read_to_string(&self.log_path)
+                    .map(|log| log.trim().to_owned())
+                    .unwrap_or_default();
+                panic!(
+                    "private bus connect timed out after {CONNECT_TIMEOUT:?} at {}; dbus-daemon log: {}",
+                    self.address,
+                    if log.is_empty() {
+                        "<empty>"
+                    } else {
+                        log.as_str()
+                    }
+                );
+            };
+            let address = self.address.clone();
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = zbus::blocking::connection::Builder::address(address.as_str())
+                    .and_then(|builder| builder.method_timeout(METHOD_TIMEOUT).build());
+                let _ = sender.send(result);
+            });
+            match receiver.recv_timeout(remaining) {
+                Ok(Ok(connection)) => return connection,
+                Ok(Err(_)) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let log = std::fs::read_to_string(&self.log_path)
                         .map(|log| log.trim().to_owned())
                         .unwrap_or_default();
                     panic!(
                         "private bus daemon never listened at {}: {err}; dbus-daemon log: {}",
+                        self.address,
+                        if log.is_empty() {
+                            "<empty>"
+                        } else {
+                            log.as_str()
+                        }
+                    );
+                }
+                Err(_) => {
+                    let log = std::fs::read_to_string(&self.log_path)
+                        .map(|log| log.trim().to_owned())
+                        .unwrap_or_default();
+                    panic!(
+                        "private bus connect attempt timed out at {}; dbus-daemon log: {}",
                         self.address,
                         if log.is_empty() {
                             "<empty>"
@@ -138,7 +186,68 @@ impl PrivateBus {
 impl Drop for PrivateBus {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Bound the wait: a killed daemon exits at once, and one
+        // that somehow does not must not hang the test binary.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => break,
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.socket_dir);
     }
+}
+
+/// Prove this connection's object-server dispatch is registered by
+/// getting our own `Ping` answered, retrying until it is or a
+/// deadline passes. Registering an interface with `at` only spawns
+/// the dispatch task, which subscribes its match channel
+/// asynchronously; a call arriving before that is never broadcast
+/// to the dispatch stream and its caller waits forever. Call this
+/// after `at` and before requesting the well-known name, mirroring
+/// the production tray startup proof. Each attempt is timer
+/// cancelled (like production) so a `Ping` sent just before
+/// registration does not burn the whole connection method timeout.
+pub(crate) fn prove_dispatch_registered(connection: &Connection) {
+    use std::task::Poll;
+    let unique = connection
+        .unique_name()
+        .expect("test connection has a unique name")
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    async_io::block_on(async {
+        loop {
+            let mut ping = std::pin::pin!(connection.inner().call_method(
+                Some(unique.as_str()),
+                "/",
+                Some("org.freedesktop.DBus.Peer"),
+                "Ping",
+                &(),
+            ));
+            let mut attempt = std::pin::pin!(async_io::Timer::after(Duration::from_millis(250)));
+            let answered = std::future::poll_fn(|cx| {
+                if let Poll::Ready(reply) = ping.as_mut().poll(cx) {
+                    return Poll::Ready(Some(reply));
+                }
+                if attempt.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            match answered {
+                Some(Ok(_)) => return,
+                Some(Err(_)) | None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "object-server dispatch never registered on {unique}"
+                    );
+                }
+            }
+        }
+    });
 }

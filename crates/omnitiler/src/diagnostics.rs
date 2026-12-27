@@ -12,7 +12,10 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 #[cfg(target_os = "linux")]
@@ -182,32 +185,91 @@ struct WorldSummary {
     summary: Option<Value>,
 }
 
+fn unreachable_world_summary() -> WorldSummary {
+    WorldSummary {
+        reachable: false,
+        summary: None,
+    }
+}
+
 fn fetch_world_summary() -> WorldSummary {
     let Some(address) = local_session_bus_address() else {
-        return WorldSummary {
-            reachable: false,
-            summary: None,
-        };
+        return unreachable_world_summary();
     };
-    let connection = zbus::blocking::connection::Builder::address(address.as_str())
-        .and_then(|builder| builder.method_timeout(DBUS_METHOD_TIMEOUT).build());
-    let Ok(connection) = connection else {
-        return WorldSummary {
-            reachable: false,
-            summary: None,
-        };
+    // The whole fetch runs on a worker under one deadline: a `zbus`
+    // build has no timeout of its own, and `call_with_flags` bypasses
+    // the `method_timeout` path (see the settings D-Bus client). On
+    // timeout the handed connection clone is closed so the worker's
+    // parked call returns; a worker still building sees the flag and
+    // never starts the call. This runs once per diagnostics export,
+    // so no repeat-call guard is needed.
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let (ready_sender, ready_receiver) = mpsc::channel::<zbus::blocking::Connection>();
+    let (done_sender, done_receiver) = mpsc::channel::<WorldSummary>();
+    let worker_abandoned = Arc::clone(&abandoned);
+    let spawned = thread::Builder::new()
+        .name("diagnostics-world-summary".to_owned())
+        .spawn(move || {
+            let connection = zbus::blocking::connection::Builder::address(address.as_str())
+                .and_then(|builder| builder.method_timeout(DBUS_METHOD_TIMEOUT).build());
+            let Ok(connection) = connection else {
+                let _ = done_sender.send(unreachable_world_summary());
+                return;
+            };
+            if ready_sender.send(connection.clone()).is_err()
+                || worker_abandoned.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let _ = done_sender.send(fetch_summary_on_connection(&connection));
+        });
+    if spawned.is_err() {
+        return unreachable_world_summary();
+    }
+    let deadline = Instant::now() + DBUS_METHOD_TIMEOUT;
+    let remaining = |deadline: Instant| deadline.checked_duration_since(Instant::now());
+    let handed = match remaining(deadline) {
+        Some(remaining) => ready_receiver.recv_timeout(remaining).ok(),
+        None => None,
     };
+    let done = match remaining(deadline) {
+        Some(remaining) => done_receiver.recv_timeout(remaining),
+        None => Err(mpsc::RecvTimeoutError::Timeout),
+    };
+    match done {
+        Ok(summary) => summary,
+        Err(mpsc::RecvTimeoutError::Disconnected) => unreachable_world_summary(),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            abandoned.store(true, Ordering::SeqCst);
+            let to_close = handed.or_else(|| ready_receiver.try_recv().ok());
+            if let Some(connection) = to_close {
+                // Close on a detached thread, never here: close()
+                // can block past the deadline when the worker is
+                // parked in send holding zbus's socket-write lock
+                // (peer not reading). This fetch runs once per
+                // diagnostics export in a short-lived CLI, so a
+                // detached closer (or a dropped clone if even that
+                // spawn fails) is sufficient.
+                let _ = thread::Builder::new()
+                    .name("diagnostics-world-summary-close".to_owned())
+                    .spawn(move || {
+                        let _ = connection.close();
+                    });
+            }
+            unreachable_world_summary()
+        }
+    }
+}
+
+fn fetch_summary_on_connection(connection: &zbus::blocking::Connection) -> WorldSummary {
     let proxy = zbus::blocking::Proxy::new(
-        &connection,
+        connection,
         PLANNER_SERVICE,
         PLANNER_OBJECT,
         PLANNER_INTERFACE,
     );
     let Ok(proxy) = proxy else {
-        return WorldSummary {
-            reachable: false,
-            summary: None,
-        };
+        return unreachable_world_summary();
     };
     match proxy.call_with_flags::<_, _, String>(
         SUMMARY_METHOD,
@@ -218,10 +280,7 @@ fn fetch_world_summary() -> WorldSummary {
             reachable: true,
             summary: serde_json::from_str(&summary).ok(),
         },
-        Ok(None) => WorldSummary {
-            reachable: false,
-            summary: None,
-        },
+        Ok(None) => unreachable_world_summary(),
         Err(error) => {
             let method_error = match &error {
                 zbus::Error::MethodError(name, _, _) => Some(name.as_str()),
