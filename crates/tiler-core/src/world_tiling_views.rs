@@ -544,10 +544,10 @@ impl WorldTransaction<'_> {
         )
     }
 
-    /// Focus route for one unchanged workspace click: a no-op when the
-    /// clicked display is already the active display, an explicit focus
-    /// effect to the remembered window when one is eligible, and the
-    /// focused-output latch when empty (no window focused; later
+    /// Focus route for one unchanged workspace click: a no-op only when
+    /// genuine focus already sits on the clicked display, an explicit
+    /// focus effect to the remembered window when one is eligible, and
+    /// the focused-output latch when empty (no window focused; later
     /// shortcuts and fresh windows start from the clicked display once
     /// the host leaves nothing focused there). Callers validate the
     /// output/workspace and the unchanged gate.
@@ -561,12 +561,6 @@ impl WorldTransaction<'_> {
     ) -> CommandApplied {
         self.note_command(command_seq);
         let ctx = crate::world_engine::RawRouting::from_staged(&self.world.staged);
-        let active = self
-            .managed_focused_output(&ctx)
-            .or_else(|| self.world.focus.fresh_focus.last_output.clone());
-        if active.as_ref() == Some(output) {
-            return CommandApplied::NoEffect;
-        }
         let target = DomainKey {
             output: output.clone(),
             workspace: crate::directional::WorkspaceId(workspace.to_owned()),
@@ -574,7 +568,28 @@ impl WorldTransaction<'_> {
         if held_scopes.contains(&target) {
             return CommandApplied::NoEffect;
         }
-        match self.remembered_view_focus(&target, held_scopes, by_id, false) {
+        let remembered = self.remembered_view_focus(&target, held_scopes, by_id, false);
+        // Only positive proof that genuine focus already sits on the
+        // clicked display makes the click a no-op: managed homing
+        // first, then the staged fact output for a brand-new lifetime.
+        // The retained latch alone never proves activeness: an
+        // unmanaged window may hold focus elsewhere, or nothing may be
+        // focused at all while this display merely remains latched.
+        let genuine = self
+            .managed_focused_output(&ctx)
+            .or_else(|| self.focused_output(&ctx));
+        if genuine.as_ref() == Some(output) {
+            return CommandApplied::NoEffect;
+        }
+        if ctx.focused_global.is_empty()
+            && self.world.focus.fresh_focus.last_output.as_ref() == Some(output)
+            && remembered.is_none()
+        {
+            // Already the latched active display, nothing focused, and
+            // no remembered window to focus: nothing for the click to do.
+            return CommandApplied::NoEffect;
+        }
+        match remembered {
             Some(window) => {
                 let _ = self.record_command_focus(&window, held_scopes);
                 CommandApplied::Effect(OneShotEffect::explicit_focus(

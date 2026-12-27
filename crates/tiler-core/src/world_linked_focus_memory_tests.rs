@@ -3621,6 +3621,163 @@ fn workspace_click_same_display_current_is_noop() {
 }
 
 #[test]
+fn workspace_click_other_display_focuses_remembered_despite_unmanaged_focus() {
+    // Genuine managed focus once lived on out-b (the retained latch),
+    // then an unmanaged window with no staged fact and no retained
+    // homing took focus. Clicking out-b's already-shown workspace must
+    // still focus its remembered window: the stale latch alone never
+    // proves out-b is the active display while another window outside
+    // core homing holds focus.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    accepted(
+        &mut engine,
+        &report(4, two_screens(), click_windows(), "win-b2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_windows(),
+            "win-unmanaged",
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "unmanaged focus never overwrites the retained latch"
+    );
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "win-unmanaged",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    assert_eq!(
+        focus_targets(&reply),
+        vec![WindowId("win-b2".to_owned())],
+        "clicking the shown workspace on out-b focuses its remembered window despite unmanaged focus"
+    );
+}
+
+#[test]
+fn workspace_click_latched_display_with_nothing_focused_focuses_remembered() {
+    // Nothing is focused anywhere and out-b is the latched active
+    // display, but its remembered window is not focused: clicking its
+    // already-shown workspace gives that window focus instead of
+    // treating the latched display as a no-op.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    accepted(
+        &mut engine,
+        &report(4, two_screens(), click_windows(), "win-b2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(5, two_screens(), click_windows(), "", None, None),
+    );
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    assert_eq!(
+        focus_targets(&reply),
+        vec![WindowId("win-b2".to_owned())],
+        "clicking the latched unfocused display focuses its remembered window"
+    );
+}
+
+#[test]
+fn workspace_click_other_display_focuses_remembered_despite_unmanaged_fact_focus() {
+    // Brand-new lifetime on out-a: a staged fact, no retained homing
+    // yet, natively focused. Proven focus on the other output does not
+    // veto focusing out-b's remembered window.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let mut windows = click_windows();
+    windows.push(fact("win-unmanaged-a", "out-a", 100));
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            windows,
+            "win-unmanaged-a",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    assert_eq!(
+        focus_targets(&reply),
+        vec![WindowId("win-b2".to_owned())],
+        "proven unmanaged focus on out-a does not veto the out-b click"
+    );
+}
+
+#[test]
+fn workspace_click_current_display_unmanaged_fact_focus_mints_no_explicit_focus() {
+    // Brand-new lifetime on out-b itself: a staged fact, no retained
+    // homing yet, natively focused. Genuinely proven focus on the
+    // clicked display makes the click a no-op: no explicit focus is
+    // minted and the remembered window is not stolen to.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let mut windows = click_windows();
+    windows.push(fact("win-unmanaged-b", "out-b", 1000));
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            windows,
+            "win-unmanaged-b",
+            Some(11),
+            Some(WorldCommand::SelectWorkspace {
+                output: OutputId("out-b".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    assert!(
+        reply.focus_request.as_ref().is_none_or(
+            |request| request.cause != crate::world_report::FocusRequestCause::ExplicitCommand
+        ),
+        "click on the genuinely focused display mints no explicit focus: {:?}",
+        reply.focus_request
+    );
+    assert!(
+        !focus_targets(&reply).contains(&WindowId("win-b2".to_owned())),
+        "remembered window is not focused over the proven foreground: {:?}",
+        reply.focus_request
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-a".to_owned())),
+        "no-op click leaves the active display untouched"
+    );
+}
+
+#[test]
 fn workspace_click_unknown_workspace_refused() {
     let (mut engine, _current_a, _current_b, _ring_b) = click_boot();
     let stale = report(
