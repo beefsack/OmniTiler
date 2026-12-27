@@ -808,9 +808,11 @@ export class GnomeOverlayRenderer {
 
     // Border-only adjacency proof: actor and subject are live
     // group members and the subject is the actor's immediate
-    // previous sibling. One sibling read, no whole-list read;
-    // any intervening actor (covering the subject from above)
-    // fails closed. Synchronous on every call.
+    // previous sibling, or the owned preview actor is (one extra
+    // read: the preview lane pins above the foreground after the
+    // border lane, so it legitimately sits between them). Any
+    // other intervening actor fails closed. Synchronous, no
+    // whole-list read.
     private proveBorderAbove(actor: NativeOverlayActorLike, sibling: NativeActorLike): boolean {
         if (!this.overlayAlive(actor) || sibling === actor || !this.groupAlive()) {
             return false;
@@ -829,7 +831,22 @@ export class GnomeOverlayRenderer {
             return false;
         }
         try {
-            return previousSibling.call(actor) === sibling;
+            const previous = previousSibling.call(actor);
+            if (previous === sibling) {
+                return true;
+            }
+            const preview = this.actors.preview;
+            if (previous === null || previous !== preview) {
+                return false;
+            }
+            if (preview.get_parent() !== group) {
+                return false;
+            }
+            const previewPrevious = preview.get_previous_sibling;
+            if (typeof previewPrevious !== "function") {
+                return false;
+            }
+            return previewPrevious.call(preview) === sibling;
         } catch (error) {
             void error;
             return false;

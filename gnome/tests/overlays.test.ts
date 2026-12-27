@@ -992,6 +992,59 @@ describe("GnomeOverlayRenderer border", () => {
             harness.group.childrenArr.indexOf(entryA.actor) + 1,
         );
     });
+
+    it("F13: owned preview between subject and border survives frame signals; a real window either side of it hides", () => {
+        const harness = makeHarness();
+        // Target below foreground, so the preview lane anchors on the
+        // foreground and pins between subject and border.
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+        const entryA = harness.addWindow("win-a", "out-1", FRAME_A);
+        const entryC = harness.addWindow("win-c", "out-1", { x: 100, y: 100, width: 800, height: 600 });
+        const accepted = harness.renderer.accept(acceptInput(projection({}), validPreview({ win: "win-b" })));
+        assert.equal(accepted.borderShown, true);
+        assert.equal(accepted.previewShown, true);
+        const border = harness.overlay("border");
+        const preview = harness.overlay("preview");
+        const children = harness.group.childrenArr;
+        assert.equal(children.indexOf(preview), children.indexOf(entryA.actor) + 1);
+        assert.equal(children.indexOf(border), children.indexOf(preview) + 1);
+
+        // Frame signal: preview exception costs one extra read, the
+        // border tracks synchronously, and no child list is read.
+        harness.group.getChildrenCalls = 0;
+        harness.group.previousSiblingCalls = 0;
+        entryA.window.frame = { x: 150, y: 120, width: 700, height: 500 };
+        entryA.window.emit("position-changed");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.equal(harness.group.getChildrenCalls, 0);
+        assert.equal(harness.group.previousSiblingCalls, 2);
+
+        // Real window between subject and preview: hide on signal.
+        harness.group.set_child_above_sibling(entryC.actor, entryA.actor);
+        entryA.window.frame = { x: 160, y: 130, width: 700, height: 500 };
+        harness.group.getChildrenCalls = 0;
+        harness.group.previousSiblingCalls = 0;
+        entryA.window.emit("position-changed");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.equal(harness.group.getChildrenCalls, 0);
+        assert.equal(harness.group.previousSiblingCalls, 2);
+
+        // Re-pin both lanes (preview between again), then a real
+        // window between preview and border: hide on signal.
+        assert.equal(harness.renderer.restack().borderShown, true);
+        harness.group.set_child_above_sibling(preview, entryA.actor);
+        harness.group.set_child_above_sibling(entryC.actor, preview);
+        entryA.window.frame = { x: 170, y: 140, width: 700, height: 500 };
+        harness.group.getChildrenCalls = 0;
+        harness.group.previousSiblingCalls = 0;
+        entryA.window.emit("position-changed");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(border.pos, [154, 124]);
+        assert.equal(harness.group.getChildrenCalls, 0);
+        assert.equal(harness.group.previousSiblingCalls, 1);
+    });
 });
 
 describe("GnomeOverlayRenderer underlay", () => {
