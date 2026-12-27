@@ -1642,8 +1642,9 @@ describe("extension enable/disable sequencing", () => {
             assert.deepEqual(gjsFake.pagerPanelAdds.map((add) => add.role), ["omnitiler-pager", "omnitiler-pager-strip"]);
             assert.deepEqual(gjsFake.pagerPanelAdds[1], { role: "omnitiler-pager-strip", position: 0, box: "left" });
             assert.ok(panel.statusArea["omnitiler-pager-strip"] !== undefined, "pager strip panel entry present");
-            const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }> } } | undefined;
+            const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }>; open(): void } } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            entry.menu.open();
             assert.ok(entry.menu.items.length > 0, "pager menu projected");
             __vanishPlanner();
             await flushMicrotasks();
@@ -1823,8 +1824,9 @@ describe("extension enable/disable sequencing", () => {
                 },
             });
             await flushMicrotasks();
-            const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }> } } | undefined;
+            const entry = panel.statusArea["omnitiler-pager"] as { menu: { items: Array<{ label?: { text: string }; text?: string }>; open(): void } } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            entry.menu.open();
             const labels = entry.menu.items.map((i) => i.label?.text ?? i.text ?? "");
             assert.ok(labels.includes("Workspace 1"), `suspended ring projected in menu-only: ${JSON.stringify(labels)}`);
             assert.ok(!labels.includes("o0"), "wire output id never shown");

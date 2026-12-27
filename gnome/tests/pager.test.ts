@@ -17,8 +17,7 @@ import { __setPagerSurfacePresent } from "./gjs/main";
 import { FakeFileIcon } from "./gjs/Gio";
 import { Button as PanelButton } from "./gjs/panelMenu";
 import { BoxLayout, Icon as StIcon } from "./gjs/St";
-import { PopupMenuItem, PopupSubMenuMenuItem } from "./gjs/popupMenu";
-import type { FakePopupMenu } from "./gjs/popupMenu";
+import { FakePopupMenu, PopupMenuItem, PopupSubMenuMenuItem } from "./gjs/popupMenu";
 
 function resetPager(): void {
     gjsFake.reset();
@@ -55,6 +54,18 @@ function labels(menu: FakePopupMenu): string[] {
     return menu.items.map((item) =>
         item instanceof PopupMenuItem ? item.label.text : "(separator)",
     );
+}
+
+// Fixtures inspect drawn rows, so open the menu (the attach
+// skeleton is nonempty, which is what lets open() succeed) and
+// keep it open: replies then render immediately, as they did
+// when every update rendered unconditionally. Closed-menu
+// retention is covered by dedicated tests below.
+function openMenu(pager: GnomeTopBarPager): FakePopupMenu {
+    const menu = menuOf(pager);
+    menu.open();
+    assert.equal(menu.isOpen, true, "pager menu should open");
+    return menu;
 }
 
 function boundKey(out: string, wsId: string): string {
@@ -161,6 +172,7 @@ describe("gnome top-bar pager", () => {
         assert.equal(gnomeTopBarPagerReady(), true);
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         assert.equal(pager.ready, true);
         assert.deepEqual(gjsFake.pagerPanelAdds, [
             { role: "omnitiler-pager", position: undefined, box: undefined },
@@ -237,6 +249,7 @@ describe("gnome top-bar pager", () => {
             ]),
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         // Input order is HDMI first; wired origins sort DP-1
         // (x=0) to Display 1 and HDMI-A-1 to Display 2.
         const rows: WorldPresentationPagerOutput[] = [
@@ -317,6 +330,7 @@ describe("gnome top-bar pager", () => {
             outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => geometries,
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1 })] },
             { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
@@ -353,6 +367,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(new Set([boundKey("HDMI-A-1", "ws-a")]), submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1, current: true }), ws({ id: "ws-b", ordinal: 2 })] },
         ];
@@ -399,6 +414,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1", current: true })] },
         ];
@@ -433,6 +449,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             {
                 out: "HDMI-A-1",
@@ -457,6 +474,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -472,6 +490,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         settingsItem(menuOf(pager)).__fireActivate();
         assert.deepEqual(gjsFake.pagerSettingsLaunches, []);
         const unavailableAtAttach = settingsItem(menuOf(pager));
@@ -494,6 +513,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         pager.update([], "rev-empty");
         assert.deepEqual(labels(menuOf(pager)), [...SKELETON_LABELS, "Settings..."]);
         pager.dispose();
@@ -503,6 +523,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -550,6 +571,7 @@ describe("gnome top-bar pager", () => {
         enablePagerSurface();
         const pager = new GnomeTopBarPager();
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         gjsFake.pagerSettingsUnixThrows = true;
         // attach() already probed once; scope to the update window.
         gjsFake.pagerSettingsProbes.length = 0;
@@ -573,6 +595,7 @@ describe("gnome top-bar pager", () => {
             },
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         gjsFake.pagerSettingsUnixDesktop = "com.omnitiler.Settings.desktop";
         gjsFake.pagerSettingsLaunchResult = false;
         pager.update([], "rev-1");
@@ -636,6 +659,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             {
                 out: "HDMI-A-1",
@@ -673,6 +697,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "rev-1");
         const item = rowItem(menuOf(pager), "Workspace 1");
         assert.equal(item.params?.["reactive"], false);
@@ -688,6 +713,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -715,6 +741,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -741,6 +768,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "1");
         const retired = rowItem(menuOf(pager), "Workspace 1");
         // The row at this position disappears and is replaced by a
@@ -768,6 +796,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -794,6 +823,7 @@ describe("gnome top-bar pager", () => {
         let generation = 1;
         const pager = recordingPager(bound, submitted, true, (): number => generation);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -828,6 +858,7 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] },
         ];
@@ -891,6 +922,7 @@ describe("gnome top-bar pager", () => {
             },
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const menu = menuOf(pager);
         assert.deepEqual(labels(menu), [
             "Conflicting GNOME settings...",
@@ -945,6 +977,7 @@ describe("gnome top-bar pager", () => {
             },
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const menu = menuOf(pager);
         assert.deepEqual(labels(menu), [...SKELETON_LABELS, "Settings..."]);
         for (const label of ["Tile current workspace", "New workspaces", "Settings..."]) {
@@ -985,6 +1018,7 @@ describe("gnome top-bar pager", () => {
             onSetDefaultTiled: (): boolean => true,
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1", current: true })] },
         ];
@@ -1039,6 +1073,7 @@ describe("gnome top-bar pager", () => {
             primaryOutput: (): string | undefined => primary.value,
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1 })] },
@@ -1082,6 +1117,7 @@ describe("gnome top-bar pager", () => {
             primaryOutput: (): string => "HDMI-A-1",
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const rows: WorldPresentationPagerOutput[] = [
             {
                 out: "HDMI-A-1",
@@ -1152,6 +1188,7 @@ describe("gnome top-bar pager", () => {
             primaryOutput: (): string | undefined => primary.value,
         });
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         const singleRows: WorldPresentationPagerOutput[] = [
             { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1, current: true })] },
             { out: "DP-1", workspaces: [ws({ id: "ws-c", ordinal: 1 })] },
@@ -1204,9 +1241,217 @@ describe("gnome top-bar pager", () => {
         const submitted: PagerWorkspaceSelectionEntry[] = [];
         const pager = recordingPager(bound, submitted, false);
         assert.equal(pager.attach(), true);
+        openMenu(pager);
         pager.update([{ out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", label: "1" })] }], "3");
         rowItem(menuOf(pager), "Workspace 1").__fireActivate();
         assert.equal(submitted.length, 1);
         pager.dispose();
+    });
+
+    it("retains replies without host reads while closed, renders the latest on open, and updates immediately while open", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a"), boundKey("HDMI-A-1", "ws-b")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const reads = { bound: 0, generation: 0, geometries: 0, primary: 0, menuState: 0 };
+        const lastEntry = (): PagerWorkspaceSelectionEntry | undefined => submitted[submitted.length - 1];
+        let statusLabel: string | null = "Status: Closed";
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => {
+                reads.bound += 1;
+                return bound.has(boundKey(out, wsId));
+            },
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            generation: (): number => {
+                reads.generation += 1;
+                return 1;
+            },
+            outputGeometries: (): ReadonlyMap<string, { x: number; y: number; w: number; h: number }> => {
+                reads.geometries += 1;
+                return new Map([["HDMI-A-1", { x: 0, y: 0, w: 1920, h: 1080 }]]);
+            },
+            primaryOutput: (): string => {
+                reads.primary += 1;
+                return "HDMI-A-1";
+            },
+            menuState: () => {
+                reads.menuState += 1;
+                return {
+                    conflictLabel: null,
+                    statusLabel,
+                    currentTiled: null,
+                    defaultTiled: null,
+                    settingsAvailable: true,
+                    quitSupported: false,
+                };
+            },
+        });
+        assert.equal(pager.attach(), true);
+        const menu = menuOf(pager);
+        // The nonempty attach skeleton is drawn while closed,
+        // which is what lets a later open() succeed at all.
+        const skeletonClosed = [
+            "Status: Closed",
+            "(separator)",
+            "Tile current workspace",
+            "New workspaces",
+            "(separator)",
+            "Settings...",
+        ];
+        assert.deepEqual(labels(menu), skeletonClosed);
+        const afterAttach = { ...reads };
+        const rebuildsAfterAttach = menu.removeAllCalls;
+        const v1: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1 })] },
+        ];
+        const v2: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-b", ordinal: 2 })] },
+        ];
+        pager.update(v1, "1");
+        pager.update(v2, "2");
+        pager.refreshMenu();
+        // Closed replies only retain the latest input: no host
+        // reads, no derivation and no actual rebuild ran, and
+        // the drawn skeleton is untouched.
+        assert.deepEqual(reads, afterAttach);
+        assert.equal(menu.removeAllCalls, rebuildsAfterAttach);
+        assert.deepEqual(labels(menu), skeletonClosed);
+        assert.deepEqual(submitted, []);
+        // Open renders synchronously inside open(): by the time
+        // open() returns, the latest retained reply (v2, not v1)
+        // is drawn against host state read at open time.
+        statusLabel = "Status: Opened";
+        menu.open();
+        assert.equal(menu.isOpen, true);
+        assert.deepEqual(labels(menu), [
+            "Status: Opened",
+            "(separator)",
+            "Tile current workspace",
+            "New workspaces",
+            "(separator)",
+            "Workspace 2",
+            "(separator)",
+            "Settings...",
+        ]);
+        assert.equal(reads.menuState, afterAttach.menuState + 1);
+        assert.equal(reads.generation, afterAttach.generation + 1);
+        assert.equal(reads.geometries, afterAttach.geometries + 1);
+        assert.equal(reads.primary, afterAttach.primary + 1);
+        assert.equal(reads.bound, afterAttach.bound + 1);
+        assert.equal(menu.removeAllCalls, rebuildsAfterAttach + 1);
+        rowItem(menu, "Workspace 2").__fireActivate();
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-b",
+            rendererInput: { rev: "2", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
+        }]);
+        // While open, the next reply renders immediately.
+        const v3: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-b", ordinal: 3 })] },
+        ];
+        const readsAtV2 = { ...reads };
+        const rebuildsAtV2 = menu.removeAllCalls;
+        pager.update(v3, "3");
+        assert.ok(labels(menu).includes("Workspace 3"));
+        assert.equal(reads.menuState, readsAtV2.menuState + 1);
+        assert.equal(menu.removeAllCalls, rebuildsAtV2 + 1);
+        rowItem(menu, "Workspace 3").__fireActivate();
+        assert.equal(lastEntry()?.rendererInput.rev, "3");
+        pager.dispose();
+    });
+
+    it("clear and dispose drop retained closed-menu replies so neither re-arms stale work", () => {
+        enablePagerSurface();
+        const bound = new Set([boundKey("HDMI-A-1", "ws-a"), boundKey("HDMI-A-1", "ws-b")]);
+        const submitted: PagerWorkspaceSelectionEntry[] = [];
+        const reads = { bound: 0, generation: 0, menuState: 0 };
+        const pager = new GnomeTopBarPager({
+            workspaceBound: (out: string, wsId: string): boolean => {
+                reads.bound += 1;
+                return bound.has(boundKey(out, wsId));
+            },
+            onWorkspaceActivate: (entry: PagerWorkspaceSelectionEntry): boolean => {
+                submitted.push(entry);
+                return true;
+            },
+            generation: (): number => {
+                reads.generation += 1;
+                return 1;
+            },
+            menuState: () => {
+                reads.menuState += 1;
+                return {
+                    conflictLabel: null,
+                    statusLabel: "Status: Running",
+                    currentTiled: null,
+                    defaultTiled: null,
+                    settingsAvailable: true,
+                    quitSupported: false,
+                };
+            },
+        });
+        assert.equal(pager.attach(), true);
+        const menu = openMenu(pager);
+        const v1: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-a", ordinal: 1 })] },
+        ];
+        pager.update(v1, "1");
+        const drawn = rowItem(menu, "Workspace 1");
+        menu.close();
+        const v2: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-b", ordinal: 2 })] },
+        ];
+        pager.update(v2, "2");
+        assert.equal(rowItem(menu, "Workspace 1"), drawn);
+        // Clear while closed drops the retained rev-2 reply and
+        // derives nothing; the next open draws the skeleton.
+        const readsBeforeClear = { ...reads };
+        pager.clear();
+        assert.deepEqual(reads, readsBeforeClear);
+        drawn.__fireActivate();
+        assert.deepEqual(submitted, []);
+        menu.open();
+        assert.deepEqual(labels(menu), [
+            "Status: Running",
+            "(separator)",
+            "Tile current workspace",
+            "New workspaces",
+            "(separator)",
+            "Settings...",
+        ]);
+        drawn.__fireActivate();
+        assert.deepEqual(submitted, []);
+        // A reply accepted after the clear renders normally.
+        menu.close();
+        pager.update(v2, "2");
+        menu.open();
+        assert.ok(labels(menu).includes("Workspace 2"));
+        rowItem(menu, "Workspace 2").__fireActivate();
+        assert.equal(submitted.length, 1);
+        assert.deepEqual(submitted, [{
+            op: "select-workspace",
+            out: "HDMI-A-1",
+            ws: "ws-b",
+            rendererInput: { rev: "2", target: { kind: "workspace", out: "HDMI-A-1", ws: "ws-b" } },
+        }]);
+        // Dispose drops the retained rev-3 reply and disconnects
+        // the open handler, so no open attempt can re-arm it.
+        menu.close();
+        const v3: WorldPresentationPagerOutput[] = [
+            { out: "HDMI-A-1", workspaces: [ws({ id: "ws-b", ordinal: 3 })] },
+        ];
+        pager.update(v3, "3");
+        const readsBeforeDispose = { ...reads };
+        pager.dispose();
+        assert.equal(menu.destroyed, true);
+        menu.open();
+        assert.equal(menu.isOpen, false);
+        assert.deepEqual(reads, readsBeforeDispose);
+        assert.equal(submitted.length, 1);
+        pager.update(v3, "4");
+        assert.deepEqual(reads, readsBeforeDispose);
     });
 });

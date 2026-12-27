@@ -974,9 +974,15 @@ declare module "resource:///org/gnome/shell/ui/popupMenu.js" {
     }
 
     export interface PopupMenuLike {
+        // PopupMenuBase state (GNOME 48+ popupMenu.js): false at
+        // construction, set true inside open() before
+        // 'open-state-changed' fires synchronously.
+        isOpen: boolean;
         addMenuItem(item: PopupMenuItemLike | PopupSeparatorMenuItemLike | PopupSubMenuMenuItemLike, position?: number): void;
         removeAll(): void;
         destroy(): void;
+        connect(signal: "open-state-changed", callback: (menu: PopupMenuLike, open: boolean) => void): number;
+        disconnect(id: number): void;
     }
 
     export const PopupMenuItem: {

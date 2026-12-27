@@ -487,9 +487,11 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false);
             type MenuItemLike = { label?: { text: string }; __fireActivate?: () => void };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
-                menu: { items: MenuItemLike[] };
+                menu: { items: MenuItemLike[]; open(): void };
             } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            // Open so the retained reply renders for inspection.
+            entry.menu.open();
             const item = entry.menu.items.find((candidate) => candidate.label?.text === "Tile current workspace");
             assert.ok(item !== undefined, `current-workspace menu row missing: ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
             item.__fireActivate?.();
@@ -772,9 +774,10 @@ describe("extension enable/disable sequencing", () => {
                 __fireActivate?: () => void;
             };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
-                menu: { items: MenuItemLike[] };
+                menu: { items: MenuItemLike[]; open(): void };
             } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            entry.menu.open();
             const replyNow = lastCaptureReply(replies);
             const presentation = replyNow["presentation"] as {
                 pager: Array<{ out: string; workspaces: Array<{ id: string; ordinal: number; label: string; current: boolean; trailing?: boolean }> }>;
@@ -936,9 +939,10 @@ describe("extension enable/disable sequencing", () => {
                 __fireActivate?: () => void;
             };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
-                menu: { items: MenuItemLike[] };
+                menu: { items: MenuItemLike[]; open(): void };
             } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            entry.menu.open();
             const replyNow = lastCaptureReply(replies);
             const presentation = replyNow["presentation"] as {
                 pager: Array<{ out: string; workspaces: Array<{ id: string; ordinal: number; current: boolean; trailing?: boolean }> }>;
@@ -1045,9 +1049,12 @@ describe("extension enable/disable sequencing", () => {
                 __fireActivate?: () => void;
             };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
-                menu: { items: PagerMenuItemLike[] };
+                menu: { items: PagerMenuItemLike[]; open(): void };
             } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            // Held open for the stepwise drain below: replies
+            // render immediately, stamp identity included.
+            entry.menu.open();
             let targetOut: string | null = null;
             let targetId: string | null = null;
             let targetBind: string | null = null;
@@ -1200,9 +1207,10 @@ describe("extension enable/disable sequencing", () => {
                 menu?: { items: MenuItemLike[] };
             };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
-                menu: { items: MenuItemLike[] };
+                menu: { items: MenuItemLike[]; open(): void };
             } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            entry.menu.open();
             const findItem = (label: string): MenuItemLike => {
                 const item = entry.menu.items.find((candidate) => candidate.label?.text === label);
                 assert.ok(item !== undefined, `menu row "${label}" missing from ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);

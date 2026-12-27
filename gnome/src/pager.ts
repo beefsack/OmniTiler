@@ -24,9 +24,8 @@
 // Miniatures are not painted: core-suppressed frames (suspended
 // outputs publish `windows: []`) must never be invented here, and
 // this unit does not consume frame evidence either. No overlay
-// actors, timers, motion subscriptions or signal subscriptions are
-// installed; the menu is rebuilt only when the visible rows or
-// host menu state change, or on an explicit refreshMenu().
+// actors or timers are installed. Closed-menu replies only
+// retain the latest input; the retained rows render on open.
 
 import Gio, { type AppInfoLike } from "gi://Gio";
 import { launchSettingsApp, resolveSettingsAppInfo } from "../settings-launcher.js";
@@ -34,7 +33,7 @@ import St from "gi://St";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import * as PanelMenu from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
-import type { PopupMenuItemLike } from "resource:///org/gnome/shell/ui/popupMenu.js";
+import type { PopupMenuItemLike, PopupMenuLike } from "resource:///org/gnome/shell/ui/popupMenu.js";
 import { pagerHighlightStyle } from "./appearance";
 import {
     isCanonicalU64,
@@ -158,6 +157,15 @@ export class GnomeTopBarPager {
     // skipped its rebuild never replaces it.
     private lastRows: readonly WorldPresentationPagerOutput[] | null = null;
     private lastRev = "";
+    // Latest accepted reply, retained undigested while closed
+    // and rendered on open; distinct from lastRows/lastRev above,
+    // which stay the revision actually drawn (a fingerprint
+    // match preserves the drawn stamp). Null after clear/dispose
+    // or before any reply, so open renders the skeleton input
+    // and stale work cannot re-arm.
+    private latestRows: readonly WorldPresentationPagerOutput[] | null = null;
+    private latestRev = "";
+    private openStateConnection: number | null = null;
     private button: PanelMenu.PanelButtonLike | null = null;
     private fingerprint: string | null = null;
     // Retired-menu fence: bumped on every rebuild, clear and
@@ -222,21 +230,31 @@ export class GnomeTopBarPager {
             box.add_child(icon);
             button.add_child(box);
             const menu = button.menu;
-            if (menu === null || typeof menu.addMenuItem !== "function" || typeof menu.removeAll !== "function") {
+            if (menu === null
+                || typeof menu.addMenuItem !== "function"
+                || typeof menu.removeAll !== "function"
+                || typeof menu.connect !== "function"
+                || typeof menu.isOpen !== "boolean") {
                 throw new Error("panel menu missing");
             }
             Main.panel.addToStatusArea(PANEL_ROLE, button);
             this.button = button;
             this.attached = true;
-            // Initial skeleton: the shared rows with no workspace
-            // groups yet, from the same render path every later
-            // projection uses.
-            this.update([], "");
+            this.openStateConnection = menu.connect("open-state-changed", (_menu, open) => {
+                if (open === true) {
+                    this.renderLatestOnOpen();
+                }
+            });
+            // Drawn while closed: PopupMenu.open() refuses an
+            // empty menu, so this skeleton is what lets open()
+            // reach the handler above.
+            this.render([], "");
             return true;
         } catch (error) {
             void error;
             this.logger.warn("event=pager-attach-failed");
             if (button !== null) {
+                this.disconnectOpenState(button.menu);
                 this.removeFromParent(button);
                 try {
                     button.destroy();
@@ -279,6 +297,45 @@ export class GnomeTopBarPager {
         }
     }
 
+    // Queue/input authority: every accepted update becomes the
+    // latest retained input. Closed menus stop there (no host
+    // reads, derivation or fingerprint); open menus render now.
+    update(rows: readonly WorldPresentationPagerOutput[], rev: string): void {
+        if (this.disposed || !this.attached || this.button === null) {
+            return;
+        }
+        this.latestRows = rows;
+        this.latestRev = rev;
+        if (this.button.menu?.isOpen !== true) {
+            return;
+        }
+        this.render(rows, rev);
+    }
+
+    // Runs inside PopupMenu.open(): Shell sets isOpen before
+    // emitting, and the emit is synchronous within open() (the
+    // show/emit order varies across 48-51), so this render lands
+    // before open() returns and before first paint.
+    private renderLatestOnOpen(): void {
+        if (this.disposed || !this.attached || this.button === null) {
+            return;
+        }
+        this.render(this.latestRows ?? [], this.latestRows === null ? "" : this.latestRev);
+    }
+
+    private disconnectOpenState(menu: PopupMenuLike | null): void {
+        const connection = this.openStateConnection;
+        this.openStateConnection = null;
+        if (connection === null || menu === null) {
+            return;
+        }
+        try {
+            menu.disconnect(connection);
+        } catch (error) {
+            void error;
+        }
+    }
+
     // Passive rendering: redraw only when what actually paints or
     // acts changes. The fingerprint covers the host generation
     // and the visible shared rows (kind/label/enabled/checked/
@@ -298,10 +355,7 @@ export class GnomeTopBarPager {
     // The host generation is part of the fingerprint, so a
     // generation change rebuilds rows with fresh stamps. No
     // activation dispatches here: handlers fire only on a press.
-    update(rows: readonly WorldPresentationPagerOutput[], rev: string): void {
-        if (this.disposed || !this.attached || this.button === null) {
-            return;
-        }
+    private render(rows: readonly WorldPresentationPagerOutput[], rev: string): void {
         const revValid = isCanonicalU64(rev);
         const renderGeneration = this.readGeneration();
         const hostState = this.readMenuState();
@@ -381,7 +435,7 @@ export class GnomeTopBarPager {
         if (next === this.fingerprint) {
             return;
         }
-        const menu = this.button.menu;
+        const menu = this.button?.menu ?? null;
         if (menu === null) {
             return;
         }
@@ -670,11 +724,19 @@ export class GnomeTopBarPager {
     // state (status, conflict, tiling facts) with the revision
     // the rows were drawn with. The fingerprint decides: nothing
     // visible changed means no rebuild and no retired stamps.
+    // While closed this does no derivation: the next open renders
+    // the latest retained input against host state read then,
+    // which already includes whatever this refresh would paint.
+    // It renders the drawn projection directly (never through
+    // update()), so a newer retained reply is not overwritten.
     refreshMenu(): void {
         if (this.disposed || !this.attached || this.button === null || this.lastRows === null) {
             return;
         }
-        this.update(this.lastRows, this.lastRev);
+        if (this.button.menu?.isOpen !== true) {
+            return;
+        }
+        this.render(this.lastRows, this.lastRev);
     }
 
     // Host menu facts for one render: the provider's answer when
@@ -729,10 +791,14 @@ export class GnomeTopBarPager {
         }
     }
 
-    // Generation loss drops the workspace projection: the menu
-    // falls back to the skeleton (no output groups) rendered
-    // from current host state, and every pre-clear stamp is
-    // retired by the generation bump before the rebuild.
+    // Generation loss drops the workspace projection and any
+    // retained closed-menu reply, so neither can re-arm stale
+    // work: a later open renders the skeleton input (or a reply
+    // accepted after this clear), never a pre-clear one. Every
+    // pre-clear stamp is retired by the generation bump before
+    // any rebuild. While open the fallback skeleton renders
+    // immediately from current host state; while closed no
+    // derivation runs and the next open performs it.
     clear(): void {
         if (this.disposed || this.button === null) {
             return;
@@ -741,8 +807,12 @@ export class GnomeTopBarPager {
         this.currentRowLabels = [];
         this.lastRows = null;
         this.lastRev = "";
+        this.latestRows = null;
+        this.latestRev = "";
         this.fingerprint = null;
-        this.update([], "");
+        if (this.button.menu?.isOpen === true) {
+            this.render([], "");
+        }
     }
 
     dispose(): void {
@@ -753,12 +823,15 @@ export class GnomeTopBarPager {
         this.currentRowLabels = [];
         this.lastRows = null;
         this.lastRev = "";
+        this.latestRows = null;
+        this.latestRev = "";
         this.disposed = true;
         this.attached = false;
         const button = this.button;
         this.button = null;
         this.fingerprint = null;
         if (button !== null) {
+            this.disconnectOpenState(button.menu);
             this.removeFromParent(button);
             try {
                 button.destroy();

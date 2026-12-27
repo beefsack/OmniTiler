@@ -985,9 +985,10 @@ describe("owned send settlement", () => {
                 __fireActivate?: () => void;
             };
             const entry = panel.statusArea["omnitiler-pager"] as unknown as {
-                menu: { items: MenuItemLike[] };
+                menu: { items: MenuItemLike[]; open(): void };
             } | undefined;
             assert.ok(entry !== undefined, "pager panel entry present");
+            entry.menu.open();
             const item = entry.menu.items.find((candidate) => candidate.label?.text === "Tile current workspace");
             assert.ok(item !== undefined, `current-workspace menu row missing: ${JSON.stringify(entry.menu.items.map((i) => i.label?.text))}`);
             assert.equal(item.params?.["reactive"], true, "current row enabled when the accepted mode is known");
