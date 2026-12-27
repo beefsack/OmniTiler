@@ -198,7 +198,7 @@ export function applyWorldReply(
             void error;
             sticky = false;
         }
-        if ((activelyHidden || proofHidden) && !sticky) {
+        if (((activelyHidden && host.ownedVisibilityDeferred !== true) || proofHidden) && !sticky) {
             try {
                 host.unsetInputFocus?.();
             } catch (error) {

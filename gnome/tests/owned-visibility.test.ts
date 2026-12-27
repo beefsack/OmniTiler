@@ -1278,6 +1278,252 @@ describe("owned quiescence with full level-triggered rows", () => {
         }
     });
 
+    it("a departure-only hide lands in the same turn, without waiting for a redraw", async () => {
+        const rig = await setup();
+        try {
+            // No arriving family is ledger-hidden, so nothing
+            // needs the redraw split: the departing hide must
+            // ride this same synchronous apply.
+            await unseedArriving(rig);
+            const base = describeCompletions();
+            const targets = { "71": true, "72": true, "73": false, "74": false };
+            await trigger(rig);
+            const reply = fullRowsReply(rig, targets);
+            const obs = reply.obs ?? "0";
+            await acceptCapture({
+                ...reply,
+                windows: [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]), ...(reply.windows ?? []).slice(1)],
+                focusRequest: {
+                    id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                    afterShown: {
+                        op: "op-71", obs,
+                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
+                        views: [{ out: rig.out, ws: rig.ws }],
+                        selected: [{ out: rig.out, ws: rig.ws }],
+                        departing: [],
+                    },
+                },
+            });
+            // No redraw has run (no modelShowPass): frame, focus
+            // and the parent-first departing hide already landed.
+            assert.deepEqual(rig.order, ["frame:71", "activate:71", "inhibit:73", "inhibit:74"]);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            // The landed departure notifies exactly one follow-up
+            // capture; answering it converged goes quiet.
+            __flushGlue();
+            await flushMicrotasks();
+            scopeFromPending(rig);
+            await acceptCapture(fullRowsReply(rig, targets));
+            await flushMicrotasks();
+            assert.equal(describeCompletions() - base, 2, "switch capture plus the departure follow-up");
+            await assertQuiescent(rig, "departure-only same-turn reply");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("a foreign-inhibited departure does not jam an unrelated frame or focus during a grab", async () => {
+        const rig = await setup();
+        try {
+            await unseedArriving(rig);
+            // A foreign authority holds the departing modal: the
+            // family hide legitimately refuses and rolls back the
+            // parent, leaving the departure unhidden.
+            rig.depD.mappedInhibitCount = 1;
+            const targets = { "71": true, "72": true, "73": false, "74": false };
+            await trigger(rig);
+            await acceptCapture({
+                windows: [
+                    visRow("71", rig.out, rig.ws, true, [0, 0, 200, 200]),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ],
+                workspaces: [
+                    { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+                obs: "960",
+            });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(rig.order, [], "family compute refuses on the foreign-inhibited modal before inhibiting anything");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 1 });
+            assert.equal(rig.state.visibility?.isLedgered(rig.depP as unknown as WindowLike), false);
+            // The refusal alone invents no retry.
+            await assertQuiescent(rig, "refused departure-only reply");
+
+            // A grab starts, focus back on the departing parent,
+            // and the next replies carry unrelated frame, focus
+            // and presentation updates plus the same departure.
+            rig.display.focus = rig.depP;
+            rig.display.fire("grab-op-begin", rig.display as never, rig.depP as never, 257 as never);
+            assert.equal(rig.state.grabWindow, rig.depP as unknown as WindowLike);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.ok(hasPendingCapture(), "the grab's covering capture is in flight");
+            scopeFromPending(rig);
+            rig.order.length = 0;
+            const grabReply = fullRowsReply(rig, targets);
+            await acceptCapture({
+                ...grabReply,
+                windows: [visRow("71", rig.out, rig.ws, true, [30, 30, 320, 320]), ...(grabReply.windows ?? []).slice(1)],
+                presentation: {
+                    foreground: "71",
+                    border: { visible: false, reason: "no-target", subject: null, outsets: null, width: null, radius: null, witness: null },
+                    underlay: { status: "hidden", reason: "idle", baseRev: null },
+                    rev: "961",
+                    suspendedOutput: null,
+                    pager: [],
+                },
+            });
+            // Still no redraw and the grab is still active: the
+            // unrelated frame already applied, presentation was
+            // accepted, visibility stayed deferred, and focus was
+            // not cleared merely because the hide is deferred.
+            assert.deepEqual(rig.arrP.moveCalls, [[false, 30, 30, 320, 320]], "unrelated frame applied during the grab");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 1 }, "departure still deferred under the grab");
+            assert.equal(rig.state.visibility?.isLedgered(rig.depP as unknown as WindowLike), false);
+            assert.equal(rig.display.focus, rig.depP, "focus kept while the hide is deferred");
+            assert.equal(rig.state.ownedPhase2Cancel, null, "no redraw phase scheduled");
+            const presented = (rig.state.presentation as unknown as { lastPresentation?: { rev?: string } | null } | null)?.lastPresentation;
+            assert.equal(presented?.rev, "961", "presentation accepted during the grab");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+
+            // The follow-up capture spends an unrelated focus
+            // request during the same grab.
+            __flushGlue();
+            await flushMicrotasks();
+            assert.ok(hasPendingCapture(), "the frame progress follow-up is pending");
+            scopeFromPending(rig);
+            const focusObs = "962";
+            await acceptCapture({
+                windows: [
+                    visRow("71", rig.out, rig.ws, true, [30, 30, 320, 320]),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ],
+                workspaces: [
+                    { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+                obs: focusObs,
+                focusRequest: {
+                    id: "focus-71", target: "71", rev: focusObs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                    afterShown: {
+                        op: "op-71", obs: focusObs,
+                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [30, 30, 320, 320] }],
+                        views: [{ out: rig.out, ws: rig.ws }],
+                        selected: [{ out: rig.out, ws: rig.ws }],
+                        departing: [],
+                    },
+                },
+            });
+            assert.equal(rig.arrP.activated, true, "unrelated focus spent during the grab");
+            assert.equal(rig.state.retained.focus.find((row) => row.target === "71")?.disposition.kind, "called");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 1 }, "departure still deferred after the focus");
+
+            // The grab ends and the foreign authority releases
+            // the modal: the next reply lands the deferred hide
+            // in the same turn, then converges quiet.
+            rig.display.fire("grab-op-end", rig.display as never, rig.depP as never, 257 as never);
+            assert.equal(rig.state.grabWindow, null);
+            rig.depD.mappedInhibitCount = 0;
+            rig.order.length = 0;
+            __flushGlue();
+            await flushMicrotasks();
+            assert.ok(hasPendingCapture(), "a post-grab capture is pending");
+            scopeFromPending(rig);
+            await acceptCapture({
+                windows: [
+                    visRow("71", rig.out, rig.ws, true, [30, 30, 320, 320]),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ],
+                workspaces: [
+                    { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+                obs: "963",
+            });
+            assert.deepEqual(rig.order, ["inhibit:73", "inhibit:74"], "deferred hide lands after the grab");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            assert.equal(rig.display.focus, null, "the landed hide cleared family focus");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            for (let round = 0; round < 4; round += 1) {
+                __flushGlue();
+                await flushMicrotasks();
+                if (!hasPendingCapture()) {
+                    break;
+                }
+                scopeFromPending(rig);
+                await acceptCapture(fullRowsReply(rig, targets));
+                await flushMicrotasks();
+            }
+            await assertQuiescent(rig, "departure lands after the grab");
+            assert.equal(rig.arrP.moveCalls.length, 1, "no duplicate frame write");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("a departure-only reply still defers whole under the overview", async () => {
+        const rig = await setup();
+        try {
+            await unseedArriving(rig);
+            overview.visible = true;
+            await trigger(rig);
+            await acceptCapture({
+                windows: [
+                    visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ],
+                workspaces: [
+                    { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+                obs: "970",
+            });
+            await flushMicrotasks();
+            assert.deepEqual(rig.order, [], "overview visible: nothing applied");
+            assert.deepEqual(rig.arrP.moveCalls, []);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+            assert.equal(rig.state.ownedPhase2Cancel, null, "no redraw phase scheduled");
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            assert.ok(hasPendingCapture(), "overview-hidden re-captures directly");
+            scopeFromPending(rig);
+            rig.order.length = 0;
+            await acceptCapture({
+                windows: [
+                    visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ],
+                workspaces: [
+                    { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+                obs: "971",
+            });
+            // No redraw: frame and departing hide land same-turn.
+            assert.deepEqual(rig.order, ["frame:71", "inhibit:73", "inhibit:74"]);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            assert.deepEqual(rig.display.inhibitViolations, []);
+            __flushGlue();
+            await flushMicrotasks();
+            if (hasPendingCapture()) {
+                scopeFromPending(rig);
+                const targets = { "71": true, "72": true, "73": false, "74": false };
+                await acceptCapture(fullRowsReply(rig, targets));
+                await flushMicrotasks();
+            }
+            await assertQuiescent(rig, "departure-only after overview hides");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
     it("(c) a real switch with full rows runs both phases, spends focus, then goes quiet", async () => {
         const rig = await setup();
         try {
@@ -1334,7 +1580,7 @@ describe("owned quiescence with full level-triggered rows", () => {
         scopeFromPending(rig);
     }
 
-    it("phase 2 whose only change is a state write wakes exactly once", async () => {
+    it("a departure-only apply whose only change is a state write wakes exactly once", async () => {
         const rig = await setup();
         try {
             await unseedArriving(rig);
@@ -1354,8 +1600,8 @@ describe("owned quiescence with full level-triggered rows", () => {
             await acceptCapture(withState);
             rig.display.modelShowPass();
             await flushMicrotasks();
-            assert.equal(rig.arrP.is_maximized(), true, "state write landed in phase 2");
-            await assertFollowupPending(rig, "state-write phase 2");
+            assert.equal(rig.arrP.is_maximized(), true, "state write landed in the same-turn apply");
+            await assertFollowupPending(rig, "state-write departure-only apply");
             await acceptCapture(withState);
             rig.display.modelShowPass();
             await flushMicrotasks();
@@ -1366,7 +1612,7 @@ describe("owned quiescence with full level-triggered rows", () => {
         }
     });
 
-    it("phase 2 whose only change is a called focus wakes exactly once", async () => {
+    it("a departure-only apply whose only change is a called focus wakes exactly once", async () => {
         const rig = await setup();
         try {
             await unseedArriving(rig);
@@ -1394,8 +1640,8 @@ describe("owned quiescence with full level-triggered rows", () => {
             await acceptCapture(withFocus);
             rig.display.modelShowPass();
             await flushMicrotasks();
-            assert.equal(rig.arrP.activated, true, "focus spend called in phase 2");
-            await assertFollowupPending(rig, "focus-call phase 2");
+            assert.equal(rig.arrP.activated, true, "focus spend called in the same-turn apply");
+            await assertFollowupPending(rig, "focus-call departure-only apply");
             await acceptCapture(fullRowsReply(rig, targets));
             rig.display.modelShowPass();
             await flushMicrotasks();
@@ -1406,7 +1652,7 @@ describe("owned quiescence with full level-triggered rows", () => {
         }
     });
 
-    it("an apply throwing in phase 2 with no ledger or frame change recaptures", async () => {
+    it("an apply throwing with no ledger or frame change recaptures", async () => {
         const rig = await setup();
         try {
             await unseedArriving(rig);
@@ -1416,19 +1662,25 @@ describe("owned quiescence with full level-triggered rows", () => {
             const base = describeCompletions();
             const targets = { "71": true, "72": true, "73": false, "74": false };
             await trigger(rig);
-            await acceptCapture(fullRowsReply(rig, targets));
             // Seam: the hide-refused debug in the owned phased
             // block throws out of the apply (no hide, no frame
             // write lands first: all frames already at target).
+            // A departure-only reply applies in the same turn now,
+            // so the seam arms before the reply and filters to
+            // that one debug line.
             const originalDebug = rig.state.log.debug.bind(rig.state.log);
-            rig.state.log.debug = (): void => {
-                throw new Error("log boom");
+            rig.state.log.debug = (message: string): void => {
+                if (message.includes("owned-departing-hide-refused")) {
+                    throw new Error("log boom");
+                }
+                originalDebug(message);
             };
+            await acceptCapture(fullRowsReply(rig, targets));
             rig.display.modelShowPass();
             await flushMicrotasks();
             rig.state.log.debug = originalDebug;
             assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "throw landed nothing");
-            await assertFollowupPending(rig, "thrown phase 2");
+            await assertFollowupPending(rig, "thrown apply");
             assert.equal(describeCompletions() - base, 1, "only the switch capture completed; the follow-up is owed");
         } finally {
             cleanGlobal(rig.scope);

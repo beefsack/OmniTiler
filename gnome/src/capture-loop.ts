@@ -2775,7 +2775,8 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
                 return false;
             }
         };
-        let needsPhase = false;
+        let hasArrival = false;
+        let hasDeparture = false;
         for (const row of reply.windows) {
             if (row.visibility === null || row.visibility === undefined
                 || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
@@ -2786,19 +2787,37 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
                 continue;
             }
             const suppressed = suppressedByUs(win);
-            // A newcomer hold is not yet a landed workspace hide.
-            if (row.visibility.shown ? suppressed : !suppressed || visibility.isHeldNewcomer(win)) {
-                needsPhase = true;
-                break;
+            if (row.visibility.shown) {
+                if (suppressed) {
+                    hasArrival = true;
+                    break;
+                }
+            } else if (!suppressed || visibility.isHeldNewcomer(win)) {
+                // A newcomer hold is not yet a landed workspace hide.
+                hasDeparture = true;
             }
         }
-        if (needsPhase) {
+        if (hasArrival) {
+            // A real arrival waits for the redraw split, whole
+            // apply deferred under grab/overview as before.
             const deferredReason = ownedVisibilityDeferred(state);
             if (deferredReason !== null) {
                 state.log.debug(`event=owned-apply-deferred reason=${deferredReason}`);
                 return null;
             }
             return dispatchOwnedPhase1(state, reply, snapshot);
+        }
+        if (hasDeparture) {
+            // Departure-only: nothing arriving waits on phase 1,
+            // so no redraw split is needed. The overview fence
+            // still defers the whole apply; under a grab the
+            // ordinary apply gates carry unrelated updates while
+            // the hide itself stays deferred.
+            if (readOverviewVisible(state) !== false) {
+                state.log.debug("event=owned-apply-deferred reason=overview");
+                return null;
+            }
+            return dispatchOwnedDepartureOnly(state, reply, snapshot, ownedGrabActive(state));
         }
     }
     return runSyncApplyOutcome(state, reply, snapshot, applyHost(state));
@@ -2809,26 +2828,58 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
 // and shows wait. Convergence rides existing events only -
 // grab-op-end wakes a capture, overview-hidden captures
 // directly - so this never polls. Returns the defer reason.
-function ownedVisibilityDeferred(state: RuntimeState): string | null {
+function ownedGrabActive(state: RuntimeState): boolean {
     if (state.grabWindow !== null) {
-        return "grab";
+        return true;
     }
     try {
-        if (state.inputTracker?.isGrabActive() === true) {
-            return "grab";
-        }
+        return state.inputTracker?.isGrabActive() === true;
     } catch (error) {
         void error;
+        return true;
+    }
+}
+
+function readOverviewVisible(state: RuntimeState): boolean | null {
+    try {
+        return applyHost(state).overviewVisible();
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function ownedVisibilityDeferred(state: RuntimeState): string | null {
+    if (ownedGrabActive(state)) {
         return "grab";
     }
-    let overview: boolean | null = null;
-    try {
-        overview = applyHost(state).overviewVisible();
-    } catch (error) {
-        void error;
-        overview = null;
-    }
-    return overview === false ? null : "overview";
+    return readOverviewVisible(state) === false ? null : "overview";
+}
+
+// Departure-only same-turn apply: with no arrival to show in
+// phase 1, the departing hides ride this synchronous block
+// after frames and the focus spend (the phase-2 host), so they
+// need no redraw. Under a grab the hide itself stays deferred:
+// the ordinary host applies unrelated updates through the
+// native per-lane gates (the member lane still grab-holds) and
+// the deferred flag keeps the stale-focus clear from firing on
+// the not-yet-hidden target. The shared phase-2 progress
+// accounting decides the single continuation: a landed
+// departure (ledger diff) notifies, a refusal alone parks with
+// no invented retry or receipt.
+function dispatchOwnedDepartureOnly(
+    state: RuntimeState,
+    reply: WorldReply,
+    snapshot: ObserveSnapshot,
+    grabDeferred: boolean,
+): "apply" | null {
+    const suppressedBefore = snapshotSuppressedByUs(state, reply);
+    const frameAttemptsBefore = state.frameAttemptCounter;
+    const host: ApplyHost = grabDeferred
+        ? { ...applyHost(state), ownedVisibilityDeferred: true }
+        : { ...applyHost(state), ownedFocusAfterFrames: true };
+    const detailed = runSyncApplyOutcomeDetailed(state, reply, snapshot, host);
+    return ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, false) ? "apply" : null;
 }
 
 function dispatchOwnedPhase1(
@@ -2933,6 +2984,96 @@ function scheduleOwnedPhase2(
     state.ownedPhase2Cancel = cancel;
 }
 
+// Ledger membership of every controlled-visibility window,
+// snapshotted before an owned apply so the progress accounting
+// below can diff it afterwards. Unreadable reads as not
+// suppressed, matching the dispatch split.
+function snapshotSuppressedByUs(state: RuntimeState, reply: WorldReply): Map<string, boolean> {
+    const suppressedBefore = new Map<string, boolean>();
+    const visibility = state.visibility;
+    if (visibility === null) {
+        return suppressedBefore;
+    }
+    for (const row of reply.windows) {
+        if (row.visibility === null || row.visibility === undefined
+            || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
+            continue;
+        }
+        const win = state.liveIndex.get(row.win) ?? null;
+        if (win === null) {
+            continue;
+        }
+        let suppressed = false;
+        try {
+            suppressed = visibility.isLedgered(win) === true;
+        } catch (error) {
+            void error;
+            suppressed = false;
+        }
+        suppressedBefore.set(row.win, suppressed);
+    }
+    return suppressedBefore;
+}
+
+// The follow-up decision shared by phase 2 and same-turn
+// departure-only applies: phase-1 progress, a frame-attempt
+// counter diff (advances per attempted write; vetoes never
+// reach it), anything written (state/view attempts, frames),
+// a focus actually called (not-called refusals never count),
+// a new member/creation receipt set (once-only bound via the
+// stored signature, so a repeating receipt cannot spin), a
+// ledger diff (a hide/show that landed), or an apply that
+// threw (partial writes may have landed). A refused
+// hide/show/focus with none of these parks: no retry and no
+// receipt is invented, and the next native event or reply
+// re-drives it.
+function ownedVisibilityProgress(
+    state: RuntimeState,
+    suppressedBefore: Map<string, boolean>,
+    frameAttemptsBefore: number,
+    detailed: { result: "apply" | "member-only" | null; outcome: ApplyOutcome | null; threw: boolean },
+    phase1Progress: boolean,
+): boolean {
+    let progress = phase1Progress || state.frameAttemptCounter !== frameAttemptsBefore || detailed.threw;
+    if (!progress && detailed.outcome !== null) {
+        const outcome = detailed.outcome;
+        if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0) {
+            progress = true;
+        } else if (outcome.focusFeedback?.disposition.kind === "called") {
+            progress = true;
+        } else if (outcome.members.length > 0 || outcome.creations.length > 0) {
+            const receiptKey = JSON.stringify([outcome.members, outcome.creations]);
+            if (receiptKey !== state.ownedPhase2ReceiptKey) {
+                state.ownedPhase2ReceiptKey = receiptKey;
+                progress = true;
+            }
+        }
+    }
+    if (!progress) {
+        const visibility = state.visibility;
+        if (visibility !== null) {
+            for (const [winId, wasSuppressed] of suppressedBefore) {
+                const win = state.liveIndex.get(winId) ?? null;
+                if (win === null) {
+                    continue;
+                }
+                let suppressed = false;
+                try {
+                    suppressed = visibility.isLedgered(win) === true;
+                } catch (error) {
+                    void error;
+                    suppressed = false;
+                }
+                if (suppressed !== wasSuppressed) {
+                    progress = true;
+                    break;
+                }
+            }
+        }
+    }
+    return progress;
+}
+
 function runOwnedPhase2(
     state: RuntimeState,
     reply: WorldReply,
@@ -2966,38 +3107,10 @@ function runOwnedPhase2(
         return;
     }
     const host: ApplyHost = { ...applyHost(state), ownedFocusAfterFrames: true };
-    // Progress snapshot for the follow-up decision: ledger
-    // membership of every controlled-visibility window, the
-    // frame-attempt counter (advances per attempted write;
-    // vetoes never reach it), and the detailed apply outcome
-    // below. A phase 2 that changes none of these - refused
-    // hide/show, refused focus, all frames already at
-    // target - must not recapture by itself: it retries on
-    // the next native event or reply. Anything shown,
-    // hidden, written or threw licences exactly one
-    // follow-up capture so core observes it.
-    const visibility = state.visibility;
-    const suppressedBefore = new Map<string, boolean>();
-    if (visibility !== null) {
-        for (const row of reply.windows) {
-            if (row.visibility === null || row.visibility === undefined
-                || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {
-                continue;
-            }
-            const win = state.liveIndex.get(row.win) ?? null;
-            if (win === null) {
-                continue;
-            }
-            let suppressed = false;
-            try {
-                suppressed = visibility.isLedgered(win) === true;
-            } catch (error) {
-                void error;
-                suppressed = false;
-            }
-            suppressedBefore.set(row.win, suppressed);
-        }
-    }
+    // Progress snapshot for the follow-up decision (see
+    // ownedVisibilityProgress): a phase 2 that changes none
+    // of these must not recapture by itself.
+    const suppressedBefore = snapshotSuppressedByUs(state, reply);
     const frameAttemptsBefore = state.frameAttemptCounter;
     state.activePagerClickScope = pagerClickScope;
     state.activeSoleCloseScope = soleCloseScope;
@@ -3008,49 +3121,7 @@ function runOwnedPhase2(
         state.activePagerClickScope = null;
         state.activeSoleCloseScope = null;
     }
-    // Progress beyond the ledger/frame diffs: anything
-    // written (state/view attempts, frames), a focus actually
-    // called (disposition called, threw setters included;
-    // not-called refusals never count), a new member/creation
-    // receipt set (once-only bound via the stored signature,
-    // so a repeating receipt cannot spin), or an apply that
-    // threw (partial writes before the throw may have landed;
-    // the recapture observes them). A refused hide/show with
-    // none of these still parks below.
-    let phase2Progress = phase1Progress || state.frameAttemptCounter !== frameAttemptsBefore || detailed.threw;
-    if (!phase2Progress && detailed.outcome !== null) {
-        const outcome = detailed.outcome;
-        if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0) {
-            phase2Progress = true;
-        } else if (outcome.focusFeedback?.disposition.kind === "called") {
-            phase2Progress = true;
-        } else if (outcome.members.length > 0 || outcome.creations.length > 0) {
-            const receiptKey = JSON.stringify([outcome.members, outcome.creations]);
-            if (receiptKey !== state.ownedPhase2ReceiptKey) {
-                state.ownedPhase2ReceiptKey = receiptKey;
-                phase2Progress = true;
-            }
-        }
-    }
-    if (!phase2Progress && visibility !== null) {
-        for (const [winId, wasSuppressed] of suppressedBefore) {
-            const win = state.liveIndex.get(winId) ?? null;
-            if (win === null) {
-                continue;
-            }
-            let suppressed = false;
-            try {
-                suppressed = visibility.isLedgered(win) === true;
-            } catch (error) {
-                void error;
-                suppressed = false;
-            }
-            if (suppressed !== wasSuppressed) {
-                phase2Progress = true;
-                break;
-            }
-        }
-    }
+    const phase2Progress = ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, phase1Progress);
     try {
         refreshAcceptedFocusAfterApply(state);
     } catch (error) {

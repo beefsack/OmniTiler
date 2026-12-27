@@ -69,6 +69,12 @@ export interface ApplyHost {
     // of before them, so arrival brackets sample the frames this
     // phase just wrote. Absent/false keeps the native order.
     readonly ownedFocusAfterFrames?: boolean;
+    // Owned departure-only apply under a grab (capture-loop):
+    // controlled visibility is deferred for this apply, so an
+    // actively-hidden target alone must not clear focus; live
+    // proof the focused window is already hidden still clears.
+    // Absent/false keeps the ordinary stale-focus rule.
+    readonly ownedVisibilityDeferred?: boolean;
     // Owned departing hide (section 5 step 4): hide the whole
     // live family containing the window, parent first, after
     // the focus spend. The visibility module recomputes the
