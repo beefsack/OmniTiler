@@ -53,6 +53,12 @@
 - Status: active, 2026-10-28
 - Evidence: [record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#command-owned-memory-outcome-2026-10-28).
 
+### Focus follows cursor
+- Decision (User 2026-12-25): Focus follows cursor acts only when the pointer enters a window. Moving within the window it's already over never takes focus back.
+- Amendment (User 2026-12-27): A window that appears under the pointer, for example after leaving fullscreen, hasn't been entered: the pointer must leave it and come back before it takes focus.
+- Status: active; live verification outstanding.
+- Tier 1: follows COSMIC, i3 and sway rather than Hyprland's shipped default; see [Tier 1 divergences](tier1-divergences.md#exclusions).
+
 ### Core owns the focused window
 - Decision (User 2026-12-26): Core decides which window is focused. Commands and the user's own focus changes update it in the order they happened, and each command acts on the result of everything before it. The focus reported by the desktop is evidence of a user's change, or a starting point when core has no focus state yet. It never overrides the result of an earlier command in the same batch. If nothing is focused, a command that needs a window is refused.
 - Detailed cases under this rule: [Empty execution subject](#empty-execution-subject) and [Unavailable pending-target execution subject](#unavailable-pending-target-execution-subject).
