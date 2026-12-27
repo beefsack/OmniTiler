@@ -13,7 +13,7 @@ import type { StageLike } from "gi://Clutter";
 import type { WorldCommand } from "../../ts/world-client/src/index";
 import { GnomeShortcutBinder, type GnomeShortcutBinderOptions, type GnomeShortcutConstants } from "./shortcuts";
 import { resolveToggleWorkspaceTilingTarget, submitInlineCommand } from "./capture-loop";
-import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, readLiveFocusStamp, readLiveResizeSignature, type RuntimeState } from "./runtime-state";
+import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, extensionStringTriIn, readLiveFocusStamp, readLiveResizeSignature, type RuntimeState } from "./runtime-state";
 
 const CONFLICT_RETRY_DELAY_MS = 250;
 
@@ -113,6 +113,15 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
             // plus the host break epoch, read before the binder
             // builds or counters anything for this press.
             readPressStamp: () => readLiveFocusStamp(state),
+            // Same-axis move (KDE parity): the `move-same-axis`
+            // extension setting, re-read per press so a settings
+            // change applies to the next move; any other or
+            // unreadable value rides the schema default, and the
+            // binder validates again before building the command.
+            readSameAxisMove: (): "group-with-neighbor" | "swap-with-neighbor" =>
+                extensionStringTriIn(state.extensionSettings, "move-same-axis") === "swap-with-neighbor"
+                    ? "swap-with-neighbor"
+                    : "group-with-neighbor",
             toggleWorkspaceTilingTarget: () => resolveToggleWorkspaceTilingTarget(state),
             // Live single-window identity only: no roster
             // enumeration and no stale capture snapshot, so a

@@ -905,6 +905,54 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("same-axis move setting rides shortcut moves live from extension settings", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const baseSettings = shortcutSettings();
+        let sameAxis = "swap-with-neighbor";
+        gjsFake.settings = {
+            ...baseSettings,
+            get_string: (key: string): string => (key === "move-same-axis" ? sameAxis : baseSettings.get_string(key)),
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(86, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            __fireCapturePause(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(__pressWmAction("move-right"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const first = pendingPlannerBody("DescribeWorld");
+            const firstInline = first.inlineCommands as Array<Record<string, unknown>>;
+            assert.equal(firstInline.length, 1);
+            assert.equal(firstInline[0]?.op, "move-directional");
+            assert.equal(firstInline[0]?.sameAxis, "swap-with-neighbor");
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+            // Live re-read per press (KDE parity) with the binder's
+            // validated fallback: a non-swap token rides the default.
+            sameAxis = "bogus";
+            assert.equal(__pressWmAction("move-left"), true);
+            __flushGlue();
+            await flushMicrotasks();
+            const second = pendingPlannerBody("DescribeWorld");
+            const secondInline = second.inlineCommands as Array<Record<string, unknown>>;
+            assert.equal(secondInline.length, 1);
+            assert.equal(secondInline[0]?.op, "move-directional");
+            assert.equal(secondInline[0]?.direction, "left");
+            assert.equal(secondInline[0]?.sameAxis, "group-with-neighbor");
+            await acceptCapture({ inlineResults: [{ outcome: "ready", result: null }] });
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     it("stale implicit cut refuses as foreground-changed; independent select survives", async () => {
         gjsFake.reset();
         __resetMain();
