@@ -798,7 +798,9 @@ fn focus_follows_absent_hit_mints_nothing() {
 #[test]
 fn focus_follows_hit_beats_rectangles() {
     // The hit names win-b while the cursor point sits inside win-a's
-    // frame: the native hit decides, not the cursor math.
+    // frame: the native hit decides, not the cursor math. The cursor
+    // moved within win-a's frame (boot point was (10, 10)) so the
+    // report is a genuine crossing under the crossing-only rule.
     let mut engine = rig_with_focus_follows(true);
     let reply = accepted(
         &mut engine,
@@ -807,7 +809,7 @@ fn focus_follows_hit_beats_rectangles() {
             2,
             vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
             "win-a",
-            Some((10, 10)),
+            Some((50, 10)),
             Some("win-b"),
             true,
             false,
@@ -1063,6 +1065,294 @@ fn focus_follows_static_cursor_never_resteals() {
     assert!(
         settled.focus_request.is_none(),
         "target equality satisfies the explicit grant: {settled:?}"
+    );
+}
+
+#[test]
+fn focus_follows_same_window_motion_after_keyboard_focus_never_reclaims() {
+    // Hover couples once on entry. A later native keyboard focus change
+    // away from the hovered window must not be undone by moving the
+    // pointer inside that same window: only leaving and re-entering
+    // (a genuine crossing) authorises hover focus again.
+    let mut engine = rig_with_focus_follows(true);
+    let windows = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    // Enter win-b: hover couples.
+    let entered = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            windows(),
+            "win-a",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        entered.focus_request.as_ref().expect("entry request").target.0,
+        "win-b",
+        "entering win-b couples hover focus"
+    );
+    // Arrival: focus catches up to the hover.
+    let arrived = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            windows(),
+            "win-b",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(arrived.focus_request.is_none(), "arrival mints nothing");
+    // Native keyboard focus moves to win-a while the pointer stays over
+    // win-b; moving inside win-b afterwards must not reclaim it.
+    let moved_inside = accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            windows(),
+            "win-a",
+            Some((120, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        moved_inside.focus_request.is_none(),
+        "same-window motion after a keyboard focus change never reclaims: {moved_inside:?}"
+    );
+    // Leaving every window clears the hover memory...
+    let left = accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            windows(),
+            "win-a",
+            Some((500, 500)),
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(left.focus_request.is_none(), "departure mints nothing");
+    // ...and re-entering win-b is a genuine crossing again.
+    let reentered = accepted(
+        &mut engine,
+        &report(
+            6,
+            6,
+            windows(),
+            "win-a",
+            Some((130, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        reentered
+            .focus_request
+            .as_ref()
+            .expect("re-entry request")
+            .target
+            .0,
+        "win-b",
+        "leaving and re-entering re-authorises hover focus"
+    );
+}
+
+#[test]
+fn focus_follows_static_cursor_new_hit_never_mints() {
+    // A new hit under a pointer that did not move (content arriving or
+    // rearranging under a resting cursor) is not an entry: hover focus
+    // needs genuine pointer movement into the window.
+    let mut engine = rig_with_focus_follows(true);
+    let reply = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            "win-a",
+            Some((10, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "static cursor over a new hit mints no hover focus: {reply:?}"
+    );
+}
+
+#[test]
+fn focus_follows_entry_on_stronger_candidate_report_never_reclaims() {
+    // The pointer enters win-b on a report whose explicit focus
+    // candidate wins, so the hover gate never runs for that report.
+    // The entry is still the preceding accepted hit: moving inside
+    // win-b on the next report is same-window motion, not a fresh
+    // entry, and must never reclaim focus from win-a.
+    let mut engine = rig_with_focus_follows(true);
+    let windows = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    let entered = accepted(
+        &mut engine,
+        &command_report(
+            2,
+            2,
+            windows(),
+            "win-a",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+            Some(11),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+            }),
+        ),
+    );
+    assert_eq!(
+        entered
+            .focus_request
+            .as_ref()
+            .expect("explicit request")
+            .target
+            .0,
+        "win-a",
+        "the stronger explicit candidate owns the entry report"
+    );
+    let moved_inside = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            windows(),
+            "win-a",
+            Some((120, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        moved_inside.focus_request.as_ref().is_none_or(|request| {
+            !(request.cause == crate::world_report::FocusRequestCause::FocusFollowsCursor
+                && request.target.0 == "win-b")
+        }),
+        "same-window motion after a stronger-candidate entry never reclaims: {moved_inside:?}"
+    );
+}
+
+#[test]
+fn focus_follows_unaccepted_departure_and_return_is_same_window_motion() {
+    // Accepted-sampling limit, pinned: the pointer leaves win-b and
+    // returns between accepted reports, but no accepted report ever
+    // names the departure. The next accepted report at a new point
+    // inside win-b is indistinguishable from same-window motion, so
+    // it mints nothing. A truthful-hit adapter (GNOME) and a fully
+    // truthful KDE hit share this limit; only per-event enter/leave
+    // evidence (which core does not consume) could tell them apart.
+    let mut engine = rig_with_focus_follows(true);
+    let windows = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    let entered = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            windows(),
+            "win-a",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        entered.focus_request.as_ref().expect("entry request").target.0,
+        "win-b",
+        "entering win-b couples hover focus"
+    );
+    let arrived = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            windows(),
+            "win-b",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(arrived.focus_request.is_none(), "arrival mints nothing");
+    // Keyboard focus returns to win-a while the pointer rests in win-b.
+    let rested = accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            windows(),
+            "win-a",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(rested.focus_request.is_none(), "resting never reclaims");
+    // Departure to empty space and return happen with no accepted
+    // report between: sampled as plain motion inside win-b.
+    let returned = accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            windows(),
+            "win-a",
+            Some((120, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        returned.focus_request.is_none(),
+        "unaccepted departure and return mint nothing: {returned:?}"
     );
 }
 

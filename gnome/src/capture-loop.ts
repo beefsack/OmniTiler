@@ -447,13 +447,16 @@ export function soleCloseScopeForReply(args: {
         return null;
     }
     // Cursor evidence mirrors the core fence: when both cuts carry
-    // cursor facts and the cursor moved onto the fallback window
-    // itself, the user clicked there in this capture.
+    // cursor facts and the cursor entered the fallback window itself
+    // in this capture - it moved and the prior accepted cut's hit was
+    // not the fallback - the user clicked there. A resting cursor and
+    // motion inside a window already covered never count.
     if (priorCursor !== null && priorCursor !== undefined
         && cutCursor !== null && cutCursor !== undefined
         && priorCursor.cursor !== null && cutCursor.cursor !== null
         && (priorCursor.cursor.x !== cutCursor.cursor.x || priorCursor.cursor.y !== cutCursor.cursor.y)
-        && cutCursor.hit === focusedWin) {
+        && cutCursor.hit === focusedWin
+        && priorCursor.hit !== focusedWin) {
         return null;
     }
     return { out: priorFocused.out, ws: priorFocused.ws, focusedWin };
@@ -2074,7 +2077,6 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // facts are sampled fresh at capture time, never cached
             // from motion events.
             const tracker = state.inputTracker;
-            let cursorWitness: import("./input").CursorWitness | null = null;
             const pendingGesture: PendingGestureIngress | null = proofCapture ? null : tracker?.pendingIngress() ?? null;
             let gestureExtras: BuildReportExtras | undefined;
             if (!proofCapture && tracker !== null) {
@@ -2087,7 +2089,6 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     state.gestureOverflowLogged = false;
                 }
                 const facts = tracker.captureCursorFacts();
-                cursorWitness = facts.witness;
                 gestureExtras = {
                     ...(pendingGesture !== null ? { gestureIngress: pendingGesture.row } : {}),
                     gestureBarrier: pendingGesture?.row.phase === "started"
@@ -2272,19 +2273,15 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 }
                 if (value.staleReply) {
                     state.log.debug("event=capture-stale");
-                    // No stale replay: the already-painted preview
-                    // stays until a fresh covering reply re-presents
-                    // it; writes and fences stay exactly as they were.
-                    // The witness is NOT consumed here: nothing was
-                    // published, so its authority must survive for the
-                    // fresh covering capture.
+                    // Stale at receive is not unsent: the correlated
+                    // ready reply proves core accepted this capture
+                    // (and retained any focus request it minted), but
+                    // native input noted meanwhile superseded it
+                    // here. Apply and publish nothing; the fresh
+                    // covering capture re-presents the same retained
+                    // request, never a remint. Cursor facts are
+                    // sampled fresh per capture either way.
                     return "continue";
-                }
-                // Published below: consume the EXACT witness sampled
-                // for this capture; a newer witness or pending check
-                // landed meanwhile survives untouched.
-                if (!proofCapture) {
-                    tracker?.consumeCursorWitness(cursorWitness);
                 }
                 // Accepted for bindings: ready, non-stale, and still in
                 // the captured generation (the loop guard above). This

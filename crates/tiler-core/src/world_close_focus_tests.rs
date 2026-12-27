@@ -1618,6 +1618,44 @@ fn other_output_resting_cursor_over_fallback_still_mints() {
 }
 
 #[test]
+fn other_output_same_window_motion_over_fallback_still_mints() {
+    // The prior accepted reports already name win-x under the cursor
+    // (the truthful hit every adapter now rides), and the close report
+    // merely moves the pointer inside win-x. That is not an entry onto
+    // the fallback, so it is no user choice: the host's cross-display
+    // jump is still corrected to the same-display survivor.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((900, 10));
+    first.cursor_hit = Some(WindowId("win-x".to_owned()));
+    accepted(&mut engine, &first);
+    let mut second = report(2, windows.clone(), vec![], "win-c", true, None, None);
+    second.cursor = Some((900, 10));
+    second.cursor_hit = Some(WindowId("win-x".to_owned()));
+    accepted(&mut engine, &second);
+    let mut closed = report(
+        3,
+        vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((950, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    let request = reply.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
 fn other_output_focus_events_yield_to_user() {
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let windows = vec![
@@ -2354,7 +2392,6 @@ fn refused_hover_record_clears_logical_cursor() {
     };
     let win_b = WindowId("win-b".to_owned());
     engine.world.focus.logical_focus_cursor = Some(WindowId("win-c".to_owned()));
-    engine.world.focus.ffc_last_hover = None;
     engine
         .world
         .staged
@@ -2398,7 +2435,6 @@ fn refused_hover_record_clears_logical_cursor() {
     );
     // Same refusal with the cursor already naming the target: kept.
     engine.world.focus.logical_focus_cursor = Some(win_b.clone());
-    engine.world.focus.ffc_last_hover = None;
     std::sync::Arc::make_mut(&mut engine.world.staged.observation).cursor = Some((820, 10));
     effects.clear();
     {

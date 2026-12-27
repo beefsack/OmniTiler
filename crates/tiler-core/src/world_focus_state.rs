@@ -4,7 +4,7 @@
 //! Holds the retained execution subject (`logical_focus_cursor`), retained
 //! focus request (`pending_focus`), workspace return memory
 //! (`last_active_window`), cursor/hover history (`last_cursor`, `prev_cursor`,
-//! `ffc_last_hover`), fresh-window homing memory (`fresh_focus`), and
+//! `last_cursor_hit`, `prev_cursor_hit`), fresh-window homing memory (`fresh_focus`), and
 //! automatic-focus identity/spend state (`admission_focus_spent`,
 //! `automatic_focus_tokens`), plus per-run batch focus scratch
 //! (`batch_base_focus`, `batch_command_focus`, `implicit_event_focus`).
@@ -38,7 +38,13 @@ pub(crate) struct FocusState {
     pub(crate) warp_mint_seq: u64,
     pub(crate) last_cursor: Option<(i32, i32)>,
     pub(crate) prev_cursor: Option<(i32, i32)>,
-    pub(crate) ffc_last_hover: Option<WindowId>,
+    // Normalized cursor hit of the last accepted report and of the one
+    // before it, shifted beside the cursor pair on every accepted run.
+    // Close attribution reads `prev_cursor_hit` to tell a genuine entry
+    // onto the host fallback (previous hit was not the fallback) from
+    // motion inside a window the pointer already covered.
+    pub(crate) last_cursor_hit: Option<WindowId>,
+    pub(crate) prev_cursor_hit: Option<WindowId>,
     pub(crate) fresh_focus: FreshFocusMemory,
     pub(crate) last_active_window: BTreeMap<DomainKey, WindowId>,
     /// The one cross-kind focus recency order (oldest first): every
@@ -83,7 +89,8 @@ impl FocusState {
             warp_mint_seq: 0,
             last_cursor: None,
             prev_cursor: None,
-            ffc_last_hover: None,
+            last_cursor_hit: None,
+            prev_cursor_hit: None,
             fresh_focus: FreshFocusMemory::default(),
             last_active_window: BTreeMap::new(),
             focus_recency: Vec::new(),

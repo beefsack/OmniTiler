@@ -215,11 +215,14 @@ impl WorldTransaction<'_> {
     /// cursor hit names an eligible hover target, no game/gesture pause
     /// holds, no stronger focus effect was minted for this observation (the
     /// caller gates on that), the hovered window differs from the observed
-    /// focus, the cursor moved since the previous accepted observation or the hover
-    /// target transitioned, and the hover target is not the one already
-    /// coupled. Records the hover target either way, so a static cursor
-    /// never re-steals focus after a keyboard command moves focus
-    /// elsewhere. The `ffc-<token>` id scopes at-most-once per hover
+    /// focus, the cursor moved since the previous accepted observation
+    /// and the hover target differs from the previous accepted
+    /// report's raw cursor hit (a genuine pointer entry into the
+    /// window). The preceding hit advances on every accepted report
+    /// at ingestion, regardless of stronger effects, pauses, or
+    /// eligibility, so a static or same-window-moving cursor never
+    /// re-steals focus after a keyboard command moves focus elsewhere.
+    /// The `ffc-<token>` id scopes at-most-once per hover
     /// target: the adapter spent fence drops repeats, and arrival (focus
     /// catching up to hover) stops minting. The token is the first
     /// automatic-focus candidate's issuing revision interned per live
@@ -242,59 +245,45 @@ impl WorldTransaction<'_> {
         if self.world.staged.gesture_barrier || self.world.gesture.retained.is_some() {
             return None;
         }
-        // Departure tracking (Q3): leaving the live hover target onto an
-        // empty or ineligible pointer position clears the last-hover memory
-        // without minting, so a later return to the same target counts as a
-        // fresh qualifying entry even when the pending row survived while
-        // away. Pauses above return without touching the memory.
-        let Some(hovered) = hover_candidate(self, held_scopes) else {
-            self.world.focus.ffc_last_hover = None;
-            return None;
-        };
+        // No eligible hover candidate: nothing mints. Departure needs
+        // no memory clear here - the preceding-hit pair advances at
+        // ingestion on every accepted report, so the next report's
+        // transition compares against this report's raw hit (empty or
+        // ineligible token included) and a later return is a fresh
+        // entry on sampled evidence alone.
+        let hovered = hover_candidate(self, held_scopes)?;
         // Focused float/sticky ownership: never steal toward the hover
         // target while native foreground names a different floating or
-        // sticky window. Hover presence memory still advances, so a static
-        // cursor never re-steals once the foreground clears.
+        // sticky window. The preceding hit still advances at
+        // ingestion, so a static cursor never re-steals once the
+        // foreground clears.
         if !self.world.staged.observation.focused_global.is_empty()
             && self.world.staged.observation.focused_global != hovered.0
         {
             let focused = WindowId(self.world.staged.observation.focused_global.clone());
             let shape = self.derived_for(&focused);
             if shape.floating || shape.sticky {
-                self.world.focus.ffc_last_hover = Some(hovered);
                 return None;
             }
         }
-        let previous = self.world.focus.ffc_last_hover.clone();
-        self.world.focus.ffc_last_hover = Some(hovered.clone());
         if hovered.0 == self.world.staged.observation.focused_global {
             return None;
         }
-        // Q3: pointer movement over an already-pending hover target keeps
-        // the live id only while the pointer never left: a fresh candidate
-        // here would mint a new id and a new adapter call, so continuous
-        // presence over the pending target suppresses the duplicate. After
-        // a departure (previous cleared or moved elsewhere) the same target
-        // is a fresh entry and must remint below.
-        if previous.as_ref() == Some(&hovered)
-            && self
-                .world
-                .focus
-                .pending_focus
-                .as_ref()
-                .is_some_and(|pending| {
-                    pending.cause == crate::world_report::FocusRequestCause::FocusFollowsCursor
-                        && pending.target == hovered
-                })
-        {
-            return None;
-        }
-        // Genuine movement or hover transition only: a static cursor over
-        // an unchanged hover never re-steals focus after a keyboard
-        // command moves focus elsewhere.
+        // Crossing only: the hover target differs from the previous
+        // accepted report's raw cursor hit and the cursor moved since
+        // that report. Same-window motion after a keyboard focus
+        // change away never reclaims focus, and a new hit under a
+        // static cursor (content arriving under a resting pointer)
+        // is not an entry. On an adapter that rides the truthful hit,
+        // an entry in a capture that never reached core also still
+        // counts, because the previous accepted observation still
+        // names the pre-entry point and hit. A departure and return
+        // with no accepted report between them is indistinguishable
+        // from same-window motion and mints nothing (accepted
+        // sampling limit).
         let moved = self.world.staged.observation.cursor != self.world.focus.prev_cursor;
-        let transitioned = previous.as_ref() != Some(&hovered);
-        if !moved && !transitioned {
+        let transitioned = self.world.focus.prev_cursor_hit.as_ref() != Some(&hovered);
+        if !moved || !transitioned {
             return None;
         }
         let token = self.automatic_focus_token(&hovered);

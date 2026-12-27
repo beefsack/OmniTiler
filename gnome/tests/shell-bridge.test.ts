@@ -865,8 +865,12 @@ describe("apply fences", () => {
         const priorCursor = { cursor: { x: 850, y: 10 }, hit: "82" };
         const movedCursor = { cursor: { x: 900, y: 10 }, hit: "82" };
         assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false, priorCursor: { cursor: { x: 850, y: 10 }, hit: "81" }, cutCursor: movedCursor }),
+            null, "cursor entered the fallback blocks",
+        );
+        assert.notEqual(
             soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false, priorCursor, cutCursor: movedCursor }),
-            null, "cursor moved onto the fallback blocks",
+            null, "motion within the fallback window still arms",
         );
         assert.notEqual(
             soleCloseScopeForReply({ priorFocused, cut, closed: ["81"], reply, locked: false, priorCursor, cutCursor: { cursor: { x: 850, y: 10 }, hit: "82" } }),

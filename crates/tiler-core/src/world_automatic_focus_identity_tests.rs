@@ -434,8 +434,8 @@ fn suppressed_same_target_automatic_candidate_keeps_token_for_later_hover() {
         "the dropped automatic candidate retains its R2 token"
     );
     assert_eq!(
-        engine.world.focus.ffc_last_hover, None,
-        "the suppressed report never reaches the hover gate"
+        engine.world.focus.last_cursor_hit, None,
+        "the suppressed report carried no cursor hit to record"
     );
     let hovered = accepted(
         &mut engine,

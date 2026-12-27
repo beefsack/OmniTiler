@@ -641,8 +641,10 @@ impl WorldTransaction<'_> {
     /// close source still yields to the same-display survivor correction.
     /// The output comes from retained homing, else the freshly classified
     /// fact; undeterminable output keeps the veto. Two same-report
-    /// user-intent evidences yield instead: the cursor moved onto the
-    /// fallback this report (a resting cursor does not count), or a
+    /// user-intent evidences yield instead: the cursor entered the
+    /// fallback this report - it moved and the previous accepted
+    /// report's hit was not the fallback, so a resting cursor and
+    /// motion inside a window already covered never count - or a
     /// complete focus-change interval activated the fallback after a
     /// different live non-cohort window. A fullscreen fallback keeps the
     /// gaming fence. Later-report intent is handled downstream by the
@@ -676,7 +678,8 @@ impl WorldTransaction<'_> {
         }
         let cursor_moved_onto = report.cursor.is_some()
             && report.cursor != self.world.focus.prev_cursor
-            && report.cursor_hit.as_ref() == Some(fallback);
+            && report.cursor_hit.as_ref() == Some(fallback)
+            && self.world.focus.prev_cursor_hit.as_ref() != Some(fallback);
         if cursor_moved_onto {
             return false;
         }

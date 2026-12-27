@@ -776,7 +776,7 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("a stationary pointer publishes no hover hit on an unrelated capture", async () => {
+    it("a stationary pointer publishes the truthful hit on an unrelated capture (core crossing rule decides)", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -799,8 +799,9 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(display.cursorTracker.subscriberCount(), 1);
             // No motion at all: a stationary repick enqueues a
             // check that redraw proves movement-free (no pick,
-            // no wake), and the unrelated capture below proves
-            // the pointer over win yet must not authorise hover.
+            // no wake), and the unrelated capture below publishes
+            // the truthful hit over win; the core crossing rule
+            // (no movement, no entry) mints no hover from it.
             firePointerInvalidated(display);
             assert.equal(display.laters.pendingCount(), 1);
             display.modelShowPass();
@@ -812,7 +813,7 @@ describe("extension enable/disable sequencing", () => {
             const body = pendingPlannerBody("DescribeWorld");
             const report = body.report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
             assert.deepEqual(report.cursor, [10, 10]);
-            assert.ok(report.cursorHit == null);
+            assert.equal(report.cursorHit, "84");
             await acceptCapture();
             // Honest motion still works afterwards.
             pointer = [50, 50];

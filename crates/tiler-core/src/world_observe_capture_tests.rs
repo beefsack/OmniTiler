@@ -3501,6 +3501,7 @@ fn cursor_staged_pause_and_hover_parity() {
     // Arrival: focus catches up to the hover; the same cursor and hit
     // mint nothing more.
     engine.world.focus.prev_cursor = Some((110, 10));
+    engine.world.focus.prev_cursor_hit = Some(WindowId("win-b".to_owned()));
     stage_cursor(
         &mut engine,
         2,
@@ -3520,6 +3521,7 @@ fn cursor_staged_pause_and_hover_parity() {
     // Static cursor over an unchanged hover never re-steals after a
     // keyboard move of focus elsewhere.
     engine.world.focus.prev_cursor = Some((110, 10));
+    engine.world.focus.prev_cursor_hit = Some(WindowId("win-b".to_owned()));
     stage_cursor(
         &mut engine,
         3,
@@ -3536,10 +3538,11 @@ fn cursor_staged_pause_and_hover_parity() {
             .is_none(),
         "static hover never re-steals"
     );
-    // Movement alone couples: the real seq-1/seq-3 calls recorded the
-    // win-b hover, so the same hover with a moved cursor mints even
-    // with no hover transition.
+    // Movement alone never couples: the preceding accepted hit is
+    // still win-b, so motion inside the same hovered window after
+    // focus moved elsewhere is no crossing (crossing-only rule).
     engine.world.focus.prev_cursor = Some((110, 10));
+    engine.world.focus.prev_cursor_hit = Some(WindowId("win-b".to_owned()));
     stage_cursor(
         &mut engine,
         4,
@@ -3550,14 +3553,18 @@ fn cursor_staged_pause_and_hover_parity() {
         true,
         false,
     );
-    let effect = engine
-        .tx(|tx| tx.take_focus_follows(&BTreeSet::new()))
-        .expect("moved cursor over the same hit couples");
-    assert_eq!(effect.target.0, "win-b", "movement-only target");
-    // Transition alone couples: the real seq-4 call recorded the win-b
-    // hover, so a new hit with a static cursor mints even with no
-    // cursor movement.
+    assert!(
+        engine
+            .tx(|tx| tx.take_focus_follows(&BTreeSet::new()))
+            .is_none(),
+        "moved cursor over the same hit never reclaims"
+    );
+    // Transition alone never couples either: the preceding accepted
+    // hit advances to each staged hit, but a new hit under a static
+    // cursor (content arriving under a resting pointer) is not an
+    // entry.
     engine.world.focus.prev_cursor = Some((120, 10));
+    engine.world.focus.prev_cursor_hit = Some(WindowId("win-b".to_owned()));
     stage_cursor(
         &mut engine,
         5,
@@ -3568,13 +3575,16 @@ fn cursor_staged_pause_and_hover_parity() {
         true,
         false,
     );
-    let effect = engine
-        .tx(|tx| tx.take_focus_follows(&BTreeSet::new()))
-        .expect("new hit under a static cursor couples");
-    assert_eq!(effect.target.0, "win-a", "transition-only target");
-    // Static counterpart: the same cursor over the same recorded hover
+    assert!(
+        engine
+            .tx(|tx| tx.take_focus_follows(&BTreeSet::new()))
+            .is_none(),
+        "new hit under a static cursor never couples"
+    );
+    // Static counterpart: the same cursor over the same preceding hit
     // mints nothing.
     engine.world.focus.prev_cursor = Some((120, 10));
+    engine.world.focus.prev_cursor_hit = Some(WindowId("win-a".to_owned()));
     stage_cursor(
         &mut engine,
         6,
@@ -3669,6 +3679,7 @@ fn cursor_staged_pause_and_hover_parity() {
     // Prior capture does not leak: refocusing away clears the pause on
     // the next staged observation.
     engine.world.focus.prev_cursor = Some((110, 10));
+    engine.world.focus.prev_cursor_hit = Some(WindowId("win-b".to_owned()));
     stage_cursor(
         &mut engine,
         11,
@@ -3680,14 +3691,16 @@ fn cursor_staged_pause_and_hover_parity() {
         false,
     );
     assert!(!engine.cursor_game_paused(), "pause clears on refocus");
-    // No gates hold and the cursor moved: hover couples again on the
-    // current staged observation. The hovered win-b differs from both
-    // the cached win-a hover and the win-a focus, so this is no stale
-    // cached hover.
-    let effect = engine
-        .tx(|tx| tx.take_focus_follows(&BTreeSet::new()))
-        .expect("refocus with a moved cursor couples");
-    assert_eq!(effect.target.0, "win-b", "refocus target");
+    // The pause neither froze nor rewound the preceding accepted hit:
+    // seq-10 already named win-b, so motion inside win-b after the
+    // pause lifts is same-window motion, not a fresh entry. Hover
+    // couples again only on a genuine crossing after this.
+    assert!(
+        engine
+            .tx(|tx| tx.take_focus_follows(&BTreeSet::new()))
+            .is_none(),
+        "moved cursor over the pre-pause hit never reclaims"
+    );
 }
 
 #[test]

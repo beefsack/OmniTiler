@@ -988,7 +988,8 @@ impl WorldEngine {
             focus.skipped_close_fallback = None;
             focus.last_cursor = None;
             focus.prev_cursor = None;
-            focus.ffc_last_hover = None;
+            focus.last_cursor_hit = None;
+            focus.prev_cursor_hit = None;
             focus.fresh_focus = Default::default();
             focus.logical_focus_cursor = None;
             focus.detached_cursor_guards.clear();

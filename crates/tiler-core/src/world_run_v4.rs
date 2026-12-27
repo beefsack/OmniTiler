@@ -364,6 +364,8 @@ impl WorldTransaction<'_> {
         self.settle_shared_roster(roster_feedback);
         self.world.focus.prev_cursor = self.world.focus.last_cursor;
         self.world.focus.last_cursor = self.world.staged.observation.cursor;
+        self.world.focus.prev_cursor_hit = self.world.focus.last_cursor_hit.take();
+        self.world.focus.last_cursor_hit = self.world.staged.observation.cursor_hit.clone();
         self.world
             .layout
             .set_fresh_cursor(self.world.staged.observation.cursor);
