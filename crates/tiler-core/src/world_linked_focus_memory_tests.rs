@@ -4218,28 +4218,32 @@ fn click_on_sticky_only_display_does_not_focus_the_sticky() {
 fn click_on_unremembered_floating_only_display_does_not_focus_it() {
     // Same rule for an unremembered float: the tiled fallback skips
     // floating rows, so a click on a display whose shown workspace
-    // holds only an unremembered float focuses nothing.
+    // holds only an unremembered float focuses nothing. The float is
+    // produced by a production report here: fixed-size hints admit it
+    // as an automatic float with no remembered tile slot.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
-    let windows = || vec![fact("win-a", "out-a", 0), fact("win-f", "out-b", 800)];
+    let mut fixed = fact("win-f", "out-b", 800);
+    fixed.hints = Some(WindowSizeHints {
+        min_w: Some(640),
+        min_h: Some(480),
+        max_w: Some(640),
+        max_h: Some(480),
+    });
+    let windows = || vec![fact("win-a", "out-a", 0), fixed.clone()];
     let first = accepted(
         &mut engine,
         &report(1, two_screens(), windows(), "win-a", None, None),
     );
     let current_b = click_view(&first, "out-b").expect("view b");
-    engine
-        .world
-        .settlement
-        .retained_floats
-        .push(crate::world_engine::RetainedFloat {
-            operation_id: "op-float".to_owned(),
-            command_seq: 1,
-            window: WindowId("win-f".to_owned()),
-            target: rect(800, 0, 40, 90),
-            source: None,
-            output: OutputId("out-b".to_owned()),
-            workspace: current_b.clone(),
-            pending: None,
-        });
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_floats
+            .iter()
+            .all(|row| row.window.0 != "win-f"),
+        "setup: the fixed-size float arrives without a retained float write"
+    );
     let reply = accepted(
         &mut engine,
         &report(
@@ -4317,6 +4321,10 @@ fn in_flight_migration_member_held_at_source_keeps_pending() {
     // the unarrived member at the flight source, so staged homing
     // disagrees with the frozen scope while membership (committed at
     // the migration) names it. That request is live and must survive.
+    // The freeze is minted by a production Focus while the member
+    // fact is absent (an incomplete-inventory report): homing is
+    // unobserved then, so the freeze scopes at the committed target
+    // home.
     let (mut engine, _current_a, current_b, _ring_b) = click_boot_host_owned();
     // Migrate out-b's workspace to out-a: win-b2 rides the in-flight
     // migration (membership commits to out-a at acceptance) while
@@ -4335,25 +4343,26 @@ fn in_flight_migration_member_held_at_source_keeps_pending() {
             }),
         ),
     );
-    // Freeze the pending at the flight target scope. No command
-    // path mints this state today: the remembered lanes exclude the
-    // held member (homing at the flight source), a separate-report
-    // Focus scopes by homing (the flight source), and a same-batch
-    // Focus after the migrate executes as a no-op - so the pending
-    // is seeded exactly as a freeze at the committed home would
-    // write it, on top of the real in-flight migration above.
-    engine.world.focus.pending_focus = Some(crate::world_close_focus::PendingFocus {
-        id: "focus-seeded".to_owned(),
-        target: WindowId("win-b2".to_owned()),
-        output: OutputId("out-a".to_owned()),
-        workspace: current_b.clone(),
-        issued_revision: 4,
-        cause: crate::world_report::FocusRequestCause::ExplicitCommand,
-        cmd_seq: Some(20),
-        after_shown: None,
-        feedback: None,
-        recorded_fallback: None,
-    });
+    let mut absent = host_report(5, "win-a", Some(21), Some(focus_window_cmd("win-b2")));
+    absent.inventory_complete = false;
+    absent.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-b", "native-b1", 800),
+    ];
+    let frozen = accepted(&mut engine, &absent);
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("focus freezes at the committed migration target");
+    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.output.0, "out-a");
+    assert_eq!(pending.workspace, current_b);
+    assert_eq!(
+        frozen.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2")
+    );
     // Calm report: win-b2's fact still sits on out-b, so logical
     // homing holds it at the flight source while membership names
     // the flight target (the pending scope).
@@ -4375,6 +4384,442 @@ fn in_flight_migration_member_held_at_source_keeps_pending() {
             .map(|request| request.target.0.as_str()),
         Some("win-b2"),
         "the live request is re-emitted"
+    );
+}
+
+fn focus_window_cmd(win: &str) -> WorldCommand {
+    WorldCommand::Focus {
+        window: crate::directional::WindowSubject::Window(WindowId(win.to_owned())),
+    }
+}
+
+fn host3_report(
+    seq: u64,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+) -> WorldReportV4 {
+    let mut r = report(
+        seq,
+        two_screens(),
+        vec![
+            host_fact_for("win-a", "out-a", "native-a1", 0),
+            host_fact_for("win-b1", "out-b", "native-b1", 800),
+            host_fact_for("win-b2", "out-b", "native-b1", 900),
+        ],
+        focused,
+        command_seq,
+        command,
+    );
+    r.native = vec![
+        host_native_obs(
+            "out-a",
+            &["native-a1", "native-a2", "native-a3"],
+            "native-a1",
+        ),
+        host_native_obs(
+            "out-b",
+            &["native-b1", "native-b2", "native-b3"],
+            "native-b1",
+        ),
+    ];
+    r
+}
+
+fn third_place_windows() -> Vec<WindowFact> {
+    vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-b", "native-b1", 800),
+        host_fact_for("win-b2", "out-b", "native-b2", 900),
+    ]
+}
+
+fn assert_pending_retired(engine: &WorldEngine, reply: &WorldReplyV4, message: &str) {
+    assert_eq!(engine.world.focus.pending_focus, None, "{message}");
+    assert_eq!(reply.focus_request, None, "no dead focus is published");
+}
+
+fn native_attempt(
+    op: &str,
+    window: &str,
+    target_output: &str,
+    target_workspace: &str,
+    disposition: crate::world_report::FrameSetter,
+) -> crate::world_report::MemberAttempt {
+    crate::world_report::MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition: disposition.into(),
+        pre: Some(crate::world_report::WorkspaceRef::Native {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("native-b1").expect("native id"),
+        }),
+        post: Some(crate::world_report::WorkspaceRef::Native {
+            output: OutputId("out-b".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("native-b1").expect("native id"),
+        }),
+        attempt_ms: 3,
+    }
+}
+
+// Shared migration prelude: migrate out-b's current workspace to
+// out-a, freeze an explicit Focus for win-b2 while its fact is
+// absent on an incomplete report (scopes at the committed target),
+// then prove the calm keep at the flight source. Returns the engine
+// ready for the third-place leg at seq 7.
+fn migration_flight_prelude() -> (WorldEngine, String) {
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot_host_owned();
+    let _ = accepted(
+        &mut engine,
+        &host_report(
+            4,
+            "win-a",
+            Some(20),
+            Some(WorldCommand::MigrateWorkspace {
+                source_output: OutputId("out-b".to_owned()),
+                target_output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    let mut absent = host_report(5, "win-a", Some(21), Some(focus_window_cmd("win-b2")));
+    absent.inventory_complete = false;
+    absent.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-b", "native-b1", 800),
+    ];
+    let frozen = accepted(&mut engine, &absent);
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("focus freezes at the committed migration target");
+    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.output.0, "out-a");
+    assert_eq!(pending.workspace, current_b);
+    assert_eq!(
+        frozen.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "setup: the freeze publishes the live request"
+    );
+    let calm = accepted(&mut engine, &host_report(6, "win-a", None, None));
+    assert_eq!(
+        calm.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "setup: the live in-flight request is kept at the source"
+    );
+    (engine, current_b)
+}
+
+// Shared send-follow prelude: boot the three-native host, send
+// win-b2 follow to its spare workspace, then prove the calm keep.
+// Returns the engine and the destination workspace.
+fn send_follow_prelude() -> (WorldEngine, String) {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let first = accepted(&mut engine, &host3_report(1, "win-a", None, None));
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let ring_b: Vec<String> = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b")
+        .map(|row| row.id.clone())
+        .collect();
+    let dest_b = ring_b
+        .iter()
+        .find(|w| **w != current_b)
+        .expect("dest")
+        .clone();
+    accepted(&mut engine, &host3_report(2, "win-b2", None, None));
+    accepted(&mut engine, &host3_report(3, "win-a", None, None));
+    let sent = accepted(
+        &mut engine,
+        &host3_report(
+            4,
+            "win-b2",
+            Some(30),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b2".to_owned())),
+                target_output: OutputId("out-b".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(dest_b.clone()),
+                follow: true,
+            }),
+        ),
+    );
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("send-follow freezes the mover pending");
+    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.output.0, "out-b");
+    assert_eq!(pending.workspace, dest_b);
+    assert_eq!(
+        sent.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "setup: send-follow freezes the mover pending"
+    );
+    let calm = accepted(&mut engine, &host3_report(5, "win-b2", None, None));
+    assert_eq!(
+        calm.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "setup: the live in-flight request is kept at the source"
+    );
+    (engine, dest_b)
+}
+
+// A migration member that natively sits at a third place while the
+// unheld migration flight is still retained: the frozen request is
+// dead and must retire without publishing again.
+#[test]
+fn migration_member_native_third_place_retires_pending() {
+    let (mut engine, _current_b) = migration_flight_prelude();
+    let mut third = host_report(7, "win-a", None, None);
+    third.windows = third_place_windows();
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            matches!(
+                &flight.target.kind,
+                crate::world_report::TransferKind::Migration
+            ) && flight.members.iter().any(|member| member.0 == "win-b2")
+        }),
+        "setup: the unheld migration flight is still retained at the third place"
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "third-place native move retires the frozen request",
+    );
+}
+
+// A same-output send-follow mover that natively sits at a third
+// workspace while its window flight is still retained: the frozen
+// request is dead and must retire without publishing again.
+#[test]
+fn send_follow_mover_native_third_workspace_retires_pending() {
+    let (mut engine, _dest_b) = send_follow_prelude();
+    let mut third = host3_report(6, "win-b2", None, None);
+    third.windows = third_place_windows();
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            matches!(
+                &flight.target.kind,
+                crate::world_report::TransferKind::Window(subject)
+                    if subject.0 == "win-b2"
+            )
+        }),
+        "setup: the same-output window flight is still retained at the third place"
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "third-place native move retires the send-follow pending",
+    );
+}
+
+// A refusal-held migration member that natively sits at a third
+// place: the terminal refusal lane keeps the flight held with the
+// member outstanding, so the frozen request is dead and must retire
+// without publishing again.
+#[test]
+fn held_migration_member_native_third_place_retires_pending() {
+    let (mut engine, current_b) = migration_flight_prelude();
+    // A called refusal with an unchanged readable source preimage for
+    // every member latches the terminal refusal outcome. The same
+    // report then proves win-b2 at a third place: the terminal lane
+    // holds the flight with the member outstanding (gap) instead of
+    // rolling back.
+    let mut third = host_report(7, "win-a", None, None);
+    third.member_attempts = vec![
+        native_attempt(
+            "op-20",
+            "win-b1",
+            "out-a",
+            &current_b,
+            crate::world_report::FrameSetter::Refused,
+        ),
+        native_attempt(
+            "op-20",
+            "win-b2",
+            "out-a",
+            &current_b,
+            crate::world_report::FrameSetter::Refused,
+        ),
+    ];
+    third.windows = third_place_windows();
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            flight.target.held
+                && matches!(
+                    &flight.target.kind,
+                    crate::world_report::TransferKind::Migration
+                )
+                && flight.members.iter().any(|member| member.0 == "win-b2")
+        }),
+        "setup: the refusal holds the migration flight with the member at the third place: retained {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|flight| (flight.target.operation_id.clone(), flight.target.held))
+            .collect::<Vec<_>>()
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "third-place native move retires the held-flight pending",
+    );
+}
+
+// A held same-output send-follow mover that natively sits at a
+// third workspace: an ambiguous member receipt latches the window
+// flight held, and the frozen request is dead and must retire
+// without publishing again.
+#[test]
+fn held_send_follow_mover_native_third_workspace_retires_pending() {
+    let (mut engine, dest_b) = send_follow_prelude();
+    // An ambiguous (throwing) membership receipt with no arrival
+    // proof latches the flight held without re-actuation. The same
+    // report then proves the mover at a third workspace: the held
+    // flight keeps its correlation (only the predecessor-overflowed
+    // lane keeps it into a later report) instead of adopting the
+    // external home.
+    let mut third = host3_report(6, "win-b2", None, None);
+    third.member_attempts = vec![native_attempt(
+        "op-30",
+        "win-b2",
+        "out-b",
+        &dest_b,
+        crate::world_report::FrameSetter::Threw,
+    )];
+    third.windows = third_place_windows();
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            flight.target.held
+                && matches!(
+                    &flight.target.kind,
+                    crate::world_report::TransferKind::Window(subject)
+                        if subject.0 == "win-b2"
+                )
+        }),
+        "setup: the thrown receipt holds the window flight with the mover at the third place: retained {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|flight| (flight.target.operation_id.clone(), flight.target.held))
+            .collect::<Vec<_>>()
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "third-place native move retires the held-flight pending",
+    );
+}
+
+// Held-source displacement does not rescue a third place: the
+// source output is held (present in `held_screens`, absent from
+// `screens`) while the member is readable at a third workspace on
+// the live target output. Settlement still holds the flight (the
+// held source fails `screen_complete`), but the shield's
+// displacement exemption requires the source absent from both
+// lanes, so the dead request retires.
+#[test]
+fn held_source_third_place_on_target_output_retires_pending() {
+    let (mut engine, _current_b) = migration_flight_prelude();
+    let mut third = host_report(7, "win-a", None, None);
+    third.screens = vec![screen("out-a", 0)];
+    third.native = vec![host_native_obs(
+        "out-a",
+        &["native-a1", "native-a2"],
+        "native-a1",
+    )];
+    third.held_screens = vec![crate::world_report::HeldScreenRow {
+        output: OutputId("out-b".to_owned()),
+        ordinal: 1,
+        diagnostic: crate::world_report::RowDiagnostic {
+            scope: crate::world_report::AuthorityScope::Output(OutputId("out-b".to_owned())),
+            row: crate::world_report::RowDiagnosticLane::Screen,
+            id: Some("out-b".to_owned()),
+            kind: crate::world_report::RowDiagnosticKind::Unreadable,
+        },
+    }];
+    third.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-a", "native-a1", 800),
+        host_fact_for("win-b2", "out-a", "native-a1", 900),
+    ];
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        engine
+            .world
+            .staged
+            .held_screens
+            .iter()
+            .any(|held| held.output.0 == "out-b"),
+        "setup: the source output is held, not absent"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            matches!(
+                &flight.target.kind,
+                crate::world_report::TransferKind::Migration
+            ) && flight.members.iter().any(|member| member.0 == "win-b2")
+        }),
+        "setup: the held source keeps the migration flight through the third place"
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "readable third place retires even while the flight source is held",
+    );
+}
+
+// Sticky mid-flight discriminator: a send-follow mover becomes
+// sticky while its window flight is retained and its fact reports
+// a third workspace. Sticky is output-local visibility (D7:
+// sticky windows belong to the output, never a workspace member),
+// but mid-flight there is no sticky homing lane: `logical_homing`
+// homes the receipt, so the shield sees a genuine third place and
+// retires the request exactly as for a non-sticky mover. A sticky
+// mover can never mint a flight (send refuses sticky movers,
+// migration excludes them), so this state is reached only by a
+// sticky transition inside the flight window.
+#[test]
+fn sticky_mover_third_workspace_retires_send_follow_pending() {
+    let (mut engine, _dest_b) = send_follow_prelude();
+    let mut third = host3_report(6, "win-b2", None, None);
+    let mut w2 = host_fact_for("win-b2", "out-b", "native-b2", 900);
+    w2.sticky = Some(true);
+    third.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-b", "native-b1", 800),
+        w2,
+    ];
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            matches!(
+                &flight.target.kind,
+                crate::world_report::TransferKind::Window(subject)
+                    if subject.0 == "win-b2"
+            )
+        }),
+        "setup: the window flight is still retained with the sticky mover at the third place"
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "sticky mover at a third workspace retires the send-follow pending",
     );
 }
 

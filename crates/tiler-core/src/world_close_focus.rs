@@ -1526,6 +1526,15 @@ impl WorldTransaction<'_> {
         // frozen retained-source strictness on top of the precedence:
         // retained membership must still name the scope.
         let core_ok = self.core_homing(&pending.target).as_ref() == Some(&source);
+        let effective = self.world.staged.homing.get(&pending.target);
+        // The flight shield only covers a member deliberately held at
+        // the flight source until arrival: staged homing must be
+        // unobserved, the frozen scope, or that flight's source. A
+        // third-place receipt stays dead even while settlement keeps
+        // the flight for its own reasons. A source output absent from
+        // both the shown screens and the held screens is displacement,
+        // not a native move: the member's survivor homing is expected
+        // there, so the shield keeps its request.
         let flight_holds = self.world.settlement.retained.iter().any(|flight| {
             flight.target.target_output == pending.output
                 && flight.target.target_workspace == pending.workspace
@@ -1538,8 +1547,24 @@ impl WorldTransaction<'_> {
                         crate::world_report::TransferKind::Window(subject)
                             if subject == &pending.target
                     ))
+                && effective.is_none_or(|home| {
+                    home == &source
+                        || (home.output == flight.source_output
+                            && home.workspace.0 == flight.source_workspace)
+                        || (!self
+                            .world
+                            .staged
+                            .screens
+                            .iter()
+                            .any(|screen| screen.output == flight.source_output)
+                            && !self
+                                .world
+                                .staged
+                                .held_screens
+                                .iter()
+                                .any(|held| held.output == flight.source_output))
+                })
         });
-        let effective = self.world.staged.homing.get(&pending.target);
         let homing_ok = if flight_holds && core_ok {
             true
         } else {
