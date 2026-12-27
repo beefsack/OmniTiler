@@ -135,6 +135,43 @@ impl WorldTransaction<'_> {
         live
     }
 
+    /// Canonical shared source among live `ordered` outputs: the last
+    /// live shared carrier (`last_shared_carrier`) when it is live
+    /// now, else the first live carrier. A disconnected mirror was
+    /// last synced before later live-only mutations
+    /// (disconnect-report or previous-report commands, trailing
+    /// creation, pruning, selections in incomplete-screen reports),
+    /// so it can be stale and must never win over the last carrier.
+    /// With `allow_retained_carrier` (convergence pre, where a live
+    /// carrier establishes a known owner has returned) an absent
+    /// carrier's retained ring/view is adopted instead - this covers
+    /// a known owner returning alone after a zero-screen report.
+    /// Post convergence passes `false`: pre has already adopted or
+    /// minted, so a brand-new display never resurrects a retained
+    /// ring. With no carrier (boot) the first live carrier stands.
+    pub(crate) fn shared_canonical_source(
+        &self,
+        ordered: &[String],
+        allow_retained_carrier: bool,
+    ) -> Option<String> {
+        let has_ring = |output: &String| {
+            self.world
+                .workspace
+                .mapping
+                .get(output)
+                .is_some_and(|ring| !ring.is_empty())
+        };
+        if let Some(carrier) = &self.world.workspace.last_shared_carrier {
+            if ordered.contains(carrier) && has_ring(carrier) {
+                return Some(carrier.clone());
+            }
+            if allow_retained_carrier && has_ring(carrier) && ordered.iter().any(&has_ring) {
+                return Some(carrier.clone());
+            }
+        }
+        ordered.iter().find(|output| has_ring(output)).cloned()
+    }
+
     /// Post-staging logical convergence gate: synthetic trailing
     /// lifecycle (prune/append over homed occupancy, equal-count
     /// padding, live-view fallback), then the canonical tail below
@@ -183,23 +220,9 @@ impl WorldTransaction<'_> {
         {
             let mut ordered = live.clone();
             ordered.sort();
-            // Canonical source: the first live output carrying a ring.
-            // A joining/returning display sorting first carries none
-            // (its mirror was discarded while away), and its empty
-            // entry must never overwrite the live shared ring here
-            // either; observed/logical views fan out from the same
-            // source so linked views cannot diverge.
-            let source = ordered
-                .iter()
-                .find(|output| {
-                    self.world
-                        .workspace
-                        .mapping
-                        .get(*output)
-                        .is_some_and(|ring| !ring.is_empty())
-                })
-                .or_else(|| ordered.first())
-                .cloned();
+            let source = self
+                .shared_canonical_source(&ordered, false)
+                .or_else(|| ordered.first().cloned());
             if let Some(first) = source {
                 let canonical = self
                     .world
@@ -500,23 +523,11 @@ impl WorldTransaction<'_> {
             // while a live carrier exists. It is kept equal to the
             // live canonical ring/view instead of discarded: retained
             // homes on the lost display anchor on that mirror while
-            // the display is away, and an equal mirror can never
-            // resurrect a superseded ring when the display returns.
-            // With no live carrier (total disconnect) the retained
-            // copies stand until an owner returns, and the one shared
-            // history persists throughout.
-            if inhabited
-                && let Some(source) = ordered
-                    .iter()
-                    .find(|output| {
-                        self.world
-                            .workspace
-                            .mapping
-                            .get(*output)
-                            .is_some_and(|ring| !ring.is_empty())
-                    })
-                    .cloned()
-            {
+            // the display is away; see `shared_canonical_source` for
+            // which carrier is canonical. With no live carrier (total
+            // disconnect) the retained copies stand until an owner
+            // returns, and the one shared history persists throughout.
+            if inhabited && let Some(source) = self.shared_canonical_source(&ordered, true) {
                 let canonical = self
                     .world
                     .workspace
@@ -608,26 +619,12 @@ impl WorldTransaction<'_> {
                     }
                 }
             } else {
-                // Mirror the canonical ring to every live output so
+                // Mirror the canonical ring (canonical source: see
+                // `shared_canonical_source`) to every live output so
                 // per-screen mappings stay unified without rewriting
-                // history beyond the shared rules. The canonical source
-                // is the first live output carrying a ring, never the
-                // first live output outright: a joining display (no ring
-                // yet) or a returning one (mirror equalised while away)
-                // sorts first without carrying the shared ring, and its
-                // empty/absent entry must not overwrite the live ring.
-                // The shown view mirrors from that same source.
-                if let Some(source) = ordered
-                    .iter()
-                    .find(|output| {
-                        self.world
-                            .workspace
-                            .mapping
-                            .get(*output)
-                            .is_some_and(|ring| !ring.is_empty())
-                    })
-                    .cloned()
-                {
+                // history beyond the shared rules. The shown view
+                // mirrors from that same source.
+                if let Some(source) = self.shared_canonical_source(&ordered, true) {
                     let canonical = self
                         .world
                         .workspace

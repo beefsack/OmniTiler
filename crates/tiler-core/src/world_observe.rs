@@ -32,6 +32,32 @@ impl WorldTransaction<'_> {
     /// gates topology retention. Never infers geometry from work areas or
     /// window frames.
     pub(crate) fn retain_live_topology(&mut self) {
+        if self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
+        {
+            // A held output does not receive shared selections and can
+            // carry a stale mirror. Elect only after post convergence,
+            // keeping the last carrier when no current screen qualifies.
+            let workspace = &mut self.world.workspace;
+            if let Some(carrier) = self
+                .world
+                .staged
+                .screens
+                .iter()
+                .map(|screen| &screen.output.0)
+                .filter(|output| {
+                    workspace.views.get(*output).is_some_and(|view| {
+                        workspace
+                            .mapping
+                            .get(*output)
+                            .is_some_and(|ring| ring.contains(view))
+                    })
+                })
+                .min()
+                && workspace.last_shared_carrier.as_ref() != Some(carrier)
+            {
+                workspace.last_shared_carrier = Some(carrier.clone());
+            }
+        }
         let mut fresh: BTreeMap<String, Rect> = BTreeMap::new();
         let mut complete = !self.world.staged.screens.is_empty();
         for screen in &self.world.staged.screens {

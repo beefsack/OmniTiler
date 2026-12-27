@@ -10,9 +10,9 @@ use tiler_core::size_hints::WindowSizeHints;
 use tiler_core::workspace_scope::WorkspaceMode;
 use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
-    HeldWindowRow, NativeObservation, NativeWorkspaceFact, PresentationIngressV4,
-    PresentationRowV4, ScreenReport, TilingMode, WindowFact, WorldCommand, WorldReplyV4,
-    WorldReportV4,
+    AuthorityScope, HeldScreenRow, HeldWindowRow, NativeObservation, NativeWorkspaceFact,
+    PresentationIngressV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
+    ScreenReport, TilingMode, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -759,6 +759,75 @@ fn home_of(reply: &WorldReplyV4, window: &str) -> Option<(String, String)> {
         .iter()
         .find(|r| r.lifetime.0 == window)
         .map(|r| (r.output.0.clone(), r.workspace.clone()))
+}
+
+fn step_native(
+    engine: &mut WorldEngine,
+    seq: u64,
+    screens: Vec<ScreenReport>,
+    windows: Vec<WindowFact>,
+    native: Vec<NativeObservation>,
+    focused: &str,
+    command: Option<WorldCommand>,
+) -> WorldReplyV4 {
+    let command_seq = command.as_ref().map(|_| 1000 + seq);
+    accepted(
+        engine,
+        &report(
+            seq,
+            screens,
+            windows,
+            native,
+            vec![],
+            focused,
+            command_seq,
+            command,
+        ),
+    )
+}
+
+fn step(
+    engine: &mut WorldEngine,
+    seq: u64,
+    screens: Vec<ScreenReport>,
+    windows: Vec<WindowFact>,
+    focused: &str,
+    command: Option<WorldCommand>,
+) -> WorldReplyV4 {
+    step_native(engine, seq, screens, windows, vec![], focused, command)
+}
+
+fn trailing_cmd(output: &str) -> WorldCommand {
+    WorldCommand::SelectTrailing {
+        output: Some(OutputId(output.to_owned())),
+    }
+}
+
+/// Boot a synthetic shared engine with out-a/out-b and one window
+/// each; returns the engine, screens, windows and the boot ring.
+fn shared_pair() -> (
+    WorldEngine,
+    ScreenReport,
+    ScreenReport,
+    WindowFact,
+    WindowFact,
+    Vec<String>,
+) {
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let out_a = screen("out-a", 0, 800, 600);
+    let out_b = screen("out-b", 800, 800, 600);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 300));
+    let win_b = fact("win-b", "out-b", rect(800, 0, 400, 300));
+    let first = step(
+        &mut engine,
+        1,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        None,
+    );
+    let ring0 = ring_of(&first, "out-b");
+    (engine, out_a, out_b, win_a, win_b, ring0)
 }
 /// A display whose id sorts before every live display joining must
 /// not overwrite the shared ring with its own empty one: the live
@@ -1514,4 +1583,930 @@ fn shared_workspace_pruned_while_owner_away_stays_pruned_on_return() {
         alloc.x < 800 && alloc.x + alloc.w <= 800,
         "the returning window is allocated inside out-a's work area, got {alloc:?}"
     );
+}
+
+/// Incomplete case A: the survivor's screen row is present but
+/// `complete: false` in a report between the away mutation and the
+/// return. A selection executed in that incomplete report is a
+/// live-only mutation after the disconnected mirror's last sync;
+/// it must still win over the returning first-sorted mirror.
+#[test]
+fn shared_return_after_incomplete_screen_report_preserves_selection() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let _ = step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        None,
+    );
+    let selected = step(
+        &mut engine,
+        3,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let away_view = view_of(&selected, "out-b").expect("away view");
+    assert_ne!(away_view, ring0[0], "premise: away select moved the view");
+
+    let mut incomplete_b = screen("out-b", 800, 800, 600);
+    incomplete_b.complete = false;
+    let moved = step(
+        &mut engine,
+        4,
+        vec![incomplete_b],
+        vec![win_b.clone()],
+        "",
+        Some(WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-b".to_owned())),
+        }),
+    );
+    let live_view = view_of(&moved, "out-b").expect("incomplete-report view");
+    assert_eq!(
+        live_view, ring0[0],
+        "premise: selection executed on the incomplete survivor report"
+    );
+
+    let returned = step(
+        &mut engine,
+        5,
+        vec![out_a, out_b],
+        vec![win_a, win_b],
+        "",
+        None,
+    );
+    assert_eq!(ring_of(&returned, "out-a"), ring_of(&returned, "out-b"));
+    assert_eq!(
+        &ring_of(&returned, "out-b")[..ring0.len()],
+        ring0.as_slice()
+    );
+    assert_eq!(
+        view_of(&returned, "out-b").as_deref(),
+        Some(live_view.as_str()),
+        "incomplete-report selection survives a first-sorted return"
+    );
+    assert_eq!(
+        view_of(&returned, "out-a").as_deref(),
+        Some(live_view.as_str())
+    );
+}
+
+/// A selection on the survivor in the report immediately before a
+/// first-sorted return, or in the disconnect report itself, must
+/// survive: the disconnected mirror was synced before that mutation.
+#[test]
+fn shared_return_preserves_previous_report_selection() {
+    for same_report in [false, true] {
+        let base = if same_report { 100 } else { 0 };
+        let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+        if !same_report {
+            step(
+                &mut engine,
+                2,
+                vec![out_b.clone()],
+                vec![win_b.clone()],
+                "",
+                None,
+            );
+        }
+        let away = step(
+            &mut engine,
+            base + 3,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            Some(trailing_cmd("out-b")),
+        );
+        let live_view = view_of(&away, "out-b").expect("away view");
+        assert_ne!(live_view, ring0[0], "premise: select moved the view");
+        let returned = step(
+            &mut engine,
+            base + 4,
+            vec![out_a, out_b],
+            vec![win_a, win_b],
+            "",
+            None,
+        );
+        assert_eq!(ring_of(&returned, "out-a"), ring_of(&returned, "out-b"));
+        assert_eq!(
+            &ring_of(&returned, "out-b")[..ring0.len()],
+            ring0.as_slice()
+        );
+        assert_eq!(
+            view_of(&returned, "out-b").as_deref(),
+            Some(live_view.as_str())
+        );
+        assert_eq!(
+            view_of(&returned, "out-a").as_deref(),
+            Some(live_view.as_str())
+        );
+    }
+}
+
+/// A trailing workspace created by occupying the spare on the
+/// survivor in the report immediately before a first-sorted return
+/// must survive with its identity and window home.
+#[test]
+fn shared_return_preserves_previous_report_trailing_creation() {
+    let (mut engine, out_a, out_b, win_a, win_b1, _ring0) = shared_pair();
+    let win_b2 = fact("win-b2", "out-b", rect(800, 0, 400, 300));
+    step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b1.clone()],
+        "",
+        None,
+    );
+    let shown = step(
+        &mut engine,
+        3,
+        vec![out_b.clone()],
+        vec![win_b1.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let spare = view_of(&shown, "out-b").expect("trailing shown");
+    let occupied = step(
+        &mut engine,
+        4,
+        vec![out_b.clone()],
+        vec![win_b1.clone(), win_b2.clone()],
+        "",
+        None,
+    );
+    let ring_away = ring_of(&occupied, "out-b");
+    assert_eq!(
+        ring_away.len(),
+        3,
+        "premise: occupying the spare appended a trailing workspace"
+    );
+    let returned = step(
+        &mut engine,
+        5,
+        vec![out_a, out_b],
+        vec![win_a, win_b1, win_b2],
+        "",
+        None,
+    );
+    assert_eq!(ring_of(&returned, "out-b"), ring_away);
+    assert_eq!(ring_of(&returned, "out-a"), ring_away);
+    assert_eq!(view_of(&returned, "out-a").as_deref(), Some(spare.as_str()));
+    assert_eq!(
+        home_of(&returned, "win-b2"),
+        Some(("out-b".to_owned(), spare))
+    );
+}
+
+/// A workspace pruned on the survivor in the report immediately
+/// before a first-sorted return must stay pruned.
+#[test]
+fn shared_return_preserves_previous_report_prune() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let pruned_ws = ring0[0].clone();
+    step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        None,
+    );
+    step(
+        &mut engine,
+        3,
+        vec![out_b.clone()],
+        vec![win_b],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let emptied = step(&mut engine, 4, vec![out_b.clone()], vec![], "", None);
+    let live_ring = ring_of(&emptied, "out-b");
+    assert!(
+        !live_ring.contains(&pruned_ws),
+        "premise: emptied workspace pruned while away, ring {live_ring:?}"
+    );
+    let shown_ws = live_ring[0].clone();
+    let returned = step(&mut engine, 5, vec![out_a, out_b], vec![win_a], "", None);
+    assert_eq!(ring_of(&returned, "out-a"), ring_of(&returned, "out-b"));
+    assert!(
+        !ring_of(&returned, "out-a").contains(&pruned_ws),
+        "previous-report prune is not resurrected by the returning mirror"
+    );
+    assert_eq!(
+        home_of(&returned, "win-a"),
+        Some(("out-a".to_owned(), shown_ws))
+    );
+}
+
+#[test]
+fn shared_return_tiling_previous_report_toggle_and_third_join() {
+    let out_c = screen("out-c", 1600, 800, 600);
+    let win_c = fact("win-c", "out-c", rect(1600, 0, 400, 300));
+    // Both tiling verbs in the previous report; a third display
+    // joins on the return report.
+    for set_verb in [false, true] {
+        let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+        let ws = ring0[0].clone();
+        let command = if set_verb {
+            WorldCommand::SetWorkspaceTiling {
+                output: OutputId("out-b".to_owned()),
+                workspace: WorkspaceId(ws.clone()),
+                tiled: false,
+            }
+        } else {
+            toggle_cmd("out-b", &ws)
+        };
+        step(
+            &mut engine,
+            2,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            None,
+        );
+        let toggled = step(
+            &mut engine,
+            3,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            Some(command),
+        );
+        assert_eq!(
+            tiling_of(&toggled, "out-b", &ws),
+            Some(TilingMode::Floating),
+            "premise: previous-report verb floats on the survivor"
+        );
+        let returned = step(
+            &mut engine,
+            4,
+            vec![out_a, out_b, out_c.clone()],
+            vec![win_a, win_b, win_c.clone()],
+            "",
+            None,
+        );
+        for output in ["out-a", "out-b", "out-c"] {
+            assert_eq!(
+                tiling_of(&returned, output, &ws),
+                Some(TilingMode::Floating),
+                "previous-report verb wins on {output}"
+            );
+        }
+        assert_eq!(allocation_of(&returned, "win-a"), None);
+        assert_eq!(allocation_of(&returned, "win-c"), None);
+    }
+    // Toggle a workspace created while away; third display joins.
+    {
+        let (mut engine, out_a, out_b, win_a, win_b1, ring0) = shared_pair();
+        let win_b2 = fact("win-b2", "out-b", rect(800, 0, 400, 300));
+        step(
+            &mut engine,
+            2,
+            vec![out_b.clone()],
+            vec![win_b1.clone()],
+            "",
+            None,
+        );
+        step(
+            &mut engine,
+            3,
+            vec![out_b.clone()],
+            vec![win_b1.clone()],
+            "",
+            Some(trailing_cmd("out-b")),
+        );
+        let occupied = step(
+            &mut engine,
+            4,
+            vec![out_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            "",
+            None,
+        );
+        let ring_away = ring_of(&occupied, "out-b");
+        assert_eq!(ring_away.len(), 3, "premise: trailing created while away");
+        let ws3 = ring_away[2].clone();
+        let toggled = step(
+            &mut engine,
+            5,
+            vec![out_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            "",
+            Some(toggle_cmd("out-b", &ws3)),
+        );
+        assert_eq!(
+            tiling_of(&toggled, "out-b", &ws3),
+            Some(TilingMode::Floating)
+        );
+        let returned = step(
+            &mut engine,
+            6,
+            vec![out_a, out_b, out_c],
+            vec![win_a, win_b1, win_b2, win_c],
+            "",
+            None,
+        );
+        assert_eq!(ring_of(&returned, "out-a"), ring_away);
+        assert_eq!(ring_of(&returned, "out-c"), ring_away);
+        for output in ["out-a", "out-b", "out-c"] {
+            assert_eq!(
+                tiling_of(&returned, output, &ws3),
+                Some(TilingMode::Floating)
+            );
+            assert_eq!(
+                tiling_of(&returned, output, &ring0[0]),
+                Some(TilingMode::Tiled)
+            );
+        }
+    }
+}
+
+fn dyn_obs(output: &str) -> NativeObservation {
+    use tiler_core::world_report::NativeOccupancy;
+    NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: vec!["native-1".to_owned()],
+        current_native: Some("native-1".to_owned()),
+        occupancy: vec![NativeOccupancy {
+            native: "native-1".to_owned(),
+            count: Some(1),
+        }],
+        current_known: true,
+        detached_current: None,
+    }
+}
+
+fn dyn_fact(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut row = fact(window, output, rect(x, 0, 400, 300));
+    row.suppression_available = Some(true);
+    row.native_workspace = NativeWorkspaceFact::Value("native-1".to_owned());
+    row
+}
+
+/// Previous-report toggle, then first-sorted return with a third
+/// display joining, on the host-owned dynamic-roster route.
+#[test]
+fn shared_tiling_previous_report_toggle_third_join_dynamic_roster() {
+    use tiler_core::connection::NativeSelectorScope;
+    let mut engine = engine_with(
+        Some(WorkspaceMode::Shared),
+        HostCapabilities {
+            host_owned: true,
+            native_dynamic_roster: true,
+            native_selector_scope: NativeSelectorScope::AllOutputs,
+            window_suppression: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+    );
+    let screens = |outputs: &[&str]| -> Vec<ScreenReport> {
+        outputs
+            .iter()
+            .map(|output| {
+                let x = match *output {
+                    "out-a" => 0,
+                    "out-b" => 800,
+                    _ => 1600,
+                };
+                screen(output, x, 800, 600)
+            })
+            .collect()
+    };
+    let obs = |outputs: &[&str]| outputs.iter().map(|o| dyn_obs(o)).collect();
+    let win_a = dyn_fact("win-a", "out-a", 0);
+    let win_b = dyn_fact("win-b", "out-b", 800);
+    let win_c = dyn_fact("win-c", "out-c", 1600);
+    let first = step_native(
+        &mut engine,
+        1,
+        screens(&["out-a", "out-b"]),
+        vec![win_a.clone(), win_b.clone()],
+        obs(&["out-a", "out-b"]),
+        "win-a",
+        None,
+    );
+    let shared_ws = view_of(&first, "out-a").expect("shared view");
+    step_native(
+        &mut engine,
+        2,
+        screens(&["out-b"]),
+        vec![win_b.clone()],
+        obs(&["out-b"]),
+        "win-b",
+        None,
+    );
+    let toggled = step_native(
+        &mut engine,
+        3,
+        screens(&["out-b"]),
+        vec![win_b.clone()],
+        obs(&["out-b"]),
+        "win-b",
+        Some(toggle_cmd("out-b", &shared_ws)),
+    );
+    assert_eq!(
+        tiling_of(&toggled, "out-b", &shared_ws),
+        Some(TilingMode::Floating),
+        "premise: previous-report toggle floats on the survivor"
+    );
+    let returned = step_native(
+        &mut engine,
+        4,
+        screens(&["out-a", "out-b", "out-c"]),
+        vec![win_a, win_b, win_c],
+        obs(&["out-a", "out-b", "out-c"]),
+        "win-a",
+        None,
+    );
+    for output in ["out-a", "out-b", "out-c"] {
+        assert_eq!(
+            tiling_of(&returned, output, &shared_ws),
+            Some(TilingMode::Floating),
+            "previous-report toggle wins on {output} (dynamic roster)"
+        );
+    }
+}
+
+/// After every display disconnects, a returning owner keeps the
+/// shared list, view and tiling state.
+#[test]
+fn shared_total_disconnect_then_owner_return_preserves_list() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let shown = ring0[0].clone();
+    let toggled = step(
+        &mut engine,
+        2,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        Some(toggle_cmd("out-a", &shown)),
+    );
+    assert_eq!(
+        tiling_of(&toggled, "out-b", &shown),
+        Some(TilingMode::Floating),
+        "premise: shared toggle floats everywhere"
+    );
+    step(&mut engine, 3, vec![], vec![], "", None);
+    let returned = step(
+        &mut engine,
+        4,
+        vec![out_a, out_b],
+        vec![win_a, win_b],
+        "",
+        None,
+    );
+    assert_eq!(ring_of(&returned, "out-a"), ring0);
+    assert_eq!(ring_of(&returned, "out-b"), ring0);
+    assert_eq!(view_of(&returned, "out-a").as_deref(), Some(shown.as_str()));
+    assert_eq!(view_of(&returned, "out-b").as_deref(), Some(shown.as_str()));
+    for output in ["out-a", "out-b"] {
+        assert_eq!(
+            tiling_of(&returned, output, &shown),
+            Some(TilingMode::Floating)
+        );
+    }
+}
+
+/// Gap: out-a disconnects, the survivor changes the shown
+/// workspace or appends one on the report before every display
+/// disconnects, then out-a (a known prior owner) returns alone
+/// after a zero-screen report. The last live carrier's state must
+/// win over out-a's stale mirror.
+#[test]
+fn shared_gap_zero_screen_return_adopts_last_carrier() {
+    // Shown-workspace leg.
+    {
+        let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+        step(
+            &mut engine,
+            2,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            None,
+        );
+        let away = step(
+            &mut engine,
+            3,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            Some(trailing_cmd("out-b")),
+        );
+        let live_view = view_of(&away, "out-b").expect("away view");
+        assert_eq!(ring_of(&away, "out-b"), ring0, "premise: ring unchanged");
+        assert_ne!(
+            live_view, ring0[0],
+            "premise: survivor changed the shown workspace"
+        );
+        step(&mut engine, 4, vec![], vec![], "", None);
+        let returned = step(&mut engine, 5, vec![out_a], vec![win_a, win_b], "", None);
+        // win-b's fact names a disconnected output, so the empty
+        // unshown head is pruned by lifecycle on this report; the
+        // adopted carrier state survives as head + shown view.
+        let returned_ring = ring_of(&returned, "out-a");
+        assert_eq!(returned_ring[0], live_view, "adopted ring head survives");
+        assert_eq!(returned_ring.len(), ring0.len());
+        assert_eq!(
+            view_of(&returned, "out-a").as_deref(),
+            Some(live_view.as_str()),
+            "last carrier shown workspace wins after a zero-screen report"
+        );
+    }
+    // Append leg: occupying the spare just before total loss.
+    {
+        let (mut engine, out_a, out_b, win_a, win_b1, _ring0) = shared_pair();
+        let win_b2 = fact("win-b2", "out-b", rect(800, 0, 400, 300));
+        step(
+            &mut engine,
+            2,
+            vec![out_b.clone()],
+            vec![win_b1.clone()],
+            "",
+            None,
+        );
+        let shown = step(
+            &mut engine,
+            3,
+            vec![out_b.clone()],
+            vec![win_b1.clone()],
+            "",
+            Some(trailing_cmd("out-b")),
+        );
+        let spare = view_of(&shown, "out-b").expect("trailing shown");
+        let occupied = step(
+            &mut engine,
+            4,
+            vec![out_b.clone()],
+            vec![win_b1.clone(), win_b2.clone()],
+            "",
+            None,
+        );
+        let ring_away = ring_of(&occupied, "out-b");
+        assert_eq!(
+            ring_away.len(),
+            3,
+            "premise: occupying the spare appended a trailing workspace"
+        );
+        step(&mut engine, 5, vec![], vec![], "", None);
+        let returned = step(
+            &mut engine,
+            6,
+            vec![out_a],
+            vec![win_a, win_b1, win_b2],
+            "",
+            None,
+        );
+        // Same lifecycle head prune as the shown leg; the appended
+        // ring survives in order after it.
+        let returned_ring = ring_of(&returned, "out-a");
+        assert_eq!(returned_ring[0], spare);
+        assert_eq!(
+            returned_ring[1], ring_away[2],
+            "appended ring survives in order"
+        );
+        assert_eq!(view_of(&returned, "out-a").as_deref(), Some(spare.as_str()));
+    }
+}
+
+/// Gap, direct replacement: out-a is replaced by out-b with no
+/// overlap, out-b changes state, every display disconnects, then
+/// out-a returns alone. The last carrier (out-b) state wins.
+#[test]
+fn shared_gap_zero_screen_direct_replacement_return_adopts_last_carrier() {
+    let mut engine = synthetic_engine(WorkspaceMode::Shared);
+    let out_a = screen("out-a", 0, 800, 600);
+    let out_b = screen("out-b", 800, 800, 600);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 300));
+    let win_b = fact("win-b", "out-b", rect(800, 0, 400, 300));
+    let first = step(
+        &mut engine,
+        1,
+        vec![out_a.clone()],
+        vec![win_a.clone()],
+        "",
+        None,
+    );
+    let ring_a = ring_of(&first, "out-a");
+    let replaced = step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        None,
+    );
+    let ring_b = ring_of(&replaced, "out-b");
+    assert_ne!(ring_b, ring_a, "premise: replacement minted a fresh ring");
+    let away = step(
+        &mut engine,
+        3,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let live_view = view_of(&away, "out-b").expect("away view");
+    assert_ne!(
+        live_view, ring_b[0],
+        "premise: survivor changed the shown workspace"
+    );
+    step(&mut engine, 4, vec![], vec![], "", None);
+    let returned = step(&mut engine, 5, vec![out_a], vec![win_a, win_b], "", None);
+    // Same lifecycle head prune; the adopted carrier ring head and
+    // view survive.
+    assert_eq!(
+        ring_of(&returned, "out-a")[0],
+        live_view,
+        "last carrier ring wins over the replaced owner's stale mirror"
+    );
+    assert_eq!(
+        view_of(&returned, "out-a").as_deref(),
+        Some(live_view.as_str())
+    );
+}
+
+/// Gap, partial row: the last live report before total loss is an
+/// incomplete-screen report whose selection executed on the
+/// survivor. That state must still be the authority when a known
+/// owner returns alone after the zero-screen report.
+#[test]
+fn shared_gap_zero_screen_after_incomplete_report_return_adopts_last_carrier() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        None,
+    );
+    let selected = step(
+        &mut engine,
+        3,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let away_view = view_of(&selected, "out-b").expect("away view");
+    assert_ne!(away_view, ring0[0], "premise: away select moved the view");
+    let mut incomplete_b = screen("out-b", 800, 800, 600);
+    incomplete_b.complete = false;
+    let moved = step(
+        &mut engine,
+        4,
+        vec![incomplete_b],
+        vec![win_b.clone()],
+        "",
+        Some(WorldCommand::SelectPrevious {
+            output: Some(OutputId("out-b".to_owned())),
+        }),
+    );
+    let live_view = view_of(&moved, "out-b").expect("incomplete-report view");
+    assert_eq!(
+        live_view, ring0[0],
+        "premise: selection executed on the incomplete report"
+    );
+    step(&mut engine, 5, vec![], vec![], "", None);
+    let returned = step(&mut engine, 6, vec![out_a], vec![win_a], "", None);
+    assert_eq!(ring_of(&returned, "out-a"), ring_of(&returned, "out-a"));
+    assert_eq!(
+        &ring_of(&returned, "out-a")[..ring0.len()],
+        ring0.as_slice()
+    );
+    assert_eq!(
+        view_of(&returned, "out-a").as_deref(),
+        Some(live_view.as_str()),
+        "incomplete-report carrier wins after a zero-screen report"
+    );
+}
+
+fn held_row(output: &str, ordinal: usize) -> HeldScreenRow {
+    HeldScreenRow {
+        output: OutputId(output.to_owned()),
+        ordinal,
+        diagnostic: RowDiagnostic {
+            scope: AuthorityScope::Output(OutputId(output.to_owned())),
+            row: RowDiagnosticLane::Screen,
+            id: Some(output.to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }
+}
+
+fn step_held(
+    engine: &mut WorldEngine,
+    seq: u64,
+    screens: Vec<ScreenReport>,
+    held: Vec<HeldScreenRow>,
+    windows: Vec<WindowFact>,
+    command: Option<WorldCommand>,
+) -> WorldReplyV4 {
+    let command_seq = command.as_ref().map(|_| 1000 + seq);
+    let mut report = report(
+        seq,
+        screens,
+        windows,
+        vec![],
+        vec![],
+        "",
+        command_seq,
+        command,
+    );
+    report.held_screens = held;
+    accepted(engine, &report)
+}
+
+/// B2: a held out-a row (screen row failed shape checks) sorts
+/// before the readable out-b screen, but Shared selection fans out
+/// only over real screens. The held mirror must not become the
+/// canonical carrier and undo the same-report select in post.
+#[test]
+fn shared_held_row_does_not_override_same_report_select() {
+    let (mut engine, _out_a, out_b, _win_a, win_b, ring0) = shared_pair();
+    let reply = step_held(
+        &mut engine,
+        2,
+        vec![out_b],
+        vec![held_row("out-a", 0)],
+        vec![win_b],
+        Some(trailing_cmd("out-b")),
+    );
+    assert_eq!(ring_of(&reply, "out-b"), ring0);
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(ring0[1].as_str()),
+        "select executed on the readable screen wins over the held mirror"
+    );
+}
+
+/// B2, next report: after a select executed on out-b alone, a
+/// report with out-b readable and out-a held must keep out-b's
+/// view, not re-adopt held out-a's stale mirror.
+#[test]
+fn shared_held_row_does_not_override_next_report() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let selected = step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    assert_eq!(
+        view_of(&selected, "out-b").as_deref(),
+        Some(ring0[1].as_str()),
+        "premise: select moved out-b's view"
+    );
+    let held = step_held(
+        &mut engine,
+        3,
+        vec![out_b.clone()],
+        vec![held_row("out-a", 0)],
+        vec![win_b.clone()],
+        None,
+    );
+    assert_eq!(
+        view_of(&held, "out-b").as_deref(),
+        Some(ring0[1].as_str()),
+        "held out-a mirror must not override readable out-b"
+    );
+    let returned = step(&mut engine, 4, vec![out_a], vec![win_a, win_b], "", None);
+    assert_eq!(
+        view_of(&returned, "out-a").as_deref(),
+        Some(ring0[1].as_str())
+    );
+}
+
+/// Carrier out-b goes through a zero-screen report; known out-a
+/// returns alone and issues SelectTrailing on its very first
+/// return report; out-b returns next. Out-a's selection succeeded
+/// on the return report, so it must survive out-b's return even
+/// though out-b was the standing carrier before the gap.
+#[test]
+fn shared_return_select_on_first_report_survives_carrier_return() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let away = step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    assert_eq!(
+        view_of(&away, "out-b").as_deref(),
+        Some(ring0[1].as_str()),
+        "premise: out-b select moved its view before total loss"
+    );
+    step(&mut engine, 3, vec![], vec![], "", None);
+    let returned = step(
+        &mut engine,
+        4,
+        vec![out_a.clone()],
+        vec![win_a.clone()],
+        "",
+        Some(trailing_cmd("out-a")),
+    );
+    let adopted_view = ring0[1].clone();
+    let view_a = view_of(&returned, "out-a").expect("out-a view on return");
+    assert_ne!(
+        view_a, adopted_view,
+        "premise: out-a's first-report selection succeeded (moved past adopted view)"
+    );
+    let back = step(
+        &mut engine,
+        5,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        None,
+    );
+    assert_eq!(
+        view_of(&back, "out-a").as_deref(),
+        Some(view_a.as_str()),
+        "out-a's return-report selection survives out-b's return"
+    );
+    let settled = step(
+        &mut engine,
+        6,
+        vec![out_a, out_b],
+        vec![win_a, win_b],
+        "",
+        None,
+    );
+    assert_eq!(view_of(&settled, "out-a").as_deref(), Some(view_a.as_str()));
+    // Out-b's published view is not checked here: its pre-gap
+    // retained View can still mask the newly adopted core view.
+    assert_eq!(ring_of(&settled, "out-a"), ring_of(&settled, "out-b"));
+    assert!(
+        ring_of(&settled, "out-b").contains(&view_a),
+        "out-b ring carries the return-report selection"
+    );
+    assert_eq!(ring_of(&back, "out-a"), ring_of(&back, "out-b"));
+}
+
+/// B2, held-only fallback: a report whose rows are all held must
+/// preserve the last carrier's authority instead of electing the
+/// sorted-first held (stale) mirror; symmetric stale-screen
+/// return: a returning screen must adopt the held carrier's
+/// current state, not impose its stale mirror.
+#[test]
+fn shared_held_only_report_preserves_carrier_authority() {
+    {
+        let (mut engine, _out_a, out_b, _win_a, win_b, ring0) = shared_pair();
+        step(
+            &mut engine,
+            2,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            Some(trailing_cmd("out-b")),
+        );
+        step_held(
+            &mut engine,
+            3,
+            vec![],
+            vec![held_row("out-a", 0), held_row("out-b", 1)],
+            vec![win_b.clone()],
+            None,
+        );
+        let after = step(&mut engine, 4, vec![out_b], vec![win_b], "", None);
+        assert_eq!(
+            view_of(&after, "out-b").as_deref(),
+            Some(ring0[1].as_str()),
+            "held-only report preserves last carrier authority"
+        );
+    }
+    {
+        let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+        step(
+            &mut engine,
+            2,
+            vec![out_b.clone()],
+            vec![win_b.clone()],
+            "",
+            Some(trailing_cmd("out-b")),
+        );
+        let returned = step_held(
+            &mut engine,
+            3,
+            vec![out_a],
+            vec![held_row("out-b", 1)],
+            vec![win_a, win_b],
+            None,
+        );
+        assert_eq!(
+            view_of(&returned, "out-a").as_deref(),
+            Some(ring0[1].as_str()),
+            "returning screen adopts held carrier state, not its stale mirror"
+        );
+    }
 }

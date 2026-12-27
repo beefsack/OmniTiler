@@ -40,6 +40,9 @@ pub(crate) struct WorkspaceState {
     /// output id, retained from the last accepted report claiming complete
     /// screens.
     pub(crate) live_topology: BTreeMap<String, Rect>,
+    /// Last Shared screen carrying a valid ring and view. Retained
+    /// across held-only or zero-screen reports for returning owners.
+    pub(crate) last_shared_carrier: Option<String>,
     /// Planner-owned per-workspace tiling mode (absent means Tiled).
     pub(crate) tiling: BTreeMap<DomainKey, TilingMode>,
     /// Core-owned logical membership (D2): stable window-lifetime homing
@@ -65,6 +68,7 @@ impl WorkspaceState {
             displaced_rehomed: BTreeSet::new(),
             output_facts: BTreeMap::new(),
             live_topology: BTreeMap::new(),
+            last_shared_carrier: None,
             tiling: BTreeMap::new(),
             members: BTreeMap::new(),
         }
