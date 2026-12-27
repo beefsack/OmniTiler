@@ -278,6 +278,7 @@ fn retained_window(
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
+        swap: None,
     }
 }
 

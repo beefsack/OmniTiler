@@ -304,12 +304,12 @@ impl WorldTransaction<'_> {
                 // observed history advances to the desired views while
                 // held), as do plain View flights.
                 if self.world.settlement.retained.iter().any(|retained| {
-                    retained.target.target_output.0 == *output
-                        && matches!(
-                            retained.target.kind,
-                            crate::world_report::TransferKind::Migration
-                        )
-                        && retained.target.operation_id.contains("-swap-")
+                    matches!(
+                        retained.target.kind,
+                        crate::world_report::TransferKind::Migration
+                    ) && retained.swap.is_some()
+                        && (retained.target.target_output.0 == *output
+                            || retained.source_output.0 == *output)
                 }) {
                     continue;
                 }
@@ -1370,6 +1370,7 @@ impl WorldTransaction<'_> {
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
+                swap: None,
             });
         }
         // Tiling seeds for new logical ids; prune keys outside all rings

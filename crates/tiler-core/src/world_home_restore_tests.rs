@@ -6138,6 +6138,7 @@ fn mid_migration_slot_at_held_target_keeps_row_at_target() {
         pending_members: std::collections::BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
+        swap: None,
     });
     let mut gap = report(
         5,

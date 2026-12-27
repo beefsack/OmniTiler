@@ -4258,6 +4258,7 @@ fn pending_window_transfer_holds_sticky_publication() {
             pending_members: std::collections::BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
+            swap: None,
         });
     let sent = accepted(
         &mut engine,

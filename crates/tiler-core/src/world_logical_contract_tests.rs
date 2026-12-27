@@ -7528,6 +7528,7 @@ fn live_view_ambiguity_guard_separates_published_from_unresolved() {
             pending_members: BTreeMap::new(),
             pending_view,
             detached_destination: None,
+            swap: None,
         }
     }
     fn attempt(disposition: AttemptDisposition, post: Option<ViewRef>) -> PropertyAttempt {

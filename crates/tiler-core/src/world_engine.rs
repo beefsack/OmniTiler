@@ -235,7 +235,7 @@ pub(crate) struct ExcludedIntent {
 }
 
 pub(crate) use crate::world_settlement_state::{
-    RetainedFloat, RetainedNativeCreation, RetainedTransfer,
+    RetainedFloat, RetainedNativeCreation, RetainedTransfer, SwapFlight,
 };
 
 /// Public bounded outcome of one [`WorldEngine::handle_report`] call: the

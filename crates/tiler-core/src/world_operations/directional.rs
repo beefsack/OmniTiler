@@ -383,6 +383,7 @@ impl WorldTransaction<'_> {
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,
+                        swap: None,
                     });
                 }
                 self.note_command(command_seq);
@@ -425,6 +426,7 @@ impl WorldTransaction<'_> {
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
+                    swap: None,
                 });
                 self.note_command(command_seq);
                 CommandApplied::NoEffect

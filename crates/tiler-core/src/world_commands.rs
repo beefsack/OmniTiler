@@ -27,7 +27,7 @@ use crate::world_engine::{
     MSG_MIGRATION_SOURCE, MSG_MIGRATION_SOURCE_UNREADABLE, MSG_MIGRATION_TARGET_GEOMETRY,
     MSG_MIGRATION_TARGET_INCOMPLETE, MSG_OPERATION, MSG_SCOPE_HELD, MSG_SELECT_UNKNOWN,
     MSG_SEND_TARGET, MSG_SEND_WINDOW, MSG_VIEW_OUTPUT, RetainedTransfer, SelectionResolution,
-    WorldEngine,
+    SwapFlight, WorldEngine,
 };
 use crate::world_layout::{LayoutFailure, WorkspaceMigrationFailure, WorkspaceSwapSide};
 use crate::world_report::{
@@ -527,6 +527,44 @@ impl WorldTransaction<'_> {
                             .mapping
                             .get(&out_b.0)
                             .and_then(|ring| ring.iter().position(|id| id == &plan.target));
+                        // Selection revisions at swap commit, stamped
+                        // typed on both legs below: a select executed
+                        // after this swap bumps its output's revision,
+                        // which is how rollback later tells a
+                        // still-valid newer selection from the
+                        // swap-committed view. A swap is itself an
+                        // executed selection on the two outputs it
+                        // selects: bump exactly those BEFORE
+                        // snapshotting so a later overlapping swap
+                        // supersedes this one's rollback guards on
+                        // the outputs it actually selected (B3),
+                        // while disjoint outputs stay unguarded and
+                        // still restore in full.
+                        for live in [out_a.0.clone(), out_b.0.clone()] {
+                            *self
+                                .world
+                                .workspace
+                                .select_revisions
+                                .entry(live)
+                                .or_default() += 1;
+                        }
+                        let select_seq_a = self
+                            .world
+                            .workspace
+                            .select_revisions
+                            .get(&out_a.0)
+                            .copied()
+                            .unwrap_or(0);
+                        let select_seq_b = self
+                            .world
+                            .workspace
+                            .select_revisions
+                            .get(&out_b.0)
+                            .copied()
+                            .unwrap_or(0);
+                        let swap_parent = format!("op-{command_seq}");
+                        let swap_leg_a = !members_a.is_empty();
+                        let swap_leg_b = !members_b.is_empty();
                         self.world.workspace.mapping = next;
                         self.world
                             .workspace
@@ -613,6 +651,14 @@ impl WorldTransaction<'_> {
                                 pending_members: BTreeMap::new(),
                                 pending_view: None,
                                 detached_destination: None,
+                                swap: Some(SwapFlight {
+                                    parent_op: swap_parent.clone(),
+                                    peer_workspace: plan.target.clone(),
+                                    source_select_seq: select_seq_a,
+                                    target_select_seq: select_seq_b,
+                                    peer_has_flight: swap_leg_b,
+                                    peer_index: index_b,
+                                }),
                             });
                         }
                         if !members_b.is_empty() {
@@ -644,6 +690,14 @@ impl WorldTransaction<'_> {
                                 pending_members: BTreeMap::new(),
                                 pending_view: None,
                                 detached_destination: None,
+                                swap: Some(SwapFlight {
+                                    parent_op: swap_parent.clone(),
+                                    peer_workspace: plan.active_current.clone(),
+                                    source_select_seq: select_seq_b,
+                                    target_select_seq: select_seq_a,
+                                    peer_has_flight: swap_leg_a,
+                                    peer_index: index_a,
+                                }),
                             });
                         }
                         self.note_command(command_seq);
@@ -653,30 +707,6 @@ impl WorldTransaction<'_> {
                         self.replace_detached_cursor_guards(&[out_a, out_b], false);
                         let applied =
                             self.retain_view(command_seq, output, &workspace.0, held_scopes, by_id);
-                        // Stamp the swap binding revision on both swap
-                        // flights: a later select supersedes the binding,
-                        // and rollback must tell a newer select apart from
-                        // the swap's own selection by revision even after
-                        // the swap binding itself is pruned.
-                        let swap_parent = format!("op-{command_seq}");
-                        let swap_rev = self
-                            .world
-                            .settlement
-                            .retained_selection
-                            .values()
-                            .find(|binding| binding.parent_op == swap_parent)
-                            .map(|binding| binding.rev);
-                        if let Some(rev) = swap_rev {
-                            let swap_a = format!("op-{command_seq}-swap-a");
-                            let swap_b = format!("op-{command_seq}-swap-b");
-                            for retained in self.world.settlement.retained.iter_mut() {
-                                if retained.target.operation_id == swap_a
-                                    || retained.target.operation_id == swap_b
-                                {
-                                    retained.migration_selection_rev = Some(rev);
-                                }
-                            }
-                        }
                         // retain_view pushed the view flight for the active
                         // output; the views above already moved. Its
                         // post-commit lookup misses the stale staged domain
@@ -1896,6 +1926,7 @@ impl WorldTransaction<'_> {
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
+                swap: None,
             });
         }
         let initial_empty = members.is_empty();
@@ -1939,6 +1970,7 @@ impl WorldTransaction<'_> {
                 pending_members: BTreeMap::new(),
                 pending_view: None,
                 detached_destination: None,
+                swap: None,
             });
         }
         // Single-owner membership follows the logical id: every

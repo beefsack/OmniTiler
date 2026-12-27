@@ -408,6 +408,7 @@ impl WorldTransaction<'_> {
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination,
+            swap: None,
         };
         self.world.settlement.retained.push(next);
         self.world
@@ -1149,6 +1150,14 @@ impl WorldTransaction<'_> {
                     .workspace
                     .views
                     .insert(output.0.clone(), workspace.to_owned());
+                // Executed selection: bump this output's selection
+                // revision (swap rollback snapshots these at commit).
+                *self
+                    .world
+                    .workspace
+                    .select_revisions
+                    .entry(output.0.clone())
+                    .or_default() += 1;
             }
         }
         // A same-home selection without a detached destination, or a

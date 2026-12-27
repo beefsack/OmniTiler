@@ -572,8 +572,22 @@ impl WorldTransaction<'_> {
                 TransferKind::View => {
                     // Retained by the pre-stage view pass only when the
                     // echo is stale (refill children settle with their
-                    // migration parent); nothing left to do here.
-                    keep.push(retained);
+                    // migration parent); nothing left to do here. One
+                    // exception: a swap parent View retires when a
+                    // sibling leg rolled back this report (recorded in
+                    // scratch by the rollback itself), whatever the
+                    // retained-vector order and whatever the other
+                    // leg's state. Exact parent identity suffices:
+                    // scratch only ever records swap parent operation
+                    // ids. Arrival alone never retires it here: the
+                    // view-proof lane owns that.
+                    let rolled_back = self
+                        .scratch
+                        .swap_rollbacks
+                        .contains(&retained.target.operation_id);
+                    if !rolled_back {
+                        keep.push(retained);
+                    }
                 }
                 TransferKind::Migration => {
                     self.settle_migration(retained, &mut keep);

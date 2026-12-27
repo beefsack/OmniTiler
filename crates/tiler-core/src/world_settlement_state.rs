@@ -71,6 +71,33 @@ impl ViewPredecessor {
 /// fought indefinitely, and a steady capture never authorizes a retry.
 pub(crate) const MAX_LIFETIME_RECOVERY_RETRIES: u8 = 3;
 
+/// Typed identity of one GlobalUnique swap leg (and of the swap's
+/// parent `View` flight): the parent operation whose selection
+/// binding and View flight a rollback must revoke, the peer workspace
+/// swapped into this flight's source output, and the per-output
+/// selection revisions captured at swap commit. A select executed
+/// after the swap bumps its output's revision (see
+/// `WorkspaceState::select_revisions`), so rollback can tell a
+/// still-valid newer selection from the swap-committed view even
+/// after the newer selection's own binding has settled. Ordinary
+/// transfers carry no swap fact; settlement never derives swap
+/// identity from operation-id spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwapFlight {
+    pub(crate) parent_op: String,
+    pub(crate) peer_workspace: String,
+    pub(crate) source_select_seq: u64,
+    pub(crate) target_select_seq: u64,
+    /// Whether the peer side minted its own migration leg at commit.
+    /// False only on a sole half-empty leg (the empty peer side has
+    /// no flight): that leg's rollback un-swaps the peer's ring
+    /// membership itself, since no peer rollback will.
+    pub(crate) peer_has_flight: bool,
+    /// Ring index the peer workspace held on the target output before
+    /// the swap (sole-leg peer membership restore).
+    pub(crate) peer_index: Option<usize>,
+}
+
 /// Retained transfer plus the source homing needed for shielding and
 /// settlement. The reply projects only the [`TransferTarget`]. Policy
 /// transfers (hotplug displacement/return member moves) share the exact
@@ -135,6 +162,9 @@ pub(crate) struct RetainedTransfer {
     /// member the adapter was granted. `None` on every other flight
     /// (policy, swap, refill, follow, migration, capability-false host).
     pub(crate) detached_destination: Option<crate::world_report::DetachedDestination>,
+    /// Typed GlobalUnique swap identity: `Some` only on swap migration
+    /// legs and the swap's parent View flight, `None` everywhere else.
+    pub(crate) swap: Option<SwapFlight>,
 }
 
 /// Retained explicit float-placement target: one outstanding authorized

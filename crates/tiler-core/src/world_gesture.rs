@@ -1693,6 +1693,7 @@ impl WorldTransaction<'_> {
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
+                    swap: None,
                 };
                 if let TransferKind::Window(window) = &transfer.target.kind {
                     let target = DomainKey {

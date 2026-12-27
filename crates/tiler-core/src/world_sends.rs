@@ -1202,6 +1202,7 @@ impl WorldTransaction<'_> {
                     pending_members: BTreeMap::new(),
                     pending_view: None,
                     detached_destination: None,
+                    swap: None,
                 },
                 // Membership-only floating boundary: follow names the mover.
                 // Stay keeps the native boundary focus (no layout MRU to
@@ -1328,6 +1329,7 @@ impl WorldTransaction<'_> {
                         pending_members: BTreeMap::new(),
                         pending_view: None,
                         detached_destination: None,
+                        swap: None,
                     },
                     focus,
                 ))

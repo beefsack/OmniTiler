@@ -417,76 +417,206 @@ impl WorldTransaction<'_> {
                     keep.push(held);
                     return;
                 }
-                // A select issued after the swap (newer binding revision
-                // than the stamped swap binding) owns its output: rollback
-                // still restores ring membership, but it must not overwrite
-                // that newer view or discard its logical toggle. Ordinary
-                // migrations carry their own revocation below and are not
-                // guarded here (only swap flights stamp a swap parent).
-                let swap_parent = retained.command_seq.map(|seq| format!("op-{seq}"));
-                let newer_than_swap = |output: &crate::directional::OutputId| {
-                    retained.migration_selection_rev.is_some_and(|rev| {
-                        self.world
-                            .settlement
-                            .retained_selection
-                            .iter()
-                            .any(|(key, binding)| {
-                                key == output
-                                    && binding.rev > rev
-                                    && Some(&binding.parent_op) != swap_parent.as_ref()
-                            })
-                    })
+                // A select issued after the swap owns its output:
+                // rollback still restores ring membership, but it must
+                // not overwrite that newer view or discard its logical
+                // toggle. The guard reads the per-output selection
+                // revision snapshotted typed on the swap flight at
+                // commit, never the newer selection's transient
+                // binding (which may already have settled): a bumped
+                // revision means a select executed after the swap.
+                // Ordinary migrations are not guarded here.
+                let swap = retained.swap.clone();
+                let seq_bumped = |output: &crate::directional::OutputId, snap: u64| {
+                    self.world
+                        .workspace
+                        .select_revisions
+                        .get(&output.0)
+                        .copied()
+                        .unwrap_or(0)
+                        != snap
                 };
-                let source_guarded = newer_than_swap(&retained.source_output);
-                let target_guarded = newer_than_swap(&retained.target.target_output);
-                if let Some(ring) = self
-                    .world
-                    .workspace
-                    .mapping
-                    .get_mut(&retained.target.target_output.0)
-                {
-                    ring.retain(|id| id != &ws);
-                }
-                {
-                    let source_ring = self
+                let mut source_guarded = swap.as_ref().is_some_and(|flight| {
+                    seq_bumped(&retained.source_output, flight.source_select_seq)
+                });
+                let mut target_guarded = swap.as_ref().is_some_and(|flight| {
+                    seq_bumped(&retained.target.target_output, flight.target_select_seq)
+                });
+                // Overlap ownership (B3): a superseded target output
+                // still showing this workspace owns it now (a later
+                // swap kept it there); removing/restoring would
+                // strand it nowhere. Latest desired state wins.
+                let target_owns = target_guarded
+                    && self
+                        .world
+                        .workspace
+                        .views
+                        .get(&retained.target.target_output.0)
+                        .is_some_and(|view| view == &ws)
+                    && self
                         .world
                         .workspace
                         .mapping
-                        .entry(retained.source_output.0.clone())
-                        .or_default();
-                    if !source_ring.iter().any(|id| id == &ws) {
-                        let at = retained
-                            .migration_source_index
-                            .unwrap_or(source_ring.len())
-                            .min(source_ring.len());
-                        source_ring.insert(at, ws.clone());
+                        .get(&retained.target.target_output.0)
+                        .is_some_and(|ring| ring.iter().any(|id| id == &ws));
+                // Genuinely moved away: a later swap ringed this
+                // workspace on an output that is neither this
+                // flight's source nor target. That newer operation
+                // owns the workspace now: no ring restore, no
+                // member rekey or layout carry back to an unringed
+                // home.
+                let moved_away = self.world.workspace.mapping.iter().any(|(output, ring)| {
+                    *output != retained.source_output.0
+                        && *output != retained.target.target_output.0
+                        && ring.iter().any(|id| id == &ws)
+                });
+                let restore_unit = !target_owns && !moved_away;
+                if !target_owns {
+                    if let Some(ring) = self
+                        .world
+                        .workspace
+                        .mapping
+                        .get_mut(&retained.target.target_output.0)
+                    {
+                        ring.retain(|id| id != &ws);
+                    }
+                    // Latest ownership wins: if a later swap already
+                    // ringed this workspace elsewhere, restoring it
+                    // here would duplicate ring membership.
+                    let elsewhere = self
+                        .world
+                        .workspace
+                        .mapping
+                        .values()
+                        .any(|ring| ring.iter().any(|id| id == &ws));
+                    if !elsewhere {
+                        let source_ring = self
+                            .world
+                            .workspace
+                            .mapping
+                            .entry(retained.source_output.0.clone())
+                            .or_default();
+                        if !source_ring.iter().any(|id| id == &ws) {
+                            let at = retained
+                                .migration_source_index
+                                .unwrap_or(source_ring.len())
+                                .min(source_ring.len());
+                            source_ring.insert(at, ws.clone());
+                        }
                     }
                 }
-                self.carry_tiling(
-                    &ws,
-                    &retained.target.target_output.0,
-                    &retained.source_output.0,
-                );
-                self.rekey_members(
-                    &ws,
-                    &retained.target.target_output.0,
-                    &retained.source_output.0,
-                );
-                // Session rollback preserves the original unit: relocate
-                // the committed target session back to the source geometry.
-                // Hostability was gated above, so this preserves
-                // tree/shares/focus; a failed relocate here leaves state
-                // exactly as validated.
-                let source_key = DomainKey {
-                    output: retained.source_output.clone(),
-                    workspace: crate::directional::WorkspaceId(ws.clone()),
-                };
-                let target_key = DomainKey {
-                    output: retained.target.target_output.clone(),
-                    workspace: crate::directional::WorkspaceId(ws.clone()),
-                };
-                let relocated = self.relocate_session_for_move(&target_key, &source_key);
-                debug_assert!(relocated, "rollback gated on hostability");
+                // Sole half-empty leg: the empty peer side minted no
+                // flight, so this rollback also un-swaps the peer
+                // workspace's ring membership (out of the source
+                // ring, back into the target ring at its pre-swap
+                // index).
+                if let Some(flight) = &swap
+                    && !flight.peer_has_flight
+                {
+                    if let Some(ring) = self
+                        .world
+                        .workspace
+                        .mapping
+                        .get_mut(&retained.source_output.0)
+                    {
+                        ring.retain(|id| id != &flight.peer_workspace);
+                    }
+                    // Latest ownership wins for the peer too: never
+                    // duplicate a workspace ringed elsewhere by a
+                    // later swap.
+                    let peer_elsewhere =
+                        self.world.workspace.mapping.iter().any(|(output, ring)| {
+                            *output != retained.target.target_output.0
+                                && ring.iter().any(|id| id == &flight.peer_workspace)
+                        });
+                    if !peer_elsewhere {
+                        let peer_target = self
+                            .world
+                            .workspace
+                            .mapping
+                            .entry(retained.target.target_output.0.clone())
+                            .or_default();
+                        if !peer_target.iter().any(|id| id == &flight.peer_workspace) {
+                            let at = flight
+                                .peer_index
+                                .unwrap_or(peer_target.len())
+                                .min(peer_target.len());
+                            peer_target.insert(at, flight.peer_workspace.clone());
+                        }
+                    }
+                }
+                // A guarded view naming a workspace this rollback just
+                // removed from the output is no longer still-valid:
+                // fall through to the restore/fallback below rather
+                // than publish a view outside the output's ring.
+                if source_guarded
+                    && !self
+                        .world
+                        .workspace
+                        .views
+                        .get(&retained.source_output.0)
+                        .is_some_and(|view| self.known_workspace(&retained.source_output, view))
+                {
+                    source_guarded = false;
+                }
+                if target_guarded
+                    && !self
+                        .world
+                        .workspace
+                        .views
+                        .get(&retained.target.target_output.0)
+                        .is_some_and(|view| {
+                            self.known_workspace(&retained.target.target_output, view)
+                        })
+                {
+                    target_guarded = false;
+                }
+                // Partial swap failure: the peer leg arrived (or is
+                // still committed) and its workspace is still shown on
+                // this flight's source output, ringed there. Keep it
+                // visible: overwriting the source view here would hide
+                // the confirmed arrival on a workspace no display
+                // shows. If the peer leg later refuses too, its own
+                // rollback restores this source view as its target.
+                if !source_guarded
+                    && let Some(flight) = &swap
+                    && self
+                        .world
+                        .workspace
+                        .views
+                        .get(&retained.source_output.0)
+                        .is_some_and(|view| view == &flight.peer_workspace)
+                    && self.known_workspace(&retained.source_output, &flight.peer_workspace)
+                {
+                    source_guarded = true;
+                }
+                if restore_unit {
+                    self.carry_tiling(
+                        &ws,
+                        &retained.target.target_output.0,
+                        &retained.source_output.0,
+                    );
+                    self.rekey_members(
+                        &ws,
+                        &retained.target.target_output.0,
+                        &retained.source_output.0,
+                    );
+                    // Session rollback preserves the original unit: relocate
+                    // the committed target session back to the source geometry.
+                    // Hostability was gated above, so this preserves
+                    // tree/shares/focus; a failed relocate here leaves state
+                    // exactly as validated.
+                    let source_key = DomainKey {
+                        output: retained.source_output.clone(),
+                        workspace: crate::directional::WorkspaceId(ws.clone()),
+                    };
+                    let target_key = DomainKey {
+                        output: retained.target.target_output.clone(),
+                        workspace: crate::directional::WorkspaceId(ws.clone()),
+                    };
+                    let relocated = self.relocate_session_for_move(&target_key, &source_key);
+                    debug_assert!(relocated, "rollback gated on hostability");
+                }
                 let source_view = retained
                     .migration_source_view
                     .clone()
@@ -499,10 +629,28 @@ impl WorldTransaction<'_> {
                     })
                     .unwrap_or_else(|| ws.clone());
                 if !source_guarded {
+                    // Valid restore/fallback: never publish a source
+                    // view outside the source ring (a moved-away
+                    // workspace restores to the ring head instead).
+                    let source_ring_now = self
+                        .world
+                        .workspace
+                        .mapping
+                        .get(&retained.source_output.0)
+                        .cloned()
+                        .unwrap_or_default();
+                    let restored = if source_ring_now.contains(&source_view) {
+                        source_view.clone()
+                    } else {
+                        source_ring_now
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| source_view.clone())
+                    };
                     self.world
                         .workspace
                         .views
-                        .insert(retained.source_output.0.clone(), source_view.clone());
+                        .insert(retained.source_output.0.clone(), restored);
                 }
                 if !target_guarded {
                     if let Some(prev_target) = retained.migration_target_view.clone() {
@@ -611,6 +759,9 @@ impl WorldTransaction<'_> {
                 // the rolled-back grant alive to Complete later. Newer
                 // selections on the same outputs carry a newer revision
                 // and survive; silent drop, no new event or token.
+                // Swap legs carry no selection revision and never
+                // enter here; their binding retires through the
+                // ordinary selection lanes.
                 if let Some(sel_rev) = retained.migration_selection_rev {
                     let op_id = retained.target.operation_id.clone();
                     self.world
@@ -640,10 +791,44 @@ impl WorldTransaction<'_> {
             }
             // Settle to observed; the retained logical mapping persists
             // (rolled back above for the wholly-unarrived case).
+            // Terminal settlement always retires this leg's refill
+            // child; only a rollback retires the swap's parent View
+            // flight (arrival leaves it to the view-proof lane). The
+            // rollback records its typed parent in scratch so the
+            // View retires on this report whether it already sits in
+            // `keep` (removed here) or is processed later in the pass
+            // (dropped on the record in settle_rest): one causal
+            // event, no retained-vector order assumption.
+            let rolled_back =
+                arrived == 0 && !retained.migration_initial_empty && !pruned.is_empty();
+            let swap_parent_op = retained
+                .swap
+                .as_ref()
+                .map(|flight| flight.parent_op.clone());
             keep.retain(|r| {
                 !(matches!(&r.target.kind, TransferKind::View)
                     && r.migration_parent_op.as_deref() == Some(op.as_str()))
             });
+            if rolled_back && let Some(parent) = &swap_parent_op {
+                self.scratch.swap_rollbacks.insert(parent.clone());
+                keep.retain(|r| {
+                    !(matches!(&r.target.kind, TransferKind::View)
+                        && r.target.operation_id == *parent)
+                });
+                // The swap command's pending-focus slot retires with
+                // the rollback, correlated by the originating command
+                // sequence alone: an unrelated pending focus carries
+                // a different command sequence and is untouched.
+                if self
+                    .world
+                    .focus
+                    .pending_focus
+                    .as_ref()
+                    .is_some_and(|slot| slot.cmd_seq == retained.command_seq)
+                {
+                    self.world.focus.pending_focus = None;
+                }
+            }
             return;
         }
         // Native-free originally-empty migration: zero members means

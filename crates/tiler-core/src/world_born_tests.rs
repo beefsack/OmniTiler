@@ -2573,6 +2573,7 @@ fn empty_native_free_migration_retires_echoless_born_clear_proceeds() {
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
+        swap: None,
     });
     let mut gapped = report(
         2,

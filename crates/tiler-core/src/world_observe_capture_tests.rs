@@ -4646,6 +4646,7 @@ fn seed_window_transfer_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
+            swap: None,
         });
 }
 
@@ -4682,6 +4683,7 @@ fn seed_view_transfer_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
+            swap: None,
         });
 }
 
@@ -4731,6 +4733,7 @@ fn seed_migration_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
+            swap: None,
         });
     engine
         .world
@@ -4764,6 +4767,7 @@ fn seed_migration_4b2d(engine: &mut WorldEngine, operation: &str) {
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
+            swap: None,
         });
 }
 
@@ -10668,6 +10672,7 @@ fn touching_migration() -> RetainedTransfer {
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
+        swap: None,
     }
 }
 
@@ -18283,6 +18288,7 @@ fn settle_policy_hold_ignores_value_without_capability() {
         pending_members: BTreeMap::new(),
         pending_view: None,
         detached_destination: None,
+        swap: None,
     });
     let issue = EventIssue {
         owner: OwnerId::parse("adapter-1").expect("owner"),
@@ -18858,6 +18864,7 @@ fn publish_v4_projects_explicit_refill_parent_for_unrelated_opaque_ids() {
             pending_members: BTreeMap::new(),
             pending_view: None,
             detached_destination: None,
+            swap: None,
         });
 
     let reply = engine.tx(|tx| {

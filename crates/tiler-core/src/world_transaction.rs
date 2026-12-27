@@ -65,6 +65,14 @@ pub(crate) struct TransactionScratch {
     /// pending-focus retirement key off this set so work naming a
     /// pruned row never publishes.
     pub(crate) gn4_pruned: std::collections::BTreeSet<(String, String)>,
+    /// Swap parent operations whose migration leg rolled back this
+    /// report. The rollback is the only event that retires the swap's
+    /// parent View flight: recorded here so the View retires whether
+    /// it was already settled into `keep` (removed by the rollback)
+    /// or is processed later in the same pass (dropped on this
+    /// record), with no dependence on retained-vector order. Arrival
+    /// records nothing: the view-proof lane owns View retirement.
+    pub(crate) swap_rollbacks: std::collections::BTreeSet<String>,
 }
 
 impl TransactionScratch {

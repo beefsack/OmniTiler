@@ -43,6 +43,14 @@ pub(crate) struct WorkspaceState {
     /// Last Shared screen carrying a valid ring and view. Retained
     /// across held-only or zero-screen reports for returning owners.
     pub(crate) last_shared_carrier: Option<String>,
+    /// Per-output selection revision: bumped by every executed
+    /// view-changing selection on that output (the logical rotation
+    /// point in `retain_view_planned`). Swap rollback snapshots these
+    /// at swap commit (typed on the swap flights) to tell a
+    /// still-valid newer selection from the swap-committed view after
+    /// the newer selection's own binding has settled; views written
+    /// by settlement itself (rollback, echo adoption) never bump.
+    pub(crate) select_revisions: BTreeMap<String, u64>,
     /// Planner-owned per-workspace tiling mode (absent means Tiled).
     pub(crate) tiling: BTreeMap<DomainKey, TilingMode>,
     /// Core-owned logical membership (D2): stable window-lifetime homing
@@ -69,6 +77,7 @@ impl WorkspaceState {
             output_facts: BTreeMap::new(),
             live_topology: BTreeMap::new(),
             last_shared_carrier: None,
+            select_revisions: BTreeMap::new(),
             tiling: BTreeMap::new(),
             members: BTreeMap::new(),
         }
