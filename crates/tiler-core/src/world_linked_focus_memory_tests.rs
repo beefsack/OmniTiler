@@ -3792,6 +3792,543 @@ fn workspace_click_current_display_unmanaged_fact_focus_mints_no_explicit_focus(
     );
 }
 
+fn click_select(output: &str, workspace: &str) -> WorldCommand {
+    WorldCommand::SelectWorkspace {
+        output: OutputId(output.to_owned()),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    }
+}
+
+fn run_click_batched(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    queued: &[crate::world_report::BatchedCommand],
+) -> (WorldReplyV4, Vec<crate::world_report::BatchDisposition>) {
+    match engine.handle_report_v4_batched(report, &test_issue(report), queued) {
+        (crate::world_run_v4::V4RunOutcome::Accepted(reply), settlements) => (reply, settlements),
+        (other, _) => panic!("expected accepted batch, got {other:?}"),
+    }
+}
+
+#[test]
+fn workspace_click_repeat_select_keeps_live_pending_request() {
+    // A select returns out-b to its workspace and mints an explicit
+    // request for win-b2; the host has not reported win-b2 focused yet
+    // when the same shown workspace is selected again. The repeat must
+    // republish the retained request unchanged, never mint a second one.
+    let (mut engine, _current_a, current_b, ring_b) = click_boot();
+    let empty_b = ring_b
+        .iter()
+        .find(|id| **id != current_b)
+        .expect("empty spare on out-b")
+        .clone();
+    accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(click_select("out-b", &empty_b)),
+        ),
+    );
+    let issued = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(12),
+            Some(click_select("out-b", &current_b)),
+        ),
+    )
+    .focus_request
+    .expect("return mints the remembered-focus request");
+    assert_eq!(issued.target.0, "win-b2");
+    assert_eq!(issued.cmd_seq, Some(12));
+    let repeat = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(13),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    assert_eq!(
+        repeat.focus_request,
+        Some(issued),
+        "redundant select republishes the retained request, never a new one"
+    );
+}
+
+#[test]
+fn workspace_click_repeat_in_same_batch_keeps_first_request() {
+    // The first select in the batch makes the focus decision (win-b2);
+    // the second select of the same shown workspace in the same batch
+    // must not mint a second request over it.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(20),
+            Some(click_select("out-b", &current_b)),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_b),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both selects settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("first select request");
+    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request.cmd_seq,
+        Some(20),
+        "the repeat select mints no second request"
+    );
+}
+
+#[test]
+fn workspace_click_pending_for_other_display_does_not_block() {
+    // A live pending request for win-a (out-a) must not make a select
+    // of out-b's shown workspace a no-op, even though the observed
+    // foreground still names out-b's window.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let pending_a = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-b2",
+            Some(11),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+            }),
+        ),
+    )
+    .focus_request
+    .expect("focus win-a mints a pending request");
+    assert_eq!(pending_a.target.0, "win-a");
+    let reply = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            click_windows(),
+            "win-b2",
+            Some(12),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    let request = reply
+        .focus_request
+        .expect("out-b select mints its own request");
+    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_ne!(request.id, pending_a.id);
+}
+
+#[test]
+fn batched_focus_to_other_display_then_click_this_display_takes_effect() {
+    // An earlier command in the same batch moves core focus to out-a;
+    // the later select of out-b's shown workspace must still take
+    // effect instead of trusting the batch's stale observed foreground.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-b2",
+            Some(20),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+            }),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_b),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("later select request");
+    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(request.cmd_seq, Some(21));
+}
+
+#[test]
+fn workspace_click_after_refused_pending_mints_new_request() {
+    // A terminally refused pending request is gone: a later select of
+    // the same shown workspace mints a fresh request for the same
+    // remembered window instead of treating the refusal as live focus.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let issued = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(click_select("out-b", &current_b)),
+        ),
+    )
+    .focus_request
+    .expect("first select request");
+    assert_eq!(issued.target.0, "win-b2");
+    let mut refused = report(
+        5,
+        two_screens(),
+        click_windows(),
+        "win-a",
+        Some(12),
+        Some(click_select("out-b", &current_b)),
+    );
+    refused.focus_feedback = vec![crate::world_report::FocusFeedback {
+        id: issued.id.clone(),
+        target: issued.target.clone(),
+        revision: issued.issued_revision,
+        disposition: crate::world_report::FocusDisposition::NotCalled {
+            reason: crate::world_report::FocusNoCallReason::ScopeHeld,
+        },
+        pre: None,
+        post: None,
+        foreground_proven: false,
+        arrival: Vec::new(),
+        attempt_ms: 0,
+    }];
+    let reply = accepted(&mut engine, &refused);
+    let request = reply
+        .focus_request
+        .expect("select after refusal mints anew");
+    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_ne!(request.id, issued.id);
+}
+
+#[test]
+fn workspace_click_after_pending_target_minimised_focuses_fallback() {
+    // The pending target is minimised by the next report. The core
+    // subject still names it on the clicked display, so that select
+    // is a display no-op and publish validation retires the expired
+    // request; the next select then focuses the eligible fallback
+    // remembered candidate instead of keeping the dead request.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let issued = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(click_select("out-b", &current_b)),
+        ),
+    )
+    .focus_request
+    .expect("first select request");
+    assert_eq!(issued.target.0, "win-b2");
+    let mut windows = click_windows();
+    for row in &mut windows {
+        if row.window.0 == "win-b2" {
+            row.minimized = Some(true);
+        }
+    }
+    let reply = accepted(
+        &mut engine,
+        &report(
+            5,
+            two_screens(),
+            windows.clone(),
+            "win-a",
+            Some(12),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "the expired request publishes nothing"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "publish validation retired the expired request"
+    );
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            windows,
+            "win-a",
+            Some(13),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    let request = reply
+        .focus_request
+        .expect("later select mints the fallback request");
+    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(request.cmd_seq, Some(13));
+    assert_ne!(request.id, issued.id);
+}
+
+#[test]
+fn workspace_click_after_pending_superseded_mints_new_request() {
+    // Observed user focus on win-b1 supersedes the pending win-b2
+    // request; that recorded focus also becomes the remembered window,
+    // so a later select (focus back on out-a) mints a fresh request
+    // for it rather than resurrecting or obeying the superseded row.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot();
+    let issued = accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(click_select("out-b", &current_b)),
+        ),
+    )
+    .focus_request
+    .expect("first select request");
+    assert_eq!(issued.target.0, "win-b2");
+    let superseded = accepted(
+        &mut engine,
+        &report(5, two_screens(), click_windows(), "win-b1", None, None),
+    );
+    assert_eq!(
+        superseded.focus_request, None,
+        "observed focus supersedes the pending request"
+    );
+    let reply = accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(12),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    let request = reply.focus_request.expect("later select mints anew");
+    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(request.cmd_seq, Some(12));
+    assert_ne!(request.id, issued.id);
+}
+
+/// Boot where `a` is homed on out-b's spare workspace (introduced
+/// while the spare was shown) and out-b again shows its populated
+/// workspace, whose remembered window is `win-b2`. Both windows sit
+/// on out-b, so a focus decision for `a` is a decision for the
+/// clicked display that names a different window than the remembered
+/// one - the state a window-level comparison gets wrong.
+fn click_boot_with_spare_window(a: &WindowFact) -> (WorldEngine, String) {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let first = accepted(
+        &mut engine,
+        &report(1, two_screens(), click_windows(), "win-a", None, None),
+    );
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let empty_b = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b")
+        .map(|row| row.id.clone())
+        .find(|id| *id != current_b)
+        .expect("empty spare on out-b");
+    accepted(
+        &mut engine,
+        &report(2, two_screens(), click_windows(), "win-b2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(3, two_screens(), click_windows(), "win-a", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            4,
+            two_screens(),
+            click_windows(),
+            "win-a",
+            Some(11),
+            Some(click_select("out-b", &empty_b)),
+        ),
+    );
+    let mut with_a = click_windows();
+    with_a.push(a.clone());
+    accepted(
+        &mut engine,
+        &report(5, two_screens(), with_a.clone(), &a.window.0, None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            6,
+            two_screens(),
+            with_a,
+            "win-a",
+            Some(12),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    (engine, current_b)
+}
+
+fn spare_fact(window: &str) -> WindowFact {
+    fact(window, "out-b", 1000)
+}
+
+#[test]
+fn workspace_click_pending_on_same_display_other_window_keeps_request() {
+    // win-b3 is pending on out-b (its spare home) while out-b's shown
+    // workspace remembers win-b2. The display already has focus (the
+    // pending decision), so clicking the shown workspace does nothing
+    // and the retained request republishes unchanged.
+    let a = spare_fact("win-b3");
+    let (mut engine, current_b) = click_boot_with_spare_window(&a);
+    let mut windows = click_windows();
+    windows.push(a.clone());
+    let issued = accepted(
+        &mut engine,
+        &report(
+            7,
+            two_screens(),
+            windows.clone(),
+            "win-a",
+            Some(20),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b3".to_owned())),
+            }),
+        ),
+    )
+    .focus_request
+    .expect("focus win-b3 mints its pending request");
+    assert_eq!(issued.target.0, "win-b3");
+    assert_eq!(issued.cmd_seq, Some(20));
+    let reply = accepted(
+        &mut engine,
+        &report(
+            8,
+            two_screens(),
+            windows,
+            "win-a",
+            Some(21),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    assert_eq!(
+        reply.focus_request,
+        Some(issued),
+        "same-display pending focus makes the click a no-op"
+    );
+}
+
+#[test]
+fn batched_focus_on_same_display_other_window_then_click_keeps_it() {
+    // Same state made earlier in the batch: Focus(win-b3) on out-b
+    // precedes the click of out-b's shown workspace in one batch.
+    // The click must not move focus to the remembered win-b2.
+    let a = spare_fact("win-b3");
+    let (mut engine, current_b) = click_boot_with_spare_window(&a);
+    let mut windows = click_windows();
+    windows.push(a);
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report(
+            7,
+            two_screens(),
+            windows,
+            "win-a",
+            Some(20),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b3".to_owned())),
+            }),
+        ),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-b", &current_b),
+        )],
+    );
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both commands settle: {settlements:?}"
+    );
+    let request = reply.focus_request.expect("batched focus request");
+    assert_eq!(request.target.0, "win-b3");
+    assert_eq!(request.cmd_seq, Some(20));
+}
+
+#[test]
+fn workspace_click_pending_float_on_same_display_keeps_request() {
+    // Floating variant of the pending case: win-f3 is an ordinary
+    // float homed on out-b's spare, pending while the shown workspace
+    // remembers win-b2. Display-level, the click is a no-op.
+    let mut a = spare_fact("win-f3");
+    a.transient = Some(true);
+    let (mut engine, current_b) = click_boot_with_spare_window(&a);
+    let mut windows = click_windows();
+    windows.push(a);
+    let issued = accepted(
+        &mut engine,
+        &report(
+            7,
+            two_screens(),
+            windows.clone(),
+            "win-a",
+            Some(20),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-f3".to_owned())),
+            }),
+        ),
+    )
+    .focus_request
+    .expect("focus float mints its pending request");
+    assert_eq!(issued.target.0, "win-f3");
+    assert_eq!(issued.cmd_seq, Some(20));
+    let reply = accepted(
+        &mut engine,
+        &report(
+            8,
+            two_screens(),
+            windows,
+            "win-a",
+            Some(21),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    assert_eq!(
+        reply.focus_request,
+        Some(issued),
+        "same-display pending float focus makes the click a no-op"
+    );
+}
+
 #[test]
 fn workspace_click_unknown_workspace_refused() {
     let (mut engine, _current_a, _current_b, _ring_b) = click_boot();

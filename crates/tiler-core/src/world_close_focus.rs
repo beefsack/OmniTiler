@@ -249,7 +249,7 @@ impl WorldTransaction<'_> {
             .is_some_and(|output| outputs.contains(output))
     }
 
-    fn focus_subject_output(&self, window: &WindowId) -> Option<&OutputId> {
+    pub(crate) fn focus_subject_output(&self, window: &WindowId) -> Option<&OutputId> {
         self.world
             .staged
             .facts

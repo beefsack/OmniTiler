@@ -546,8 +546,8 @@ impl WorldTransaction<'_> {
         )
     }
 
-    /// Focus route for one unchanged workspace click: a no-op only when
-    /// genuine focus already sits on the clicked display, an explicit
+    /// Focus route for one unchanged workspace click: a no-op when the
+    /// display that has focus is the clicked display, an explicit
     /// focus effect to the remembered window when one is eligible, and
     /// the focused-output latch when empty (no window focused; later
     /// shortcuts and fresh windows start from the clicked display once
@@ -571,16 +571,36 @@ impl WorldTransaction<'_> {
             return CommandApplied::NoEffect;
         }
         let remembered = self.remembered_view_focus(&target, held_scopes, by_id, false);
-        // Only positive proof that genuine focus already sits on the
-        // clicked display makes the click a no-op: managed homing
-        // first, then the staged fact output for a brand-new lifetime.
-        // The retained latch alone never proves activeness: an
-        // unmanaged window may hold focus elsewhere, or nothing may be
-        // focused at all while this display merely remains latched.
+        // The display that has focus, compared once below. The core's
+        // execution subject (a live pending request, a decision made
+        // earlier in this batch, or the observed window seeded from
+        // it) decides by its current display, so a repeat select on
+        // that display is a no-op keeping the request even though the
+        // host has not reported the focus yet. With no subject,
+        // observed focus decides (managed homing, then the staged
+        // fact output); the retained latch alone never proves
+        // activeness. A subject with no fact, homing or member home
+        // proves no display, so the click takes effect below.
         let genuine = self
             .managed_focused_output(&ctx)
             .or_else(|| self.focused_output(&ctx));
-        if genuine.as_ref() == Some(output) {
+        let focused_display = if let Some(subject) = self.execution_subject() {
+            self.focus_subject_output(&subject).cloned()
+        } else if self.world.staged.batch_focus_issued || self.world.staged.batch_cursor_invalidated
+        {
+            // A batch decision owns the subject without a window for
+            // it (unrecorded batch focus, or a cancellation that
+            // invalidated the cursor): the staged foreground predates
+            // it and must not block the click. No focused display.
+            None
+        } else if let Some(pending) = self.world.focus.pending_focus.as_ref() {
+            // The retained request owns the subject while its target
+            // cannot seed the cursor; its frozen display has focus.
+            Some(pending.output.clone())
+        } else {
+            genuine
+        };
+        if focused_display.as_ref() == Some(output) {
             return CommandApplied::NoEffect;
         }
         if ctx.focused_global.is_empty()
