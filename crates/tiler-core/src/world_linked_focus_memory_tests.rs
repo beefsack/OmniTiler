@@ -6192,14 +6192,16 @@ fn keyboard_numbered_current_stays_noop_and_empty_switch_focusless() {
         Some(empty_a.as_str())
     );
 }
-#[test]
-fn batch_empty_exact_return_keyboard_selection_keeps_focus_unknown() {
-    // A changed keyboard selection (relative) back to the empty
+fn batch_empty_exact_return_selection_keeps_focus_unknown_impl(click: bool) {
+    // A changed selection (relative keyboard, or click via
+    // `SelectWorkspace` for the returning leg) back to the empty
     // workspace the host already echoes is the redundant exact
-    // return: no post and no binding is frozen for it, but the
-    // logical view still lands on the empty workspace, so same-batch
-    // focus decisions made earlier in the batch must not survive it
-    // and a trailing implicit-memory command stays unfocused.
+    // return: no post and no binding is frozen for it (asserted
+    // below: no retained selection for `op-21`), but the logical
+    // view still lands on the empty workspace, so same-batch focus
+    // decisions made earlier in the batch must not survive it and a
+    // trailing implicit command refuses focus-unknown (asserted
+    // below), leaving no focus subject.
     let (mut engine, current_a, _current_b, _ring_b) = click_boot_host_owned();
     let probe = accepted(&mut engine, &host_report(4, "win-a", None, None));
     let ring_a: Vec<String> = probe
@@ -6245,9 +6247,13 @@ fn batch_empty_exact_return_keyboard_selection_keeps_focus_unknown() {
     let queued = vec![
         crate::world_report::BatchedCommand::new(
             21,
-            WorldCommand::SelectRelative {
-                output: Some(OutputId("out-a".to_owned())),
-                delta: step(&current_a, &empty_a),
+            if click {
+                click_select("out-a", &empty_a)
+            } else {
+                WorldCommand::SelectRelative {
+                    output: Some(OutputId("out-a".to_owned())),
+                    delta: step(&current_a, &empty_a),
+                }
             },
         ),
         crate::world_report::BatchedCommand::new(
@@ -6296,4 +6302,14 @@ fn batch_empty_exact_return_keyboard_selection_keeps_focus_unknown() {
             .values()
             .all(|binding| binding.parent_op != "op-21")
     );
+}
+
+#[test]
+fn batch_empty_exact_return_keyboard_selection_keeps_focus_unknown() {
+    batch_empty_exact_return_selection_keeps_focus_unknown_impl(false);
+}
+
+#[test]
+fn batch_empty_exact_return_click_selection_keeps_focus_unknown() {
+    batch_empty_exact_return_selection_keeps_focus_unknown_impl(true);
 }

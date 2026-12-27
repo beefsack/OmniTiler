@@ -625,12 +625,12 @@ impl WorldTransaction<'_> {
             None => {
                 self.world.focus.fresh_focus.last_output = Some(output.clone());
                 self.scratch.click_output_latched = true;
-                if matches!(intent, ViewIntent::Selection | ViewIntent::ExplicitDesktop)
+                if intent != ViewIntent::Ordinary
                     && self.positively_readable_empty_target(&target, held_scopes)
                 {
-                    // Unchanged keyboard selection of the shown empty
-                    // workspace: same batch-local decision as a changed
-                    // switch. Pager/tray clicks keep latch-only behaviour.
+                    // Unchanged selection (keyboard or click) of the shown
+                    // empty workspace: same batch-local decision as a
+                    // changed switch.
                     self.note_empty_selection_focus_decision();
                 }
                 CommandApplied::NoEffect
@@ -1216,9 +1216,7 @@ impl WorldTransaction<'_> {
                 // authorization and unissued focus instead of leaving
                 // stale focus work owed to the departing workspace.
                 self.prune_selection_for_outputs(&affected);
-                if matches!(intent, ViewIntent::Selection | ViewIntent::ExplicitDesktop)
-                    && !detached_any
-                {
+                if intent != ViewIntent::Ordinary && !detached_any {
                     let target = DomainKey {
                         output: output.clone(),
                         workspace: crate::directional::WorkspaceId(workspace.to_owned()),
@@ -1319,12 +1317,12 @@ impl WorldTransaction<'_> {
                 // there, so the latch needs no help from here.
                 self.world.focus.fresh_focus.last_output = Some(output.clone());
                 self.scratch.click_output_latched = true;
-                if matches!(intent, ViewIntent::Selection | ViewIntent::ExplicitDesktop)
+                if intent != ViewIntent::Ordinary
                     && !detached_any
                     && self.positively_readable_empty_target(&target_key, held_scopes)
                 {
-                    // Keyboard selection of a plain empty workspace is
-                    // a batch-local focus decision with no window.
+                    // Selection (keyboard or click) of a plain empty
+                    // workspace is a batch-local focus decision with no window.
                     self.note_empty_selection_focus_decision();
                 }
             }
