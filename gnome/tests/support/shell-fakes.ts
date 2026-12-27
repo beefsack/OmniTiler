@@ -451,15 +451,102 @@ export class FakeWindow implements WindowLike {
     get above(): boolean { return this._above; }
     set above(v: boolean) { this._above = v; }
     get_transient_for(): WindowLike | null { return this.transientForWin; }
+    find_root_ancestor(): WindowLike {
+        // Modelled meta_window_find_root_ancestor: follow the
+        // backing C transient chain (never the JS getter above,
+        // which tests override to throw) to the topmost
+        // non-unmanaging ancestor. The visited guard is
+        // fake-only safety; Mutter's chain cannot cycle.
+        let ancestor: FakeWindow = this;
+        let current: FakeWindow | null = this;
+        const seen = new Set<FakeWindow>([this]);
+        while (current !== null) {
+            const parent = current.transientForWin as FakeWindow | null;
+            if (parent === null || parent === undefined || seen.has(parent)) {
+                break;
+            }
+            seen.add(parent);
+            if (!parent.destroyed) {
+                ancestor = parent;
+            }
+            current = parent;
+        }
+        return ancestor as unknown as WindowLike;
+    }
+    foreach_transient(func: (window: WindowLike) => boolean): void {
+        // Modelled meta_window_foreach_transient over the
+        // display DEFAULT roster: override-redirect and
+        // unmanaging windows are never visited, and a window is
+        // visited when its backing ancestor chain contains this
+        // window, whatever its JS get_transient_for wrapper
+        // does. Iteration stops when the callback returns
+        // false, exactly like Mutter.
+        const roster = this.ownerDisplay?.windows ?? [this];
+        for (const win of roster) {
+            if (win.override_redirect || win.destroyed) {
+                continue;
+            }
+            let current = win.transientForWin as FakeWindow | null;
+            const seen = new Set<FakeWindow>();
+            let found = false;
+            while (current !== null && current !== undefined && !seen.has(current)) {
+                if (current === this) {
+                    found = true;
+                    break;
+                }
+                seen.add(current);
+                current = current.transientForWin as FakeWindow | null;
+            }
+            if (found && !func(win as unknown as WindowLike)) {
+                break;
+            }
+        }
+    }
     is_on_all_workspaces(): boolean { return this.onAllWorkspaces; }
     is_always_on_all_workspaces(): boolean { return this.alwaysOnAll; }
     change_workspace(ws: WorkspaceLike): void {
-        this.workspace = ws;
-        const owner = ws as unknown as { manager?: WorkspaceManagerLike | null } | null;
-        if (owner?.manager) {
-            this.manager = owner.manager;
-        }
         this.workspaceCalls.push(ws);
+        // Modelled Mutter public change_workspace (51.1
+        // window.c): the guard refuses an override-redirect
+        // called window outright; otherwise the called window,
+        // every foreach_transient descendant, and every ancestor
+        // in the backing chain are moved in that order -
+        // siblings move only when they are descendants or
+        // ancestors of the called window, never by undirected
+        // reachability. Each member is unstuck before its
+        // equality check, exactly like
+        // change_workspace_without_transients.
+        if (this.override_redirect) {
+            return;
+        }
+        const descendants: FakeWindow[] = [];
+        this.foreach_transient((win): boolean => {
+            descendants.push(win as unknown as FakeWindow);
+            return true;
+        });
+        const ancestors: FakeWindow[] = [];
+        {
+            let current = this.transientForWin as FakeWindow | null;
+            const seen = new Set<FakeWindow>([this]);
+            while (current !== null && current !== undefined && !seen.has(current)) {
+                ancestors.push(current);
+                seen.add(current);
+                current = current.transientForWin as FakeWindow | null;
+            }
+        }
+        const owner = ws as unknown as { manager?: WorkspaceManagerLike | null } | null;
+        for (const member of [this, ...descendants, ...ancestors]) {
+            if (member.destroyed || member.override_redirect) {
+                continue;
+            }
+            if (member.onAllWorkspaces) {
+                member.onAllWorkspaces = false;
+            }
+            member.workspace = ws;
+            if (owner?.manager) {
+                member.manager = owner.manager;
+            }
+        }
     }
     move_to_monitor(monitor: number): void { this.monitor = monitor; this.monitorCalls.push(monitor); }
     is_above(): boolean { return this._above; }

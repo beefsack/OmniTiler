@@ -288,6 +288,15 @@ declare module "gi://Meta" {
         above: boolean;
         skip_taskbar?: boolean;
         get_transient_for(): WindowLike | null;
+        // Meta 51 GIR (window.h:231/241): follow the C transient
+        // chain to the topmost ancestor, and enumerate every
+        // transitive transient via the display roster. Both walk
+        // Mutter's own pointers, never the JS getter above.
+        // The foreach callback returns false to stop iteration.
+        // Callers probe with typeof (compat.ts) so older shells
+        // fail closed instead of guessing a grouping.
+        find_root_ancestor?(): WindowLike;
+        foreach_transient?(func: (window: WindowLike) => boolean): void;
         // GObject property (meta/window.h): true for
         // override-redirect surfaces (menus, popups, docks).
         override_redirect?: boolean;

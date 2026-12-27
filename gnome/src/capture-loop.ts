@@ -9,20 +9,20 @@
 // bounded inline FIFO this module owns.
 
 import GLib from "gi://GLib";
-import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
+import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, compareU64, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
 import { resolveSettingsAppInfo } from "../settings-launcher.js";
 import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
-import { appIdFor, provedMonitorCount, provenExcludedWindow, stableSequenceId, windowLivenessOk, windowMatchesScope, windowTypeFor, type ObservedWindowFact, type ObserveSnapshot } from "./observe";
+import { appIdFor, effectiveStickyOf, provedMonitorCount, provenExcludedWindow, stableSequenceId, windowLivenessOk, windowMatchesScope, windowTypeFor, workspaceLivenessOk, type ObservedWindowFact, type ObserveSnapshot } from "./observe";
 import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from "./apply";
 import type { ApplyOutcome } from "./apply-lane-types";
 import { applyHost, liveStaticProof, shellHost } from "./shell-host";
 import { logInlineCommandFailures } from "./log";
 import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
-import { scheduleBeforeRedraw } from "./compat";
+import { compatChangeWindowWorkspace, compatFindRootAncestor, compatForeachTransient, listWorkspaces, scheduleBeforeRedraw } from "./compat";
 import {
     MAX_BIND_ATTEMPTS,
     MAX_CAPTURE_ROUNDS,
@@ -32,6 +32,7 @@ import {
     clearRetained,
     constNumber,
     gnomeCapabilities,
+    type OwnedCarryRecord,
     gnomeIdentity,
     ownedIntentReady,
     readGnomeSettingsSnapshot,
@@ -2488,18 +2489,22 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // only when no intent write is owed, else it is
                 // held until the write lands (or dropped stale,
                 // with a recapture).
-                const runApply = (): "apply" | "member-only" | "phased" | null => {
-                    let result: "apply" | "member-only" | "phased" | null = null;
+                const runApply = (): "apply" | "member-only" | "phased" | "stale" | null => {
+                    let result: "apply" | "member-only" | "phased" | "stale" | null = null;
                     try {
                         result = applyOutcome(state, value.reply, snapshot);
                     } finally {
                         state.activePagerClickScope = null;
                         state.activeSoleCloseScope = null;
                     }
-                    if (result === "phased") {
+                    if (result === "phased" || result === "stale") {
                         // Owned phase 1 only uninhibited arrivals:
                         // presentation accepts once, after phase 2
-                        // lands its writes (runOwnedPhase2).
+                        // lands its writes (runOwnedPhase2). A stale
+                        // carry abort retired authority mid-turn:
+                        // the fresh capture scheduled there owns
+                        // the next accept, so no tail write rides
+                        // the dead reply.
                         return result;
                     }
                     refreshAcceptedFocusAfterApply(state);
@@ -2507,7 +2512,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     state.presentation?.acceptReply(value.reply);
                     return result;
                 };
-                let followup: "apply" | "member-only" | "phased" | null = null;
+                let followup: "apply" | "member-only" | "phased" | "stale" | null = null;
                 if (state.ownedMode === true && state.intentGate === null) {
                     // Defence in depth (the binder/capture guards
                     // already fail closed before any capture):
@@ -2518,7 +2523,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 }
                 if (state.ownedMode === true && state.intentGate !== null) {
                     const floorAtSubmit = state.client?.nativeInvalidFloor ?? "0";
-                    let syncFollowup: "apply" | "member-only" | "phased" | null = null;
+                    let syncFollowup: "apply" | "member-only" | "phased" | "stale" | null = null;
                     // Set once submit returns: an apply the gate
                     // resumes later lands outside this round, so
                     // its receipt needs a covering capture wake
@@ -2813,7 +2818,7 @@ function releaseExcludedLedgered(state: RuntimeState, snapshot: ObserveSnapshot)
 // actually changed (progress-gated, see runOwnedPhase2).
 // Converged replies - and replies without controlled
 // visibility rows - keep the single synchronous path.
-function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): "apply" | "member-only" | "phased" | null {
+function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveSnapshot): "apply" | "member-only" | "phased" | "stale" | null {
     // Every newer owned reply supersedes a pending phase 2,
     // before the split decision: rows-less and held replies
     // included. Nothing is lost thereby - visibility, frame
@@ -2888,7 +2893,27 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
             return dispatchOwnedDepartureOnly(state, reply, snapshot, ownedGrabActive(state));
         }
     }
-    return runSyncApplyOutcome(state, reply, snapshot, applyHost(state));
+    // Converged (or visibility-free) owned replies still carry:
+    // shown groups gather before the writes that depend on them
+    // being on the active workspace, hidden groups after this
+    // apply has inhibited them. A gather licences one follow-up
+    // round, where the next sweep proves zero writes.
+    const carryCtx = buildCarryContext(state, snapshot, reply);
+    const shown = carryOwnedFamilies(state, carryCtx, "shown");
+    if (shown.stale) {
+        scheduleCaptureWake(state);
+        return "stale";
+    }
+    const result = runSyncApplyOutcome(state, reply, snapshot, applyHost(state));
+    const post = carryOwnedFamilies(state, carryCtx, "post");
+    if (post.stale) {
+        scheduleCaptureWake(state);
+        return "stale";
+    }
+    if ((shown.movedAny || post.movedAny) && result === null) {
+        return "apply";
+    }
+    return result;
 }
 
 // The held/grab/overview predicate (section 5): while a native
@@ -2924,6 +2949,680 @@ function ownedVisibilityDeferred(state: RuntimeState): string | null {
     return readOverviewVisible(state) === false ? null : "overview";
 }
 
+// Native-workspace carry (sections 3-5): every managed window
+// lives on the active native workspace, so a native switch (or a
+// first start spread over native workspaces, or a window moved
+// away by hand) is undone by gathering its group onto the active
+// workspace. This runs only inside the intent-gated owned apply
+// (the sync, departure-only and phase-2 paths below): the
+// covering capture has already reported the original homeSeeds
+// for core to consume, and the gate has accepted the durable
+// intent, so the mutation can neither destroy a seed nor strand
+// a stale stored home. The signal turn never moves a window.
+//
+// Exact Mutter 51.1 model (src/core/window.c): the public
+// change_workspace moves the called window, every
+// foreach_transient descendant, and every ancestor in its
+// transient chain, unsticking each member before its equality
+// check. The only call that provably reaches a whole native
+// family is a call on the family root (find_root_ancestor),
+// issued even when the root already sits on the target: a
+// descendant call would miss siblings. The group judged and
+// preflighted is exactly {root} plus foreach_transient(root);
+// relatives Mutter's own enumeration cannot reach (for example
+// override-redirect descendants, outside the DEFAULT display
+// roster foreach_transient walks) are never touched by the call,
+// so they never block the group either. Readability is judged
+// on that affected set only: a member whose native root lookup,
+// JS transient getter, or live workspace read is unreadable
+// blocks its whole group (other groups proceed), as do excluded,
+// pinned (proved, or pin-unproved where a primary-only secondary
+// masks a user pin), fullscreen or unknown-fullscreen, held,
+// and not-yet-inhibited hidden members. A skip blocks only its
+// group, is re-judged from live facts on the next covering
+// apply, and logs one debug line per group per reason. A refused
+// call is attempted once per active target (no restore writes),
+// and a group another actor keeps moving away is reported as a
+// conflict and left alone until the active workspace changes.
+//
+// One context per apply turn is shared by the shown and post
+// sweeps: roster, native-root groups, and snapshot/reply maps
+// are built once; live workspace and active-workspace reads
+// refresh per phase. The native traversal runs at most once per
+// root per turn, and only for a root with a potential off-target
+// member. Before every setter, and again after it returns (the
+// setter emits workspace-changed synchronously, so handlers
+// reenter inside the call), the sweep proves the same
+// generation fence (disposed, settings generation, phase epoch)
+// and the same live active-workspace identity established at
+// phase start. Workspaces are compared by object identity,
+// never index, so index compaction cannot strand a group. The
+// native invalid floor is deliberately not a fence here: our
+// own setters raise it through the workspace-changed handlers,
+// and unrelated groups must not strand on our own signals. A
+// retirement detected at either fence aborts the sweep with no
+// further record writes and no caller apply writes; the caller
+// schedules a fresh capture under the new authority.
+const CARRY_MAX_REDISPLACEMENTS = 3;
+
+type CarryPhase = "shown" | "post";
+
+function carryRecord(state: RuntimeState, anchor: WindowLike): OwnedCarryRecord {
+    let record = state.carryFamilies.get(anchor);
+    if (record === undefined) {
+        record = { redisplacements: 0, settledTarget: null, failedTarget: null, blockedTarget: null };
+        state.carryFamilies.set(anchor, record);
+    }
+    return record;
+}
+
+function readCarryWorkspace(win: WindowLike, enumerated: ReadonlyArray<WorkspaceLike>): WorkspaceLike | null {
+    try {
+        const ws = win.get_workspace();
+        return workspaceLivenessOk(ws, enumerated) ? ws : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+interface CarryOutcome {
+    movedAny: boolean;
+    stale: boolean;
+}
+
+function carryIdle(): CarryOutcome {
+    return { movedAny: false, stale: false };
+}
+
+interface CarryFence {
+    disposed: boolean;
+    settingsGeneration: number;
+    ownedPhaseEpoch: number;
+}
+
+interface CarryGroup {
+    root: WindowLike;
+    rootInRoster: boolean;
+    members: WindowLike[];
+    affected: WindowLike[] | null;
+    affectedReadable: boolean;
+}
+
+interface CarryContext {
+    fence: CarryFence;
+    manager: WorkspaceManagerLike;
+    rosterList: WindowLike[];
+    rosterSet: Set<WindowLike>;
+    idOf: Map<WindowLike, string | null>;
+    rootReadableOf: Map<WindowLike, boolean>;
+    snapshotById: Map<string, ObservedWindowFact>;
+    replyByWin: Map<string, WorldReply["windows"][number]>;
+    groups: CarryGroup[];
+}
+
+function carryFenceOk(state: RuntimeState, fence: CarryFence): boolean {
+    return state.disposed === fence.disposed
+        && state.settingsGeneration === fence.settingsGeneration
+        && state.ownedPhaseEpoch === fence.ownedPhaseEpoch;
+}
+
+function carryLiveActive(ctx: CarryContext): WorkspaceLike | null {
+    try {
+        return typeof ctx.manager.get_active_workspace === "function"
+            ? ctx.manager.get_active_workspace()
+            : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+function carryStableId(ctx: CarryContext, win: WindowLike): string | null {
+    let id = ctx.idOf.get(win);
+    if (id === undefined) {
+        try {
+            id = stableSequenceId(win);
+        } catch (error) {
+            void error;
+            id = null;
+        }
+        ctx.idOf.set(win, id);
+    }
+    return id;
+}
+
+// Latest-reply authority per logical (modal) family: the modal
+// root's controlled row decides shown/hidden. No controlled
+// root row means no authority to place the group.
+function carryModalClass(ctx: CarryContext, row: ObservedWindowFact): "shown" | "hidden" | null {
+    let current = row;
+    const seen = new Set<string>([current.win]);
+    while (current.modal === true && current.transientFor !== null) {
+        const parent = ctx.snapshotById.get(current.transientFor);
+        if (parent === undefined || seen.has(parent.win)) {
+            return null;
+        }
+        seen.add(parent.win);
+        current = parent;
+    }
+    const replyRow = ctx.replyByWin.get(current.win);
+    if (replyRow === undefined || replyRow.visibility === null || replyRow.visibility === undefined
+        || replyRow.visibility_auth !== "controlled" || replyRow.visibility_hold !== "") {
+        return null;
+    }
+    return replyRow.visibility.shown === true ? "shown" : "hidden";
+}
+
+// The exact affected set for one root call: the root plus its
+// foreach_transient descendants, computed at most once per root
+// per turn and only for a potential off-active candidate. An
+// absent or throwing traversal reads as unreadable (null);
+// callers then skip the group without guessing its membership.
+function carryAffected(group: CarryGroup): WindowLike[] | null {
+    if (group.affected !== null) {
+        return group.affectedReadable ? group.affected : null;
+    }
+    const seen = new Set<WindowLike>([group.root]);
+    const list: WindowLike[] = [group.root];
+    let readable = false;
+    try {
+        readable = compatForeachTransient(group.root, (win): boolean => {
+            if (win !== null && typeof win === "object" && !seen.has(win)) {
+                seen.add(win);
+                list.push(win);
+            }
+            return true;
+        });
+    } catch (error) {
+        void error;
+        readable = false;
+    }
+    group.affectedReadable = readable;
+    group.affected = readable ? list : [];
+    return readable ? list : null;
+}
+
+// One context per apply turn, shared by the shown and post
+// sweeps. Null when the entry gates defer or the roster/target
+// reads fail (both phases then no-op, exactly as the former
+// per-sweep entry guard did). Root grouping uses only the
+// native find_root_ancestor probe; a window whose root lookup
+// is unreadable forms its own singleton group and is judged
+// again, fail-closed, if a candidate root's traversal reaches
+// it. Carry records prune here, once per turn.
+function buildCarryContext(
+    state: RuntimeState,
+    snapshot: ObserveSnapshot,
+    reply: WorldReply,
+): CarryContext | null {
+    if (state.ownedMode !== true || state.visibilityArmed !== true || state.disposed
+        || state.sleeping || state.ownedHotplugPaused === true) {
+        return null;
+    }
+    if (state.visibility === null || ownedVisibilityDeferred(state) !== null) {
+        return null;
+    }
+    let rosterList: WindowLike[];
+    let manager: WorkspaceManagerLike;
+    try {
+        const wins = global.display.list_all_windows();
+        if (!Array.isArray(wins)) {
+            return null;
+        }
+        rosterList = [...wins];
+        manager = global.display.get_workspace_manager();
+        const enumerated = listWorkspaces(manager);
+        const target = enumerated !== null && typeof manager.get_active_workspace === "function"
+            ? manager.get_active_workspace()
+            : null;
+        if (enumerated === null || !workspaceLivenessOk(target, enumerated)) {
+            return null;
+        }
+    } catch (error) {
+        void error;
+        return null;
+    }
+    const fence: CarryFence = {
+        disposed: state.disposed,
+        settingsGeneration: state.settingsGeneration,
+        ownedPhaseEpoch: state.ownedPhaseEpoch,
+    };
+    const snapshotById = new Map<string, ObservedWindowFact>();
+    for (const row of snapshot.windows) {
+        snapshotById.set(row.win, row);
+    }
+    const replyByWin = new Map<string, WorldReply["windows"][number]>();
+    for (const row of reply.windows) {
+        replyByWin.set(row.win, row);
+    }
+    const rosterSet = new Set<WindowLike>(rosterList);
+    const idOf = new Map<WindowLike, string | null>();
+    const rootReadableOf = new Map<WindowLike, boolean>();
+    const groups: CarryGroup[] = [];
+    const groupByRoot = new Map<WindowLike, CarryGroup>();
+    for (const win of rosterList) {
+        let id: string | null = null;
+        try {
+            id = stableSequenceId(win);
+        } catch (error) {
+            void error;
+        }
+        idOf.set(win, id);
+        const rootRaw = compatFindRootAncestor(win);
+        const readable = rootRaw !== null;
+        rootReadableOf.set(win, readable);
+        const root: WindowLike = readable ? rootRaw : win;
+        let group = groupByRoot.get(root);
+        if (group === undefined) {
+            group = { root, rootInRoster: rosterSet.has(root), members: [], affected: null, affectedReadable: true };
+            groupByRoot.set(root, group);
+            groups.push(group);
+        }
+        group.members.push(win);
+    }
+    const ctx: CarryContext = {
+        fence, manager, rosterList, rosterSet, idOf, rootReadableOf, snapshotById, replyByWin, groups,
+    };
+    // Prune records whose anchor left the captured inventory.
+    for (const anchor of [...state.carryFamilies.keys()]) {
+        const anchorId = carryStableId(ctx, anchor);
+        if (anchorId === null || !snapshotById.has(anchorId)) {
+            state.carryFamilies.delete(anchor);
+        }
+    }
+    // The root of a skipped group can itself be excluded from capture.
+    for (const root of state.carrySkipReasons.keys()) {
+        if (!groupByRoot.has(root)) {
+            state.carrySkipReasons.delete(root);
+        }
+    }
+    return ctx;
+}
+
+function carryOwnedFamilies(
+    state: RuntimeState,
+    ctx: CarryContext | null,
+    phase: CarryPhase,
+): CarryOutcome {
+    if (ctx === null) {
+        return carryIdle();
+    }
+    if (!carryFenceOk(state, ctx.fence)) {
+        return { movedAny: false, stale: true };
+    }
+    if (state.ownedMode !== true || state.visibilityArmed !== true
+        || state.sleeping || state.ownedHotplugPaused === true) {
+        return carryIdle();
+    }
+    const visibility = state.visibility;
+    if (visibility === null || ownedVisibilityDeferred(state) !== null) {
+        return carryIdle();
+    }
+    // Live facts refresh per phase: the enumerated roster and
+    // the active workspace identity are re-read now, and member
+    // workspaces are read once into this phase's cache (the
+    // post-setter landed reads below bypass the cache).
+    let enumerated: WorkspaceLike[] | null = null;
+    try {
+        enumerated = listWorkspaces(ctx.manager);
+    } catch (error) {
+        void error;
+        enumerated = null;
+    }
+    const phaseTargetRaw = enumerated !== null ? carryLiveActive(ctx) : null;
+    if (enumerated === null || !workspaceLivenessOk(phaseTargetRaw, enumerated)) {
+        return carryIdle();
+    }
+    const phaseTarget = phaseTargetRaw as WorkspaceLike;
+    const liveCache = new Map<WindowLike, WorkspaceLike | null>();
+    const wsOf = (win: WindowLike): WorkspaceLike | null => {
+        let ws = liveCache.get(win);
+        if (ws === undefined) {
+            ws = readCarryWorkspace(win, enumerated as WorkspaceLike[]);
+            liveCache.set(win, ws);
+        }
+        return ws;
+    };
+    for (const win of ctx.rosterList) {
+        wsOf(win);
+    }
+    let movedAny = false;
+    for (const group of ctx.groups) {
+        if (!carryFenceOk(state, ctx.fence)) {
+            return { movedAny, stale: true };
+        }
+        const root = group.root;
+        const anchorId = carryStableId(ctx, root);
+        const record = carryRecord(state, root);
+        const skipGroup = (reason: string): void => {
+            if (state.carrySkipReasons.get(root) !== reason) {
+                state.carrySkipReasons.set(root, reason);
+                try {
+                    state.log.debug(`event=owned-carry-skipped win=${anchorId ?? "unknown"} reason=${reason}`);
+                } catch (error) {
+                    void error;
+                }
+            }
+        };
+        const settleGroup = (): void => {
+            record.settledTarget = phaseTarget;
+            record.failedTarget = null;
+            if (record.blockedTarget === phaseTarget) {
+                record.blockedTarget = null;
+                record.redisplacements = 0;
+            }
+            state.carrySkipReasons.delete(root);
+        };
+        if (!group.rootInRoster) {
+            // The native root lies outside the enumerated roster
+            // (or the root lookup itself was unreadable and this
+            // singleton claims itself): its affected set cannot
+            // be proved, so the group never moves this turn.
+            skipGroup("unreadable");
+            continue;
+        }
+        // Cheap potential check over the root group: only a
+        // group with a readable off-target member, or an
+        // unreadable workspace read that might hide one, pays
+        // for the exact native traversal below.
+        const potentialOff = group.members.some((member) => {
+            const ws = wsOf(member);
+            return ws === null || ws !== phaseTarget;
+        });
+        if (!potentialOff) {
+            settleGroup();
+            continue;
+        }
+        const affected = carryAffected(group);
+        if (affected === null) {
+            skipGroup("unreadable");
+            continue;
+        }
+        // Unreadable-class preflight over the exact affected
+        // set, before any excluded judgement: liveness, native
+        // root readability, live workspace readability, and the
+        // JS transient getter. A throwing getter still leaves
+        // the member in the native affected set - recognising
+        // the throw is what keeps the root call from moving it
+        // unpreflighted.
+        let unreadable = false;
+        for (const member of affected) {
+            if (!windowLivenessOk(member)) {
+                unreadable = true;
+                break;
+            }
+            let rootReadable = ctx.rootReadableOf.get(member);
+            if (rootReadable === undefined) {
+                rootReadable = compatFindRootAncestor(member) !== null;
+                ctx.rootReadableOf.set(member, rootReadable);
+            }
+            if (!rootReadable || wsOf(member) === null) {
+                unreadable = true;
+                break;
+            }
+            if (typeof member.get_transient_for !== "function") {
+                unreadable = true;
+                break;
+            }
+            try {
+                member.get_transient_for();
+            } catch (error) {
+                void error;
+                unreadable = true;
+                break;
+            }
+        }
+        if (unreadable) {
+            skipGroup("unreadable");
+            continue;
+        }
+        interface CarryMember { win: WindowLike; row: ObservedWindowFact }
+        const members: CarryMember[] = [];
+        let missingRow = false;
+        for (const member of affected) {
+            const memberId = carryStableId(ctx, member);
+            const row = memberId !== null ? ctx.snapshotById.get(memberId) : undefined;
+            if (row === undefined) {
+                // A companion the capture does not carry (proven
+                // non-candidate, out of scope, or a held row)
+                // would be implicitly moved by the cascade.
+                missingRow = true;
+                break;
+            }
+            members.push({ win: member, row });
+        }
+        if (missingRow) {
+            skipGroup("excluded");
+            continue;
+        }
+        const offTarget = members.filter((member) => wsOf(member.win) !== phaseTarget);
+        if (offTarget.length === 0) {
+            // Every potential off-target member was outside the
+            // native affected set; nothing needs to move.
+            settleGroup();
+            continue;
+        }
+        // Phase eligibility: the shown sweep (before this apply
+        // writes frames/focus/hides) may implicitly move only
+        // shown-classified companions; the post sweep also
+        // allows hidden-classified companions already inhibited
+        // by this apply. Anything else blocks the group silently
+        // until a later phase or reply re-judges it.
+        let eligible = true;
+        for (const member of offTarget) {
+            const cls = carryModalClass(ctx, member.row);
+            if (phase === "shown") {
+                if (cls !== "shown") {
+                    eligible = false;
+                    break;
+                }
+            } else if (cls === "shown") {
+                continue;
+            } else if (cls === "hidden") {
+                let ledgered = false;
+                try {
+                    ledgered = visibility.isLedgered(member.win) === true;
+                } catch (error) {
+                    void error;
+                }
+                if (!ledgered) {
+                    eligible = false;
+                    break;
+                }
+            } else {
+                eligible = false;
+                break;
+            }
+        }
+        if (!eligible) {
+            continue;
+        }
+        // Whole-group preflight: every window the root call
+        // would touch, including on-target companions (the call
+        // unsticks before equality and cascades regardless).
+        let preflightReason: string | null = null;
+        for (const member of members) {
+            let held = false;
+            try {
+                held = visibility.isHeldNewcomer(member.win) === true;
+            } catch (error) {
+                void error;
+            }
+            if (held) {
+                preflightReason = "held";
+                break;
+            }
+            if (state.grabWindow === member.win) {
+                preflightReason = "grabbed";
+                break;
+            }
+            if (member.row.fullScreen === true) {
+                preflightReason = "fullscreen";
+                break;
+            }
+            let liveFullscreen: unknown;
+            let fullscreenReadable = typeof member.win.is_fullscreen === "function";
+            if (fullscreenReadable) {
+                try {
+                    liveFullscreen = member.win.is_fullscreen();
+                } catch (error) {
+                    void error;
+                    fullscreenReadable = false;
+                }
+            }
+            if (!fullscreenReadable || (liveFullscreen !== true && liveFullscreen !== false)) {
+                preflightReason = "fullscreen-unknown";
+                break;
+            }
+            if (liveFullscreen === true) {
+                preflightReason = "fullscreen";
+                break;
+            }
+            if (member.row.alwaysOnAllWorkspaces === true) {
+                preflightReason = "pinned";
+                break;
+            }
+            let liveEffective: boolean | null = null;
+            let stickyReadable = true;
+            try {
+                liveEffective = effectiveStickyOf(member.win);
+            } catch (error) {
+                void error;
+                stickyReadable = false;
+            }
+            if (!stickyReadable) {
+                preflightReason = "unreadable";
+                break;
+            }
+            if (liveEffective === true) {
+                // A masked pin (primary-only secondary: sticky
+                // null) cannot prove the absence of a user pin,
+                // which the cascade would silently unset.
+                preflightReason = member.row.alwaysOnAllWorkspaces === null ? "pin-unproved" : "pinned";
+                break;
+            }
+            let candidate: boolean | null = null;
+            let candidateReadable = true;
+            try {
+                candidate = windowTypeFor(member.win).candidate;
+            } catch (error) {
+                void error;
+                candidateReadable = false;
+            }
+            if (!candidateReadable) {
+                preflightReason = "unreadable";
+                break;
+            }
+            if (candidate === null) {
+                preflightReason = "unreadable";
+                break;
+            }
+            if (candidate !== true) {
+                preflightReason = "excluded";
+                break;
+            }
+            if (state.scope.length > 0) {
+                let inScope = false;
+                let scopeReadable = true;
+                try {
+                    inScope = windowMatchesScope(member.win, state.scope);
+                } catch (error) {
+                    void error;
+                    scopeReadable = false;
+                }
+                if (!scopeReadable) {
+                    preflightReason = "unreadable";
+                    break;
+                }
+                if (!inScope) {
+                    preflightReason = "excluded";
+                    break;
+                }
+            }
+        }
+        if (preflightReason !== null) {
+            skipGroup(preflightReason);
+            continue;
+        }
+        if (record.blockedTarget !== null && record.blockedTarget === phaseTarget) {
+            continue;
+        }
+        // A blocked record for a different target clears below,
+        // with its failed target; judge refusal on that basis
+        // before mutating anything.
+        const failedNow = record.blockedTarget !== null ? null : record.failedTarget;
+        if (failedNow === phaseTarget) {
+            continue;
+        }
+        // Setter fence: same generation authority and same live
+        // active-workspace identity as established this phase.
+        if (!carryFenceOk(state, ctx.fence) || carryLiveActive(ctx) !== phaseTarget) {
+            return { movedAny, stale: true };
+        }
+        if (record.blockedTarget !== null) {
+            record.blockedTarget = null;
+            record.redisplacements = 0;
+            record.failedTarget = null;
+        }
+        if (record.settledTarget === phaseTarget) {
+            record.redisplacements += 1;
+            if (record.redisplacements >= CARRY_MAX_REDISPLACEMENTS) {
+                record.blockedTarget = phaseTarget;
+                try {
+                    state.log.warn(`event=owned-carry-conflict win=${anchorId ?? "unknown"}`);
+                } catch (error) {
+                    void error;
+                }
+                continue;
+            }
+        }
+        // One direct call, always on the root - even when the
+        // root already sits on the target, where the public
+        // fn's equality return still cascades to descendants.
+        let called = false;
+        if (typeof root.change_workspace === "function") {
+            try {
+                called = compatChangeWindowWorkspace(root, phaseTarget);
+            } catch (error) {
+                void error;
+                called = false;
+            }
+        }
+        // The setter reentered synchronously (workspace-changed
+        // handlers run inside the call): re-prove authority and
+        // target identity before any record write or landed
+        // verdict. A retirement here strands writes only in the
+        // orphaned record, so none are made.
+        if (!carryFenceOk(state, ctx.fence) || carryLiveActive(ctx) !== phaseTarget) {
+            return { movedAny, stale: true };
+        }
+        let landed = called;
+        if (landed) {
+            for (const member of members) {
+                if (readCarryWorkspace(member.win, enumerated) !== phaseTarget) {
+                    landed = false;
+                    break;
+                }
+            }
+        }
+        if (!landed) {
+            record.failedTarget = phaseTarget;
+            try {
+                state.log.warn(`event=owned-carry-refused win=${anchorId ?? "unknown"}`);
+            } catch (error) {
+                void error;
+            }
+            continue;
+        }
+        record.settledTarget = phaseTarget;
+        record.failedTarget = null;
+        state.carrySkipReasons.delete(root);
+        movedAny = true;
+    }
+    return { movedAny, stale: false };
+}
+
 // Departure-only same-turn apply: with no arrival to show in
 // phase 1, the departing hides ride this synchronous block
 // after frames and the focus spend (the phase-2 host), so they
@@ -2940,21 +3639,32 @@ function dispatchOwnedDepartureOnly(
     reply: WorldReply,
     snapshot: ObserveSnapshot,
     grabDeferred: boolean,
-): "apply" | null {
+): "apply" | "stale" | null {
     const suppressedBefore = snapshotSuppressedByUs(state, reply);
     const frameAttemptsBefore = state.frameAttemptCounter;
     const host: ApplyHost = grabDeferred
         ? { ...applyHost(state), ownedVisibilityDeferred: true }
         : { ...applyHost(state), ownedFocusAfterFrames: true };
+    const carryCtx = buildCarryContext(state, snapshot, reply);
+    const shown = carryOwnedFamilies(state, carryCtx, "shown");
+    if (shown.stale) {
+        scheduleCaptureWake(state);
+        return "stale";
+    }
     const detailed = runSyncApplyOutcomeDetailed(state, reply, snapshot, host);
-    return ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, false) ? "apply" : null;
+    const post = carryOwnedFamilies(state, carryCtx, "post");
+    if (post.stale) {
+        scheduleCaptureWake(state);
+        return "stale";
+    }
+    return ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, false) || shown.movedAny || post.movedAny ? "apply" : null;
 }
 
 function dispatchOwnedPhase1(
     state: RuntimeState,
     reply: WorldReply,
     snapshot: ObserveSnapshot,
-): "apply" | "member-only" | "phased" | null {
+): "apply" | "member-only" | "phased" | "stale" | null {
     const visibility = state.visibility;
     if (visibility === null) {
         return runSyncApplyOutcome(state, reply, snapshot, applyHost(state));
@@ -3183,13 +3893,26 @@ function runOwnedPhase2(
     state.activePagerClickScope = pagerClickScope;
     state.activeSoleCloseScope = soleCloseScope;
     let detailed: { result: "apply" | "member-only" | null; outcome: ApplyOutcome | null; threw: boolean } = { result: null, outcome: null, threw: false };
+    const carryCtx = buildCarryContext(state, snapshot, reply);
+    const shown = carryOwnedFamilies(state, carryCtx, "shown");
+    if (shown.stale) {
+        state.activePagerClickScope = null;
+        state.activeSoleCloseScope = null;
+        scheduleCaptureWake(state);
+        return;
+    }
     try {
         detailed = runSyncApplyOutcomeDetailed(state, reply, snapshot, host);
     } finally {
         state.activePagerClickScope = null;
         state.activeSoleCloseScope = null;
     }
-    const phase2Progress = ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, phase1Progress);
+    const post = carryOwnedFamilies(state, carryCtx, "post");
+    if (post.stale) {
+        scheduleCaptureWake(state);
+        return;
+    }
+    const phase2Progress = ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, phase1Progress) || shown.movedAny || post.movedAny;
     try {
         refreshAcceptedFocusAfterApply(state);
     } catch (error) {

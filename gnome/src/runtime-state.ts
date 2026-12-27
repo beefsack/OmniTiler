@@ -5,7 +5,7 @@
 // clearing live here because every other composition module reads
 // or mutates this one state object.
 
-import type { BackendLike, CursorTrackerLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
+import type { BackendLike, CursorTrackerLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { SettingsLike } from "gi://Gio";
 import type { StageLike } from "gi://Clutter";
 import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry, WorldIntentStore } from "../../ts/world-client/src/index";
@@ -663,6 +663,20 @@ export interface RuntimeState {
     // only, never on a timer. Returns true when both the store
     // and its gate are in place.
     intentRetry: (() => boolean) | null;
+    // Per native transient root: a refusal is not retried for
+    // the same active target, and repeated move-aways are bounded.
+    carryFamilies: Map<WindowLike, OwnedCarryRecord>;
+    // A skipped root may be outside the captured inventory while
+    // its group is still live. Keep its log deduplication separate.
+    carrySkipReasons: Map<WindowLike, string>;
+}
+
+// One native transient group's carry state (capture-loop sweep).
+export interface OwnedCarryRecord {
+    redisplacements: number;
+    settledTarget: WorkspaceLike | null;
+    failedTarget: WorkspaceLike | null;
+    blockedTarget: WorkspaceLike | null;
 }
 
 export function createState(): RuntimeState {
@@ -778,6 +792,8 @@ export function createState(): RuntimeState {
         ownedHotplugPaused: false,
         ownedHotplugEpoch: 0,
         intentRetry: null,
+        carryFamilies: new Map<WindowLike, OwnedCarryRecord>(),
+        carrySkipReasons: new Map<WindowLike, string>(),
     };
 }
 
@@ -852,6 +868,10 @@ export function clearRetained(state: RuntimeState): void {
         void error;
     }
     state.retained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
+    // Carry conflict/skip state belongs to the dead generation:
+    // a rebind re-judges every group from live facts.
+    state.carryFamilies.clear();
+    state.carrySkipReasons.clear();
     state.creationSpent.clear();
     state.viewDispatched.clear();
     state.viewUnproven.clear();

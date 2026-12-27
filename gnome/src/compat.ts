@@ -440,3 +440,34 @@ export function compatChangeWindowWorkspace(win: WindowLike, ws: WorkspaceLike):
     win.change_workspace(ws);
     return true;
 }
+
+// Exact native root (Meta 51 GIR meta_window_find_root_ancestor):
+// follows Mutter's C transient chain, independent of the GJS
+// get_transient_for wrapper. Absent, throwing, or non-object
+// results read as null (unreadable root); callers fail closed
+// for that window instead of guessing a JS-side grouping.
+export function compatFindRootAncestor(win: WindowLike): WindowLike | null {
+    if (typeof win.find_root_ancestor !== "function") {
+        return null;
+    }
+    try {
+        const root: unknown = win.find_root_ancestor();
+        return root !== null && typeof root === "object" ? root as WindowLike : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+// Exact native transient enumeration (Meta 51 GIR
+// meta_window_foreach_transient): visits every window whose C
+// ancestor chain contains `win`, in display order, stopping when
+// the callback returns false. Absent method refuses (false);
+// a throwing method propagates so the caller records unreadable.
+export function compatForeachTransient(win: WindowLike, func: (window: WindowLike) => boolean): boolean {
+    if (typeof win.foreach_transient !== "function") {
+        return false;
+    }
+    win.foreach_transient(func);
+    return true;
+}
