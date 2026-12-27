@@ -6,6 +6,14 @@ export function __setTimeoutFailure(on: boolean): void {
     timeoutFailure = on;
 }
 
+// Test-only compositor monotonic clock (milliseconds): production
+// reads GLib.get_monotonic_time() exactly as Mutter's Wayland
+// roundtrip does, so fixtures set the millisecond value directly.
+let monotonicMs = 42000;
+export function __setMonotonicMs(ms: number): void {
+    monotonicMs = ms;
+}
+
 class FakeVariant {
     readonly deep = true;
 
@@ -34,6 +42,9 @@ const GLibDefault = {
     },
     PRIORITY_DEFAULT: 0,
     PRIORITY_DEFAULT_IDLE: 200,
+    get_monotonic_time(): number {
+        return monotonicMs * 1000;
+    },
     uuid_string_random(): string {
         gjsFake.uuidCounter += 1;
         return `00000000-0000-4000-8000-${String(gjsFake.uuidCounter).padStart(12, "0")}`;

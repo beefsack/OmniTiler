@@ -23,6 +23,7 @@ import { GnomePresentationAdapter } from "./presentation";
 import { compatIsWaylandCompositor } from "./compat";
 import { normalizeScopeClassList, readBakedScopeClass } from "./observe";
 import { createOmnitilerLogger } from "./log";
+import { createStateActivation } from "./activation";
 import {
     MUTTER_SCHEMA,
     OWNED_DEV_ENV_KEY,
@@ -119,6 +120,9 @@ export default class OmnitilerExtension extends Extension {
             }
             state.ownedMode = resolveOwnedMode(devSwitch, state.visibility.available);
             armOwnedVisibility(state);
+            if (state.ownedMode === true) {
+                state.activation = createStateActivation(state);
+            }
             if (state.ownedMode) {
                 state.log.info("event=owned-mode-on source=dev-env");
             } else if (devSwitch) {
@@ -604,6 +608,14 @@ export default class OmnitilerExtension extends Extension {
 
     private teardown(state: RuntimeState): void {
         state.disposed = true;
+        // A pending hidden-window activation must not submit
+        // or release after teardown begins: cancel its deferred
+        // pick and fallback before the ledger release below.
+        try {
+            state.activation?.dispose();
+        } catch (error) {
+            void error;
+        }
         // A pending owned phase 2 must not write after the
         // release below: cancel its redraw later first (the
         // disposed/epoch rechecks are the second fence).

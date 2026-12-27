@@ -631,15 +631,33 @@ Each stage lands with the mode off by default, and it stays off by default in
 | 2 | Core and TS client: homes (G4), `homeSeed`, output arrival arm (G8). The resume arm (G5) is deferred. Done offline: homes and seeds are gated on `levelTriggeredVisibility` (Windows is also `hostOwned:false` and stores intent); the GNOME ledger arrival check and seed producer move to stage 4, whose intent controller needs the 8192-byte bound; a stored home whose display is missing at start is kept, and its window waits on a displaced row on a surviving display until that display returns, as after an unplug | Old and new intent records, restart, resume refusal fixtures; KWin unchanged | Offline |
 | 3 | Extension `visibility` module, families, release paths. Done offline, unreachable until stage 4 arms it. 4b-1 (below) landed the held/grab/overview predicate and arming before the enable sweep. Done offline: new-window hold (section 5), inhibit at `window-created`, `notify::mapped` and 2 s deadline release, refusal rejudge. | Node tests with crash invariant; inject throws at each step | Offline, then devkit kill/disable |
 | 4 | Owned mode behind a developer switch (still off by default): handshake, two-phase apply behind the intent gate (phase 1 uninhibits arrivals; phase 2 at the next redraw writes deferred frames, spends focus, then inhibits departing families), `visibility.ts` arming with held/grab/overview deferral converging on existing events, release on disable/lock/sleep/broker failure with the 5 s rebind deadline, and owned send settlement: same-output sends spend the already-at-target receipt; cross-output sends move the live modal family to the target monitor (never a native workspace) and report the called receipt; workspace migration expands over its committed rows on the same lane. Follow focus rides the frozen afterShown envelope on same- and cross-output sends alike (core freezes the in-flight mover at the destination; the request is spent only on proven foreground at the destination). Hidden targets: the inhibit precedes the move in the same phase-2 block, the frame lane vetoes ledger-hidden windows, one receipt is spent, and the frame is written when the workspace is later shown. At-most-once spend per (operation, window) with whole-family preflight before any monitor call. The developer switch landed offline: `OMNITILER_DEV_OWNED_MODE=1`, set only by `just dev-gnome --devkit --owned-dev` (refused in every other mode and stripped when inherited); refused with one log line when the inhibit trio is missing (pre-50 shells), native handshake unchanged with the switch absent. Left: hotplug live behaviour (`monitors-changed` capture pause landed offline), the GSettings key, activation carry. First devkit run 2026-12-25 ([evidence](../live-gnome-testing.md#2026-12-25-private-devkit-owned-mode-first-run)): switching, sends to the right, Wayland and X11 modal families, non-modal separation, broker kill/terminate/stop, disable and an unscoped 300-step soak passed; new windows are seeded from the native workspace only if present at arming. The run's failures (a window moved outside OmniTiler staying hidden, failed cross-display sends, Wayland windows held at creation never painting, empty focus after a switch) were fixed and rechecked live the same day. Not run live: output removal and return, sleep, lock | Node tests incl. real-broker rigs (cross-output follow, cross-output hidden target order and later-show frame); fakes need scale and non-zero primary | Devkit, two equal outputs |
-| 5 | Carry rule, first start, keys, activation, pager, Settings text and the off-by-default toggle; default on only after G5 is built and tested on a real lock, lock/unlock testing and a new user decision | Node tests; gates below | Devkit, then user hardware |
+| 5 | Hidden-window activation landed behind the existing developer switch. Remaining: carry rule, first start, keys, pager, Settings text and the off-by-default toggle. Default on requires the carry rule and first start, G5 built and tested on a real lock, lock/unlock testing and a new user decision | Node tests; gates below | Devkit, then user hardware |
 
 Stage 5 prerequisite: a hidden window that becomes excluded from capture no
 longer keeps its inhibit. The release also covers any still-connected modal
 family. Verified offline through the real-enable fixture.
 
-Stage 5 also adds this devkit check of the `user-time` acceptance rule (not
-run): a slow launch that asks for focus seconds after the last key press
-switches; a future value, and a value no newer than the one at hide time, do not.
+Stage 5 activation: the real-enable fixture covers timestamp acceptance,
+Mutter's unminimise-before-capture ordering, and cancellation. In 10 fresh
+51.1 two-output devkit sessions with all managed fixtures gathered onto the
+active native workspace, native requests switched the view, revealed and
+focused the target, and unminimised it where applicable. Focus failures:
+0/5 first and 0/5 later picks in each case (hidden and minimised-hidden).
+The gather was fixture setup, not the implemented carry rule. Each pick used
+one activation with a six-second observation window.
+
+Until carry and first start land, a managed window left on an inactive
+native workspace can make a later pick reveal its target without focusing
+it. With one fixture left there, 18 fresh sessions had 0/9 first-pick focus
+failures and 9/9 later-pick focus failures in each case. The adapter deferred
+focus because the other window was not shown. A separate trace confirmed
+that core then retired the request when the next snapshot showed no focused
+client. The original first-pick failure did not recur and remains unexplained.
+
+A fresh timestamp requested after 32 seconds switched the view; a future
+`user-time` reached the window but did not switch. Equal and older native
+requests did not switch, but the devkit did not isolate the adapter's
+acceptance check for those values.
 
 The devkit cannot cover mixed scale, hotplug, lock or real dash and
 notification clicks; synthetic pointer input does work there `[live]`
@@ -670,7 +688,13 @@ live.
    middle of a switch; disable or lock during a switch (**[lock setup]** for
    lock).
 7. Modal, nested and attached dialogs during rapid switches; no Shell crash.
-8. First start with windows across several native workspaces.
+8. First start with windows across several native workspaces, and carry after
+   a native workspace switch. In both cases verify that all managed windows
+   are on the active native workspace (except those already on all workspaces).
+   Pick a hidden window and then pick back to the workspace containing the
+   previously off-native window. Run with both a hidden and a minimised-hidden
+   target: the view switches, the target is shown and focused without a second
+   activation, and it is unminimised where applicable.
 9. An XWayland app raising itself does not yank you across workspaces beyond
    what choice 1 accepts.
 10. Before the mode is on by default: a real game, played with keyboard/mouse and

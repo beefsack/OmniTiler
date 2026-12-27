@@ -245,6 +245,25 @@ export function wireSignals(state: RuntimeState): void {
             }
         }, bag);
     }
+    // Owned only: lock cancels pending activation work. The
+    // deferred-turn lock check is the second fence.
+    if (state.activation !== null) {
+        connectSafe(Main.sessionMode as unknown as SignalTarget, "updated", (): void => {
+            if (state.disposed) {
+                return;
+            }
+            let locked = false;
+            try {
+                locked = Main.sessionMode?.isLocked === true;
+            } catch (error) {
+                void error;
+                locked = true;
+            }
+            if (locked) {
+                state.activation?.cancelPending();
+            }
+        }, bag);
+    }
     connectSafe(Main.overview as SignalTarget, "showing", (): void => {
         state.log.debug("event=overview-showing-writes-deferred");
         // Strict immediate hide + structural fence: a capture

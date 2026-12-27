@@ -313,6 +313,11 @@ declare module "gi://Meta" {
         stick(): void;
         unstick(): void;
         activate(time: number): void;
+        // _NET_WM_USER_TIME readback (meta_window_get_user_time /
+        // the user-time GObject property): activation judges read
+        // the method first, the property only as a fallback.
+        get_user_time?(): number;
+        user_time?: number;
         connect(signal: string, callback: (...args: never[]) => void): number;
         disconnect(id: number): void;
     }
@@ -677,6 +682,9 @@ declare module "gi://GLib" {
     export const PRIORITY_DEFAULT_IDLE: number;
     export function timeout_add(priority: number, interval: number, callback: () => boolean): number;
     export function idle_add(priority: number, callback: () => boolean): number;
+    // CLOCK_MONOTONIC microseconds: the same clock Mutter's
+    // Wayland current-time roundtrip returns in milliseconds.
+    export function get_monotonic_time(): number;
     export const VariantType: {
         new (type_string: string): unknown;
     };
@@ -697,6 +705,7 @@ declare module "gi://GLib" {
         PRIORITY_DEFAULT_IDLE: typeof PRIORITY_DEFAULT_IDLE;
         timeout_add: typeof timeout_add;
         idle_add: typeof idle_add;
+        get_monotonic_time: typeof get_monotonic_time;
     };
     export default GlibDefault;
 }

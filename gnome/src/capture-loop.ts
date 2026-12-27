@@ -304,6 +304,24 @@ export function armWaylandWake(state: RuntimeState): void {
 // binder, which fails the press closed through onFailed. The
 // callback-entry stamp (binder presses only) rides beside the
 // command, never on the wire.
+// Shared inline-intake admission: "saturated" means every
+// other gate passes and only the queue cap refuses (section 6
+// activation arms its no-answer fallback for that case only).
+export type InlineAdmission = "admitted" | "saturated" | "refused";
+
+export function inlineAdmission(state: RuntimeState): InlineAdmission {
+    // Unverified until the GN5 proof commits: a press landing
+    // while awaiting proof fails closed here and never queues
+    // into the proof (or a later) capture. Sleeping and
+    // DisplayConfig-pending recovery fence commands the same way:
+    // nothing queues into a dead generation or across a wake.
+    if (state.disposed || state.sleeping || recoveryDisplayBlocked(state) || ownedHotplugBlocked(state)
+        || state.client?.awaitingProof === true) {
+        return "refused";
+    }
+    return state.commandQueue.length >= MAX_INLINE_COMMANDS ? "saturated" : "admitted";
+}
+
 export function submitInlineCommand(
     state: RuntimeState,
     command: WorldInlineCommandEntry,
@@ -311,14 +329,7 @@ export function submitInlineCommand(
     stamp?: { readonly focusId: string | null; readonly known: boolean; readonly epoch: number } | null,
     pagerScope?: { readonly out: string; readonly ws: string } | null,
 ): boolean {
-    // Unverified until the GN5 proof commits: a press landing
-    // while awaiting proof fails closed here and never queues
-    // into the proof (or a later) capture. Sleeping and
-    // DisplayConfig-pending recovery fence commands the same way:
-    // nothing queues into a dead generation or across a wake.
-    if (state.disposed || state.sleeping || recoveryDisplayBlocked(state) || ownedHotplugBlocked(state)
-        || state.commandQueue.length >= MAX_INLINE_COMMANDS
-        || state.client?.awaitingProof === true) {
+    if (inlineAdmission(state) !== "admitted") {
         state.log.warn(`event=shortcut-submission-refused token=${token}`);
         return false;
     }
@@ -1106,6 +1117,8 @@ const WINDOW_SIGNALS: ReadonlyArray<string> = [
     "notify::above",
     "notify::window-type",
     "notify::wm-class",
+    // Section 6 activation (owned mode only; see wireWindow).
+    "notify::user-time",
 ];
 
 export function unwireWindow(state: RuntimeState, win: WindowLike): void {
@@ -1126,6 +1139,10 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
     const disconnects: Array<() => void> = [];
     state.windowWiring.set(win, disconnects);
     for (const signal of WINDOW_SIGNALS) {
+        // Native mode never subscribes activation user-time.
+        if (signal === "notify::user-time" && state.ownedMode !== true) {
+            continue;
+        }
         connectSafe(win, signal, (): void => {
             if (state.disposed) {
                 return;
@@ -1146,6 +1163,7 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 try {
                     state.visibility?.forgetHeld(win);
                 } catch (error) { void error; }
+                state.activation?.forgetWindow(win);
                 if (state.grabWindow === win) {
                     state.grabUnmanaging = true;
                 }
@@ -1171,8 +1189,15 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 } catch (error) {
                     void error;
                 }
+                state.activation?.forgetWindow(win);
                 unwireWindow(state, win);
                 structuralInvalid(state);
+                return;
+            }
+            if (signal === "notify::user-time") {
+                // Judge/defer only: no fence, no capture in
+                // this turn (facts are pre-unminimise stale).
+                state.activation?.noteUserTime(win);
                 return;
             }
             if (signal === "position-changed" || signal === "size-changed") {
@@ -2371,6 +2396,13 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                         state.capturePending = true;
                     }
                     logInlineCommandFailures(state.log, state.debugLoggingEnabled, job.send.length, value.reply.inlineResults);
+                }
+                // A committed reply answers a submitted pick
+                // even when stale at receive (the correlated
+                // ready reply proves promptness); judge before
+                // the stale return below.
+                if (job.send.length > 0) {
+                    state.activation?.noteAnswers(job.send, value.reply.inlineResults);
                 }
                 if (value.staleReply) {
                     state.log.debug("event=capture-stale");

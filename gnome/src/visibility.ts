@@ -85,6 +85,24 @@ interface WindowInfo {
     overrideRedirect: boolean | null;
 }
 
+// The window's _NET_WM_USER_TIME as a uint32, or null when
+// unreadable: the method first (meta_window_get_user_time),
+// the user-time property only as a fallback. Zero is a real
+// read (never timestamped), not a failure.
+export function readWindowUserTime(win: WindowLike): number | null {
+    try {
+        let value: unknown;
+        if (typeof win.get_user_time === "function") {
+            value = win.get_user_time();
+        } else {
+            value = (win as WindowLike & { user_time?: unknown }).user_time;
+        }
+        return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff
+            ? value >>> 0
+            : null;
+    } catch (error) { void error; return null; }
+}
+
 function probeAvailable(host: VisibilityHost): boolean {
     try {
         const target = host.capabilityTarget();
@@ -101,7 +119,16 @@ export class GnomeVisibility {
     // Probed once at construction; never read version numbers.
     readonly available: boolean;
     private readonly host: VisibilityHost;
-    private readonly ledger = new Set<WindowLike>();
+    // Ledgered windows in insertion order, each with its
+    // hide-time `user_time` snapshot (null when unreadable at
+    // hide; 0 is the unset baseline). activation.ts judges
+    // `notify::user-time` against the snapshot.
+    private readonly ledger = new Map<WindowLike, number | null>();
+    // Fired on every successful ledger drop: the drop ends the
+    // hide episode that minted any activation work for the
+    // window, so the activation lane cancels its pick/fallback
+    // there (section 6).
+    onLedgerDrop: ((win: WindowLike) => void) | null = null;
     private readonly dead = new WeakSet<WindowLike>();
     private deadlineId: number | null = null;
     private deadlineEpoch = 0;
@@ -130,6 +157,34 @@ export class GnomeVisibility {
         return !this.disposed && this.ledger.has(win);
     }
 
+    // Live user-time read for the activation judge (section 6).
+    userTimeOf(win: WindowLike): number | null {
+        return readWindowUserTime(win);
+    }
+
+    // The user-time recorded when this window was hidden, or
+    // null when it is not ledgered / the read failed then.
+    hideUserTimeOf(win: WindowLike): number | null {
+        if (this.disposed) {
+            return null;
+        }
+        return this.ledger.get(win) ?? null;
+    }
+
+    private ledgerAdd(win: WindowLike): void {
+        this.ledger.set(win, readWindowUserTime(win));
+    }
+
+    private ledgerDrop(win: WindowLike): boolean {
+        const dropped = this.ledger.delete(win);
+        if (dropped && this.onLedgerDrop !== null) {
+            try {
+                this.onLedgerDrop(win);
+            } catch (error) { void error; }
+        }
+        return dropped;
+    }
+
     // Window-closed row (section 7): drop the ledger entry; the
     // terminal unmanaged signal is the wiring point. Disarmed
     // with an empty ledger marks nothing.
@@ -138,7 +193,7 @@ export class GnomeVisibility {
             return;
         }
         this.forgetHeld(win);
-        const wasLedgered = this.ledger.delete(win);
+        const wasLedgered = this.ledgerDrop(win);
         if (!wasLedgered && !this.isArmed() && this.ledger.size === 0) {
             return;
         }
@@ -211,7 +266,7 @@ export class GnomeVisibility {
             }
             const outcome = focusRefused ? "failed" : this.inhibitOnce(win);
             if (outcome === "ok" || outcome === "maybe") {
-                this.ledger.add(win);
+                this.ledgerAdd(win);
                 ledgered = true;
             } else {
                 this.host.logger.debug("event=visibility-hold-refused");
@@ -570,7 +625,7 @@ export class GnomeVisibility {
                 this.releasePass(inhibitedNow, false);
                 return false;
             }
-            this.ledger.add(member);
+            this.ledgerAdd(member);
             inhibitedNow.add(member);
             if (outcome === "maybe") {
                 this.releasePass(inhibitedNow, false);
@@ -599,7 +654,7 @@ export class GnomeVisibility {
             return false;
         }
         let anchors: WindowLike[] | null = null;
-        for (const win of this.ledger) {
+        for (const win of this.ledger.keys()) {
             if (!this.dead.has(win) && excluded(win) === true) {
                 anchors ??= [];
                 anchors.push(win);
@@ -813,10 +868,10 @@ export class GnomeVisibility {
         if (this.ledger.size === 0) {
             return false;
         }
-        let outcome = this.releasePass(new Set(this.ledger), false);
+        let outcome = this.releasePass(new Set(this.ledger.keys()), false);
         let activity = outcome.changed > 0 || !outcome.ok;
         if (this.ledger.size > 0) {
-            outcome = this.releasePass(new Set(this.ledger), false);
+            outcome = this.releasePass(new Set(this.ledger.keys()), false);
             activity = activity || outcome.changed > 0 || !outcome.ok;
         }
         return activity;
@@ -916,7 +971,7 @@ export class GnomeVisibility {
         for (const entry of entries) {
             const win = entry.win;
             if (this.dead.has(win)) {
-                if (this.ledger.delete(win)) {
+                if (this.ledgerDrop(win)) {
                     changed += 1;
                 }
                 this.dropHeld(win);
@@ -931,7 +986,7 @@ export class GnomeVisibility {
             }
             const done = drainAll ? this.drainWindow(win) : this.uninhibitOnce(win);
             if (done) {
-                this.ledger.delete(win);
+                this.ledgerDrop(win);
                 this.dropHeld(win);
                 changed += 1;
             } else {
@@ -984,7 +1039,7 @@ export class GnomeVisibility {
     private connectedTargets(anchor: WindowLike): Set<WindowLike> {
         const roster = this.roster();
         if (roster === null) {
-            return new Set(this.ledger);
+            return new Set(this.ledger.keys());
         }
         const nodes = new Set<WindowLike>(roster.list);
         nodes.add(anchor);
@@ -1025,7 +1080,7 @@ export class GnomeVisibility {
             while (!seen.has(current)) {
                 seen.add(current);
                 if (unreadable.has(current)) {
-                    return new Set(this.ledger);
+                    return new Set(this.ledger.keys());
                 }
                 const parent = parentOf.get(current) ?? null;
                 if (parent === null || !nodes.has(parent) || !linkedUp.has(current)) {
@@ -1049,7 +1104,7 @@ export class GnomeVisibility {
                 }
             }
         }
-        for (const win of this.ledger) {
+        for (const win of this.ledger.keys()) {
             if (targets.has(win)) {
                 continue;
             }
@@ -1361,6 +1416,11 @@ export function createStateVisibility(state: RuntimeState): GnomeVisibility {
         // A fresh capture after rebind re-derives legitimate
         // hides, so cancelling here is always safe.
         onRelease: (): void => {
+            try {
+                state.activation?.cancelPending();
+            } catch (error) {
+                void error;
+            }
             state.ownedPhaseEpoch += 1;
             const cancel = state.ownedPhase2Cancel;
             state.ownedPhase2Cancel = null;

@@ -20,6 +20,7 @@ import type { GnomePresentationAdapter } from "./presentation";
 import type { DeferredCreationAttempt, PendingWaylandResize } from "./apply-lane-types";
 import type { RetainedAttempts } from "./report";
 import type { GnomeVisibility } from "./visibility";
+import type { GnomeHiddenActivation } from "./activation";
 import type { IntentApplyGate } from "./intent-apply-gate";
 
 declare const global: {
@@ -608,6 +609,10 @@ export interface RuntimeState {
     // sweep and every release path share one instance. Null only
     // before that construction or after teardown drops it.
     visibility: GnomeVisibility | null;
+    // Section 6 hidden-window activation lane (activation.ts):
+    // created at enable in owned mode only, null in native mode
+    // where no user-time pick is ever judged or submitted.
+    activation: GnomeHiddenActivation | null;
     // Owned-mode arm gate for visibility hide/sweep. Stage 4's
     // owned mode owns setting this; it stays false throughout
     // stage 3, which is the structural reason native mode can
@@ -760,6 +765,7 @@ export function createState(): RuntimeState {
         awaitingRecoveryDisplayConfig: false,
         freshHandshakeRequired: false,
         visibility: null,
+        activation: null,
         visibilityArmed: false,
         homeSeedWindows: new WeakSet<WindowLike>(),
         homeSeedSnapshotTaken: false,
@@ -825,6 +831,15 @@ export function isHomeSeedEligible(state: RuntimeState, win: WindowLike): boolea
 }
 
 export function clearRetained(state: RuntimeState): void {
+    // A pending hidden-window activation (deferred pick or
+    // unanswered fallback) belongs to the dead generation too:
+    // cancel both sources here, with generation stamps at fire
+    // time as the second fence.
+    try {
+        state.activation?.cancelPending();
+    } catch (error) {
+        void error;
+    }
     // A pending owned phase 2 belongs to the dead generation:
     // cancel its redraw later and advance the epoch so a
     // callback already queued elsewhere drops on its recheck.

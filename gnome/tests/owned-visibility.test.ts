@@ -17,9 +17,9 @@ import OmnitilerExtension from "../src/extension";
 import { buildLiveIndex, fenceLocalAuthority, requestBind } from "../src/capture-loop";
 import type { RuntimeState } from "../src/runtime-state";
 import { OWNED_DEV_ENV_KEY, advanceCounter, armOwnedVisibility, cancelShowSettleWait, ownedIntentReady } from "../src/runtime-state";
-import { __flushGlue } from "./gjs/GLib";
+import { __flushGlue, __setMonotonicMs } from "./gjs/GLib";
 import { __appearPlanner, __completeNextPlannerCall, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
-import { __fireOverview, __resetMain, layoutManager, overview, sessionMode } from "./gjs/main";
+import { __fireOverview, __fireSessionUpdated, __resetMain, __setSessionLocked, layoutManager, overview, sessionMode } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import {
@@ -1016,7 +1016,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
             // hide may refuse through the family path; the
             // proof arm reads the ledger directly). Focus is
             // set after trigger's own focus-window fire.
-            (rig.state.visibility as unknown as { ledger: Set<unknown> }).ledger.add(rig.depP);
+            (rig.state.visibility as unknown as { ledger: Map<unknown, number | null> }).ledger.set(rig.depP, null);
             rig.depP.mappedInhibitCount = 1;
             rig.display.focus = rig.depP;
             rig.order.length = 0;
@@ -3079,6 +3079,801 @@ describe("owned hidden window becoming excluded", () => {
         } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);
+        }
+    });
+});
+
+// Section 6 activation: notify::user-time on a ledger-hidden
+// window submits focus{win} on the NEXT main-loop turn, never
+// in the signal turn. Mutter 51.1 ordering modelled by the
+// helpers below: meta_window_activate_full refuses a stale
+// nonzero timestamp (before display last_user_time) before
+// raising user-time, replaces 0 via the roundtrip monotonic
+// clock, raises user-time (notify::user-time) synchronously,
+// and only then unminimises the window and its transient
+// parents before trying focus (which the still-inhibited
+// window refuses). X11 _NET_ACTIVE_WINDOW with 0 is replaced
+// with display time first, then the same roundtrip rule.
+describe("owned hidden-window activation (section 6)", () => {
+    const HIDE_P = 5000;
+    const HIDE_D = 5200;
+    let actObs = 6000;
+
+    function before32(a: number, b: number): boolean {
+        const diff = (a - b) >>> 0;
+        return diff !== 0 && diff >= 0x80000000;
+    }
+
+    // Seed the user-times the hidden families carry at hide
+    // time; the ledger snapshot is taken from these when the
+    // converged switch inhibits depP/depD.
+    function seedTimes(rig: Rig, now: number, hideP: number = HIDE_P, hideD: number = HIDE_D): void {
+        __setMonotonicMs(now);
+        rig.depP.userTime = hideP;
+        rig.depP.userTimeSet = true;
+        rig.depD.userTime = hideD;
+        rig.depD.userTimeSet = true;
+        rig.display.lastUserTime = hideP;
+    }
+
+    // meta_window_set_user_time: updates (and notifies) only
+    // when the value is not before the window's previous one.
+    function mutterSetUserTime(rig: Rig, win: FakeWindow, ts: number): boolean {
+        const value = ts >>> 0;
+        // A 0 previous is unset: nothing is before it.
+        if (win.userTimeSet && (win.userTime >>> 0) !== 0 && before32(value, win.userTime >>> 0)) {
+            return false;
+        }
+        win.userTime = value;
+        win.userTimeSet = true;
+        if ((rig.display.lastUserTime >>> 0) === 0 || before32(rig.display.lastUserTime >>> 0, value)) {
+            rig.display.lastUserTime = value;
+        }
+        win.fire("notify::user-time");
+        return true;
+    }
+
+    // meta_window_activate_full with the section 6 ordering.
+    function mutterActivate(rig: Rig, win: FakeWindow, ts: number, now: number): "raised" | "stale" {
+        __setMonotonicMs(now);
+        const t = ts >>> 0;
+        if (t !== 0 && before32(t, rig.display.lastUserTime >>> 0)) {
+            win.demandsAttention = true;
+            return "stale";
+        }
+        const effective = t === 0 ? (now >>> 0) : t;
+        mutterSetUserTime(rig, win, effective);
+        let current: FakeWindow | null = win;
+        while (current !== null) {
+            current.minimized = false;
+            current = current.transientForWin as FakeWindow | null;
+        }
+        return "raised";
+    }
+
+    // Run only idle glue (deferred submissions, capture wakes),
+    // never the 1 s fallback timers: those are fired on purpose.
+    function flushIdleOnly(): number {
+        const due = gjsFake.glueQueue.filter((entry) => entry.kind === "idle");
+        gjsFake.glueQueue = gjsFake.glueQueue.filter((entry) => entry.kind !== "idle");
+        for (const entry of due) {
+            entry.callback();
+        }
+        return due.length;
+    }
+
+    function activationTimeouts(): number {
+        return gjsFake.glueQueue.filter((entry) => entry.kind === "timeout" && entry.interval === 1000).length;
+    }
+
+    function fireActivationTimeouts(): void {
+        const due = gjsFake.glueQueue.filter((entry) => entry.kind === "timeout" && entry.interval === 1000);
+        gjsFake.glueQueue = gjsFake.glueQueue.filter((entry) => !(entry.kind === "timeout" && entry.interval === 1000));
+        for (const entry of due) {
+            entry.callback();
+        }
+    }
+
+    async function settleCaptures(rig: Rig): Promise<void> {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            flushIdleOnly();
+            await flushMicrotasks();
+            if (!hasPendingCapture()) {
+                return;
+            }
+            scopeFromPending(rig);
+            await acceptCapture(currentFullRows(rig));
+        }
+        flushIdleOnly();
+        await flushMicrotasks();
+    }
+
+    async function convergeSettled(rig: Rig): Promise<void> {
+        await convergeHidden(rig);
+        await settleCaptures(rig);
+    }
+
+    async function awaitPendingCapture(rig: Rig): Promise<Record<string, unknown>> {
+        for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+            flushIdleOnly();
+            await flushMicrotasks();
+        }
+        assert.ok(hasPendingCapture(), "a capture is pending after the deferred turn");
+        scopeFromPending(rig);
+        return pendingPlannerBody("DescribeWorld");
+    }
+
+    function inlineCommandsOf(body: Record<string, unknown>): Array<Record<string, unknown>> {
+        const inline = body["inlineCommands"];
+        return Array.isArray(inline) ? inline as Array<Record<string, unknown>> : [];
+    }
+
+    function assertNoFocusSubmitted(rig: Rig): void {
+        assert.equal(rig.state.commandQueue.length, 0, "no focus command queued");
+        if (hasPendingCapture()) {
+            const inline = inlineCommandsOf(pendingPlannerBody("DescribeWorld"));
+            assert.equal(inline.some((cmd) => cmd["op"] === "focus"), false, "no focus command in the pending capture");
+        }
+    }
+
+    function actWsRows(rig: Rig): Pick<WorldReply, "workspaces" | "outputs"> {
+        return {
+            workspaces: [
+                { id: rig.ws, out: rig.out, bind: "", scope: { kind: "output", out: rig.out }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
+        };
+    }
+
+    // A prompt core refusal: the snapshot still hides the
+    // departing family and the focus command is rejected.
+    async function answerRefusal(rig: Rig): Promise<void> {
+        const obs = String(actObs += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", rig.out, rig.ws, true, [0, 0, 200, 200]),
+                visRow("73", rig.out, rig.ws, false, null),
+            ],
+            ...actWsRows(rig),
+            obs,
+            inlineResults: [{ outcome: "ready", result: { op: "rejected", kind: "operation-refused" } }],
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
+    // A committed reply with no positional result for the pick.
+    async function answerNoResults(rig: Rig): Promise<void> {
+        const obs = String(actObs += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", rig.out, rig.ws, true, [0, 0, 200, 200]),
+                visRow("73", rig.out, rig.ws, false, null),
+            ],
+            ...actWsRows(rig),
+            obs,
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
+    // A committed reply showing the dep family, no inline results.
+    async function answerShownNoResults(rig: Rig): Promise<void> {
+        const obs = String(actObs += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", rig.out, rig.ws, false, null),
+                visRow("73", rig.out, rig.ws, true, [0, 300, 200, 200]),
+            ],
+            ...actWsRows(rig),
+            obs,
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
+    // Core accepts focus{73}: dep family enters shown, arr exits.
+    async function answerSwitch(rig: Rig): Promise<void> {
+        const obs = String(actObs += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", rig.out, rig.ws, false, null),
+                visRow("73", rig.out, rig.ws, true, [0, 300, 200, 200]),
+            ],
+            ...actWsRows(rig),
+            obs,
+            inlineResults: [{ outcome: "ready", result: null }],
+            focusRequest: {
+                id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
+                afterShown: {
+                    op: "op-73", obs,
+                    members: [{ win: "73", out: rig.out, ws: rig.ws, frame: null }],
+                    views: [{ out: rig.out, ws: rig.ws }],
+                    selected: [{ out: rig.out, ws: rig.ws }],
+                    departing: [],
+                },
+            },
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
+    it("fresh pick submits focus next turn and switches, even over a focused fullscreen window", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.arrP.fullscreen = true;
+            rig.display.focus = rig.arrP;
+            let depActivated = false;
+            const originalActivate = rig.depP.activate.bind(rig.depP);
+            rig.depP.activate = (time: number): void => { depActivated = true; originalActivate(time); };
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            assert.equal(rig.state.commandQueue.length, 0, "nothing submitted inside the user-time signal turn");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "no show inside the signal turn");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }], "focus rides the next capture");
+            assert.equal(activationTimeouts(), 1, "the 1 s no-answer fallback is armed");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "submission alone shows nothing");
+            await answerSwitch(rig);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 }, "core switch shows the picked family and hides the old one");
+            assert.equal(depActivated, true);
+            assert.equal(activationTimeouts(), 0, "the answered activation cancels its fallback");
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 });
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("slow valid and untimestamped picks accept: no age limit, zero is normalised by Mutter", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            // Slow: seconds-old relative to the clock, but newer
+            // than the hide-time value and not future.
+            assert.equal(mutterActivate(rig, rig.depP, HIDE_P + 1000, 900000), "raised");
+            let body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }], "slow valid pick submits");
+            await answerRefusal(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            await settleCaptures(rig);
+            // Untimestamped: Mutter replaces 0 with the monotonic
+            // roundtrip value before raising user-time.
+            assert.equal(mutterActivate(rig, rig.depP, 0, 910000), "raised");
+            assert.equal(rig.depP.userTime, 910000, "the raised value is the normalised clock, not raw zero");
+            body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }], "untimestamped pick submits");
+            await answerRefusal(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            await settleCaptures(rig);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("stale Mutter-refused pick and demands-attention submit nothing; a fresh pick then submits", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            // Older than the display last_user_time: Mutter
+            // refuses before raising user-time and marks the
+            // window demanding attention instead.
+            assert.equal(mutterActivate(rig, rig.depP, HIDE_P - 1000, 20000), "stale");
+            assert.equal(rig.depP.demandsAttention, true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "attention alone never switches");
+            // Paired positive on the same rig: the handler path
+            // itself is live, the stale pick was refused upstream.
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            await answerRefusal(rig);
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("hide-time-or-older and future values are rejected by the guard; a fresh value then submits", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            // Exactly the hide-time value: set_user_time accepts
+            // the equal write and notifies, so this isolates the
+            // newer-than-hide guard (not Mutter refusal).
+            rig.depP.userTime = HIDE_P;
+            rig.depP.fire("notify::user-time");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            // Older than the hide-time value, forced past
+            // set_user_time's own monotonicity to isolate the guard.
+            rig.depP.userTime = HIDE_P - 1;
+            rig.depP.fire("notify::user-time");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            // Future by the compositor clock: Mutter does not
+            // check this either; the guard must.
+            assert.equal(mutterActivate(rig, rig.depP, 31000, 30000), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            // Paired positive: a fresh, newer, non-future value submits.
+            assert.equal(mutterActivate(rig, rig.depP, 31500, 32000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            await answerRefusal(rig);
+            await settleCaptures(rig);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("wrap-around: a value just after a near-2^32 hide time accepts", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 0x1000, 0xfffffff0, 0xfffffff5);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 0x800, 0x1000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }], "wrap-safe newer and not-future");
+            await answerRefusal(rig);
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("minimised pick: Mutter unminimises after raising user-time, the deferred capture sees it unminimised", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.depP.minimized = true;
+            let depActivated = false;
+            const originalActivate = rig.depP.activate.bind(rig.depP);
+            rig.depP.activate = (time: number): void => { depActivated = true; originalActivate(time); };
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            assert.equal(rig.depP.minimized, false, "Mutter unminimised inside its own turn, after the raise");
+            assert.equal(rig.state.commandQueue.length, 0, "still nothing submitted in the signal turn");
+            const body = await awaitPendingCapture(rig);
+            const report = body["report"] as { windows?: Array<Record<string, unknown>> };
+            const row = report.windows?.find((entry) => entry["win"] === "73");
+            assert.equal(row?.["minimized"], false, "the covering capture reports the window unminimised");
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            await answerSwitch(rig);
+            assert.equal(depActivated, true, "focus spend lands on the now-unminimised window");
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 });
+            await settleCaptures(rig);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("window destroyed before the deferred turn cancels the pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            rig.depP.fire("unmanaged");
+            flushIdleOnly();
+            await flushMicrotasks();
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(rig.state.commandQueue.length, 0, "the deferred pick died with the window");
+            assert.equal(rig.state.visibility?.isLedgered(rig.depP as unknown as WindowLike), false);
+            await settleCaptures(rig);
+            assertNoFocusSubmitted(rig);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("generation lost before the deferred turn cancels the pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const pendingBefore = gjsFake.glueQueue.length;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            assert.ok(gjsFake.glueQueue.length > pendingBefore, "an activation was pending when the generation was lost");
+            fenceLocalAuthority(rig.state, "session-lost");
+            flushIdleOnly();
+            await flushMicrotasks();
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "the fence released the ledger; nothing re-hides or submits");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("disable before the deferred turn cancels the pick and releases", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            rig.ext.disable();
+            __flushGlue();
+            await flushMicrotasks();
+            const pendingFocus = gjsFake.plannerCalls.some((call) =>
+                call.method === "DescribeWorld" && !call.completed);
+            assert.equal(pendingFocus, false, "no deferred submission ever reached a capture");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "disable released the ledger");
+        } finally {
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("lock cancels the pending pick (signal and deferred-turn check); unlock then submits", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            __setSessionLocked(true);
+            __fireSessionUpdated();
+            __setSessionLocked(false);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "lock released nothing by itself; the pick is simply gone");
+            // A pick raised while locked is also refused at the
+            // deferred turn, even without a session-change signal.
+            __setSessionLocked(true);
+            assert.equal(mutterActivate(rig, rig.depP, 19500, 20000), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            __setSessionLocked(false);
+            // Paired positive after unlock.
+            assert.equal(mutterActivate(rig, rig.depP, 19800, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            await answerRefusal(rig);
+            await settleCaptures(rig);
+        } finally {
+            __setSessionLocked(false);
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("rapid superseded picks: only the last queued pick submits", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            assert.equal(mutterActivate(rig, rig.depD, 19100, 20000), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "74" }],
+                "the superseded dialog pick replaces the parent pick before submission",
+            );
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "74" }], "last queued pick wins on the wire");
+            await answerRefusal(rig);
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("external focus landing on a hidden window still clears synchronously while picks are pending", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.display.focus = rig.depD;
+            rig.display.fire("notify::focus-window");
+            assert.equal(rig.display.focus, null, "focus-window clear fires in the signal turn (section 5)");
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "the clear alone shows and submits nothing");
+            assertNoFocusSubmitted(rig);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("one-second no-answer fallback releases the whole family deepest-first in the timer turn", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const seen: string[] = [];
+            for (const win of [rig.depP, rig.depD]) {
+                const original = win.uninhibit_mapped.bind(win);
+                win.uninhibit_mapped = (): void => {
+                    seen.push(`uninhibit:${win.stableSequence}`);
+                    original();
+                };
+            }
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            assert.equal(activationTimeouts(), 1, "fallback armed at submission");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "still hidden while unanswered");
+            // The capture is never answered; the timer turn is a
+            // safe turn for show (never a Mutter signal turn).
+            fireActivationTimeouts();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "no answer within 1 s releases the family where it is");
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"], "whole family, deepest first, exactly once");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("timely refusal cancels the fallback and leaves the family hidden", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            assert.equal(activationTimeouts(), 1, "fallback armed at submission");
+            await answerRefusal(rig);
+            assert.equal(activationTimeouts(), 0, "the prompt refusal answered the activation");
+            fireActivationTimeouts();
+            __flushGlue();
+            await flushMicrotasks();
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "prompt refusal stays hidden");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("zero hide baseline at >2^31 ms uptime: any real timestamp beats it, a future one still cannot", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 0, 0, 0);
+            await convergeSettled(rig);
+            const now = 0x80001000;
+            assert.equal(mutterActivate(rig, rig.depP, 0, now), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }], "untimestamped pick at high uptime submits");
+            await answerRefusal(rig);
+            assert.equal(mutterActivate(rig, rig.depP, (now + 0x1000) >>> 0, now), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "future pick rejected, family stays hidden");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("a startup hold's user-time is not an activation pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const newcomer = new FakeWindow(
+                75, "App", { x: 400, y: 0, width: 150, height: 150 },
+                rig.display.manager.workspaces[0] as WorkspaceLike,
+            );
+            newcomer.userTime = 5000;
+            newcomer.userTimeSet = true;
+            rig.display.addWindow(newcomer);
+            rig.display.fire("window-created", rig.display as never, newcomer as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(newcomer as unknown as WindowLike), true, "newcomer held");
+            newcomer.userTime = 19000;
+            newcomer.fire("notify::user-time");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "held newcomer arms no fallback");
+            newcomer.fire("notify::mapped", newcomer as never);
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(newcomer.mappedInhibitCount, 0, "startup hold released on mapped");
+            assertNoFocusSubmitted(rig);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("a committed reply with no positional result is no answer: the fallback stays armed", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            assert.equal(activationTimeouts(), 1, "fallback armed at submission");
+            await answerNoResults(rig);
+            assert.equal(activationTimeouts(), 1, "missing result keeps the fallback armed");
+            fireActivationTimeouts();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "unanswered pick releases in the timer turn");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("a stale-at-receive committed reply still answers the pick but applies nothing", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            assert.equal(activationTimeouts(), 1, "fallback armed at submission");
+            rig.state.client?.noteNativeInvalid(advanceCounter(rig.state, "invalid"));
+            await answerRefusal(rig);
+            assert.equal(activationTimeouts(), 0, "the committed stale reply proved the prompt answer");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "stale reply applied nothing");
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "family stays hidden");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("missing answer, normal show, then re-hide: the stale fallback must not reopen the new episode", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            const body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            assert.equal(activationTimeouts(), 1, "fallback armed at submission");
+            await answerNoResults(rig);
+            assert.equal(activationTimeouts(), 1, "missing result keeps the fallback armed");
+            // Core shows the family normally (ledger drop ends
+            // the pick's hide episode), then hides it again on
+            // the same generation: a new episode. The missing
+            // result left the entry unretired, so it re-presents
+            // on the next capture and core answers it there.
+            const shownBody = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(shownBody), [{ op: "focus", win: "73" }], "unretired entry re-presents");
+            await answerSwitch(rig);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 }, "family shown normally");
+            assert.equal(activationTimeouts(), 0, "ledger drop cancelled the stale fallback");
+            rig.display.fire("notify::focus-window");
+            await awaitPendingCapture(rig);
+            await answerNoResults(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "family re-hidden: new episode");
+            fireActivationTimeouts();
+            __flushGlue();
+            await flushMicrotasks();
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "stale fallback must not reopen the new hide episode");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("show before the deferred turn cancels the deferred submit, even across a re-hide", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            // A capture already in flight before the pick: its
+            // reply can show the family while the pick is still
+            // deferred in the idle queue.
+            rig.display.fire("notify::focus-window");
+            const flight = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(flight), [], "in-flight capture carries no pick");
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            assert.equal(rig.state.commandQueue.length, 0, "pick still deferred, not submitted");
+            await answerShownNoResults(rig);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 }, "family shown normally");
+            // Re-hide on the same generation, then turn the loop.
+            rig.display.fire("notify::focus-window");
+            const rehide = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(rehide), [], "cancelled deferred pick never submits");
+            await answerNoResults(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "family re-hidden: new episode");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "no fallback armed for the cancelled pick");
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "new hide episode untouched");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("saturation-only local refusal arms the same 1 s no-answer release", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            for (let index = 0; index < 128; index += 1) {
+                rig.state.commandQueue.push({
+                    command: { op: "focus", win: "71" },
+                    stamp: null,
+                    implicit: false,
+                    token: "fill",
+                    pagerScope: null,
+                });
+            }
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(rig.state.commandQueue.length, 128, "pick refused at the cap, never queued");
+            assert.equal(activationTimeouts(), 1, "saturation-only refusal arms the fallback");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "still hidden while unanswered");
+            fireActivationTimeouts();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "no answer within 1 s releases the family");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.state.commandQueue.length = 0;
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("native mode never subscribes notify::user-time", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const win = new FakeWindow(91, "App", { x: 0, y: 0, width: 100, height: 100 }, ws0);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const state = (ext as unknown as { _state: RuntimeState })._state;
+            assert.notEqual(state.ownedMode, true);
+            assert.equal(state.activation, null, "no activation lane in native mode");
+            assert.equal((win.handlers.get("notify::user-time") ?? []).length, 0, "no user-time handler connected");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
         }
     });
 });

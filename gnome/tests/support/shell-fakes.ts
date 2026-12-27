@@ -295,6 +295,11 @@ export class FakeWindow implements WindowLike {
     maximizedH = false;
     maximizedV = false;
     fullscreen = false;
+    // _NET_WM_USER_TIME model: meta_window_set_user_time semantics
+    // are modelled by test helpers; production only reads it back.
+    userTime = 0;
+    userTimeSet = false;
+    demandsAttention = false;
     private _above = false;
     windowType = 0;
     appId: string | null;
@@ -341,6 +346,7 @@ export class FakeWindow implements WindowLike {
     }
 
     get_stable_sequence(): number { return this.stableSequence; }
+    get_user_time(): number { return this.userTime; }
     get_frame_rect(): Rectangle {
         return { x: this.rect.x, y: this.rect.y, width: this.rect.width, height: this.rect.height };
     }
@@ -768,6 +774,9 @@ export class FakeDisplay implements DisplayLike {
     // Every inhibit of a focused-family member, recorded by
     // FakeWindow.inhibit_mapped. Success paths keep this empty.
     inhibitViolations: string[] = [];
+    // Display-wide last_user_time model for activation-refusal
+    // modelling in tests (meta_window_activate_full stale check).
+    lastUserTime = 0;
     readonly laters = new FakeLaters();
     private compositor: { get_laters(): FakeLaters } | null = null;
     get_compositor(): { get_laters(): FakeLaters } {
