@@ -1751,59 +1751,6 @@ impl WorldTransaction<'_> {
             }
             return Some(window);
         }
-        // Staged-domain fallback, last resort only, click route
-        // only: retained layout leaves and slots predate a native
-        // move this report, so a window that arrived on the target
-        // this report is visible only in the staged domain built
-        // from this report's facts. The switch/swap callers must
-        // keep the lane answer: a staged-only hit there would mint
-        // a focus effect for a window no retained lane names, and
-        // view settlements that prove focusless never complete.
-        if !switches_view {
-            for row in &staged.windows {
-                let window = &row.window;
-                // Same D9 live-row rule as the carrier lanes, read from
-                // the staged row itself: a window that arrived this
-                // report may have no retained layout row in `by_id` yet.
-                if self
-                    .world
-                    .staged
-                    .facts
-                    .get(window)
-                    .is_some_and(|fact| fact.minimized == Some(true))
-                {
-                    continue;
-                }
-                if committed_elsewhere(window, row.sticky) {
-                    continue;
-                }
-                let homed = if row.sticky {
-                    self.world
-                        .staged
-                        .homing
-                        .get(window)
-                        .is_some_and(|home| home.output == target.output)
-                } else {
-                    self.world.staged.homing.get(window) == Some(target)
-                };
-                if !homed {
-                    continue;
-                }
-                if row.fit_excluded && !row.floating && !row.fullscreen && !row.maximized {
-                    continue;
-                }
-                let restored = self.world.staged.facts.get(window).is_some_and(|fact| {
-                    fact.visibility.visible == Some(false)
-                        && fact.visibility.suppression_owned == Some(true)
-                });
-                if restored
-                    && !self.remembered_focus_showable(window, target, held_scopes, switches_view)
-                {
-                    continue;
-                }
-                return Some(window.clone());
-            }
-        }
         None
     }
 

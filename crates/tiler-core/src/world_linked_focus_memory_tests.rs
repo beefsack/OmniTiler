@@ -4178,6 +4178,207 @@ fn workspace_click_remembered_window_natively_moved_onto_target_is_eligible() {
 }
 
 #[test]
+fn click_on_sticky_only_display_does_not_focus_the_sticky() {
+    // Workspace active-window memory: remembered target first, then
+    // the tiled fallback. A sticky window with no remembered slot and
+    // no tiled fallback must not be named by a click on its display;
+    // the click only makes out-b the active display.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut sticky = fact("win-s", "out-b", 800);
+    sticky.sticky = Some(true);
+    let windows = || vec![fact("win-a", "out-a", 0), sticky.clone()];
+    let first = accepted(
+        &mut engine,
+        &report(1, two_screens(), windows(), "win-a", None, None),
+    );
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let reply = accepted(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows(),
+            "win-a",
+            Some(20),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "click must not focus an unremembered sticky"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "out-b becomes the active display"
+    );
+}
+
+#[test]
+fn click_on_unremembered_floating_only_display_does_not_focus_it() {
+    // Same rule for an unremembered float: the tiled fallback skips
+    // floating rows, so a click on a display whose shown workspace
+    // holds only an unremembered float focuses nothing.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = || vec![fact("win-a", "out-a", 0), fact("win-f", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, two_screens(), windows(), "win-a", None, None),
+    );
+    let current_b = click_view(&first, "out-b").expect("view b");
+    engine
+        .world
+        .settlement
+        .retained_floats
+        .push(crate::world_engine::RetainedFloat {
+            operation_id: "op-float".to_owned(),
+            command_seq: 1,
+            window: WindowId("win-f".to_owned()),
+            target: rect(800, 0, 40, 90),
+            source: None,
+            output: OutputId("out-b".to_owned()),
+            workspace: current_b.clone(),
+            pending: None,
+        });
+    let reply = accepted(
+        &mut engine,
+        &report(
+            2,
+            two_screens(),
+            windows(),
+            "win-a",
+            Some(20),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "click must not focus an unremembered float"
+    );
+    assert_eq!(
+        engine.world.focus.fresh_focus.last_output,
+        Some(OutputId("out-b".to_owned())),
+        "out-b becomes the active display"
+    );
+}
+
+#[test]
+fn pending_target_native_move_same_display_retires_and_click_takes_effect() {
+    // Report 4 clicks out-b and freezes an explicit pending for
+    // win-b2 on (out-b, current_b). Report 5 natively moves win-b2
+    // to out-b's other workspace and clicks (out-b, current_b)
+    // again, where win-b1 remains: the dead request must retire on
+    // this report (staged homing proves the target left its frozen
+    // scope) and the click must focus win-b1 at once instead of
+    // being swallowed by the stale request.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot_host_owned();
+    let _ = accepted(
+        &mut engine,
+        &host_report(
+            4,
+            "win-a",
+            Some(20),
+            Some(click_select("out-b", &current_b)),
+        ),
+    );
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("click mints the win-b2 pending");
+    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.output.0, "out-b");
+    assert_eq!(pending.workspace, current_b);
+
+    let mut moved = host_report(
+        5,
+        "win-a",
+        Some(21),
+        Some(click_select("out-b", &current_b)),
+    );
+    moved.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-b", "native-b1", 800),
+        host_fact_for("win-b2", "out-b", "native-b2", 900),
+    ];
+    let reply = accepted(&mut engine, &moved);
+    let request = reply
+        .focus_request
+        .expect("click takes effect on the same report");
+    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(request.cmd_seq, Some(21));
+}
+
+#[test]
+fn in_flight_migration_member_held_at_source_keeps_pending() {
+    // The pending target is a member of an in-flight migration whose
+    // target is the pending scope: logical homing deliberately holds
+    // the unarrived member at the flight source, so staged homing
+    // disagrees with the frozen scope while membership (committed at
+    // the migration) names it. That request is live and must survive.
+    let (mut engine, _current_a, current_b, _ring_b) = click_boot_host_owned();
+    // Migrate out-b's workspace to out-a: win-b2 rides the in-flight
+    // migration (membership commits to out-a at acceptance) while
+    // logical homing holds it at the flight source (out-b) until the
+    // host proves arrival.
+    let _ = accepted(
+        &mut engine,
+        &host_report(
+            4,
+            "win-a",
+            Some(20),
+            Some(WorldCommand::MigrateWorkspace {
+                source_output: OutputId("out-b".to_owned()),
+                target_output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(current_b.clone()),
+            }),
+        ),
+    );
+    // Freeze the pending at the flight target scope. No command
+    // path mints this state today: the remembered lanes exclude the
+    // held member (homing at the flight source), a separate-report
+    // Focus scopes by homing (the flight source), and a same-batch
+    // Focus after the migrate executes as a no-op - so the pending
+    // is seeded exactly as a freeze at the committed home would
+    // write it, on top of the real in-flight migration above.
+    engine.world.focus.pending_focus = Some(crate::world_close_focus::PendingFocus {
+        id: "focus-seeded".to_owned(),
+        target: WindowId("win-b2".to_owned()),
+        output: OutputId("out-a".to_owned()),
+        workspace: current_b.clone(),
+        issued_revision: 4,
+        cause: crate::world_report::FocusRequestCause::ExplicitCommand,
+        cmd_seq: Some(20),
+        after_shown: None,
+        feedback: None,
+        recorded_fallback: None,
+    });
+    // Calm report: win-b2's fact still sits on out-b, so logical
+    // homing holds it at the flight source while membership names
+    // the flight target (the pending scope).
+    let reply = accepted(&mut engine, &host_report(6, "win-a", None, None));
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|pending| pending.target.0.as_str()),
+        Some("win-b2"),
+        "in-flight migration member held at source keeps its pending request"
+    );
+    assert_eq!(
+        reply
+            .focus_request
+            .as_ref()
+            .map(|request| request.target.0.as_str()),
+        Some("win-b2"),
+        "the live request is re-emitted"
+    );
+}
+
+#[test]
 fn workspace_click_after_pending_superseded_mints_new_request() {
     // Observed user focus on win-b1 supersedes the pending win-b2
     // request; that recorded focus also becomes the remembered window,

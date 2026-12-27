@@ -1456,14 +1456,47 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
-        // Newcomer admission (and hover/explicit on a fresh lifetime) has
-        // no retained member until `reconcile_members` runs after
-        // publication: staged homing is the truthful scope at mint. Close
-        // keeps its frozen retained-source strictness; other causes accept
-        // either staged or retained homing for the frozen scope.
+        // This report's staged homing first, then retained
+        // membership. Retained membership alone must not keep the
+        // request when this report proves the target left its
+        // frozen scope (reconcile only runs at finish, so
+        // membership still names the old home). The committed-home
+        // map is not consulted: a follow freeze scopes the pending
+        // at the mover's origin, where homing - not the committed
+        // destination - is the truth. One exception: a member of an in-flight transfer
+        // (migration or send-follow) whose target is the frozen
+        // scope is deliberately held at the flight source by
+        // logical homing until arrival, while its membership
+        // already committed to the flight target - that request is
+        // live, not dead. PositiveClose keeps its
+        // frozen retained-source strictness on top of the precedence:
+        // retained membership must still name the scope.
         let core_ok = self.core_homing(&pending.target).as_ref() == Some(&source);
-        let staged_ok = self.world.staged.homing.get(&pending.target) == Some(&source);
-        let homing_ok = core_ok || (staged_ok && pending.cause != FocusRequestCause::PositiveClose);
+        let flight_holds = self.world.settlement.retained.iter().any(|flight| {
+            flight.target.target_output == pending.output
+                && flight.target.target_workspace == pending.workspace
+                && (flight
+                    .members
+                    .iter()
+                    .any(|member| member == &pending.target)
+                    || matches!(
+                        &flight.target.kind,
+                        crate::world_report::TransferKind::Window(subject)
+                            if subject == &pending.target
+                    ))
+        });
+        let effective = self.world.staged.homing.get(&pending.target);
+        let homing_ok = if flight_holds && core_ok {
+            true
+        } else {
+            match effective {
+                Some(home) => {
+                    home == &source
+                        && (pending.cause != FocusRequestCause::PositiveClose || core_ok)
+                }
+                None => core_ok,
+            }
+        };
         if !homing_ok {
             self.world.focus.pending_focus = None;
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();

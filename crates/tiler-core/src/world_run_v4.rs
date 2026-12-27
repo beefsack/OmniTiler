@@ -976,6 +976,8 @@ impl WorldTransaction<'_> {
                     if kind == KIND_CREATION_EXHAUSTED {
                         self.world.focus.batch_base_focus.clear();
                         self.world.focus.batch_command_focus.clear();
+                        self.world.staged.batch_committed_homes.clear();
+                        self.world.staged.batch_committed_homes_live = false;
                         return (V4RunOutcome::Rejected { kind, message }, Vec::new());
                     }
                     *self.world = precommand;
