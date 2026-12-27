@@ -1204,12 +1204,13 @@ export function mergeCreationAttempt(state: CreationLaneState, row: WorldCreatio
     state.retained.creations.push(row);
     state.creationSpent.add(row.op);
     while (state.retained.creations.length > MAX_RETAINED_PER_LANE) {
-        const evicted = state.retained.creations.shift();
-        if (evicted !== undefined) {
-            // L2: an evicted receipt retires its spent-op fence with
-            // it, never wedging the op until the next clearRetained.
-            state.creationSpent.delete(evicted.op);
-        }
+        // L2: the receipt lane stays bounded, but eviction never
+        // retires the spent-op fence: the core never consumed the
+        // evicted attempt, so it republishes the same desire op and
+        // a retired fence would execute a second native creation.
+        // The fence wedges until a proven end (the delivery
+        // retirement gate below or generation rotation), never a retry.
+        state.retained.creations.shift();
     }
 }
 
@@ -1267,14 +1268,57 @@ export function completePendingCreations(state: PendingCreationState, snapshot: 
 // replies also retire -- the source was admitted and consumed -- they
 // are only barred from applying targets.
 
-function retireDelivered(state: RuntimeState, delivered: RetainedAttempts): void {
+export function retireDelivered(state: RuntimeState, delivered: RetainedAttempts, reply: WorldReply, accepted: boolean): void {
     state.retained.frames = state.retained.frames.filter((row) => !delivered.frames.includes(row));
     state.retained.members = state.retained.members.filter((row) => !delivered.members.includes(row));
     state.retained.views = state.retained.views.filter((row) => !delivered.views.includes(row));
     state.retained.states = state.retained.states.filter((row) => !delivered.states.includes(row));
     state.retained.creations = state.retained.creations.filter((row) => !delivered.creations.includes(row));
-    for (const row of delivered.creations) {
-        state.creationSpent.delete(row.op);
+    // Refused view attempts die on incorporation: the broker
+    // settles a refused flight permanently, even when the attempt
+    // was incorporated under a hidden scope (conformance-pinned);
+    // a bound reply proves incorporation whether fresh or stale.
+    // Clearing unproven alone can never re-enable a write: the
+    // fence still retires only when every evidencing lane is
+    // absent, and every dispatch lane draws from those lanes.
+    // Threw outcome is unknown and stays retained core-side, so
+    // threw spends get no death proof - only live arrival or
+    // generation rotation ends them.
+    for (const row of delivered.views) {
+        if (row.disposition.kind === "called" && row.disposition.setter === "refused") {
+            state.viewUnproven.delete(row.op);
+        }
+    }
+    // Creation spends retire on proven ends only (KDE 51eb42db
+    // parity): incorporation alone is not an end - the spend stays
+    // while this reply still publishes the desire, a replacement
+    // receipt still rides the retained lane, or a deferred receipt
+    // is still pending, and a still-published desire can never
+    // re-execute under this apply. Reply authority gates every
+    // retirement: a held output row may hide its creations (the
+    // style-held output's desires are filtered publish-side) or
+    // suppress scopes (incomplete inventory), so absence in a
+    // reply carrying any held output proves no desire end.
+    // One scan, only when it can retire something: a clean
+    // authoritative reply and a nonempty spent set. Accepted
+    // replies retire every spend the lanes no longer evidence (a
+    // spend delivered while its desire was still published has no
+    // later row to retire it when the desire ends); stale replies
+    // retire only spends whose rows this delivery incorporated,
+    // exactly as the delivered-row lane retirement above.
+    if (state.creationSpent.size > 0 && reply.outputs.length > 0 && reply.outputs.every((row) => row.hold === "")) {
+        const desiredOps = new Set(reply.nativeCreations.map((desire) => desire.op));
+        const pendingOps = new Set(state.pendingCreations.map((deferred) => deferred.op));
+        const retainedOps = new Set(state.retained.creations.map((row) => row.op));
+        const deliveredOps = accepted ? null : new Set(delivered.creations.map((row) => row.op));
+        for (const op of state.creationSpent) {
+            if (deliveredOps !== null && !deliveredOps.has(op)) {
+                continue;
+            }
+            if (!desiredOps.has(op) && !pendingOps.has(op) && !retainedOps.has(op)) {
+                state.creationSpent.delete(op);
+            }
+        }
     }
     state.retained.focus = state.retained.focus.filter((row) => !delivered.focus.includes(row));
 }
@@ -2268,7 +2312,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     // waiter parked until the next native event.
                     void parkWaitWake(state);
                 }
-                retireDelivered(state, delivered);
+                retireDelivered(state, delivered, value.reply, !value.staleReply);
                 acceptReport();
                 if (pendingGesture !== null) {
                     tracker?.acknowledgePending(pendingGesture);

@@ -387,11 +387,27 @@ export function applyHost(state: RuntimeState): ApplyHost {
         inventoryComplete: (): boolean => state.lastObserved?.complete === true,
         creationSpent: (op: string): boolean => state.creationSpent.has(op),
         viewDispatched: (op: string): boolean => state.viewDispatched.has(op),
-        markViewDispatched: (op: string): void => { state.viewDispatched.add(op); },
+        markViewDispatched: (op: string, out: string, wsNative: string): void => {
+            state.viewDispatched.add(op);
+            state.viewUnproven.set(op, { out, ws: wsNative });
+        },
+        unprovenViews: (): ReadonlyMap<string, { readonly out: string; readonly ws: string }> => state.viewUnproven,
+        noteViewApplied: (op: string, out: string): void => {
+            state.viewUnproven.delete(op);
+            state.appliedViewTarget.set(out, op);
+        },
         pruneViewDispatched: (transfers, retainOp?: string): void => {
             if (state.viewDispatched.size === 0) {
                 return;
             }
+            // Proven ends only (KDE 51eb42db parity): an op stays
+            // fenced while the reply still publishes it, a retained
+            // view attempt evidences it, it is unproven (dispatched
+            // but never read back showing the target - the core hides
+            // static standalone views from transfers, so absence
+            // there proves nothing), or it is an output's latest
+            // proven applied op. Everything else has settled or been
+            // superseded core-side and is never republished.
             const liveOps = new Set<string>();
             for (const { op } of transfers) {
                 liveOps.add(op);
@@ -399,9 +415,43 @@ export function applyHost(state: RuntimeState): ApplyHost {
             if (retainOp !== undefined && retainOp !== "") {
                 liveOps.add(retainOp);
             }
+            for (const row of state.retained.views) {
+                liveOps.add(row.op);
+            }
+            for (const op of state.viewUnproven.keys()) {
+                liveOps.add(op);
+            }
+            for (const op of state.appliedViewTarget.values()) {
+                liveOps.add(op);
+            }
             for (const op of state.viewDispatched) {
                 if (!liveOps.has(op)) {
                     state.viewDispatched.delete(op);
+                }
+            }
+        },
+        pruneMemberAttempted: (transfers): void => {
+            if (state.memberAttempted.size === 0) {
+                return;
+            }
+            // Proven ends only: a spend stays fenced while its op is
+            // still published (held flights included - window and
+            // migration transfers are never hidden by the core) or a
+            // retained member attempt for the same (op, window) still
+            // rides the report lane. Absence with no evidence proves
+            // settlement or supersession (op ids are never reused).
+            const liveOps = new Set<string>();
+            for (const { op } of transfers) {
+                liveOps.add(op);
+            }
+            const evidenced = new Set<string>();
+            for (const row of state.retained.members) {
+                evidenced.add(`${row.op}/${row.win}`);
+            }
+            for (const key of state.memberAttempted) {
+                const op = key.slice(0, key.indexOf("/"));
+                if (!liveOps.has(op) && !evidenced.has(key)) {
+                    state.memberAttempted.delete(key);
                 }
             }
         },

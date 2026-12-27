@@ -457,7 +457,25 @@ export interface RuntimeState {
     creationSpent: Set<string>;
     // Follow-view ops already dispatched this generation (armed
     // before the native activation; spend-once per operation).
+    // Retired at apply start only on proven ends (see the
+    // pruneViewDispatched closure in shell-host.ts): published,
+    // evidenced, unproven, and latest-applied ops stay fenced.
     viewDispatched: Set<string>;
+    // View ops dispatched but not yet proven applied (post readback
+    // did not show the target), keyed by op with the dispatched
+    // (output, native target) recorded at mark time: the core omits
+    // a static standalone view from transfers while selector
+    // authority is unproved, so lane absence alone can never retire
+    // these fences - a later redesignation republishing the same op
+    // would retry the native write. Retained until proven applied
+    // (dispatch readback or late live arrival), refused-delivery
+    // death, or generation rotation (KDE unprovenViewOps precedent,
+    // 51eb42db). The recorded target lets any live-arrival proof
+    // run per output even after the op settles absent or held.
+    viewUnproven: Map<string, { readonly out: string; readonly ws: string }>;
+    // Latest proven-applied view op per output: retains that op's
+    // fence until a newer op proves applied for the same output.
+    appliedViewTarget: Map<string, string>;
     // Owned member sends already spent this generation, keyed
     // `${op}/${win}` and armed immediately before the first
     // monitor move or the no-call receipt, so a possibly
@@ -691,6 +709,8 @@ export function createState(): RuntimeState {
         retained: { frames: [], members: [], views: [], states: [], creations: [], focus: [] },
         creationSpent: new Set<string>(),
         viewDispatched: new Set<string>(),
+        viewUnproven: new Map(),
+        appliedViewTarget: new Map(),
         memberAttempted: new Set<string>(),
         replyHomes: new Map<string, { readonly out: string; readonly ws: string }>(),
         pendingCreations: [],
@@ -810,6 +830,8 @@ export function clearRetained(state: RuntimeState): void {
     state.retained = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
     state.creationSpent.clear();
     state.viewDispatched.clear();
+    state.viewUnproven.clear();
+    state.appliedViewTarget.clear();
     state.memberAttempted.clear();
     state.replyHomes.clear();
     state.pendingCreations = [];

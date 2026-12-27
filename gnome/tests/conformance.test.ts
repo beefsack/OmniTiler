@@ -15,6 +15,7 @@ import { dirname, join, resolve } from "node:path";
 
 import {
     buildWorldReportV4InnerJson,
+    cmdSelectNumbered,
     cmdSendDirectional,
     cmdSendNumbered,
     cmdToggleMaximize,
@@ -27,6 +28,7 @@ import {
     type WorldCommand,
     type WorldFrameAttempt,
     type WorldReply,
+    type WorldViewAttempt,
     type WorldReportV4Input,
 } from "../../ts/world-client/src/index";
 import {
@@ -1257,6 +1259,198 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             const a2 = frameOf(cap2.value.reply, "win-a");
             assert.ok(a2 !== null, "survivor keeps a tiling target");
             assert.notDeepEqual(a2, a1, "survivor reflows onto the freed space");
+        } finally {
+            await transport.close();
+        }
+    });
+
+    // Shared claim-6 standalone-view fixture: a primary-only client
+    // over two screens whose native rows both read
+    // [native-a1, native-a2] current native-a1, a report builder
+    // (attempt dispositions mapped to `setter`), and an ok-asserting
+    // capture helper.
+    const standaloneViewRig = async (transport: BrokerEvalTransport) => {
+        const client = clientFor(transport, capabilities({ nativeSelectorScope: "primary-only", nativeDynamicRoster: false }));
+        const hs = await client.handshake();
+        assert.equal(hs.status, "ok", JSON.stringify(hs));
+        const st = await client.settings([["gap", 8], ["outer", 8]]);
+        assert.equal(st.status, "ok", JSON.stringify(st));
+        const viewReport = (primary: string | null, viewAttempts: WorldViewAttempt[], setter: "accepted" | "refused" | "threw" = "accepted"): WorldReportV4Input => {
+            const base = reportInput();
+            const winA = base.windows[0] as WorldReportV4Input["windows"][number];
+            const nativeRow = (out: string) => ({
+                out,
+                order: ["native-a1", "native-a2"],
+                current: "native-a1",
+                occupancy: [{ native: "native-a1", count: 1 }, { native: "native-a2", count: null }],
+            });
+            return {
+                ...base,
+                screens: [
+                    { ...(base.screens[0] as WorldReportV4Input["screens"][number]), out: "out-a" },
+                    {
+                        out: "out-b",
+                        full: { x: 1920, y: 0, w: 1920, h: 1080 },
+                        work: { x: 1920, y: 0, w: 1920, h: 1040 },
+                        complete: true, scale: 1,
+                        manufacturer: null, model: null, serial: null, connector: null,
+                    },
+                ],
+                windows: [
+                    { ...winA, out: "out-a", nativeWsV4: "native-a1" },
+                    { ...winA, win: "win-b", out: "out-b", nativeWsV4: "native-a1", rectV4: { x: 1928, y: 8, w: 800, h: 600 } },
+                ],
+                native: [nativeRow("out-a"), nativeRow("out-b")],
+                ...(primary === null ? {} : { primary }),
+                actionOutputs: ["out-a", "out-b"],
+                presentation: {
+                    ...base.presentation,
+                    pagerOrder: ["native-a1"],
+                    pagerFrames: [
+                        { win: "win-a", live: { x: 0, y: 0, w: 800, h: 600 } },
+                        { win: "win-b", live: { x: 1928, y: 8, w: 800, h: 600 } },
+                    ],
+                },
+                viewAttempts: viewAttempts.map((row) => ({ ...row, disposition: { kind: "called" as const, setter } })),
+            };
+        };
+        const capture = async (label: string, input: WorldReportV4Input, commands?: Parameters<typeof client.capture>[1]) => {
+            const inner = buildWorldReportV4InnerJson(input);
+            assert.ok(inner !== null, `${label} report encodes`);
+            const cap = commands === undefined ? await client.capture(inner) : await client.capture(inner, commands);
+            assert.equal(cap.status, "ok", `${label}: ${JSON.stringify(cap)}`);
+            if (cap.status !== "ok") {
+                throw new Error(label);
+            }
+            return cap.value;
+        };
+        return { viewReport, capture };
+    };
+
+    it("hides a retained standalone view while primary authority is unproved and republishes the same op", async () => {
+        // Claim 6 wire pin (real broker): a standalone view dispatched
+        // on the proved primary and reported accepted-but-unlanded is
+        // retained held core-side. While selector authority is
+        // unproved (primary undesignated across two screens) the
+        // publish lane omits the op from transfers entirely, yet
+        // outputs.view still names the target - absence is a hidden
+        // scope, not a settlement. Redesignating the primary
+        // republishes the SAME op. The GNOME spend-once guard must
+        // therefore survive the hidden replies (bridge regression).
+        const transport = BrokerEvalTransport.start("gnome");
+        try {
+            const { viewReport, capture } = await standaloneViewRig(transport);
+            await capture("boot", viewReport("out-a", []));
+            const select = cmdSelectNumbered("out-a", 2);
+            assert.ok(select !== null);
+            const dispatched = await capture("select", viewReport("out-a", []), { inlineCommands: [select] });
+            const viewTransfer = dispatched.reply.transfers.find((t) => t.kind === "view");
+            assert.ok(viewTransfer !== undefined, "select publishes a standalone view transfer");
+            assert.equal(viewTransfer.out, "out-a");
+            const settled = await capture("accepted-unlanded", viewReport("out-a", [{
+                op: viewTransfer.op,
+                out: viewTransfer.out,
+                ws: viewTransfer.ws,
+                disposition: { kind: "called", setter: "accepted" },
+                pre: { kind: "native", out: "out-a", ws: "native-a1" },
+                post: { kind: "native", out: "out-a", ws: "native-a1" },
+                base: { kind: "native", out: "out-a", ws: "native-a1" },
+                attemptMs: dispatched.clock,
+            }]));
+            const held = settled.reply.transfers.find((t) => t.op === viewTransfer.op);
+            assert.ok(held !== undefined, "accepted-unlanded view op is retained");
+            assert.equal(held.held, true, "unproven view op publishes held");
+            const hidden = await capture("undesignated", viewReport(null, []));
+            assert.equal(
+                hidden.reply.transfers.some((t) => t.op === viewTransfer.op),
+                false,
+                "unproved authority hides the retained view op from transfers",
+            );
+            assert.equal(
+                hidden.reply.outputs.find((o) => o.out === "out-a")?.view,
+                viewTransfer.ws,
+                "outputs.view still names the retained target while hidden",
+            );
+            assert.equal(hidden.reply.focusRequest, null);
+            const republished = await capture("redesignated", viewReport("out-a", []));
+            const again = republished.reply.transfers.find((t) => t.op === viewTransfer.op);
+            assert.ok(again !== undefined, "redesignation republishes the same op");
+            assert.equal(again.held, true);
+        } finally {
+            await transport.close();
+        }
+    });
+
+    it("settles a refused standalone view permanently while a threw view is retained, both reported while primary authority is unproved", async () => {
+        // Claim 6 blocker premise (real broker): a refused view
+        // attempt incorporated while the publish lane hides the
+        // retained op (primary undesignated) settles the flight for
+        // good - redesignation does not republish it and
+        // outputs.view reverts. That incorporation is the death
+        // proof for refused spends. A threw attempt is NOT settled
+        // the same way: its outcome is unknown, the flight stays
+        // retained, and redesignation republishes the same op - no
+        // safe death proof exists for threw, only late landing.
+        const transport = BrokerEvalTransport.start("gnome");
+        try {
+            const { viewReport, capture } = await standaloneViewRig(transport);
+            await capture("boot", viewReport("out-a", [], "refused"));
+            const select = cmdSelectNumbered("out-a", 2);
+            assert.ok(select !== null);
+            const dispatched = await capture("select", viewReport("out-a", [], "refused"), { inlineCommands: [select] });
+            const viewTransfer = dispatched.reply.transfers.find((t) => t.kind === "view");
+            assert.ok(viewTransfer !== undefined, "select publishes a standalone view transfer");
+            const refusal = (setter: "refused" | "threw"): WorldViewAttempt => ({
+                op: viewTransfer.op,
+                out: viewTransfer.out,
+                ws: viewTransfer.ws,
+                disposition: { kind: "called", setter },
+                pre: { kind: "native", out: "out-a", ws: "native-a1" },
+                post: { kind: "native", out: "out-a", ws: "native-a1" },
+                base: { kind: "native", out: "out-a", ws: "native-a1" },
+                attemptMs: dispatched.clock,
+            });
+            const hidden = await capture("refused-hidden", viewReport(null, [refusal("refused")], "refused"));
+            assert.equal(hidden.reply.transfers.some((t) => t.op === viewTransfer.op), false, "op hidden while authority unproved");
+            const back = await capture("redesignated", viewReport("out-a", [], "refused"));
+            assert.equal(
+                back.reply.transfers.some((t) => t.op === viewTransfer.op),
+                false,
+                "refused op never republishes after redesignation",
+            );
+            assert.notEqual(
+                back.reply.outputs.find((o) => o.out === "out-a")?.view,
+                viewTransfer.ws,
+                "outputs.view reverts once the refusal settles the flight",
+            );
+            // Threw does not settle: unknown outcome, retained flight.
+            const select2 = cmdSelectNumbered("out-a", 2);
+            assert.ok(select2 !== null);
+            const dispatched2 = await capture("select-2", viewReport("out-a", [], "threw"), { inlineCommands: [select2] });
+            const viewTransfer2 = dispatched2.reply.transfers.find((t) => t.kind === "view");
+            assert.ok(viewTransfer2 !== undefined, "second select publishes a fresh view op");
+            const thrown: WorldViewAttempt = {
+                op: viewTransfer2.op,
+                out: viewTransfer2.out,
+                ws: viewTransfer2.ws,
+                disposition: { kind: "called", setter: "threw" },
+                pre: { kind: "native", out: "out-a", ws: "native-a1" },
+                post: { kind: "native", out: "out-a", ws: "native-a1" },
+                base: { kind: "native", out: "out-a", ws: "native-a1" },
+                attemptMs: dispatched2.clock,
+            };
+            await capture("threw-hidden", viewReport(null, [thrown], "threw"));
+            const back2 = await capture("redesignated-2", viewReport("out-a", [], "threw"));
+            assert.equal(
+                back2.reply.transfers.some((t) => t.op === viewTransfer2.op),
+                true,
+                "threw op is retained and republishes after redesignation",
+            );
+            assert.equal(
+                back2.reply.outputs.find((o) => o.out === "out-a")?.view,
+                viewTransfer2.ws,
+                "outputs.view still names the retained target after a throw",
+            );
         } finally {
             await transport.close();
         }

@@ -755,6 +755,21 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
     // unrelated follow/policy/refill apply can never defocus.
     const selectionViews: Array<{ out: string; ws: string }> = [];
 
+    // Late-arrival proof, before every write guard below: a
+    // dispatched view whose readback did not show the target may
+    // land after the fact. Live arrival (the per-scope read)
+    // proves it applied without another write, even when the op
+    // is held, settled absent, or no lane reaches it again.
+    try {
+        for (const [op, target] of host.unprovenViews?.() ?? []) {
+            if (target.ws !== "" && liveScopeShows(host, target.out, target.ws)) {
+                host.noteViewApplied?.(op, target.out);
+            }
+        }
+    } catch (error) {
+        void error;
+    }
+
     // One shared dispatch for every view activation (follow,
     // post-retirement follow, standalone): sample the selector and
     // the proved primary live at this dispatch point, apply the
@@ -819,10 +834,20 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             return false;
         }
         if (alreadyDispatched) {
+            // Live arrival since the dispatch readback proves this
+            // op landed; record it (no write) instead of leaving
+            // the fence unproven forever.
+            try {
+                if (liveScopeShows(host, req.out, req.targetNative)) {
+                    host.noteViewApplied?.(req.op, req.out);
+                }
+            } catch (error) {
+                void error;
+            }
             return false;
         }
         try {
-            host.markViewDispatched?.(req.op);
+            host.markViewDispatched?.(req.op, req.out, req.targetNative);
         } catch (error) {
             void error;
             return false;
@@ -907,6 +932,15 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             void error;
             postRef = null;
         }
+        // Proven application ends the op's unproven retention; the
+        // applied target then retains the fence until superseded.
+        if (postRef !== null && postRef.out === req.out && postRef.ws === req.targetNative) {
+            try {
+                host.noteViewApplied?.(req.op, req.out);
+            } catch (error) {
+                void error;
+            }
+        }
         out.views.push({
             op: req.op,
             out: req.out,
@@ -967,6 +1001,14 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             continue;
         }
         if (liveScopeShows(host, transfer.out, targetNative)) {
+            // Already showing proves this op applied (KDE parity):
+            // record it so unproven retention ends and the applied
+            // target owns the fence from here.
+            try {
+                host.noteViewApplied?.(transfer.op, transfer.out);
+            } catch (error) {
+                void error;
+            }
             continue;
         }
         dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative, selectionSwitch: false });

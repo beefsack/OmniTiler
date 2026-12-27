@@ -151,10 +151,26 @@ export interface ApplyHost {
     // re-activates under the same retained operation, mirroring
     // KWin's dispatchedOps. Cleared with the generation.
     readonly viewDispatched?: (op: string) => boolean;
-    readonly markViewDispatched?: (op: string) => void;
-    // Retire dispatched ops core no longer publishes (see the prune
-    // in applyWorldReply); absent reads as retain-to-generation-end.
+    // Arm the spend fence; out/wsNative record the dispatched
+    // target so late live arrival can prove the op per output.
+    readonly markViewDispatched?: (op: string, out: string, wsNative: string) => void;
+    // Ops dispatched but not yet proven applied, keyed by op with
+    // their recorded (out, native target).
+    readonly unprovenViews?: () => ReadonlyMap<string, { readonly out: string; readonly ws: string }>;
+    // Proven view application (post readback shows the target, or the
+    // target already showed live): ends the op's unproven retention
+    // and records it as the output's latest applied view op.
+    // Absent reads as never proven (fences retain to generation end).
+    readonly noteViewApplied?: (op: string, out: string) => void;
+    // Retire dispatched ops on proven ends only (see the prune in
+    // applyWorldReply): ops still published, evidenced by a retained
+    // attempt, unproven, or latest-applied stay fenced; absent reads
+    // as retain-to-generation-end.
     readonly pruneViewDispatched?: (transfers: WorldReply["transfers"], retainOp?: string) => void;
+    // Retire owned member spends on proven ends only: spends whose op
+    // is absent from the accepted reply's transfers with no retained
+    // member attempt retire; absent reads as retain-to-generation-end.
+    readonly pruneMemberAttempted?: (transfers: WorldReply["transfers"]) => void;
     readonly log?: OmnitilerLogger;
 }
 

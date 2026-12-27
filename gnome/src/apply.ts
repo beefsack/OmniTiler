@@ -61,22 +61,31 @@ export function applyWorldReply(
     const log: OmnitilerLogger = host.log ?? silentLogger;
     const out: ApplyOutcome = { deferredOverview: false, stopped: false, focusFeedback: null, frames: [], members: [], views: [], states: [], creations: [], deferredCreations: [] };
 
-    // Bound dispatched-op retention to live operations, before and
+    // Bound dispatched-op retention on proven ends only, before and
     // independent of the overview veto below: retention depends only
     // on publication completeness, never on actuation. Production
     // only reaches apply on a fresh ready non-stale publication
     // (the capture loop gates both), where transfers projects every
     // retained window flight - held and follow-stripped alike; only
-    // a static standalone view is omitted. The frozen afterShown op
-    // is retained explicitly: a post-retirement follow may still park
-    // its dispatched view guard after the Window flight retires. An op
-    // absent there (and not the retained afterShown op) has
-    // settled or been superseded and is never republished
-    // (operation ids are not reused), so its spend-once guard
-    // retires. Flights temporarily omitted from incomplete or stale
-    // replies never reach apply, so omission alone never prunes.
+    // a static standalone view is omitted (static scope, or selector
+    // authority unproved). The frozen afterShown op is retained
+    // explicitly: a post-retirement follow may still park its
+    // dispatched view guard after the Window flight retires. An op
+    // absent from every lane with no retained attempt and no
+    // unproven or latest-applied retention has settled or been
+    // superseded and is never republished (operation ids are not
+    // reused), so its spend-once guard retires. Flights temporarily
+    // omitted from incomplete or stale replies never reach apply, so
+    // omission alone never prunes; the same proven-end rule bounds
+    // the owned member spends (window/migration transfers, unlike
+    // standalone views, are never hidden).
     try {
         host.pruneViewDispatched?.(reply.transfers, reply.focusRequest?.afterShown?.op);
+    } catch (error) {
+        void error;
+    }
+    try {
+        host.pruneMemberAttempted?.(reply.transfers);
     } catch (error) {
         void error;
     }

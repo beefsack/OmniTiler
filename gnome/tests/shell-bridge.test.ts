@@ -20,7 +20,7 @@ import { parseDisplayConfigMonitors } from "../src/display-config";
 import { createOmnitilerLogger } from "../src/log";
 import { captureObservation, normalizeScopeClassList, outputIdForConnector, WorkspaceLifetimeIds } from "../src/observe";
 import { primaryOutputId } from "../src/report";
-import { gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
+import { clearRetained, gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
 import { applyHost as realApplyHost, shellHost as realShellHost } from "../src/shell-host";
 import { overview as overviewFake } from "./gjs/main";
 import type { WorldAfterShown, WorldInlineResult, WorldReply } from "../../ts/world-client/src/index";
@@ -2986,7 +2986,7 @@ describe("follow send view actuation", () => {
                 },
             },
         });
-        return { win, wsA1, wsA2, host, observed, reply, state };
+        return { win, wsA1, wsA2, host, observed, reply, state, runtime };
     }
 
     it("switches to the follow target view under the window operation once homed", () => {
@@ -3113,22 +3113,28 @@ describe("follow send view actuation", () => {
         // The op still lives in the retained publication, so its
         // guard is retained: omission never prunes (prod apply only
         // runs on complete publications; incomplete/stale replies
-        // never reach it). A later complete publication without the
-        // op proves settlement/supersession and retires the guard.
+        // never reach it).
         assert.deepEqual([...rig.state.dispatched], ["op-20"]);
         // A publication without the flight still retains the guard
-        // while its frozen afterShown op lives; only once the
-        // selection itself settles does the guard retire.
+        // while its frozen afterShown op lives.
         const settled = replyShell(rig.reply.windows, { ...rig.reply, transfers: [] });
         applyWorldReply(rig.host, settled, rig.observed, false);
         assert.deepEqual([...rig.state.dispatched], ["op-20"]);
+        // The threw dispatch never proved applied, so lane absence
+        // (flight settled, selection gone) is still not a proven end
+        // for the guard: it retains while unproven and clears only
+        // on proven application or generation rotation (claim 6 /
+        // 51eb42db parity). Retrying the native write is never the
+        // retirement mechanism.
         const done = replyShell(rig.reply.windows, {
             ...rig.reply,
             transfers: [],
             focusRequest: null,
         });
         applyWorldReply(rig.host, done, rig.observed, false);
-        assert.equal(rig.state.dispatched.size, 0);
+        assert.deepEqual([...rig.state.dispatched], ["op-20"], "unproven guard survives lane absence");
+        clearRetained(rig.runtime);
+        assert.equal(rig.state.dispatched.size, 0, "generation rotation clears the unproven guard");
     });
 
     it("prunes dispatched retention even when overview defers actuation", () => {
@@ -3332,6 +3338,133 @@ describe("follow send view actuation", () => {
         const fresh = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(rig.state.activateCalls, 2);
         assert.equal(fresh.views.length, 1);
+    });
+
+    it("keeps an unproven standalone view guard through a PrimaryOnly-hidden reply and never re-activates on republication", () => {
+        // Claim 6 / 51eb42db parity: lane absence is not a proven end.
+        // The real broker omits a retained standalone view transfer
+        // while selector authority is unproved (primary undesignated:
+        // every output reads static) yet keeps outputs.view naming the
+        // target, and republishes the same op on redesignation
+        // (pinned in conformance.test.ts). An accepted-but-unlanded
+        // dispatch is unproven (post names the old workspace), so its
+        // guard must survive the hidden reply and fence the
+        // republication instead of writing a second activation.
+        const rig = followRig({ transferRetired: true });
+        rig.reply.transfers = [{ op: "op-view-hide", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        rig.reply.focusRequest = null;
+        rig.wsA2.activate = (): void => { rig.state.activateCalls += 1; };
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.equal(first.views.length, 1);
+        assert.deepEqual(first.views[0]?.post, { kind: "native", out: "o-A", ws: "wa1" });
+        assert.equal(rig.state.dispatched.has("op-view-hide"), true);
+        const hidden = replyShell(rig.reply.windows, { ...rig.reply, transfers: [], focusRequest: null });
+        applyWorldReply(rig.host, hidden, rig.observed, false);
+        assert.equal(rig.state.dispatched.has("op-view-hide"), true, "hidden transfer scope is not a proven end");
+        const republished = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1, "republication never retries the native write");
+        assert.equal(republished.views.length, 0);
+    });
+
+    it("retires a proven view guard only once a newer view applies for the output", () => {
+        const rig = followRig({ transferRetired: true });
+        rig.reply.focusRequest = null;
+        rig.reply.transfers = [{ op: "op-view-1", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(first.views.length, 1);
+        assert.equal(rig.state.dispatched.has("op-view-1"), true);
+        // A fresh op for the same workspace is a new desire and lands;
+        // the proven applied target moves retention to it.
+        rig.state.view = { out: "o-A", ws: "wa1" };
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.op = "op-view-2";
+        const second = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(second.views.length, 1);
+        const settled = replyShell(rig.reply.windows, { ...rig.reply, transfers: [], focusRequest: null });
+        applyWorldReply(rig.host, settled, rig.observed, false);
+        assert.equal(rig.state.dispatched.has("op-view-1"), false, "superseded proven guard retires");
+        assert.equal(rig.state.dispatched.has("op-view-2"), true, "latest applied target stays fenced");
+    });
+
+    it("retires owned member spends only after the transfer settles and its attempt is delivered", () => {
+        // Claim 6 / 51eb42db parity for the owned member guard: a spend
+        // retires only on a proven end (op absent from the accepted
+        // reply and no retained member attempt), never while the
+        // transfer is still published or its receipt still rides the
+        // retained lane. Driven through the production shell-host
+        // closures over a real RuntimeState.
+        const rig = followRig();
+        const runtime = rig.runtime;
+        rig.host.markMemberAttempted?.("op-m1", "50");
+        rig.host.markMemberAttempted?.("op-m2", "50");
+        runtime.retained.members.push({
+            op: "op-m1", win: "50", out: "o-A", ws: "ws-a2",
+            disposition: { kind: "already-at-target" }, pre: null, post: null, attemptMs: "1",
+        } as never);
+        const base = rig.reply.transfers[0];
+        assert.ok(base !== undefined && base.kind === "window");
+        const published = replyShell(rig.reply.windows, {
+            ...rig.reply,
+            transfers: [{ ...base, op: "op-m2", follow: false }],
+            focusRequest: null,
+        });
+        applyWorldReply(rig.host, published, rig.observed, false);
+        assert.equal(runtime.memberAttempted.has("op-m1/50"), true, "outstanding member attempt retains the spend");
+        assert.equal(runtime.memberAttempted.has("op-m2/50"), true, "published transfer retains the spend");
+        runtime.retained.members = [];
+        const settled = replyShell(rig.reply.windows, { ...rig.reply, transfers: [], focusRequest: null });
+        applyWorldReply(rig.host, settled, rig.observed, false);
+        assert.equal(runtime.memberAttempted.has("op-m1/50"), false, "delivered attempt plus settled transfer retires the spend");
+        assert.equal(runtime.memberAttempted.has("op-m2/50"), false, "settled transfer retires the spend");
+    });
+
+    it("proves a late-landed standalone view from live arrival and retires it once superseded", () => {
+        // Claim 6 blocker: an accepted dispatch whose readback still
+        // names the old workspace is unproven. When the native view
+        // lands late (after readback), live arrival is the proof -
+        // the guard must record it applied without a second write,
+        // whether the op is republished or already settled absent.
+        // The proven fence then retires when a newer view applies.
+        const rig = followRig({ transferRetired: true });
+        rig.reply.focusRequest = null;
+        rig.reply.transfers = [{ op: "op-late-1", kind: "view", win: "", out: "o-A", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }];
+        rig.wsA2.activate = (): void => { rig.state.activateCalls += 1; };
+        const first = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1);
+        assert.deepEqual(first.views[0]?.post, { kind: "native", out: "o-A", ws: "wa1" }, "readback unlanded: unproven");
+        assert.equal(rig.runtime.viewUnproven.has("op-late-1"), true, "unlanded dispatch arms unproven retention");
+        // The activation lands late; the live view now shows the
+        // target. Republication reaches the spend guard: no second
+        // write, and live arrival proves the op applied.
+        rig.state.view = { out: "o-A", ws: "wa2" };
+        const republished = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(rig.state.activateCalls, 1, "late landing never rewrites");
+        assert.equal(republished.views.length, 0);
+        assert.equal(rig.runtime.viewUnproven.has("op-late-1"), false, "live arrival proves the late-landed op");
+        assert.equal(rig.state.dispatched.has("op-late-1"), true, "applied target retains the fence");
+        // Core settles the landed flight: the op leaves transfers.
+        const settled = replyShell(rig.reply.windows, { ...rig.reply, transfers: [], focusRequest: null });
+        applyWorldReply(rig.host, settled, rig.observed, false);
+        assert.equal(rig.state.dispatched.has("op-late-1"), true, "latest applied target stays fenced after settlement");
+        // A newer view op for the same output applies: supersession
+        // retires the late-landed fence.
+        rig.state.view = { out: "o-A", ws: "wa1" };
+        rig.wsA2.activate = (time: number): void => {
+            rig.state.activateCalls += 1;
+            rig.wsA2.activatedAt = time;
+            rig.state.view = { out: "o-A", ws: "wa2" };
+        };
+        const transfer = rig.reply.transfers[0];
+        assert.ok(transfer !== undefined);
+        transfer.op = "op-late-2";
+        const second = applyWorldReply(rig.host, rig.reply, rig.observed, false);
+        assert.equal(second.views.length, 1, "newer op dispatches and lands");
+        const settled2 = replyShell(rig.reply.windows, { ...rig.reply, transfers: [], focusRequest: null });
+        applyWorldReply(rig.host, settled2, rig.observed, false);
+        assert.equal(rig.state.dispatched.has("op-late-1"), false, "superseded late-landed guard retires");
+        assert.equal(rig.state.dispatched.has("op-late-2"), true, "latest applied target stays fenced");
     });
 
     it("holds a secondary-output view silently when the selector read is unreadable", () => {
