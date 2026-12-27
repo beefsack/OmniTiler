@@ -958,6 +958,26 @@ impl WorldTransaction<'_> {
             })
             .collect();
         self.note_command(command_seq);
+        if shared && changed {
+            // One linked view: a newer Shared selection also supersedes
+            // pending View flights on non-live siblings, whose stale
+            // flight would otherwise mask the linked view on return.
+            // Retire here (at the newer selection), not at disconnect:
+            // flights with no newer selection still complete on return.
+            while let Some(out) = self
+                .world
+                .settlement
+                .retained
+                .iter()
+                .find(|retained| {
+                    retained.target.kind == TransferKind::View
+                        && !affected.contains(&retained.target.target_output)
+                })
+                .map(|retained| retained.target.target_output.clone())
+            {
+                self.supersede_views_on(std::slice::from_ref(&out));
+            }
+        }
         // Atomic per-output view plan from the pre-command observations:
         // only an eligible standalone selection on a capability-enabled host
         // may name a detached destination. Each affected output's logical

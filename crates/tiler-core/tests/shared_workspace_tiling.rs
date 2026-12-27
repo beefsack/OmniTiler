@@ -12,7 +12,8 @@ use tiler_core::world_engine::WorldEngine;
 use tiler_core::world_report::{
     AuthorityScope, HeldScreenRow, HeldWindowRow, NativeObservation, NativeWorkspaceFact,
     PresentationIngressV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
-    ScreenReport, TilingMode, WindowFact, WorldCommand, WorldReplyV4, WorldReportV4,
+    ScreenReport, TilingMode, TransferKind, TransferTargetV4, WindowFact, WorldCommand,
+    WorldReplyV4, WorldReportV4,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -196,6 +197,14 @@ fn view_of(reply: &WorldReplyV4, output: &str) -> Option<String> {
         .iter()
         .find(|row| row.output.0 == output)
         .and_then(|row| row.logical_view.clone())
+}
+
+fn view_transfer(reply: &WorldReplyV4, output: &str) -> Option<TransferTargetV4> {
+    reply
+        .transfers
+        .iter()
+        .find(|row| row.kind == TransferKind::View && row.target_output.0 == output)
+        .cloned()
 }
 
 fn tiling_of(reply: &WorldReplyV4, output: &str, workspace: &str) -> Option<TilingMode> {
@@ -2439,6 +2448,15 @@ fn shared_return_select_on_first_report_survives_carrier_return() {
         view_a, adopted_view,
         "premise: out-a's first-report selection succeeded (moved past adopted view)"
     );
+    let newer = view_transfer(&returned, "out-a").expect("out-a's newer View flight");
+    assert_eq!(newer.operation_id, "op-1004");
+    assert_eq!(newer.command_seq, Some(1004));
+    assert_eq!(newer.target_workspace, view_a);
+    assert_eq!(
+        view_transfer(&returned, "out-b"),
+        None,
+        "pre-gap out-b flight (op-1002) retired at the newer selection"
+    );
     let back = step(
         &mut engine,
         5,
@@ -2452,6 +2470,18 @@ fn shared_return_select_on_first_report_survives_carrier_return() {
         Some(view_a.as_str()),
         "out-a's return-report selection survives out-b's return"
     );
+    // Shared is one linked view: out-b's published view is the same
+    // newer selection, not its pre-gap retained View target.
+    assert_eq!(
+        view_of(&back, "out-b").as_deref(),
+        Some(view_a.as_str()),
+        "out-b must publish the linked return-report selection, not its pre-gap view"
+    );
+    assert_eq!(
+        view_transfer(&back, "out-b"),
+        None,
+        "no pre-gap View flight resurfaces for out-b on return"
+    );
     let settled = step(
         &mut engine,
         6,
@@ -2461,14 +2491,255 @@ fn shared_return_select_on_first_report_survives_carrier_return() {
         None,
     );
     assert_eq!(view_of(&settled, "out-a").as_deref(), Some(view_a.as_str()));
-    // Out-b's published view is not checked here: its pre-gap
-    // retained View can still mask the newly adopted core view.
+    assert_eq!(
+        view_of(&settled, "out-b").as_deref(),
+        Some(view_a.as_str()),
+        "out-b's linked view stays on the return-report selection"
+    );
     assert_eq!(ring_of(&settled, "out-a"), ring_of(&settled, "out-b"));
     assert!(
         ring_of(&settled, "out-b").contains(&view_a),
         "out-b ring carries the return-report selection"
     );
     assert_eq!(ring_of(&back, "out-a"), ring_of(&back, "out-b"));
+}
+
+// Equal views alone would miss premature retirement: carrier adoption can
+// keep the views aligned even if the original transfer has been dropped.
+#[test]
+fn shared_return_after_gap_without_newer_selection_retains_carrier_view() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let away = step(
+        &mut engine,
+        2,
+        vec![out_b.clone()],
+        vec![win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let original = view_transfer(&away, "out-b").expect("out-b View flight");
+    assert_eq!(original.operation_id, "op-1002");
+    assert_eq!(original.command_seq, Some(1002));
+    assert_eq!(original.target_workspace, ring0[1]);
+    let gap = step(&mut engine, 3, vec![], vec![], "", None);
+    assert_eq!(
+        view_transfer(&gap, "out-b"),
+        Some(original.clone()),
+        "original View flight survives the zero-screen gap"
+    );
+    let returned = step(
+        &mut engine,
+        4,
+        vec![out_a.clone()],
+        vec![win_a.clone()],
+        "",
+        None,
+    );
+    assert_eq!(
+        view_of(&returned, "out-a").as_deref(),
+        Some(ring0[1].as_str()),
+        "premise: returning out-a adopts the carrier view with no command"
+    );
+    assert_eq!(
+        view_transfer(&returned, "out-b"),
+        Some(original.clone()),
+        "original View flight is still retained on the no-command return"
+    );
+    let back = step(
+        &mut engine,
+        5,
+        vec![out_a, out_b],
+        vec![win_a, win_b],
+        "",
+        None,
+    );
+    assert_eq!(
+        view_of(&back, "out-a").as_deref(),
+        Some(ring0[1].as_str()),
+        "no-newer-selection return keeps the carrier view on out-a"
+    );
+    assert_eq!(
+        view_of(&back, "out-b").as_deref(),
+        Some(ring0[1].as_str()),
+        "no-newer-selection return keeps the carrier view on out-b"
+    );
+    assert_eq!(
+        view_transfer(&back, "out-b"),
+        Some(original),
+        "the original retained operation itself survives on return"
+    );
+}
+
+// On the native route, exact readback after a display returns completes
+// the original operation, rather than replacing it with a new one.
+#[test]
+fn host_owned_shared_carrier_view_completes_after_gap() {
+    use tiler_core::world_report::{NativeOccupancy, SwitchOutcome};
+    let mut engine = engine_with(
+        Some(WorkspaceMode::Shared),
+        HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+    );
+    let native = |output: &str, current: &str| NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: vec!["n0".to_owned(), "n1".to_owned()],
+        current_native: Some(current.to_owned()),
+        occupancy: ["n0", "n1"]
+            .into_iter()
+            .map(|n| NativeOccupancy {
+                native: n.to_owned(),
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    };
+    let step_host = |engine: &mut WorldEngine,
+                     seq: u64,
+                     outputs: &[&str],
+                     currents: &[&str],
+                     command: Option<WorldCommand>|
+     -> WorldReplyV4 {
+        let screens: Vec<ScreenReport> = outputs
+            .iter()
+            .map(|output| {
+                let x = if *output == "out-a" { 0 } else { 800 };
+                screen(output, x, 800, 600)
+            })
+            .collect();
+        let native_rows: Vec<NativeObservation> = outputs
+            .iter()
+            .zip(currents.iter())
+            .map(|(output, current)| native(output, current))
+            .collect();
+        let windows: Vec<WindowFact> = outputs
+            .iter()
+            .map(|output| {
+                let x = if *output == "out-a" { 0 } else { 800 };
+                fact(
+                    if *output == "out-a" { "win-a" } else { "win-b" },
+                    output,
+                    rect(x, 0, 400, 300),
+                )
+            })
+            .collect();
+        let command_seq = command.as_ref().map(|_| seq);
+        accepted(
+            engine,
+            &report(
+                seq,
+                screens,
+                windows,
+                native_rows,
+                vec![],
+                "",
+                command_seq,
+                command,
+            ),
+        )
+    };
+    let boot = step_host(&mut engine, 1, &["out-a", "out-b"], &["n0", "n0"], None);
+    let target = boot
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-b" && row.native_binding.as_deref() == Some("n1"))
+        .expect("n1-backed shared workspace")
+        .id
+        .clone();
+    let away = step_host(
+        &mut engine,
+        2,
+        &["out-a", "out-b"],
+        &["n0", "n0"],
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(target.clone()),
+        }),
+    );
+    let original = view_transfer(&away, "out-b").expect("out-b View flight");
+    assert_eq!(original.operation_id, "op-2");
+    assert!(!away.switch_settled.iter().any(|e| e.operation_id == "op-2"));
+    let gap = step_host(&mut engine, 3, &["out-a"], &["n0"], None);
+    let gap_flight = view_transfer(&gap, "out-b").expect("flight survives absence");
+    assert_eq!(gap_flight.operation_id, original.operation_id);
+    assert_eq!(gap_flight.target_output, original.target_output);
+    assert_eq!(gap_flight.target_workspace, original.target_workspace);
+    assert_eq!(gap_flight.command_seq, original.command_seq);
+    assert!(
+        !gap.switch_settled.iter().any(|e| e.operation_id == "op-2"),
+        "absence alone never completes the operation"
+    );
+    let back = step_host(&mut engine, 4, &["out-a", "out-b"], &["n1", "n1"], None);
+    assert_eq!(
+        back.switch_settled.len(),
+        1,
+        "exact currents complete the original operation: {back:?}"
+    );
+    let event = &back.switch_settled[0];
+    assert_eq!(event.operation_id, "op-2");
+    assert_eq!(event.outcome, SwitchOutcome::Complete);
+    assert_eq!(
+        view_transfer(&back, "out-b"),
+        None,
+        "original View flight retires on genuine completion"
+    );
+    assert_eq!(
+        view_of(&back, "out-b").as_deref(),
+        Some(target.as_str()),
+        "out-b shows the completed carrier workspace"
+    );
+}
+
+/// Control: independent (per-output) displays are not linked, so a
+/// newer selection on one display must not change the other
+/// display's published view.
+#[test]
+fn independent_selection_does_not_change_sibling_view() {
+    let mut engine = synthetic_engine(WorkspaceMode::PerOutputLocal);
+    let out_a = screen("out-a", 0, 800, 600);
+    let out_b = screen("out-b", 800, 800, 600);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 300));
+    let win_b = fact("win-b", "out-b", rect(800, 0, 400, 300));
+    let first = step(
+        &mut engine,
+        1,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        None,
+    );
+    let boot_view_a = view_of(&first, "out-a").expect("out-a boot view");
+    let away = step(
+        &mut engine,
+        2,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let view_b = view_of(&away, "out-b").expect("out-b view after its select");
+    let selected = step(
+        &mut engine,
+        3,
+        vec![out_a, out_b],
+        vec![win_a, win_b],
+        "",
+        Some(trailing_cmd("out-a")),
+    );
+    let view_a = view_of(&selected, "out-a").expect("out-a view after its select");
+    assert_ne!(
+        view_a, boot_view_a,
+        "premise: out-a's selection moved its own view"
+    );
+    assert_eq!(
+        view_of(&selected, "out-b").as_deref(),
+        Some(view_b.as_str()),
+        "independent out-b view is untouched by out-a's selection"
+    );
 }
 
 /// B2, held-only fallback: a report whose rows are all held must
