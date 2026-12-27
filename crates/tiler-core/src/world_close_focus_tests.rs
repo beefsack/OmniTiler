@@ -1656,6 +1656,45 @@ fn other_output_same_window_motion_over_fallback_still_mints() {
 }
 
 #[test]
+fn other_output_seed_after_missing_sample_still_mints() {
+    // Guarded close attribution under the seed rule: the report
+    // before the close carries no cursor sample (unknown, not an
+    // observed position), so the close report's first usable sample
+    // only seeds the preceding pair. It is not entry evidence onto
+    // the fallback, and the cross-display jump is still corrected.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((900, 10));
+    first.cursor_hit = Some(WindowId("win-x".to_owned()));
+    accepted(&mut engine, &first);
+    // No usable sample on the report that puts win-c in foreground.
+    let mut second = report(2, windows.clone(), vec![], "win-c", true, None, None);
+    second.cursor = None;
+    second.cursor_hit = None;
+    accepted(&mut engine, &second);
+    let mut closed = report(
+        3,
+        vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((950, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    let request = reply.focus_request.expect("same-display survivor request");
+    assert_eq!(request.target.0, "win-a");
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
 fn other_output_focus_events_yield_to_user() {
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let windows = vec![

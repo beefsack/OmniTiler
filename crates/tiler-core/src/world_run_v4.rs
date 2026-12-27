@@ -366,6 +366,17 @@ impl WorldTransaction<'_> {
         self.world.focus.last_cursor = self.world.staged.observation.cursor;
         self.world.focus.prev_cursor_hit = self.world.focus.last_cursor_hit.take();
         self.world.focus.last_cursor_hit = self.world.staged.observation.cursor_hit.clone();
+        // Seed on reappearance: a missing point is unknown, not an
+        // observed empty/left sample, so the first usable sample
+        // after a gap (fullscreen suspension, grab, enable, boot)
+        // only seeds the preceding pair. Keys on the point alone;
+        // a null hit with a present point is an observed sample.
+        if self.world.focus.prev_cursor.is_none()
+            && let Some(cursor) = self.world.focus.last_cursor
+        {
+            self.world.focus.prev_cursor = Some(cursor);
+            self.world.focus.prev_cursor_hit = self.world.focus.last_cursor_hit.clone();
+        }
         self.world
             .layout
             .set_fresh_cursor(self.world.staged.observation.cursor);

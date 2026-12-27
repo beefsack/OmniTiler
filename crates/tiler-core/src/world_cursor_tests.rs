@@ -1093,7 +1093,12 @@ fn focus_follows_same_window_motion_after_keyboard_focus_never_reclaims() {
         ),
     );
     assert_eq!(
-        entered.focus_request.as_ref().expect("entry request").target.0,
+        entered
+            .focus_request
+            .as_ref()
+            .expect("entry request")
+            .target
+            .0,
         "win-b",
         "entering win-b couples hover focus"
     );
@@ -1296,7 +1301,12 @@ fn focus_follows_unaccepted_departure_and_return_is_same_window_motion() {
         ),
     );
     assert_eq!(
-        entered.focus_request.as_ref().expect("entry request").target.0,
+        entered
+            .focus_request
+            .as_ref()
+            .expect("entry request")
+            .target
+            .0,
         "win-b",
         "entering win-b couples hover focus"
     );
@@ -1353,6 +1363,206 @@ fn focus_follows_unaccepted_departure_and_return_is_same_window_motion() {
     assert!(
         returned.focus_request.is_none(),
         "unaccepted departure and return mint nothing: {returned:?}"
+    );
+}
+
+#[test]
+fn focus_follows_seeds_after_fullscreen_missing_sample() {
+    // User 2026-12-27: after fullscreen, a window appearing under the
+    // pointer is not an entry. No cursor sample is unknown (not an
+    // observed departure): the suspended reports carry no point, so
+    // the first usable sample on exit only seeds the preceding pair.
+    // Leaving and re-entering afterwards is a genuine entry again.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "focusFollowsCursor".to_owned(),
+            crate::connection::RawSettingValue::Bool(true),
+        )],
+    )
+    .expect("valid generation");
+    let windows = || {
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            fullscreen_fact("win-game", "out-a", 200),
+        ]
+    };
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            windows(),
+            "win-a",
+            Some((10, 10)),
+            Some("win-a"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    // Focused fullscreen game: the adapter suspends cursor facts, so
+    // accepted reports carry no sample at all.
+    let suspended = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            windows(),
+            "win-game",
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        suspended.focus_request.is_none(),
+        "suspension mints nothing: {suspended:?}"
+    );
+    // Exit (the game window is gone): win-b is under the pointer.
+    // First usable sample only seeds - no entry evidence survives
+    // the missing-sample gap.
+    let after_exit = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    let exited = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            after_exit(),
+            "win-a",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        exited.focus_request.is_none(),
+        "first sample after the gap only seeds: {exited:?}"
+    );
+    let left = accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            after_exit(),
+            "win-a",
+            Some((400, 20)),
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(left.focus_request.is_none(), "departure mints nothing");
+    let reentered = accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            after_exit(),
+            "win-a",
+            Some((115, 20)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        reentered
+            .focus_request
+            .as_ref()
+            .expect("re-entry request")
+            .target
+            .0,
+        "win-b",
+        "leave and re-enter after the seed is a genuine entry"
+    );
+}
+
+#[test]
+fn focus_follows_seeds_after_unknown_sample_then_enter_another() {
+    // The same one rule with no fullscreen fact involved (grab,
+    // disable/enable, boot gaps all present as a missing point): a
+    // missing sample is unknown, the next usable sample seeds, and
+    // entering a different window afterwards mints normally.
+    let mut engine = rig_with_focus_follows(true);
+    let windows = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    let missing = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            windows(),
+            "win-a",
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(missing.focus_request.is_none(), "no sample mints nothing");
+    let seeded = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            windows(),
+            "win-a",
+            Some((110, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        seeded.focus_request.is_none(),
+        "first usable sample after an unknown gap only seeds: {seeded:?}"
+    );
+    let entered = accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            windows(),
+            "win-b",
+            Some((10, 10)),
+            Some("win-a"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert_eq!(
+        entered
+            .focus_request
+            .as_ref()
+            .expect("entry request")
+            .target
+            .0,
+        "win-a",
+        "entering another window after the seed mints"
     );
 }
 

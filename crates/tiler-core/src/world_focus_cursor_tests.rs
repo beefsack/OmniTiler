@@ -1291,6 +1291,10 @@ fn batched_focus_send_stay_hover_not_trailing_dependent() {
         let facts = || vec![fact("win-b", "out-a", 0), fact("win-h", "out-b", 800)];
         let mut boot_report = observe(1, facts(), "win-b");
         boot_report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        // Present preceding sample: the batch hover below is a genuine
+        // entry from the boot point, not a first sample after a gap.
+        boot_report.cursor = Some((10, 10));
+        boot_report.cursor_hit = Some(WindowId("win-b".to_owned()));
         let (boot, _) = run_batched(&mut engine, &boot_report, &[]);
         let ring: Vec<String> = boot
             .workspaces
@@ -3743,7 +3747,17 @@ fn perpendicular_descent_accepted_hover_focus_updates_history() {
     let mut seq = admit_h_vab_c(&mut eng);
     for fg in ["win-a", "win-b", "win-c"] {
         seq += 1;
-        let _ = run_batched(&mut eng, &observe(seq, all(), fg), &[]);
+        // Present samples over the focused window: the hover report
+        // below enters from an observed predecessor, not a gap.
+        let mut seeded = observe(seq, all(), fg);
+        let x = match fg {
+            "win-a" => 10,
+            "win-b" => 110,
+            _ => 210,
+        };
+        seeded.cursor = Some((x, 10));
+        seeded.cursor_hit = Some(WindowId(fg.to_owned()));
+        let _ = run_batched(&mut eng, &seeded, &[]);
     }
 
     // Hover over win-a while win-c is still focused -> mints FocusFollowsCursor.
@@ -3813,13 +3827,23 @@ fn perpendicular_descent_accepted_hover_not_overwritten_by_lagging_foreground() 
     // History: win-a, win-b, win-d, win-c (win-c is newest in V2, native fg = win-c).
     for fg in ["win-a", "win-b", "win-d", "win-c"] {
         seq += 1;
-        let _ = run_batched(&mut eng, &observe(seq, all_4(), fg), &[]);
+        // Present samples over the focused window (see above).
+        let mut seeded = observe(seq, all_4(), fg);
+        let x = match fg {
+            "win-a" => 10,
+            "win-b" => 110,
+            "win-d" => 310,
+            _ => 210,
+        };
+        seeded.cursor = Some((x, 10));
+        seeded.cursor_hit = Some(WindowId(fg.to_owned()));
+        let _ = run_batched(&mut eng, &seeded, &[]);
     }
 
     // Hover over win-d while native foreground is still win-c -> mints FocusFollowsCursor.
     seq += 1;
     let mut hover_report = observe(seq, all_4(), "win-c");
-    hover_report.cursor = Some((500, 400));
+    hover_report.cursor = Some((310, 10));
     hover_report.cursor_hit = Some(WindowId("win-d".to_owned()));
     let (hover_reply, _) = run_batched(&mut eng, &hover_report, &[]);
     let hover_req = hover_reply.focus_request.expect("hover focus request");
