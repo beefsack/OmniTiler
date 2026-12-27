@@ -275,6 +275,17 @@ export function carriedRectTuple(
         : null;
 }
 
+// Screen geometry form of the same rule: a monitor/work rect the
+// broker would refuse (zero/negative extent, non-integer, or extent
+// or endpoint outside carried bounds) reads null. Unlike window
+// inventory rows, screen rows have no decoder hold for a bad rect,
+// so the producer must not emit one; report.ts pairs the null to
+// both-null + complete=false for that screen only.
+export function carriedRectOf(value: unknown): { x: number; y: number; w: number; h: number } | null {
+    const rect = rectOf(value);
+    return rect !== null && isCarriedIntRect(rect) ? rect : null;
+}
+
 // Size hints: Meta's GIR declares
 // `gboolean meta_window_get_min_size(gint *width, gint *height)`
 // (likewise get_max_size) - a gboolean return plus two optional out

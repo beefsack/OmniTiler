@@ -1271,4 +1271,63 @@ describe("producer parity: null monitor scale hold (O4)", () => {
             assert.equal(buildReport(snap, [], RETAINED_OP, 0), null, `scale ${String(badScale)} must refuse`);
         }
     });
+
+    it("holds only the screen with invalid monitor/work bounds and recovers when valid again", () => {
+        const manager = new FakeManager();
+        const good = new FakeWindow(961, 0, manager.workspace);
+        good.monitor = 0;
+        const other = new FakeWindow(962, 0, manager.workspace);
+        other.monitor = 1;
+        const display = new FakeDisplay(manager, [good, other], 2, good);
+        const origGeometry = display.get_monitor_geometry.bind(display);
+        const origWorkArea = manager.workspace.get_work_area_for_monitor.bind(manager.workspace);
+        const captureParsed = (): Record<string, unknown> => {
+            const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1", "HDMI-1"]));
+            assert.ok(snap !== null);
+            return parsedReport(buildReport(snap, [], RETAINED_OP, 0));
+        };
+        const assertHeld = (parsed: Record<string, unknown>, label: string): void => {
+            const screens = parsed.screens as Array<Record<string, unknown>>;
+            // Bad screen holds as both-null + complete=false (the
+            // existing unreadable-geometry hold); the neighbour and
+            // the window inventory ride untouched.
+            assert.equal(screens[1]?.full, null, label);
+            assert.equal(screens[1]?.work, null, label);
+            assert.equal(screens[1]?.complete, false, label);
+            assert.equal(screens[1]?.scale, 1, label);
+            assert.deepEqual(screens[0]?.full, [0, 0, 1920, 1080], label);
+            assert.deepEqual(screens[0]?.work, [0, 0, 1920, 1040], label);
+            assert.equal(screens[0]?.complete, true, label);
+            assert.equal(parsed.complete, true, label);
+            const wins = (parsed.windows as Array<Record<string, unknown>>).map((w) => w.win).sort();
+            assert.deepEqual(wins, ["961", "962"], label);
+        };
+        const badFulls = [
+            { x: 1920, y: 0, width: 0, height: 1080 },
+            { x: 1920, y: 0, width: 1920, height: -5 },
+            { x: 1920, y: 0, width: 20000, height: 1080 },
+            { x: 30000, y: 0, width: 5000, height: 1080 },
+            { x: 1920, y: 0, width: 1920.5, height: 1080 },
+        ];
+        for (const bad of badFulls) {
+            display.get_monitor_geometry = (m: number) => m === 1 ? bad : origGeometry(m);
+            assertHeld(captureParsed(), `full ${JSON.stringify(bad)}`);
+        }
+        display.get_monitor_geometry = origGeometry;
+        const badWorks = [
+            { x: 0, y: 0, width: 1920, height: 0 },
+            { x: 0, y: 30000, width: 1920, height: 5000 },
+        ];
+        for (const bad of badWorks) {
+            manager.workspace.get_work_area_for_monitor = (m: number) => m === 1 ? bad : origWorkArea(m);
+            assertHeld(captureParsed(), `work ${JSON.stringify(bad)}`);
+        }
+        manager.workspace.get_work_area_for_monitor = origWorkArea;
+        // Recovery: valid bounds again ride complete next capture.
+        const recovered = captureParsed();
+        const screens = recovered.screens as Array<Record<string, unknown>>;
+        assert.deepEqual(screens[1]?.full, [1920, 0, 1920, 1080]);
+        assert.deepEqual(screens[1]?.work, [0, 0, 1920, 1040]);
+        assert.equal(screens[1]?.complete, true);
+    });
 });

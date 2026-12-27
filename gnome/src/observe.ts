@@ -9,7 +9,7 @@
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import { isOpaqueId } from "../../ts/world-client/src/index";
-import { readFrameRect, readMaximized, readMaximizedFlags, readRawHidden, readWindowHints, rectOf } from "./compat";
+import { carriedRectOf, readFrameRect, readMaximized, readMaximizedFlags, readRawHidden, readWindowHints } from "./compat";
 import type { OmnitilerLogger } from "./log";
 
 // Compile-time scope baked by the dev launcher build (esbuild define
@@ -490,7 +490,7 @@ function readWorkArea(ws: WorkspaceLike | null, monitor: number): { x: number; y
         if (ws === null || typeof ws.get_work_area_for_monitor !== "function") {
             return null;
         }
-        return rectOf(ws.get_work_area_for_monitor(monitor));
+        return carriedRectOf(ws.get_work_area_for_monitor(monitor));
     } catch (error) {
         void error;
         return null;
@@ -499,7 +499,7 @@ function readWorkArea(ws: WorkspaceLike | null, monitor: number): { x: number; y
 
 function readGeometry(display: DisplayLike, monitor: number): { x: number; y: number; w: number; h: number } | null {
     try {
-        return rectOf(display.get_monitor_geometry(monitor));
+        return carriedRectOf(display.get_monitor_geometry(monitor));
     } catch (error) {
         void error;
         return null;
