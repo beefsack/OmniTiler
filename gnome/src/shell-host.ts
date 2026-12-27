@@ -157,6 +157,10 @@ export function shellHost(state: RuntimeState): ShellHost {
         workspacesOnlyOnPrimary: state.workspaceGates !== null
             ? state.workspaceGates[0]
             : readMutterBool(state, "workspaces-only-on-primary"),
+        // Runtime owned-mode fact for the observe projection:
+        // owned captures build no occupancy rows (the owned
+        // report discards the native array outright).
+        ownedMode: state.ownedMode === true,
         log: state.log,
         // Candidate collector for the post-enumeration settle
         // gate: records a fresh candidate's placement and flags

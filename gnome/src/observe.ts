@@ -9,7 +9,7 @@
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import { isOpaqueId } from "../../ts/world-client/src/index";
-import { carriedRectOf, readFrameRect, readMaximized, readMaximizedFlags, readRawHidden, readWindowHints } from "./compat";
+import { carriedRectOf, readFrameRect, readMaximizedFlags, readRawHidden, readWindowHints } from "./compat";
 import type { OmnitilerLogger } from "./log";
 
 // Compile-time scope baked by the dev launcher build (esbuild define
@@ -148,6 +148,13 @@ export interface ShellHost {
     // the same setting read that drives capabilities): selects the
     // primary-only native projection in captureObservation.
     readonly workspacesOnlyOnPrimary: boolean;
+    // Runtime owned-mode fact (production hosts thread
+    // state.ownedMode): selects the owned native projection in
+    // captureObservation, which builds no occupancy rows because
+    // the owned report discards the native array outright.
+    // Absent reads as native (tests/offline hosts), keeping the
+    // native and scoped projections exact.
+    readonly ownedMode?: boolean;
     readonly log?: OmnitilerLogger;
     // Deferred-show candidate collector, fed from facts this
     // capture already read (raw hidden, minimized, native
@@ -630,6 +637,7 @@ export function captureObservation(
         return null;
     }
     const primaryOnly = host.workspacesOnlyOnPrimary === true;
+    const ownedMode = host.ownedMode === true;
     let primaryMonitorIndex = -1;
     if (primaryOnly) {
         try {
@@ -920,11 +928,13 @@ export function captureObservation(
             void error;
             resizable = null;
         }
-        const maximized = readMaximized(win);
-        let maximizeFlags = readMaximizedFlags(win);
-        if (maximizeFlags === null && maximized === false) {
-            maximizeFlags = 0;
-        }
+        // One flags sample drives both facts (readMaximized is
+        // exactly this derivation over readMaximizedFlags): a
+        // second native read could disagree with the first and
+        // costs a probe per window per capture. Null stays null
+        // and holds the row below, as before.
+        const maximizeFlags = readMaximizedFlags(win);
+        const maximized = maximizeFlags === null ? null : maximizeFlags !== 0;
         if (hidden === null || kind.wantsInput === null || maximizeFlags === null) {
             complete = false;
             continue;
@@ -1048,7 +1058,12 @@ export function captureObservation(
                     distinct.push(w.nativeWs);
                 }
             }
-            const occupancy = distinct.map((native) => {
+            // Owned mode emits no occupancy rows: the owned
+            // report discards this array outright, and every
+            // other owned consumer reads only order/current
+            // (proof roster, hidden-workspace and preview
+            // derivations). Native/scoped rows stay exact.
+            const occupancy = ownedMode ? [] : distinct.map((native) => {
                 let count: number | null = null;
                 if (!scoped) {
                     count = 0;
@@ -1069,7 +1084,7 @@ export function captureObservation(
             });
             continue;
         }
-        const occupancy = orderedNativeIds.map((native) => {
+        const occupancy = ownedMode ? [] : orderedNativeIds.map((native) => {
             let count: number | null = 0;
             if (!scoped) {
                 count = 0;

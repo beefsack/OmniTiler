@@ -82,7 +82,9 @@ class FakeWindow implements WindowLike {
         }
         return this.fullscreen;
     }
-    get_maximize_flags(): number { return 0; }
+    maximizeFlags = 0;
+    maximizeFlagsReads = 0;
+    get_maximize_flags(): number { this.maximizeFlagsReads += 1; return this.maximizeFlags; }
     get_maximized(): number { return 0; }
     is_maximized(): boolean { return false; }
     get maximized_horizontally(): boolean { return false; }
@@ -222,7 +224,7 @@ class FakeDisplay implements DisplayLike {
     disconnect(_id: number): void { /* fake */ }
 }
 
-function makeHost(display: FakeDisplay, primaryOnly = false): ShellHost {
+function makeHost(display: FakeDisplay, primaryOnly = false, ownedMode = false): ShellHost {
     const ids = new WorkspaceLifetimeIds();
     return {
         display,
@@ -232,6 +234,7 @@ function makeHost(display: FakeDisplay, primaryOnly = false): ShellHost {
         currentWorkspaces: (): ReadonlyArray<WorkspaceLike> | null => listWorkspaces(display.manager),
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
         workspacesOnlyOnPrimary: primaryOnly,
+        ...(ownedMode ? { ownedMode: true } : {}),
     };
 }
 
@@ -548,6 +551,114 @@ describe("size hints via compat probe (N1)", () => {
         assert.ok(snap !== null);
         const rows = windowsOf(buildReport(snap, [], { ...EMPTY_RETAINED }, 0));
         assert.deepEqual(rows[0]?.hints, { minW: 104, minH: 60, maxW: 404, maxH: 310 });
+    });
+});
+
+describe("capture hot path (F16.6)", () => {
+    it("reads maximise flags once per window and derives the boolean from that sample", () => {
+        const manager = new FakeManager();
+        const both = new FakeWindow(701, 0, manager.workspace);
+        both.maximizeFlags = 3;
+        const half = new FakeWindow(702, 0, manager.workspace);
+        half.maximizeFlags = 1;
+        const plain = new FakeWindow(703, 0, manager.workspace);
+        const display = new FakeDisplay(manager, [both, half, plain], 1, both);
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+        assert.ok(snap !== null);
+        assert.equal(both.maximizeFlagsReads, 1, "both-maximised window reads flags once");
+        assert.equal(half.maximizeFlagsReads, 1, "half-maximised window reads flags once");
+        assert.equal(plain.maximizeFlagsReads, 1, "plain window reads flags once");
+        const byWin = new Map(snap.windows.map((w) => [w.win, w]));
+        assert.equal(byWin.get("701")?.maximized, true);
+        assert.equal(byWin.get("701")?.maximizeFlags, 3);
+        assert.equal(byWin.get("702")?.maximized, true);
+        assert.equal(byWin.get("702")?.maximizeFlags, 1);
+        assert.equal(byWin.get("703")?.maximized, false);
+        assert.equal(byWin.get("703")?.maximizeFlags, 0);
+    });
+
+    it("builds no occupancy rows in owned mode while preserving roster and current (all-outputs)", () => {
+        const manager = new MultiManager();
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const ws1 = manager.workspaces[1] as WorkspaceLike;
+        const a = new FakeWindow(711, 0, ws1);
+        a.monitor = 0;
+        const b = new FakeWindow(712, 0, ws0);
+        b.monitor = 0;
+        const c = new FakeWindow(713, 0, ws1);
+        c.monitor = 1;
+        const display = new FakeDisplay(manager, [a, b, c], 2, a);
+        const config = readyConfig(["DP-1", "HDMI-1"]);
+        const nativeSnap = captureObservation(makeHost(display, false), [], config);
+        assert.ok(nativeSnap !== null);
+        assert.deepEqual(nativeSnap.native.find((n) => n.out === "o-DP-1")?.occupancy, [
+            { native: "w0", count: 1 },
+            { native: "w1", count: 1 },
+        ]);
+        assert.deepEqual(nativeSnap.native.find((n) => n.out === "o-HDMI-1")?.occupancy, [
+            { native: "w0", count: 0 },
+            { native: "w1", count: 1 },
+        ]);
+        const ownedSnap = captureObservation(makeHost(display, false, true), [], config);
+        assert.ok(ownedSnap !== null);
+        assert.equal(ownedSnap.native.length, 2);
+        assert.equal(
+            ownedSnap.native.reduce((total, row) => total + row.occupancy.length, 0),
+            0,
+            "owned mode builds zero occupancy rows",
+        );
+        for (const row of ownedSnap.native) {
+            assert.deepEqual(row.order, ["w0", "w1"]);
+            assert.equal(row.current, "w1");
+            assert.deepEqual(row.occupancy, []);
+        }
+        // The owned report discards the native array outright; the
+        // native report over the same layout keeps the exact counts.
+        const ownedJson = buildReport(ownedSnap, [], { ...EMPTY_RETAINED }, 0, { ownedMode: true });
+        assert.ok(ownedJson !== null);
+        assert.deepEqual((JSON.parse(ownedJson) as Record<string, unknown>).native, []);
+        const nativeJson = buildReport(nativeSnap, [], { ...EMPTY_RETAINED }, 0);
+        assert.ok(nativeJson !== null);
+        const nativeRows = (JSON.parse(nativeJson) as Record<string, unknown>).native as Array<Record<string, unknown>>;
+        assert.deepEqual(nativeRows.find((n) => n.out === "o-DP-1")?.occupancy, [
+            { native: "w0", count: 1 },
+            { native: "w1", count: 1 },
+        ]);
+    });
+
+    it("builds no occupancy rows in owned mode under primary-only, preserving the static secondary", () => {
+        const manager = new MultiManager();
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const ws1 = manager.workspaces[1] as WorkspaceLike;
+        const a = new FakeWindow(721, 0, ws1);
+        a.monitor = 0;
+        const stuck = new FakeWindow(722, 0, ws1);
+        stuck.monitor = 0;
+        stuck.onAllWorkspaces = true;
+        const sec = new FakeWindow(723, 0, ws0);
+        sec.monitor = 1;
+        sec.onAllWorkspaces = true;
+        const display = new FakeDisplay(manager, [a, stuck, sec], 2, a);
+        const config = readyConfig(["DP-1", "HDMI-1"]);
+        const nativeSnap = captureObservation(makeHost(display, true), [], config);
+        assert.ok(nativeSnap !== null);
+        assert.deepEqual(nativeSnap.native.find((n) => n.out === "o-DP-1")?.occupancy, [
+            { native: "w0", count: 0 },
+            { native: "w1", count: 2 },
+        ]);
+        assert.deepEqual(nativeSnap.native.find((n) => n.out === "o-HDMI-1")?.occupancy, [
+            { native: "w0", count: 1 },
+        ]);
+        const ownedSnap = captureObservation(makeHost(display, true, true), [], config);
+        assert.ok(ownedSnap !== null);
+        const primary = ownedSnap.native.find((n) => n.out === "o-DP-1");
+        assert.deepEqual(primary?.order, ["w0", "w1"]);
+        assert.equal(primary?.current, "w1");
+        assert.deepEqual(primary?.occupancy, []);
+        const secondary = ownedSnap.native.find((n) => n.out === "o-HDMI-1");
+        assert.deepEqual(secondary?.order, ["w0"]);
+        assert.equal(secondary?.current, "w0");
+        assert.deepEqual(secondary?.occupancy, []);
     });
 });
 

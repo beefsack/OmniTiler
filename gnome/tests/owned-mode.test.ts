@@ -310,6 +310,37 @@ describe("observe seeds and suppression readback", () => {
         assert.equal(snapshot.windows[0]?.hidden, true);
         assert.deepEqual(candidates, []);
     });
+
+    it("threads the runtime owned-mode fact into the observe host", () => {
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(77, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const state = createState();
+            state.workspaceGates = [false, true];
+            layoutManager.monitors = [{}];
+            state.ownedMode = true;
+            const ownedHost = stateShellHost(state);
+            assert.equal(ownedHost.ownedMode, true);
+            const ownedSnap = captureObservation(ownedHost, [], readyConfig());
+            assert.ok(ownedSnap !== null);
+            assert.deepEqual(ownedSnap.native[0]?.order, ["w0", "w1"]);
+            assert.equal(ownedSnap.native[0]?.current, "w0");
+            assert.deepEqual(ownedSnap.native[0]?.occupancy, [], "owned mode builds no occupancy rows");
+            state.ownedMode = false;
+            const nativeHost = stateShellHost(state);
+            assert.equal(nativeHost.ownedMode, false);
+            const nativeSnap = captureObservation(nativeHost, [], readyConfig());
+            assert.ok(nativeSnap !== null);
+            assert.deepEqual(nativeSnap.native[0]?.occupancy, [
+                { native: "w0", count: 0 },
+                { native: "w1", count: 1 },
+            ]);
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
 });
 
 const EMPTY_RETAINED: RetainedAttempts = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
