@@ -1145,6 +1145,103 @@ describe("focus-follows-cursor crossings", () => {
         assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-b");
     });
 
+    it("fullscreen-exit capture: leaving the seeded window wakes the departure and re-entry", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const panel = new FakeActor(null);
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Enter win-a, then fullscreen suspends the lane.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-a");
+        harness.tracker.setFullscreenSuspended(true);
+
+        // Fullscreen ends with the pointer resting over win-a: the
+        // exit capture carries win-a to core (seeding its hit),
+        // while the reseeded wake token knows nothing of it.
+        harness.pointer = [100, 100];
+        harness.tracker.setFullscreenSuspended(false);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [100, 100], cursorHit: "win-a" });
+
+        // Leaving win-a in one frame wakes: the departure reaches
+        // core, so re-entering win-a is a genuine entry there.
+        harness.pointer = [900, 900];
+        harness.pickActor = panel;
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2, "departure after the exit capture wakes");
+
+        // Re-entry wakes again, and same-window motion is silent
+        // once the wake token and the capture hit agree.
+        harness.pointer = [100, 100];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 3, "re-entry after the departure wakes");
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-a");
+        harness.pointer = [120, 100];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 3);
+    });
+
+    it("swap capture under a resting pointer: crossing straight to the vacated window wakes", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Rest over win-a, with its capture landed.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-a");
+
+        // A keyboard swap puts win-b under the resting pointer;
+        // the swap capture carries win-b to core.
+        harness.pickActor = windowActorChain(winB);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-b" });
+
+        // Crossing straight from win-b into win-a in one frame
+        // wakes, even though win-a is the wake lane's last token.
+        harness.pointer = [60, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2, "crossing to the vacated window after the swap capture wakes");
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-a");
+
+        // Same-window motion is silent again afterwards.
+        harness.pointer = [70, 60];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2);
+    });
+
+    it("an unsent capture of a newly entered window still wakes on motion within it", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // The pointer enters win-a and an unrelated capture
+        // samples the hit, but that capture is never sent (the
+        // tracker gets no outcome signal, so recording the hit
+        // must not spend the wake token). Motion within win-a
+        // therefore still wakes, delivering the entry on the
+        // next accepted report.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a" });
+        harness.pointer = [60, 50];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1, "entry survives the unsent capture");
+        assert.equal(harness.tracker.captureCursorFacts().cursorHit, "win-a");
+
+        // Same-window motion is silent once they agree.
+        harness.pointer = [70, 50];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+    });
+
     it("a coalesced burst returning to the prior point by redraw wakes nothing", () => {
         const harness = makeHarness();
         const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });

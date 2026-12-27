@@ -279,12 +279,22 @@ export class GnomeInputTracker {
     // lane fails closed. `ffcLastToken` dedups the wake lane
     // only: a check wakes the host when the picked token changes
     // (entry, departure, or a different window), never on
-    // same-window motion. The hit published at capture time is
-    // always the fresh pick; crossing policy lives in core.
+    // same-window motion once the dedup tokens agree.
+    // `ffcCaptureToken` records the token the latest capture
+    // resolved (undefined = no capture since the seed cleared):
+    // captures this lane never woke for (fullscreen-exit seeding,
+    // a swap under a resting pointer) move core's hit without
+    // moving `ffcLastToken`, so a check also wakes when the
+    // picked token differs from the capture token. Recording
+    // spends nothing: a failed, stale or unsent capture leaves
+    // `ffcLastToken` behind and the next motion wakes to deliver
+    // the entry. The hit published at capture time is always the
+    // fresh pick; crossing policy lives in core.
     // position-invalidated proves nothing alone: a wake needs a
     // moved check plus a pick naming a changed token.
     private ffcPriorPoint: GesturePointTuple | null = null;
     private ffcLastToken: string | null = null;
+    private ffcCaptureToken: string | null | undefined = undefined;
     private cursorCheckCancel: (() => void) | null = null;
 
     constructor(options: GnomeInputTrackerOptions) {
@@ -354,6 +364,7 @@ export class GnomeInputTracker {
     private reseedCursor(): void {
         this.ffcPriorPoint = this.samplePointer();
         this.ffcLastToken = null;
+        this.ffcCaptureToken = undefined;
     }
 
     // Tracker note: enqueue at most one coalesced check. No pick,
@@ -383,9 +394,10 @@ export class GnomeInputTracker {
     // The truthful hit (bound token under the pointer, else empty)
     // always rides: the core owns the crossing-only focus-follows
     // rule (and the close-focus cursor attribution), so nothing is
-    // spent here and an entry in a failed or unsent capture reaches
-    // core on the next accepted report. Suppression holds only
-    // while the lane itself is unavailable (FFC off,
+    // spent here - the resolved token is only recorded for the
+    // wake lane's dedup - and an entry in a failed or unsent
+    // capture reaches core on the next accepted report. Suppression
+    // holds only while the lane itself is unavailable (FFC off,
     // fullscreen-suspended, grab active, disposed).
     captureCursorFacts(): CursorFacts {
         if (this.disposedFlag || !this.focusFollowsCursorFlag || this.fullscreenSuspendedFlag || this.activeGrab !== null) {
@@ -403,6 +415,7 @@ export class GnomeInputTracker {
             picked = null;
         }
         const token = picked === null ? null : this.resolveActorWindow(picked);
+        this.ffcCaptureToken = token;
         return Object.freeze({ cursor: point, cursorHit: token ?? "" });
     }
 
@@ -558,10 +571,15 @@ export class GnomeInputTracker {
         }
         const token = picked === null ? null : this.resolveActorWindow(picked);
         // Wake only on a token change (entry, departure, or a
-        // different window): the wake lane stays crossing-shaped
-        // so same-window motion never schedules captures, while the
-        // hit itself rides every capture for core to judge.
-        if (this.ffcLastToken !== token) {
+        // different window) against either dedup token: the wake
+        // lane stays crossing-shaped so same-window motion never
+        // schedules captures once both tokens agree, while the
+        // hit itself rides every capture for core to judge. The
+        // capture token covers hits core learned from captures
+        // this lane never woke for (exit seeding, swaps under a
+        // resting pointer); the wake token keeps an unsent
+        // capture from spending the entry.
+        if (this.ffcLastToken !== token || (this.ffcCaptureToken !== undefined && this.ffcCaptureToken !== token)) {
             this.ffcLastToken = token;
             this.wake();
         }
@@ -570,6 +588,7 @@ export class GnomeInputTracker {
     private clearCursorSeed(): void {
         this.ffcPriorPoint = null;
         this.ffcLastToken = null;
+        this.ffcCaptureToken = undefined;
     }
 
     private cancelCursorCheck(): void {
