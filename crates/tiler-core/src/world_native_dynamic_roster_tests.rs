@@ -6210,6 +6210,20 @@ fn shared_migration_refill_child_reclaimed_off_source_lets_parent_finish() {
     assert_eq!(
         engine
             .world
+            .settlement
+            .retained
+            .iter()
+            .find(|r| r.target.operation_id == "op-13")
+            .expect("parent migration retained")
+            .migration_refill
+            .as_deref(),
+        None,
+        "parent refill clears when its reclaimed child drops, retained: {:?}",
+        f1_retained_ids(&engine)
+    );
+    assert_eq!(
+        engine
+            .world
             .focus
             .pending_focus
             .as_ref()

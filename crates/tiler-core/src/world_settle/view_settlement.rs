@@ -665,6 +665,7 @@ impl WorldTransaction<'_> {
             // it there once the target proves reclaimed on a complete
             // live source screen.
             let mut refill_children: Vec<String> = Vec::new();
+            let mut refill_parents: Vec<String> = Vec::new();
             for retained in &self.world.settlement.retained {
                 if matches!(retained.target.kind, TransferKind::View)
                     && !self.known_workspace(
@@ -725,6 +726,11 @@ impl WorldTransaction<'_> {
                     && !refill_children.contains(&retained.target.operation_id)
                 {
                     refill_children.push(retained.target.operation_id.clone());
+                    if let Some(parent) = &retained.migration_parent_op
+                        && !refill_parents.contains(parent)
+                    {
+                        refill_parents.push(parent.clone());
+                    }
                 }
             }
             if !refill_children.is_empty() {
@@ -733,6 +739,14 @@ impl WorldTransaction<'_> {
                     !(matches!(retained.target.kind, TransferKind::View)
                         && dropped.contains(retained.target.operation_id.as_str()))
                 });
+                // Parity with the non-shared reclaim in settle_migration:
+                // a dropped refill child leaves the parent with no refill
+                // to wait or pin on.
+                for retained in &mut self.world.settlement.retained {
+                    if refill_parents.contains(&retained.target.operation_id) {
+                        retained.migration_refill = None;
+                    }
+                }
             }
             if !operations.is_empty() {
                 let reclaimed: BTreeSet<&str> = operations
