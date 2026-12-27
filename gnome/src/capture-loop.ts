@@ -402,19 +402,24 @@ export function soleArmLocked(isLocked: unknown): boolean {
 // other non-minimized window survives on its monitor's current
 // workspace (floats and stickies count as survivors), and the host
 // fallback landed on a non-fullscreen window of another monitor
-// with a known foreground while unlocked. A same-capture click is
-// indistinguishable here, so the arm errs toward clearing; the apply
-// fence rechecks that live focus is still the cut's fallback.
+// with a known foreground while unlocked. In owned mode a window
+// the cut proves ledger-suppressed by us is off-view, not a
+// survivor on the shown view (selection-lane visibility parity);
+// unproved suppression still counts as a survivor. A same-capture
+// click is indistinguishable here, so the arm errs toward clearing;
+// the apply fence rechecks that live focus is still the cut's
+// fallback.
 export function soleCloseScopeForReply(args: {
     readonly priorFocused: RuntimeState["lastAcceptedFocus"];
     readonly cut: SoleCloseCutFacts;
     readonly closed: readonly string[];
     readonly reply: WorldReply;
     readonly locked: boolean;
+    readonly ownedMode?: boolean;
     readonly priorCursor?: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
     readonly cutCursor?: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
 }): { readonly out: string; readonly ws: string; readonly focusedWin: string } | null {
-    const { priorFocused, cut, closed, reply, locked, priorCursor, cutCursor } = args;
+    const { priorFocused, cut, closed, reply, locked, ownedMode, priorCursor, cutCursor } = args;
     if (priorFocused === null || priorFocused.win === "" || priorFocused.out === null || priorFocused.ws === null) {
         return null;
     }
@@ -440,6 +445,7 @@ export function soleCloseScopeForReply(args: {
     // count it as a survivor, never as empty evidence.
     const survivor = cut.windows.some((w) => w.win !== priorFocused.win
         && w.minimized !== true
+        && !(ownedMode === true && w.suppressedByUs === true)
         && w.out === priorFocused.out
         && (w.nativeWs === priorFocused.ws || w.nativeWs === null
             || w.alwaysOnAllWorkspaces === true || w.alwaysOnAllWorkspaces === null));
@@ -2415,6 +2421,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     closed,
                     reply: value.reply,
                     locked: sessionLocked,
+                    ownedMode: state.ownedMode === true,
                     priorCursor: state.lastAcceptedCursor,
                     cutCursor: gestureExtras === undefined
                         ? null

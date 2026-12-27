@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import Meta from "gi://Meta";
-import type { WorkspaceLike } from "gi://Meta";
+import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import type { WorldDragPreview, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
@@ -18,10 +18,10 @@ import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager, overview } from "./gjs/main";
 import { retireAuthority, unwireWindow, wireWindow } from "../src/capture-loop";
 import { wireSignals } from "../src/signal-wiring";
-import { cancelShowSettleWait, createState } from "../src/runtime-state";
+import { cancelShowSettleWait, createState, type RuntimeState } from "../src/runtime-state";
 import { BrokerEvalTransport, FakeDisplay, FakeLaters, FakeManager, FakeStage, FakeWindow, FakeWindowGroup, type FakeWorkspace } from "./support/shell-fakes";
 import { Widget as FakeStWidget } from "./gjs/St";
-import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, firePointerInvalidated, omitCursorTrackerAccess, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
+import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootOwnedParked, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, firePointerInvalidated, omitCursorTrackerAccess, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
 
 describe("extension enable/disable sequencing", () => {
     it("grab lifecycle rides started then released gesture rows", async () => {
@@ -2163,6 +2163,126 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(sentReport.focused, "72");
             await acceptCapture();
             assert.equal(unsetCalls, 1, "sole-close arm unfocuses the foreign fallback");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("sole close in owned mode clears the foreign fallback despite a suppressed off-view window", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const workspace = manager.workspaces[0] as WorkspaceLike;
+        const sole = new FakeWindow(71, "Sole", { x: 20, y: 30, width: 200, height: 150 }, workspace);
+        const foreign = new FakeWindow(72, "Foreign", { x: 1960, y: 30, width: 200, height: 150 }, workspace);
+        foreign.monitor = 1;
+        const offView = new FakeWindow(73, "OffView", { x: 300, y: 30, width: 200, height: 150 }, workspace);
+        const display = new FakeDisplay(manager, [sole, foreign, offView], sole);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [100, 100];
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        let unsetCalls = 0;
+        Object.assign(display, {
+            unset_input_focus: (): void => {
+                unsetCalls += 1;
+                display.focus = null;
+            },
+        });
+        const ext = new OmnitilerExtension();
+        try {
+            await bootOwnedParked(ext);
+            // Complete the boot DisplayConfig fetch so later
+            // captures are complete and join outputs through the
+            // proved connector roster (owned-hotplug rig pattern).
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            // Baseline accepted publication on the proved roster:
+            // a complete capture still focused on the sole window,
+            // so the closing cut's prior focus names this output.
+            display.fire("notify::focus-window");
+            for (let attempt = 0; attempt < 12; attempt += 1) {
+                await flushMicrotasks();
+                __flushGlue();
+                if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                    break;
+                }
+                display.fire("notify::focus-window");
+            }
+            const baselineReport = pendingPlannerBody("DescribeWorld").report as { complete?: boolean; focused?: string };
+            assert.equal(baselineReport.complete, true, "baseline capture is complete");
+            assert.equal(baselineReport.focused, "71", "baseline focus is the sole window");
+            await acceptCapture();
+            assert.equal(unsetCalls, 0, "baseline publication clears nothing");
+            // Settle any follow-up capture the baseline reply owed
+            // so the closing capture below is the first in flight.
+            for (let attempt = 0; attempt < 8; attempt += 1) {
+                await flushMicrotasks();
+                __flushGlue();
+                await flushMicrotasks();
+                if (!gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                    break;
+                }
+                await acceptCapture();
+            }
+            assert.equal(
+                gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed),
+                false, "no capture in flight before the close",
+            );
+            assert.equal(unsetCalls, 0, "settled baseline publications clear nothing");
+            // Test-only reach into the extension's runtime state.
+            const extWithState = ext as unknown as { readonly _state: RuntimeState };
+            const state = extWithState._state;
+            // Actual tiler hide: the off-view window is ledger-
+            // suppressed on the same native workspace, so the
+            // exact sent capture must not read it as a survivor
+            // on the closing display's shown view.
+            assert.equal(state.visibility?.hideFamilyContaining(offView as unknown as WindowLike), true);
+            assert.equal(offView.mappedInhibitCount, 1, "off-view window really inhibited");
+            assert.equal(state.visibility?.isLedgered(offView as unknown as WindowLike), true);
+            display.modelShowPass();
+            sole.fire("unmanaging", sole as never);
+            display.windows = display.windows.filter((win) => win !== sole);
+            display.focus = foreign;
+            display.fire("notify::focus-window");
+            for (let attempt = 0; attempt < 12; attempt += 1) {
+                await flushMicrotasks();
+                __flushGlue();
+                if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                    break;
+                }
+                display.fire("notify::focus-window");
+            }
+            const sentReport = pendingPlannerBody("DescribeWorld").report as {
+                closed?: string[];
+                complete?: boolean;
+                focused?: string;
+                windows?: Array<{
+                    win?: string;
+                    out?: string;
+                    visibility?: { visible?: boolean; suppressionOwned?: boolean };
+                }>;
+            };
+            assert.deepEqual(sentReport.closed, ["71"], "the sole close rides positive evidence");
+            assert.equal(sentReport.complete, true, "closing capture is complete");
+            assert.equal(sentReport.focused, "72", "B is the host fallback on the other display");
+            const offViewRow = sentReport.windows?.find((row) => row.win === "73");
+            assert.equal(offViewRow?.visibility?.suppressionOwned, true, "sent capture proves tiler suppression");
+            assert.equal(offViewRow?.visibility?.visible, false, "sent capture proves the off-view window is not shown");
+            const foreignRow = sentReport.windows?.find((row) => row.win === "72");
+            assert.notEqual(foreignRow?.out, offViewRow?.out, "fallback is on another display than the closing window");
+            await acceptCapture();
+            assert.equal(unsetCalls, 1, "owned sole-close arm unfocuses the foreign fallback");
+            assert.deepEqual(display.inhibitViolations, []);
         } finally {
             ext.disable();
             cleanGlobal(scope);

@@ -819,6 +819,24 @@ describe("apply fences", () => {
             soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, minimizedSurvivor] }, closed: ["81"], reply, locked: false }),
             null, "a minimized window is no survivor",
         );
+        const suppressedSurvivor = { ...survivor, suppressedByUs: true };
+        assert.deepEqual(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, suppressedSurvivor] }, closed: ["81"], reply, locked: false, ownedMode: true }),
+            { out: "o0", ws: "w0", focusedWin: "82" },
+            "owned mode: a proved suppressed off-view window is no survivor",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, suppressedSurvivor] }, closed: ["81"], reply, locked: false }),
+            null, "native mode: a suppressed-flagged window still counts as survivor",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, { ...survivor, suppressedByUs: false }] }, closed: ["81"], reply, locked: false, ownedMode: true }),
+            null, "owned mode: unproved suppression still counts as survivor",
+        );
+        assert.equal(
+            soleCloseScopeForReply({ priorFocused, cut: { ...cut, windows: [foreign, survivor] }, closed: ["81"], reply, locked: false, ownedMode: true }),
+            null, "owned mode: a true survivor still blocks",
+        );
         const withRequest = replyShell([], {
             focusRequest: { id: "focus-3", target: "83", rev: "3", cause: "positive-close", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
         });
