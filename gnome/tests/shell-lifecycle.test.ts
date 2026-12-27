@@ -3484,6 +3484,73 @@ describe("extension enable/disable sequencing", () => {
             await transport.close();
         }
     });
+
+    it("tears down and rethrows when enable fails before pager attach, and a following enable succeeds", () => {
+        gjsFake.reset();
+        __resetMain();
+        gjsFake.wayland = true;
+        gjsFake.waylandPresent = true;
+        gjsFake.settings = shortcutSettings({}, { "top-bar-pager": true, "replace-activities-button": true });
+        gjsFake.pagerSurfacePresent = true;
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(92, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            // Boundary fault: extensionStringTriIn reads typeof
+            // settings.get_string outside its try, so a throwing
+            // property getter propagates out of
+            // refreshStateAppearance - after the debug gate is
+            // wired, before pager construction and the old guard.
+            const settings = gjsFake.settings;
+            assert.ok(settings !== null, "fake settings installed");
+            const fault = new Error("early enable failed");
+            const originalConnect = settings.connect;
+            const originalDisconnect = settings.disconnect;
+            const originalGetString = settings.get_string;
+            let debugHandlerId = -1;
+            const disconnected: number[] = [];
+            settings.connect = (signal: string, callback: (...args: never[]) => void): number => {
+                const id = originalConnect.call(settings, signal, callback);
+                if (signal === "changed::debug-logging") {
+                    debugHandlerId = id;
+                }
+                return id;
+            };
+            settings.disconnect = (id: number): void => {
+                disconnected.push(id);
+                originalDisconnect.call(settings, id);
+            };
+            Object.defineProperty(settings, "get_string", {
+                configurable: true,
+                get(): never {
+                    throw fault;
+                },
+            });
+            assert.throws(() => ext.enable(), (error: unknown): boolean => error === fault);
+            const internal = ext as unknown as { _state: unknown };
+            assert.equal(internal._state, null, "state cleared on early abort");
+            assert.notEqual(debugHandlerId, -1, "debug gate was wired");
+            assert.equal(disconnected.includes(debugHandlerId), true, "debug gate disconnected on early abort");
+            Object.defineProperty(settings, "get_string", {
+                configurable: true,
+                enumerable: true,
+                writable: true,
+                value: originalGetString,
+            });
+            settings.connect = originalConnect;
+            settings.disconnect = originalDisconnect;
+            ext.enable();
+            assert.notEqual(internal._state, null, "re-enable produced live state");
+            ext.disable();
+            assert.equal(internal._state, null, "re-enable torn down by disable");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+        }
+    });
 });
 
 // Deferred-commit broker trials: native Wayland windows whose

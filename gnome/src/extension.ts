@@ -87,253 +87,251 @@ export default class OmnitilerExtension extends Extension {
             void error;
             state.debugSettings = null;
         }
-        wireDebugLoggingGate(state);
-        state.log = createOmnitilerLogger({
-            debugLogging: (): boolean => state.debugLoggingEnabled === true,
-        });
-        // Visibility ledger for this enable, constructed before
-        // every early return below so the section 7 enable sweep
-        // (counts a previous enable may have leaked) runs first.
-        // Native mode never arms it: sweep and hide stay inert.
-        state.visibility = createStateVisibility(state);
-        // Owned-mode resolution before the sweep (section 7):
-        // the probe verdict is recorded and, in owned mode, the
-        // ledger arms here - before the enable sweep and
-        // independent of whether settings are readable below.
-        // The requested input is the developer-only switch
-        // (environment variable the private-devkit launcher
-        // sets and strips everywhere else); stage 5 connects
-        // the user-facing GSettings key.
-        let devSwitch = false;
+        // Shell calls no disable() after a throwing enable(), so
+        // everything from the debug gate onward runs under one
+        // abort guard: a failure tears the enable down and
+        // rethrows the original instead of stranding partial
+        // ownership in _state. Refusal returns keep their own
+        // cleanup and return through the guard untouched.
         try {
-            devSwitch = ownedDevSwitchRequested(GLib.getenv(OWNED_DEV_ENV_KEY));
-        } catch (error) {
-            void error;
-        }
-        state.ownedMode = resolveOwnedMode(devSwitch, state.visibility.available);
-        armOwnedVisibility(state);
-        if (state.ownedMode) {
-            state.log.info("event=owned-mode-on source=dev-env");
-        } else if (devSwitch) {
-            state.log.warn("event=owned-mode-refused reason=visibility-unavailable needs=GNOME-50+ fallback=native");
-        }
-        try {
-            state.visibility.releaseAllAndSweep("enable");
-        } catch (error) {
-            void error;
-        }
-        // Meta 51 leaves is_wayland_compositor explicitly undefined at
-        // runtime; missing means the supported Wayland-only branch.
-        const wayland = compatIsWaylandCompositor(Meta);
-        if (!wayland) {
-            state.log.warn("event=wayland-required-enable-refused");
-            disconnectDebugLoggingGate(state);
-            state.disposed = true;
-            this._state = null;
-            return;
-        }
-        try {
-            state.mutterSettings = new Gio.Settings({ schema_id: MUTTER_SCHEMA });
-        } catch (error) {
-            void error;
-            state.mutterSettings = null;
-        }
-        // M1: unreadable workspace gates withhold authority - refuse
-        // to enable (connecting nothing) rather than declaring a
-        // guessed static/dynamic or primary-only capability.
-        const gates = readWorkspaceGates(state);
-        if (gates === null) {
-            state.log.warn("event=workspace-settings-unreadable-enable-refused");
-            disconnectDebugLoggingGate(state);
-            state.disposed = true;
-            this._state = null;
-            return;
-        }
-        const baked = readBakedScopeClass() ?? "";
-        const normalized = normalizeScopeClassList(baked);
-        if (normalized === null) {
-            state.log.warn("event=scope-malformed-start-refused");
-            disconnectDebugLoggingGate(state);
-            state.disposed = true;
-            this._state = null;
-            return;
-        }
-        state.scope = normalized;
-        // Bundled symbolic icon for the pager button; absent dir
-        // keeps the pager's themed symbolic fallback.
-        let pagerIconPath: string | undefined;
-        try {
-            const dirPath = this.dir.get_path();
-            if (typeof dirPath === "string" && dirPath.length > 0) {
-                pagerIconPath = `${dirPath}/icons/omnitiler-symbolic.svg`;
-            }
-        } catch (error) {
-            void error;
-        }
-        // The extension's own settings object serves shortcut strvs
-        // and the focus-follows-cursor gate; no foreign settings
-        // object is ever written or read for shortcuts.
-        state.extensionSettings = state.debugSettings;
-        // Read-only system accent gate for theme surfaces: the
-        // interface schema is probed for its symbolic token and
-        // never written. Absent/unreadable means configured
-        // colours win (conservative fallback). Construction is
-        // blocking-safe only after proof: GLib aborts (g_error)
-        // on an unprobed/missing schema, and key reads on a
-        // missing key emit uncapturable criticals, so settings
-        // are built solely from a schema object that Settings-
-        // SchemaSource lookup returned AND that proves it holds
-        // the accent key. No lookup, no has_key, or either
-        // throwing means no construction at all.
-        try {
-            const source = Gio.SettingsSchemaSource?.get_default?.() ?? null;
-            const schema = source !== null && typeof source.lookup === "function"
-                ? source.lookup(INTERFACE_ACCENT_SCHEMA, true)
-                : null;
-            if (schema !== null
-                && typeof schema.has_key === "function"
-                && schema.has_key(INTERFACE_ACCENT_KEY)) {
-                state.interfaceSettings = new Gio.Settings({ settings_schema: schema });
-            }
-        } catch (error) {
-            void error;
-            state.interfaceSettings = null;
-        }
-        // Seed the resolved host-local appearance before the
-        // pager/adapter exist so the first paint uses the stored
-        // values, not the defaults.
-        refreshStateAppearance(state);
-        // Probe + attach both top-bar pager surfaces BEFORE the
-        // client is constructed: the declared nonOverlayPager
-        // capability is the either-surface mount verdict for the
-        // whole enable (see completeEnable). Both surfaces share
-        // the one stamp proof (the accepted-reply binding
-        // snapshot) and the one submit sink (the bounded inline
-        // FIFO); neither resolves a press any other way.
-        const pagerWorkspaceBound = (out: string, wsId: string): boolean => {
+            wireDebugLoggingGate(state);
+            state.log = createOmnitilerLogger({
+                debugLogging: (): boolean => state.debugLoggingEnabled === true,
+            });
+            // Visibility ledger for this enable, constructed before
+            // every early return below so the section 7 enable sweep
+            // (counts a previous enable may have leaked) runs first.
+            // Native mode never arms it: sweep and hide stay inert.
+            state.visibility = createStateVisibility(state);
+            // Owned-mode resolution before the sweep (section 7):
+            // the probe verdict is recorded and, in owned mode, the
+            // ledger arms here - before the enable sweep and
+            // independent of whether settings are readable below.
+            // The requested input is the developer-only switch
+            // (environment variable the private-devkit launcher
+            // sets and strips everywhere else); stage 5 connects
+            // the user-facing GSettings key.
+            let devSwitch = false;
             try {
-                if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
+                devSwitch = ownedDevSwitchRequested(GLib.getenv(OWNED_DEV_ENV_KEY));
+            } catch (error) {
+                void error;
+            }
+            state.ownedMode = resolveOwnedMode(devSwitch, state.visibility.available);
+            armOwnedVisibility(state);
+            if (state.ownedMode) {
+                state.log.info("event=owned-mode-on source=dev-env");
+            } else if (devSwitch) {
+                state.log.warn("event=owned-mode-refused reason=visibility-unavailable needs=GNOME-50+ fallback=native");
+            }
+            try {
+                state.visibility.releaseAllAndSweep("enable");
+            } catch (error) {
+                void error;
+            }
+            // Meta 51 leaves is_wayland_compositor explicitly undefined at
+            // runtime; missing means the supported Wayland-only branch.
+            const wayland = compatIsWaylandCompositor(Meta);
+            if (!wayland) {
+                state.log.warn("event=wayland-required-enable-refused");
+                disconnectDebugLoggingGate(state);
+                state.disposed = true;
+                this._state = null;
+                return;
+            }
+            try {
+                state.mutterSettings = new Gio.Settings({ schema_id: MUTTER_SCHEMA });
+            } catch (error) {
+                void error;
+                state.mutterSettings = null;
+            }
+            // M1: unreadable workspace gates withhold authority - refuse
+            // to enable (connecting nothing) rather than declaring a
+            // guessed static/dynamic or primary-only capability.
+            const gates = readWorkspaceGates(state);
+            if (gates === null) {
+                state.log.warn("event=workspace-settings-unreadable-enable-refused");
+                disconnectDebugLoggingGate(state);
+                state.disposed = true;
+                this._state = null;
+                return;
+            }
+            const baked = readBakedScopeClass() ?? "";
+            const normalized = normalizeScopeClassList(baked);
+            if (normalized === null) {
+                state.log.warn("event=scope-malformed-start-refused");
+                disconnectDebugLoggingGate(state);
+                state.disposed = true;
+                this._state = null;
+                return;
+            }
+            state.scope = normalized;
+            // Bundled symbolic icon for the pager button; absent dir
+            // keeps the pager's themed symbolic fallback.
+            let pagerIconPath: string | undefined;
+            try {
+                const dirPath = this.dir.get_path();
+                if (typeof dirPath === "string" && dirPath.length > 0) {
+                    pagerIconPath = `${dirPath}/icons/omnitiler-symbolic.svg`;
+                }
+            } catch (error) {
+                void error;
+            }
+            // The extension's own settings object serves shortcut strvs
+            // and the focus-follows-cursor gate; no foreign settings
+            // object is ever written or read for shortcuts.
+            state.extensionSettings = state.debugSettings;
+            // Read-only system accent gate for theme surfaces: the
+            // interface schema is probed for its symbolic token and
+            // never written. Absent/unreadable means configured
+            // colours win (conservative fallback). Construction is
+            // blocking-safe only after proof: GLib aborts (g_error)
+            // on an unprobed/missing schema, and key reads on a
+            // missing key emit uncapturable criticals, so settings
+            // are built solely from a schema object that Settings-
+            // SchemaSource lookup returned AND that proves it holds
+            // the accent key. No lookup, no has_key, or either
+            // throwing means no construction at all.
+            try {
+                const source = Gio.SettingsSchemaSource?.get_default?.() ?? null;
+                const schema = source !== null && typeof source.lookup === "function"
+                    ? source.lookup(INTERFACE_ACCENT_SCHEMA, true)
+                    : null;
+                if (schema !== null
+                    && typeof schema.has_key === "function"
+                    && schema.has_key(INTERFACE_ACCENT_KEY)) {
+                    state.interfaceSettings = new Gio.Settings({ settings_schema: schema });
+                }
+            } catch (error) {
+                void error;
+                state.interfaceSettings = null;
+            }
+            // Seed the resolved host-local appearance before the
+            // pager/adapter exist so the first paint uses the stored
+            // values, not the defaults.
+            refreshStateAppearance(state);
+            // Probe + attach both top-bar pager surfaces BEFORE the
+            // client is constructed: the declared nonOverlayPager
+            // capability is the either-surface mount verdict for the
+            // whole enable (see completeEnable). Both surfaces share
+            // the one stamp proof (the accepted-reply binding
+            // snapshot) and the one submit sink (the bounded inline
+            // FIFO); neither resolves a press any other way.
+            const pagerWorkspaceBound = (out: string, wsId: string): boolean => {
+                try {
+                    if (state.disposed || state.workspaceBindingsGeneration !== state.settingsGeneration) {
+                        return false;
+                    }
+                    if (boundLogicalWorkspaceId(state, out, wsId) === wsId) {
+                        return true;
+                    }
+                    // An empty static secondary is born unbound (observe
+                    // leaves its native facts empty), so the binding
+                    // snapshot proves nothing for it. Its single row is
+                    // actionable only on the live output-identity proof:
+                    // proved PrimaryOnly, proved primary, proved
+                    // non-primary output, exactly one live row there.
+                    return isProvedStaticSecondaryRow(state, out, wsId, liveStaticProof(state));
+                } catch (error) {
+                    void error;
                     return false;
                 }
-                if (boundLogicalWorkspaceId(state, out, wsId) === wsId) {
-                    return true;
+            };
+            const pagerOnWorkspaceActivate = (entry: PagerWorkspaceSelectionEntry): boolean =>
+                submitPagerWorkspaceSelection(state, entry);
+            // Rendered-row generation fence: a broker/settings
+            // generation change retires stamps drawn before it,
+            // even if the replacement generation rebinds the same
+            // logical id on the same output.
+            const pagerGeneration = (): number => state.settingsGeneration;
+            // One strip host for both pager surfaces: its geometry
+            // and proved primary read the held output rows, so the
+            // menu adds no capture and no probe of its own.
+            const stripHost = pagerStripHost(state);
+            const topBarPager = new GnomeTopBarPager({
+                logger: state.log,
+                workspaceBound: pagerWorkspaceBound,
+                onWorkspaceActivate: pagerOnWorkspaceActivate,
+                generation: pagerGeneration,
+                outputGeometries: stripHost.outputGeometries,
+                primaryOutput: stripHost.primaryOutput,
+                // Shared app-menu host facts and presses: status,
+                // conflict, current and default tiling read live at
+                // every render; the toggle press re-enters the
+                // shortcut toggle path and the default radios write
+                // the existing workspace-default-tiled key, whose
+                // changed signal drives the next capture dispatch.
+                menuState: (): AppMenuHostState => readGnomeAppMenuState(state),
+                onToggleCurrentWorkspace: (): boolean => submitMenuToggleWorkspaceTiling(state),
+                onSetDefaultTiled: (tiled: boolean): boolean => writeWorkspaceDefaultTiled(state, tiled),
+                ...(pagerIconPath !== undefined ? { iconPath: pagerIconPath } : {}),
+            });
+            // Binder/capture lanes refresh the menu in place after
+            // their transitions (pause lease, completed bind pass);
+            // installed before attach so the skeleton render and
+            // every later rebuild share one entry point.
+            state.menuRefresh = (): void => {
+                try {
+                    topBarPager.refreshMenu();
+                } catch (error) {
+                    void error;
                 }
-                // An empty static secondary is born unbound (observe
-                // leaves its native facts empty), so the binding
-                // snapshot proves nothing for it. Its single row is
-                // actionable only on the live output-identity proof:
-                // proved PrimaryOnly, proved primary, proved
-                // non-primary output, exactly one live row there.
-                return isProvedStaticSecondaryRow(state, out, wsId, liveStaticProof(state));
-            } catch (error) {
-                void error;
-                return false;
-            }
-        };
-        const pagerOnWorkspaceActivate = (entry: PagerWorkspaceSelectionEntry): boolean =>
-            submitPagerWorkspaceSelection(state, entry);
-        // Rendered-row generation fence: a broker/settings
-        // generation change retires stamps drawn before it,
-        // even if the replacement generation rebinds the same
-        // logical id on the same output.
-        const pagerGeneration = (): number => state.settingsGeneration;
-        // One strip host for both pager surfaces: its geometry
-        // and proved primary read the held output rows, so the
-        // menu adds no capture and no probe of its own.
-        const stripHost = pagerStripHost(state);
-        const topBarPager = new GnomeTopBarPager({
-            logger: state.log,
-            workspaceBound: pagerWorkspaceBound,
-            onWorkspaceActivate: pagerOnWorkspaceActivate,
-            generation: pagerGeneration,
-            outputGeometries: stripHost.outputGeometries,
-            primaryOutput: stripHost.primaryOutput,
-            // Shared app-menu host facts and presses: status,
-            // conflict, current and default tiling read live at
-            // every render; the toggle press re-enters the
-            // shortcut toggle path and the default radios write
-            // the existing workspace-default-tiled key, whose
-            // changed signal drives the next capture dispatch.
-            menuState: (): AppMenuHostState => readGnomeAppMenuState(state),
-            onToggleCurrentWorkspace: (): boolean => submitMenuToggleWorkspaceTiling(state),
-            onSetDefaultTiled: (tiled: boolean): boolean => writeWorkspaceDefaultTiled(state, tiled),
-            ...(pagerIconPath !== undefined ? { iconPath: pagerIconPath } : {}),
-        });
-        // Binder/capture lanes refresh the menu in place after
-        // their transitions (pause lease, completed bind pass);
-        // installed before attach so the skeleton render and
-        // every later rebuild share one entry point.
-        state.menuRefresh = (): void => {
+            };
+            // Own-settings visibility preferences (schema defaults
+            // true): an unreadable read keeps the shipped default
+            // rather than hiding the strip on a settings hiccup.
+            const readPagerPreference = (key: string): boolean =>
+                extensionBoolTriIn(state.extensionSettings, key) ?? true;
+            const pagerStrip = new GnomePagerStrip({
+                logger: state.log,
+                enabled: readPagerPreference("top-bar-pager"),
+                replaceActivities: readPagerPreference("replace-activities-button"),
+                workspaceBound: pagerWorkspaceBound,
+                onWorkspaceActivate: pagerOnWorkspaceActivate,
+                generation: pagerGeneration,
+                outputGeometries: stripHost.outputGeometries,
+                primaryOutput: stripHost.primaryOutput,
+                iconAppForWindow: stripHost.iconAppForWindow,
+                onTrackedWindowsChanged: stripHost.onTrackedWindowsChanged,
+            });
+            // Live visibility lane, installed before attach: the
+            // changed-signal handlers (and the read-after-wiring
+            // re-read below) re-read both keys from the same settings
+            // object and apply synchronously. Host-local only: the
+            // app menu surface is never touched here.
+            state.pagerVisibilityRefresh = (): void => {
+                try {
+                    pagerStrip.setVisibility(
+                        readPagerPreference("top-bar-pager"),
+                        readPagerPreference("replace-activities-button"),
+                    );
+                } catch (error) {
+                    void error;
+                }
+            };
+            state.stripTeardown = (): void => {
+                try {
+                    pagerStrip.dispose();
+                } catch (error) {
+                    void error;
+                }
+            };
+            // Independent attach attempts: either surface may fail
+            // without taking the other down, and both are disposed
+            // on every teardown path below.
             try {
-                topBarPager.refreshMenu();
+                topBarPager.attach();
             } catch (error) {
                 void error;
             }
-        };
-        // Own-settings visibility preferences (schema defaults
-        // true): an unreadable read keeps the shipped default
-        // rather than hiding the strip on a settings hiccup.
-        const readPagerPreference = (key: string): boolean =>
-            extensionBoolTriIn(state.extensionSettings, key) ?? true;
-        const pagerStrip = new GnomePagerStrip({
-            logger: state.log,
-            enabled: readPagerPreference("top-bar-pager"),
-            replaceActivities: readPagerPreference("replace-activities-button"),
-            workspaceBound: pagerWorkspaceBound,
-            onWorkspaceActivate: pagerOnWorkspaceActivate,
-            generation: pagerGeneration,
-            outputGeometries: stripHost.outputGeometries,
-            primaryOutput: stripHost.primaryOutput,
-            iconAppForWindow: stripHost.iconAppForWindow,
-            onTrackedWindowsChanged: stripHost.onTrackedWindowsChanged,
-        });
-        // Live visibility lane, installed before attach: the
-        // changed-signal handlers (and the read-after-wiring
-        // re-read below) re-read both keys from the same settings
-        // object and apply synchronously. Host-local only: the
-        // app menu surface is never touched here.
-        state.pagerVisibilityRefresh = (): void => {
+            let stripReady = false;
             try {
-                pagerStrip.setVisibility(
-                    readPagerPreference("top-bar-pager"),
-                    readPagerPreference("replace-activities-button"),
-                );
+                pagerStrip.attach();
+                stripReady = pagerStrip.ready;
             } catch (error) {
                 void error;
+                stripReady = false;
             }
-        };
-        state.stripTeardown = (): void => {
-            try {
-                pagerStrip.dispose();
-            } catch (error) {
-                void error;
-            }
-        };
-        // Independent attach attempts: either surface may fail
-        // without taking the other down, and both are disposed
-        // on every teardown path below.
-        try {
-            topBarPager.attach();
-        } catch (error) {
-            void error;
-        }
-        let stripReady = false;
-        try {
-            pagerStrip.attach();
-            stripReady = pagerStrip.ready;
-        } catch (error) {
-            void error;
-            stripReady = false;
-        }
-        // From here the strip may be attached and visible: Shell
-        // does not call disable() when enable() throws, so the
-        // rest of enable() runs under one try/catch: any later
-        // failure tears the whole enable down synchronously and
-        // rethrows the original failure instead of stranding the
-        // strip, the menu button, the binder or any signal
-        // wiring. Teardown stays fail-open per step; the
-        // original failure is the one rethrown.
-        try {
             this.completeEnable(state, gates, stripReady, topBarPager, pagerStrip);
         } catch (error) {
             const failed = this._state;
