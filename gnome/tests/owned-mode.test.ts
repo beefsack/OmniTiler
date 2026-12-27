@@ -197,6 +197,25 @@ describe("observe seeds and suppression readback", () => {
         assert.equal(snapshot.windows[0]?.suppressedByUs, false);
     });
 
+    it("holds the inventory incomplete when a scoped window's app id is unreadable", () => {
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(72, null, { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        // Scoped capture with an unreadable app id: the window
+        // cannot be proved out of scope, so the inventory must
+        // hold incomplete rather than omit it from a complete
+        // report (core would read that as a departure).
+        const held = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(held !== null);
+        assert.equal(held.complete, false, "unreadable scope holds the inventory");
+        assert.equal(held.windows.length, 0, "undecidable row is not emitted");
+        win.appId = "Other";
+        const scoped = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(scoped !== null);
+        assert.equal(scoped.complete, true, "proved out-of-scope window leaves the inventory complete");
+        assert.equal(scoped.windows.length, 0);
+    });
+
     it("never seeds a sticky window", () => {
         const manager = new FakeManager(2);
         const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);

@@ -743,8 +743,20 @@ export function captureObservation(
             complete = false;
             continue;
         }
-        if (scoped && !windowMatchesScope(win, scope)) {
-            continue;
+        if (scoped) {
+            // An unreadable app id cannot prove the window is out
+            // of scope: hold the whole inventory incomplete
+            // instead of silently omitting a possibly in-scope
+            // window from a complete report (core would read the
+            // omission as a departure and abandon its bindings).
+            const appId = appIdFor(win);
+            if (appId === null) {
+                complete = false;
+                continue;
+            }
+            if (!scope.includes(appId)) {
+                continue;
+            }
         }
         // Candidate boundary before identity/geometry/monitor reads
         // (KWin parity): readable non-candidates need not expose

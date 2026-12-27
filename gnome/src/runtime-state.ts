@@ -850,10 +850,14 @@ export function clearRetained(state: RuntimeState): void {
     state.presentation?.dropGeneration();
 }
 
-// Synchronous cancel of an armed show-settle wait (extension
-// teardown only): the pending later is removed so no stale
-// callback can fire after disable. Authority retirement retains
-// the wait instead, keeping the causal gate across generations.
+// Synchronous cancel of an armed show-settle wait: the pending
+// later is removed so no stale callback can fire (identity-
+// checked inert after the cancel). Callers: extension teardown,
+// and the overview-hidden wake, which must capture at the
+// presentation boundary rather than ride a before-redraw later
+// a stalled frame clock may never fire. Authority retirement
+// retains the wait instead, keeping the causal gate across
+// generations.
 export function cancelShowSettleWait(state: RuntimeState): void {
     const cancel = state.pendingShowSettleCancel;
     state.pendingShowSettleCancel = null;

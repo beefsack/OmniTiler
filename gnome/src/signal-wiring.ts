@@ -26,7 +26,7 @@ import {
     type SignalTarget,
 } from "./capture-loop";
 import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
-import { EXTENSION_SETTINGS_KEYS, clearRetained, noteLiveFocusTransition, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
+import { EXTENSION_SETTINGS_KEYS, cancelShowSettleWait, clearRetained, noteLiveFocusTransition, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 import { noteShowSettleActivated, noteShowSettleTransition } from "./show-settle";
@@ -257,6 +257,17 @@ export function wireSignals(state: RuntimeState): void {
     }, bag);
     connectSafe(Main.overview as SignalTarget, "hidden", (): void => {
         if (!state.disposed) {
+            // The hidden wake is the presentation boundary for
+            // writes the overview veto deferred: it must capture
+            // now, not ride the show-settle wait the hide's
+            // workspace activation armed (that wait releases on a
+            // before-redraw later, which a stalled frame clock
+            // starves indefinitely). Cancelling the wait risks
+            // only stale-hidden reads in this one capture, which
+            // core holds fail-safe; the candidate gate inside the
+            // capture still parks genuinely deferred shows, and
+            // shown wakes re-capture as facts settle.
+            cancelShowSettleWait(state);
             void runCapture(state);
         }
     }, bag);

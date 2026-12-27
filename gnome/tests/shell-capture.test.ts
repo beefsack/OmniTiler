@@ -15,7 +15,7 @@ import { GNOME_SHORTCUT_CATALOG } from "../src/shortcuts";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
 import { __flushGlue, __pendingGlue } from "./gjs/GLib";
-import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager } from "./gjs/main";
+import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager, overview } from "./gjs/main";
 import { retireAuthority, unwireWindow, wireWindow } from "../src/capture-loop";
 import { wireSignals } from "../src/signal-wiring";
 import { cancelShowSettleWait, createState } from "../src/runtime-state";
@@ -412,7 +412,7 @@ describe("extension enable/disable sequencing", () => {
             scoped.fire("notify::title", scoped as never);
             assert.equal(state.invalidCounter, 0);
             assert.equal(state.structuralCounter, 0);
-            assert.equal(state.windowWiring.get(foreign)?.length, 12);
+            assert.equal(state.windowWiring.get(foreign)?.length, 13);
             // Scope transitions stay structural in both directions:
             // a wm-class change still fences and invalidates,
             // because the class may have moved the window into
@@ -2731,6 +2731,404 @@ describe("workspace activation show-settle gate", () => {
                 disconnect();
             }
             state.signalIds = [];
+            cleanGlobal(scope);
+        }
+    });
+
+    it("shown wakes capture only for a deferred-show candidate, and disconnects on unwire", () => {
+        gjsFake.reset();
+        __resetMain();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(974, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const other = new FakeWindow(975, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const scope = installFakeGlobal(new FakeDisplay(manager, [win, other], win), manager);
+        const state = createState();
+        try {
+            wireWindow(state, win);
+            wireWindow(state, other);
+            // Workspace switches fire "shown" for every window on
+            // the newly active workspace. None of these windows
+            // has a deferred-show park, so the burst spends no
+            // capture and no structural fence.
+            win.fire("shown", win as never);
+            other.fire("shown", other as never);
+            assert.equal(state.invalidCounter, 0, "unparked shown spends no invalidation");
+            assert.equal(state.structuralCounter, 0, "unparked shown spends no structural fence");
+            // A parked candidate's first showing is the release:
+            // exactly one structural wake.
+            state.showSettleParked.set("974", "w0@0");
+            win.fire("shown", win as never);
+            assert.equal(state.structuralCounter, 1, "parked candidate shown structures");
+            assert.equal(state.invalidCounter, 1, "parked candidate shown invalidates");
+            // The capture that follows observes it shown and the
+            // collector clears the park; after that, shown is
+            // silent again.
+            state.showSettleParked.delete("974");
+            win.fire("shown", win as never);
+            assert.equal(state.structuralCounter, 1, "cleared candidate shown is silent");
+            // Unwiring disconnects the shown handler with the rest.
+            state.showSettleParked.set("974", "w0@0");
+            unwireWindow(state, win);
+            win.fire("shown", win as never);
+            assert.equal(state.structuralCounter, 1, "unwired shown handler is gone");
+        } finally {
+            unwireWindow(state, win);
+            unwireWindow(state, other);
+            cleanGlobal(scope);
+        }
+    });
+
+    it("publishes a postponed newcomer hidden, then shown on its shown wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const base = new FakeWindow(976, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [base], base);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            const before = captureCount();
+            // A newcomer created after enable whose showing
+            // Mutter has postponed: raw hidden, not minimized,
+            // showing on its (active) workspace - the deferred-
+            // show candidate shape. Its window-created capture
+            // parks on the candidate gate, then the settle pass
+            // still finds it postponed and publishes the hidden
+            // row truthfully (core marks nothing for it).
+            const newcomer = new FakeWindow(977, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+            newcomer.hidden = true;
+            newcomer.manager = manager;
+            newcomer.ownerDisplay = display;
+            display.windows.push(newcomer);
+            display.fire("window-created", display as never, newcomer as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), before, "candidate capture parks unpublished");
+            assert.equal(display.laters.pendingCount(), 1, "one settle wait armed");
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 1, "still-postponed newcomer publishes hidden");
+            assert.equal(reportRow("977").hostHidden, true, "postponed row reads host-hidden");
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            // A shown burst for an established window (the
+            // workspace-switch shape) spends nothing.
+            base.fire("shown", base as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 1, "established window shown spends no capture");
+            // Mutter shows the newcomer: the gated shown wake
+            // captures and publishes it, shown.
+            newcomer.hidden = false;
+            newcomer.fire("shown", newcomer as never);
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), before + 2, "shown newcomer publishes on the wake");
+            assert.equal(reportRow("977").hostHidden, false, "shown row reads host-visible");
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    // Shared arrange for the deferred-born-clear edge tests: boot,
+    // overview showing, maximised newcomer appears shown, its born
+    // clear reply lands vetoed. Returns the live handles.
+    async function bootDeferredBorn(): Promise<{
+        ext: OmnitilerExtension;
+        manager: FakeManager;
+        display: FakeDisplay;
+        scope: Record<string, unknown>;
+        newcomer: FakeWindow;
+        out: string;
+        bornRow: (out: string, value: boolean) => WorldReply["windows"][number];
+    }> {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const base = new FakeWindow(976, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [base], base);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const bornRow = (out: string, value: boolean): WorldReply["windows"][number] => ({
+            win: "977", out, ws: "ws-a", alloc: [RECT.x, RECT.y, RECT.width, RECT.height],
+            frame: [RECT.x, RECT.y, RECT.width, RECT.height],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            state: [{ property: "maximized", value, auth: "controlled", reason: "", cmdSeq: "10" }],
+        });
+        await bootParked(ext);
+        if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+            await acceptCapture();
+        }
+        overview.visible = true;
+        const newcomer = new FakeWindow(977, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        newcomer.maximizedH = true;
+        newcomer.maximizedV = true;
+        newcomer.manager = manager;
+        newcomer.ownerDisplay = display;
+        display.windows.push(newcomer);
+        display.fire("window-created", display as never, newcomer as never);
+        await flushMicrotasks();
+        display.laters.runPass();
+        await flushMicrotasks();
+        const inFlight = pendingPlannerBody("DescribeWorld");
+        const out = (inFlight.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+        assert.ok(out !== undefined, "newcomer rides the capture report");
+        await acceptCapture({ windows: [bornRow(out, false)] });
+        assert.equal(newcomer.unmaximizeFlags, null, "overview veto defers the born clear");
+        return { ext, manager, display, scope, newcomer, out, bornRow };
+    }
+
+    it("applies a born clear deferred by the overview on the overview-hidden wake", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const base = new FakeWindow(976, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [base], base);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const bornRow = (out: string): WorldReply["windows"][number] => ({
+            win: "977", out, ws: "ws-a", alloc: [RECT.x, RECT.y, RECT.width, RECT.height],
+            frame: [RECT.x, RECT.y, RECT.width, RECT.height],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            state: [{ property: "maximized", value: false, auth: "controlled", reason: "", cmdSeq: "10" }],
+        });
+        try {
+            await bootParked(ext);
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            // The overview is showing when a maximised newcomer
+            // appears and is shown behind it: the reply's born
+            // clear is vetoed wholesale by the overview fence.
+            overview.visible = true;
+            const newcomer = new FakeWindow(977, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+            newcomer.maximizedH = true;
+            newcomer.maximizedV = true;
+            newcomer.rect = { x: 10, y: 10, width: 100, height: 100 };
+            newcomer.manager = manager;
+            newcomer.ownerDisplay = display;
+            display.windows.push(newcomer);
+            display.fire("window-created", display as never, newcomer as never);
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            const inFlight = pendingPlannerBody("DescribeWorld");
+            const out = (inFlight.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.ok(out !== undefined, "newcomer rides the capture report");
+            await acceptCapture({ windows: [bornRow(out)] });
+            assert.equal(newcomer.unmaximizeFlags, null, "overview veto defers the born clear");
+            assert.equal(newcomer.maximizedH, true, "still maximised behind the overview");
+            assert.equal(newcomer.moveCalls.length, 0, "the veto defers frame writes wholesale too");
+            // The overview hides (the user launched the app from
+            // it): the hidden wake captures afresh, the still-
+            // current desire rides the new reply, and the normal
+            // apply path spends it.
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            const woken = pendingPlannerBody("DescribeWorld");
+            const wokenOut = (woken.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.ok(wokenOut !== undefined, "hidden wake capture reports the newcomer");
+            await acceptCapture({ windows: [bornRow(wokenOut)] });
+            assert.equal(newcomer.maximizedH, false, "born clear applies on the hidden wake");
+            assert.notEqual(newcomer.unmaximizeFlags, null, "unmaximize was called");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("hidden wake presents a deferred born clear even while a show-settle wait is armed", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const base = new FakeWindow(976, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [base], base);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const bornRow = (out: string): WorldReply["windows"][number] => ({
+            win: "977", out, ws: "ws-a", alloc: [RECT.x, RECT.y, RECT.width, RECT.height],
+            frame: [RECT.x, RECT.y, RECT.width, RECT.height],
+            frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "",
+            state: [{ property: "maximized", value: false, auth: "controlled", reason: "", cmdSeq: "10" }],
+        });
+        try {
+            await bootParked(ext);
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            overview.visible = true;
+            const newcomer = new FakeWindow(977, "App", RECT, manager.workspaces[0] as WorkspaceLike);
+            newcomer.maximizedH = true;
+            newcomer.maximizedV = true;
+            newcomer.manager = manager;
+            newcomer.ownerDisplay = display;
+            display.windows.push(newcomer);
+            display.fire("window-created", display as never, newcomer as never);
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            const inFlight = pendingPlannerBody("DescribeWorld");
+            const out = (inFlight.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.ok(out !== undefined, "newcomer rides the capture report");
+            await acceptCapture({ windows: [bornRow(out)] });
+            assert.equal(newcomer.unmaximizeFlags, null, "overview veto defers the born clear");
+            // Hiding the overview activates its workspace: the
+            // show-settle gate arms on the activation. The hidden
+            // wake must still present the deferred desire through
+            // a fresh capture without waiting for the settle pass
+            // (whose before-redraw later may not fire promptly).
+            manager.modelActivate(0);
+            await flushMicrotasks();
+            assert.equal(display.laters.pendingCount(), 1, "settle wait armed by the activation");
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            const woken = pendingPlannerBody("DescribeWorld");
+            const wokenOut = (woken.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.ok(wokenOut !== undefined, "hidden wake capture reports the newcomer despite the armed settle wait");
+            await acceptCapture({ windows: [bornRow(wokenOut)] });
+            assert.equal(newcomer.maximizedH, false, "born clear applies on the hidden wake");
+            assert.notEqual(newcomer.unmaximizeFlags, null, "unmaximize was called");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("hidden wake after the deferred window closed spends nothing on it", async () => {
+        const { ext, display, scope, newcomer } = await bootDeferredBorn();
+        try {
+            // The window closes while the overview is still up:
+            // unmanaging unwires it before any hidden wake.
+            display.windows.splice(display.windows.indexOf(newcomer), 1);
+            newcomer.fire("unmanaging", newcomer as never);
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            assert.equal(newcomer.unmaximizeFlags, null, "closed window is never actuated");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("hidden wake applies the newest reply, not a deferred desire the user replaced", async () => {
+        const { ext, display, scope, newcomer, out, bornRow } = await bootDeferredBorn();
+        try {
+            // While the overview hides, the user re-maximises the
+            // window by hand; the wake capture's fresh reply now
+            // wants it maximised. The deferred unmaximize must not
+            // replay: only the still-current desire applies.
+            newcomer.maximizedH = true;
+            newcomer.maximizedV = true;
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            const woken = pendingPlannerBody("DescribeWorld");
+            const wokenOut = (woken.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.equal(wokenOut, out);
+            await acceptCapture({ windows: [bornRow(wokenOut, true)] });
+            assert.equal(newcomer.unmaximizeFlags, null, "superseded deferred clear never replays");
+            assert.equal(newcomer.maximizedH, true, "newest reply keeps the user's maximised state");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("reopened overview re-defers until the next hidden wake", async () => {
+        const { ext, display, scope, newcomer, bornRow } = await bootDeferredBorn();
+        try {
+            // The overview hides and reopens before the wake
+            // capture's reply lands: that reply is vetoed again.
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            const woken = pendingPlannerBody("DescribeWorld");
+            const wokenOut = (woken.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.ok(wokenOut !== undefined, "hidden wake capture reports the newcomer");
+            overview.visible = true;
+            await acceptCapture({ windows: [bornRow(wokenOut, false)] });
+            assert.equal(newcomer.unmaximizeFlags, null, "reopened overview re-defers the clear");
+            assert.equal(newcomer.maximizedH, true);
+            // The second hide wakes afresh and the still-current
+            // desire applies through the normal path.
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            const rewoken = pendingPlannerBody("DescribeWorld");
+            const rewokenOut = (rewoken.report as { windows?: Array<{ win?: string; out?: string }> }).windows?.find((row) => row.win === "977")?.out;
+            assert.ok(rewokenOut !== undefined, "second hidden wake captures afresh");
+            await acceptCapture({ windows: [bornRow(rewokenOut, false)] });
+            assert.equal(newcomer.maximizedH, false, "born clear applies on the second hidden wake");
+            assert.notEqual(newcomer.unmaximizeFlags, null, "unmaximize was called");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("disable during the hide leaves no wake and actuates nothing", async () => {
+        const { ext, manager, display, scope, newcomer } = await bootDeferredBorn();
+        try {
+            manager.modelActivate(0);
+            await flushMicrotasks();
+            const callsBefore = gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
+            ext.disable();
+            overview.visible = false;
+            __fireOverview("hidden");
+            await flushMicrotasks();
+            display.laters.runPass();
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length,
+                callsBefore,
+                "no capture rides the hidden wake after disable",
+            );
+            assert.equal(newcomer.unmaximizeFlags, null, "nothing actuates after disable");
+        } finally {
             cleanGlobal(scope);
         }
     });

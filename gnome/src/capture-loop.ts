@@ -1059,9 +1059,13 @@ const STRUCTURAL_WINDOW_SIGNALS: Record<string, true> = {
 };
 
 // No consumer needs title invalidation; omitting notify::title protects the G3 idle wake budget (<= 2.0/s).
+// "shown" is wired but gated in its handler: it fires for every
+// window on a workspace switch, so only a window parked as a
+// deferred-show candidate may spend the structural wake.
 const WINDOW_SIGNALS: ReadonlyArray<string> = [
     "unmanaging",
     "unmanaged",
+    "shown",
     "position-changed",
     "size-changed",
     "workspace-changed",
@@ -1150,6 +1154,20 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 if (state.inputTracker?.noteWindowMoved(win) === true) {
                     return;
                 }
+            }
+            if (signal === "shown") {
+                // Release for a postponed first showing: the
+                // window was captured raw-hidden as a deferred-
+                // show candidate and parked, so nothing else
+                // reliably wakes a capture when Mutter finally
+                // shows it. Any other shown (workspace switches
+                // fire it per window) spends nothing: the
+                // activation fence already covers those.
+                const shownId = stableSequenceId(win);
+                if (shownId !== null && state.showSettleParked.has(shownId)) {
+                    structuralInvalid(state);
+                }
+                return;
             }
             if (signal === "workspace-changed" || signal === "notify::minimized") {
                 noteShowSettleTransition(state, win);
