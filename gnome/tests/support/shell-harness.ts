@@ -18,6 +18,7 @@ import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKin
 import type { GnomeTopBarPager } from "../../src/pager";
 import type { GnomePagerStrip } from "../../src/pager-strip";
 import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
+import { OWNED_DEV_ENV_KEY, ownedIntentReady, type RuntimeState } from "../../src/runtime-state";
 import { BrokerEvalTransport, FakeCursorTracker, FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWindowActor, FakeWindowGroup, readyConfig, replyShell, shellHost } from "./shell-fakes";
 import { gjsFake } from "../gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause } from "../gjs/Gio";
@@ -202,6 +203,99 @@ export async function bootParked(ext: OmnitilerExtension): Promise<void> {
     await acceptPlannerBind();
     await acceptCapture();
     pendingPlannerBody("WaitWorldWake");
+}
+
+// Wait (bounded) for a pending planner call, flushing microtasks
+// and glue between attempts like the owned-mode entry boot does.
+export async function waitForPendingPlannerBody(method: string): Promise<Record<string, unknown>> {
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+        const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === method);
+        if (call !== undefined) {
+            return JSON.parse(call.body) as Record<string, unknown>;
+        }
+        await flushMicrotasks();
+        __flushGlue();
+    }
+    assert.fail(`no pending ${method} planner call`);
+}
+
+export function intentWriteCount(): number {
+    return gjsFake.plannerCalls.filter((call) => call.method === "WriteFloatIntent").length;
+}
+
+// Answer the production store's seed round with the closed ok
+// shape (records empty unless a test seeds durable bytes).
+export async function completeIntentSeed(records: Array<{ win: string; data: string }> = []): Promise<Record<string, unknown>> {
+    const seed = await waitForPendingPlannerBody("ReadFloatIntent");
+    const correlation = seed.correlation_id;
+    assert.equal(typeof correlation, "string", "seed read carries a correlation");
+    assert.equal(__completeNextPlannerCall(JSON.stringify({
+        v: 2, correlation_id: correlation, outcome: "ok", records, stored: records.length, returned: records.length,
+    }), "ReadFloatIntent"), true);
+    await flushMicrotasks();
+    return seed;
+}
+
+// Answer the pending production WriteFloatIntent like a real
+// planner: `stored` with the exact sent row count settles the
+// gate true; the closed rejected shape settles it false.
+export async function answerPendingIntentWrite(ok: boolean): Promise<void> {
+    const call = await waitForPendingPlannerBody("WriteFloatIntent");
+    const correlation = call.correlation_id;
+    assert.equal(typeof correlation, "string", "intent write carries a correlation");
+    const records = call.records;
+    assert.ok(Array.isArray(records), "intent write payload carries records");
+    const reply = ok
+        ? { v: 2, correlation_id: correlation, outcome: "stored", stored: records.length }
+        : { v: 2, correlation_id: correlation, outcome: "rejected", reason: "store-unavailable" };
+    assert.equal(__completeNextPlannerCall(JSON.stringify(reply), "WriteFloatIntent"), true);
+    await flushMicrotasks();
+    __flushGlue();
+    await flushMicrotasks();
+}
+
+// Real owned-mode boot to the parked wake: enable() itself reads
+// the fake OMNITILER_DEV_OWNED_MODE=1 switch, binds by owned
+// handshake (never resume), runs the production intent store's
+// ReadFloatIntent seed, and lands the first capture. The caller
+// keeps its own seed/timing steps after this returns.
+export async function bootOwnedParked(ext: OmnitilerExtension): Promise<{
+    handshake: Record<string, unknown>;
+    capture: Record<string, unknown>;
+}> {
+    gjsFake.env.set(OWNED_DEV_ENV_KEY, "1");
+    __appearPlanner(":1.42");
+    ext.enable();
+    await flushMicrotasks();
+    const hs = pendingPlannerBody("DiscoverWorld");
+    assert.equal(hs.type, "handshake", "owned mode binds by handshake, never resume");
+    const capsRaw = hs.capabilities;
+    assert.ok(capsRaw !== null && typeof capsRaw === "object" && !Array.isArray(capsRaw), "handshake carries capabilities");
+    const caps = capsRaw as Record<string, unknown>;
+    assert.equal(caps.hostOwned, false, "owned handshake declares hostOwned=false");
+    assert.equal(caps.windowSuppression, true, "owned handshake declares windowSuppression");
+    assert.equal(caps.stateNeutralSuppression, true);
+    assert.equal(caps.levelTriggeredVisibility, true);
+    assert.equal(caps.nativeSelectorScope, "per-output");
+    await acceptPlannerBind();
+    await completeIntentSeed();
+    const cap = await waitForPendingPlannerBody("DescribeWorld");
+    const reportRaw = cap.report;
+    assert.ok(reportRaw !== null && typeof reportRaw === "object" && !Array.isArray(reportRaw), "first capture carries a report");
+    const report = reportRaw as Record<string, unknown>;
+    assert.deepEqual(report.intentRecords, [], "seeded empty intent store rides the first capture");
+    await acceptCapture();
+    __flushGlue();
+    await flushMicrotasks();
+    pendingPlannerBody("WaitWorldWake");
+    const state = (ext as unknown as { _state: RuntimeState })._state;
+    assert.equal(state.ownedMode, true, "real enable resolved owned mode from the dev switch");
+    assert.equal(state.visibilityArmed, true, "real enable armed visibility");
+    assert.notEqual(state.intentStore, null, "production intent store constructed at enable");
+    assert.notEqual(state.intentGate, null, "production intent gate constructed at enable");
+    assert.equal(ownedIntentReady(state), true);
+    assert.equal(state.intentStore?.isHydrated(state.client?.generation ?? null), true, "intent seed settled for this generation");
+    return { handshake: hs, capture: cap };
 }
 
 export function creationReply(): Partial<WorldReply> {

@@ -1,5 +1,5 @@
 // Stage 4b-2 owned send settlement through the real
-// extension/capture loop (bootParked, fake planner replies):
+// extension/capture loop (bootOwnedParked, fake planner replies):
 // same-output already-at-target receipts, cross-output modal
 // family moves with at-most-once fencing (throwing and refused
 // moves never repeat), hidden targets, grab/overview/stale
@@ -10,59 +10,22 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
-import type { WorldIntentDesire, WorldIntentStore, WorldReply } from "../../ts/world-client/src/index";
+import type { WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import type { RuntimeState } from "../src/runtime-state";
-import { armOwnedVisibility } from "../src/runtime-state";
-import { createGnomeIntentGate } from "../src/world-intent";
 import { __flushGlue } from "./gjs/GLib";
 import { __fireOverview, __resetMain, layoutManager, overview } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import {
     acceptCapture,
-    bootParked,
+    bootOwnedParked,
     cleanGlobal,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
     shortcutSettings,
 } from "./support/shell-harness";
-
-class StubIntentStore implements WorldIntentStore {
-    readonly enabled = true;
-    desired: WorldIntentDesire[] = [];
-    durable = new Map<string, string | null>();
-    private pendingSettle: ((ok: boolean) => void) | null = null;
-    private flightSnapshot: Array<readonly [string, string | null]> = [];
-
-    isHydrated = (): boolean => true;
-    seed = (): void => undefined;
-    recordsForReport = (live: ReadonlySet<string>): Array<{ win: string; data: string }> =>
-        [...this.durable.entries()]
-            .filter(([win, data]) => live.has(win) && data !== null)
-            .map(([win, data]) => ({ win, data: data as string }));
-    setDesired = (desires: ReadonlyArray<WorldIntentDesire>): boolean => {
-        this.desired = desires.map((d) => ({ win: d.win, data: d.data }));
-        return true;
-    };
-    needsWrite = (): boolean => this.desired.some((d) => this.durable.get(d.win) !== d.data);
-    persist = (onSettled?: (ok: boolean) => void): void => {
-        this.flightSnapshot = this.desired.map((d) => [d.win, d.data] as const);
-        this.pendingSettle = onSettled ?? null;
-    };
-    settle(ok: boolean): void {
-        if (ok) {
-            for (const [win, data] of this.flightSnapshot) {
-                this.durable.set(win, data);
-            }
-        }
-        const cb = this.pendingSettle;
-        this.pendingSettle = null;
-        cb?.(ok);
-    }
-    stop = (): void => undefined;
-}
 
 function visRow(
     win: string,
@@ -132,13 +95,8 @@ async function setup(monitors: 1 | 2): Promise<Rig> {
     const scope = installFakeGlobal(display, manager);
     scope.get_pointer = (): [number, number] => [100, 100];
     const ext = new OmnitilerExtension();
-    await bootParked(ext);
+    await bootOwnedParked(ext);
     const state = (ext as unknown as { _state: RuntimeState })._state;
-    const store = new StubIntentStore();
-    state.ownedMode = true;
-    armOwnedVisibility(state);
-    state.intentStore = store;
-    state.intentGate = createGnomeIntentGate(state, store);
     assert.equal(state.visibilityArmed, true);
     const order: string[] = [];
     const wrap = (win: FakeWindow, method: "inhibit_mapped" | "uninhibit_mapped" | "activate" | "move_resize_frame" | "move_to_monitor"): void => {
@@ -550,7 +508,7 @@ describe("owned send settlement", () => {
             lateChild.windowType = 4;
             lateChild.transientForWin = rig.winP;
             lateChild.monitor = 1;
-            rig.display.windows.push(lateChild);
+            rig.display.addWindow(lateChild);
             await acceptCapture(crossReply(rig, "op-send-late"));
             rig.display.modelShowPass();
             await flushMicrotasks();

@@ -1,22 +1,22 @@
 // Stage 4b-1 owned visibility: the section 5 two-phase apply
-// driven through the real extension/capture loop (bootParked,
+// driven through the real extension/capture loop (bootOwnedParked,
 // intent gate, redraw laters), with throws injected at each
 // inhibit/uninhibit/frame/focus step, stale-phase cancellation,
 // grab/overview deferral convergence, every section 7 release
 // path, minimised-focus refusal and the synchronous
 // focus-on-hidden clear. The Shell fake records any inhibit of
-// a focused family member (display.inhibitViolations).
+// the focused window or its modal ancestor
+// (display.inhibitViolations); the newcomer hold is exempt.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
-import type { WorldIntentDesire, WorldIntentStore, WorldReply } from "../../ts/world-client/src/index";
+import type { WorldIntentDesire, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import { buildLiveIndex, fenceLocalAuthority, requestBind } from "../src/capture-loop";
 import type { RuntimeState } from "../src/runtime-state";
-import { advanceCounter, armOwnedVisibility, cancelShowSettleWait } from "../src/runtime-state";
-import { createGnomeIntentGate } from "../src/world-intent";
+import { OWNED_DEV_ENV_KEY, advanceCounter, armOwnedVisibility, cancelShowSettleWait, ownedIntentReady } from "../src/runtime-state";
 import { __flushGlue } from "./gjs/GLib";
 import { __completeNextPlannerCall, __firePrepareForSleep } from "./gjs/Gio";
 import { __fireOverview, __resetMain, layoutManager, overview, sessionMode } from "./gjs/main";
@@ -24,50 +24,16 @@ import { gjsFake } from "./gjs/state";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import {
     acceptCapture,
+    answerPendingIntentWrite,
+    bootOwnedParked,
     bootParked,
     cleanGlobal,
+    intentWriteCount,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
     shortcutSettings,
 } from "./support/shell-harness";
-
-class StubIntentStore implements WorldIntentStore {
-    readonly enabled = true;
-    desired: WorldIntentDesire[] = [];
-    durable = new Map<string, string | null>();
-    writeCount = 0;
-    private pendingSettle: ((ok: boolean) => void) | null = null;
-    private flightSnapshot: Array<readonly [string, string | null]> = [];
-
-    isHydrated = (): boolean => true;
-    seed = (): void => undefined;
-    recordsForReport = (live: ReadonlySet<string>): Array<{ win: string; data: string }> =>
-        [...this.durable.entries()]
-            .filter(([win, data]) => live.has(win) && data !== null)
-            .map(([win, data]) => ({ win, data: data as string }));
-    setDesired = (desires: ReadonlyArray<WorldIntentDesire>): boolean => {
-        this.desired = desires.map((d) => ({ win: d.win, data: d.data }));
-        return true;
-    };
-    needsWrite = (): boolean => this.desired.some((d) => this.durable.get(d.win) !== d.data);
-    persist = (onSettled?: (ok: boolean) => void): void => {
-        this.writeCount += 1;
-        this.flightSnapshot = this.desired.map((d) => [d.win, d.data] as const);
-        this.pendingSettle = onSettled ?? null;
-    };
-    settle(ok: boolean): void {
-        if (ok) {
-            for (const [win, data] of this.flightSnapshot) {
-                this.durable.set(win, data);
-            }
-        }
-        const cb = this.pendingSettle;
-        this.pendingSettle = null;
-        cb?.(ok);
-    }
-    stop = (): void => undefined;
-}
 
 function visRow(
     win: string,
@@ -95,7 +61,6 @@ interface Rig {
     depP: FakeWindow;
     depD: FakeWindow;
     state: RuntimeState;
-    store: StubIntentStore;
     order: string[];
     out: string;
     ws: string;
@@ -124,16 +89,8 @@ async function setup(): Promise<Rig> {
     const scope = installFakeGlobal(display, manager);
     scope.get_pointer = (): [number, number] => [100, 400];
     const ext = new OmnitilerExtension();
-    await bootParked(ext);
+    await bootOwnedParked(ext);
     const state = (ext as unknown as { _state: RuntimeState })._state;
-    // Real boot ran native; switch owned mode on with the stub
-    // store behind the real gate wiring (owned-mode.test pattern)
-    // and arm the visibility ledger through the production helper.
-    const store = new StubIntentStore();
-    state.ownedMode = true;
-    armOwnedVisibility(state);
-    state.intentStore = store;
-    state.intentGate = createGnomeIntentGate(state, store);
     assert.equal(state.visibilityArmed, true);
     // Seed: the arriving family starts ledger-hidden.
     assert.equal(state.visibility?.hideFamilyContaining(arrP as unknown as WindowLike), true);
@@ -156,7 +113,7 @@ async function setup(): Promise<Rig> {
     wrap(depD, "inhibit_mapped");
     wrap(arrP, "move_resize_frame");
     wrap(arrP, "activate");
-    return { ext, scope, display, arrP, arrD, depP, depD, state, store, order, out: "", ws: "" };
+    return { ext, scope, display, arrP, arrD, depP, depD, state, order, out: "", ws: "" };
 }
 
 function scopeFromPending(rig: Rig): void {
@@ -441,10 +398,10 @@ describe("owned two-phase intent gate", () => {
             await trigger(rig);
             await answerTwoPhase(rig, { focus: true, intent });
             await flushMicrotasks();
-            assert.equal(rig.store.writeCount, 1, "gate holds the whole apply behind the write");
+            assert.equal(intentWriteCount(), 1, "gate holds the whole apply behind the write");
             assert.deepEqual(rig.order, [], "nothing shown, framed, focused or hidden while held");
             assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 });
-            rig.store.settle(false);
+            await answerPendingIntentWrite(false);
             await flushMicrotasks();
             assert.deepEqual(rig.order, [], "failed write: still nothing applied");
             assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 });
@@ -454,8 +411,8 @@ describe("owned two-phase intent gate", () => {
             await trigger(rig);
             await answerTwoPhase(rig, { focus: true, intent });
             await flushMicrotasks();
-            assert.equal(rig.store.writeCount, 2);
-            rig.store.settle(true);
+            assert.equal(intentWriteCount(), 2);
+            await answerPendingIntentWrite(true);
             await flushMicrotasks();
             assert.deepEqual(rig.order, ["uninhibit:72", "uninhibit:71"]);
             rig.display.modelShowPass();
@@ -758,8 +715,7 @@ describe("owned release and supersede fences (review B1/B2)", () => {
             (rig.state.client as unknown as { onTransportFailure(method: string, kind: string): void }).onTransportFailure("DescribeWorld", "timeout");
             assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
             rig.order.length = 0;
-            rig.store.settle(true);
-            await flushMicrotasks();
+            await answerPendingIntentWrite(true);
             rig.display.modelShowPass();
             await flushMicrotasks();
             assert.deepEqual(rig.order, [], "the held apply was fenced by the release floor");
@@ -1567,27 +1523,33 @@ describe("owned intent construction retry", () => {
     it("requestBind retries a fail-closed intent construction on the bind event", async () => {
         const rig = await setup();
         try {
-            // Production (bootParked) armed no retry: the closure
-            // is installed only by the owned completeEnable branch,
-            // which has no enable-path seam until the mode switch
-            // exists - the hand-installed closure below stands in.
-            assert.equal(rig.state.intentRetry, null, "native enable never arms a retry");
+            assert.notEqual(rig.state.intentRetry, null, "owned enable arms the production retry");
+            const savedStore = rig.state.intentStore;
+            assert.ok(savedStore !== null, "production store stands after the real boot");
+            const savedClient = rig.state.client;
+            assert.ok(savedClient !== null, "bound client stands after the real boot");
             // Undo the installed store/gate: owned traffic fails
             // closed until the armed retry lands on requestBind.
+            // With no client the production closure cannot
+            // construct and the bind event sends nothing.
+            const callsBefore = gjsFake.plannerCalls.length;
             rig.state.intentStore = null;
             rig.state.intentGate = null;
             rig.state.client = null;
-            let calls = 0;
-            rig.state.intentRetry = (): boolean => {
-                calls += 1;
-                rig.state.intentStore = rig.store;
-                rig.state.intentGate = createGnomeIntentGate(rig.state, rig.store);
-                return true;
-            };
             requestBind(rig.state);
-            assert.equal(calls, 1);
-            assert.equal(rig.state.intentStore, rig.store);
+            assert.equal(rig.state.intentStore, null, "retry without a client stays fail-closed");
+            assert.equal(gjsFake.plannerCalls.length, callsBefore, "fail-closed bind sends no planner traffic");
+            // Restore the client and run the same production
+            // closure requestBind invokes on the bind event
+            // (directly here, so no fresh bind flight starts):
+            // it constructs a fresh real store and gate.
+            rig.state.client = savedClient;
+            assert.equal(rig.state.intentRetry?.(), true);
+            assert.notEqual(rig.state.intentStore, null, "retry rebuilt the intent store");
+            assert.notEqual(rig.state.intentStore, savedStore, "retry constructs a fresh production store");
             assert.ok(rig.state.intentGate !== null);
+            assert.equal(ownedIntentReady(rig.state), true);
+            savedStore.stop();
         } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);
@@ -1623,8 +1585,6 @@ describe("owned enable failure releases", () => {
                     faultArmed = true;
                     const state = (ext as unknown as { _state: RuntimeState | null })._state;
                     assert.ok(state !== null, "state exists at signal wiring");
-                    state.ownedMode = true;
-                    armOwnedVisibility(state);
                     state.scope = [];
                     buildLiveIndex(state);
                     hiddenDuringEnable = state.visibility?.hideFamilyContaining(win as unknown as WindowLike) === true;
@@ -1638,6 +1598,7 @@ describe("owned enable failure releases", () => {
                 }
                 return id;
             };
+            gjsFake.env.set(OWNED_DEV_ENV_KEY, "1");
             assert.throws(() => ext.enable(), /post-attach enable failed/);
             assert.equal(hiddenDuringEnable, true, "the window was ledger-hidden before the throw");
             assert.equal(win.mappedInhibitCount, 0, "enable-throw teardown released the ledger");
@@ -1666,7 +1627,7 @@ describe("owned new-window hold (section 5)", () => {
             win.transientForWin = opts.parent as unknown as WindowLike;
         }
         opts.beforeFire?.(win);
-        rig.display.windows.push(win);
+        rig.display.addWindow(win);
         rig.display.fire("window-created", rig.display as never, win as never);
         return win;
     }
@@ -1750,6 +1711,32 @@ describe("owned new-window hold (section 5)", () => {
         try {
             assert.equal(held(rig, rig.arrP), false);
             assert.equal(held(rig, rig.depP), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("the fake crash invariant records inhibiting a focused spawn, and exempts its hold", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            // Put focus on the shown arriving parent. The hold
+            // inhibits only the newcomer dialog (the documented
+            // exception), so no crash shape is recorded.
+            rig.display.focus = rig.arrP;
+            const dlg = spawn(rig, 98, { type: 4, parent: rig.arrP });
+            assert.equal(dlg.mappedInhibitCount, 1, "hold inhibits the newcomer only");
+            assert.equal(rig.display.focus, rig.arrP);
+            assert.deepEqual(rig.display.inhibitViolations, [], "hold of a descendant under the focused parent records nothing");
+            // The recording is live for this bound spawn: aiming
+            // an inhibit at the focused window itself records.
+            rig.display.focus = dlg;
+            dlg.inhibit_mapped();
+            assert.equal(rig.display.inhibitViolations.length, 1, "inhibiting the focused window records a violation");
+            dlg.uninhibit_mapped();
+            rig.display.inhibitViolations.length = 0;
+            rig.display.focus = rig.arrP;
         } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);
@@ -2286,7 +2273,7 @@ describe("owned new-window hold (section 5)", () => {
         try {
             await bootParked(ext);
             const created = new FakeWindow(97, "App", { x: 200, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
-            display.windows.push(created);
+            display.addWindow(created);
             display.fire("window-created", display as never, created as never);
             assert.equal(created.mappedInhibitCount, 0, "native mode never inhibits a newcomer");
             const state = (ext as unknown as { _state: RuntimeState })._state;

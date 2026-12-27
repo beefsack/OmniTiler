@@ -371,25 +371,26 @@ export class FakeWindow implements WindowLike {
         return !this.minimized && !this.showingDesktop && this.mappedInhibitCount === 0;
     }
     inhibit_mapped(): void {
-        // Section 5 crash invariant, enforced by recording: an
-        // inhibit landing on any member of the focused window's
-        // modal family (the focus itself or an ancestor chain
-        // sharing its root) is a violation, whatever the caller.
+        // Section 5 crash invariant, enforced by recording:
+        // inhibiting the focused window or one of its modal
+        // ancestors is a violation, whatever the caller. The
+        // new-window hold is the documented exception: it
+        // inhibits only a newcomer dialog under its shown
+        // focused parent (a descendant of the focus, never the
+        // focus or its ancestor), so that shape records nothing.
         const display = this.ownerDisplay;
         if (display !== null && display.focus !== null) {
-            const rootOf = (win: FakeWindow): FakeWindow => {
-                let current = win;
-                for (let hops = 0; hops < 64; hops += 1) {
-                    const parent = current.transientForWin as FakeWindow | null;
-                    if (parent === null || parent === undefined || parent === current) {
-                        return current;
-                    }
-                    current = parent;
+            let current: FakeWindow | null = display.focus;
+            for (let hops = 0; hops < 64 && current !== null; hops += 1) {
+                if (current === this) {
+                    display.inhibitViolations.push(`seq=${this.stableSequence} focus=${display.focus.stableSequence}`);
+                    break;
                 }
-                return current;
-            };
-            if (rootOf(this) === rootOf(display.focus)) {
-                display.inhibitViolations.push(`seq=${this.stableSequence} focus=${display.focus.stableSequence}`);
+                const parent = current.transientForWin as FakeWindow | null;
+                if (parent === undefined || parent === current) {
+                    break;
+                }
+                current = parent;
             }
         }
         this.mappedInhibitCount += 1;
@@ -799,6 +800,14 @@ export class FakeDisplay implements DisplayLike {
             win.manager = manager;
             win.ownerDisplay = this;
         }
+    }
+    // Spawn/bind a later window: owning display and manager are
+    // bound exactly like the constructor roster, so the crash
+    // recording above is live for newcomers too.
+    addWindow(win: FakeWindow): void {
+        win.manager = this.manager;
+        win.ownerDisplay = this;
+        this.windows.push(win);
     }
     get_workspace_manager(): WorkspaceManagerLike { return this.manager; }
     listAllWindowsCalls = 0;

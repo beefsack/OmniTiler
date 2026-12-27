@@ -39,7 +39,7 @@ import {
 import { GnomeVisibility, type VisibilityHost } from "../src/visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "../src/world-intent";
 import { __flushGlue } from "./gjs/GLib";
-import { __appearPlanner, __completeNextPlannerCall } from "./gjs/Gio";
+import { __appearPlanner } from "./gjs/Gio";
 import { __resetMain, layoutManager } from "./gjs/main";
 import MetaFake from "./gjs/Meta";
 import { gjsFake } from "./gjs/state";
@@ -58,11 +58,13 @@ import {
     acceptPlannerBind,
     bootParked,
     cleanGlobal,
+    completeIntentSeed,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
     refusePendingResume,
     shortcutSettings,
+    waitForPendingPlannerBody,
 } from "./support/shell-harness";
 
 const IDENTITY = gnomeIdentity();
@@ -915,18 +917,6 @@ describe("developer switch through enable()", () => {
         };
     }
 
-    async function waitForPending(method: string): Promise<Record<string, unknown>> {
-        for (let attempt = 0; attempt < 16; attempt += 1) {
-            const call = gjsFake.plannerCalls.find((entry) => !entry.completed && entry.method === method);
-            if (call !== undefined) {
-                return JSON.parse(call.body) as Record<string, unknown>;
-            }
-            await flushMicrotasks();
-            __flushGlue();
-        }
-        assert.fail(`no pending ${method} planner call`);
-    }
-
     async function bootNative(rig: EntryRig): Promise<Record<string, unknown>> {
         __appearPlanner(":1.42");
         rig.ext.enable();
@@ -953,14 +943,8 @@ describe("developer switch through enable()", () => {
         assert.equal(hs.type, "handshake", "owned mode binds by handshake, never resume");
         await acceptPlannerBind();
         // The first capture waits for the real intent seed round.
-        const seed = await waitForPending("ReadFloatIntent");
-        const correlation = seed.correlation_id;
-        assert.equal(typeof correlation, "string");
-        assert.equal(__completeNextPlannerCall(JSON.stringify({
-            v: 2, correlation_id: correlation, outcome: "ok", records: [], stored: 0, returned: 0,
-        }), "ReadFloatIntent"), true);
-        await flushMicrotasks();
-        const cap = await waitForPending("DescribeWorld");
+        await completeIntentSeed();
+        const cap = await waitForPendingPlannerBody("DescribeWorld");
         return { hs, cap };
     }
 
@@ -1033,7 +1017,7 @@ describe("developer switch through enable()", () => {
             }
             await acceptCapture({ windows: [frameRow71(out)] });
             assert.deepEqual(rig.win.moveCalls, [[false, 25, 25, 250, 250]]);
-            const follow = await waitForPending("DescribeWorld");
+            const follow = await waitForPendingPlannerBody("DescribeWorld");
             const followReport = follow.report as { propertyAttempts?: Array<Record<string, unknown>> };
             const receipts = (followReport.propertyAttempts ?? []).filter(
                 (entry) => entry.kind === "frame" && entry.win === "71",

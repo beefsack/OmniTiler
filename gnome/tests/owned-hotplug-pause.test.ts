@@ -1,9 +1,9 @@
 // Owned-mode display hotplug pause (section 7, "Display
 // removed or returned"): monitors-changed pauses capture
 // locally instead of retiring the session. These tests drive
-// the real capture loop (bootParked native boot, then owned
-// mode switched on behind the real intent gate, the
-// owned-visibility rig pattern) and fire the backend monitor
+// the real capture loop (bootOwnedParked: real owned enable
+// behind the production intent gate, the owned-visibility rig
+// pattern) and fire the backend monitor
 // manager's monitors-changed signal. Capture must stay flat
 // while the pause stands, resume in the same session on a
 // fresh DisplayConfig plus a successful capture, and every
@@ -16,12 +16,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
-import type { WorldIntentDesire, WorldIntentStore, WorldReply } from "../../ts/world-client/src/index";
+import type { WorldIntentDesire, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
 import { submitInlineCommand } from "../src/capture-loop";
 import type { RuntimeState } from "../src/runtime-state";
-import { armOwnedVisibility } from "../src/runtime-state";
-import { createGnomeIntentGate } from "../src/world-intent";
 import { __flushGlue } from "./gjs/GLib";
 import { __completeNextPlannerCall, __firePrepareForSleep } from "./gjs/Gio";
 import { __resetMain, layoutManager } from "./gjs/main";
@@ -31,54 +29,19 @@ import {
     acceptCapture,
     acceptPlannerBind,
     acceptPlannerSettings,
-    bootParked,
+    answerPendingIntentWrite,
+    bootOwnedParked,
     cleanGlobal,
     completeDisplayConfig,
     failDisplayConfig,
     fireMonitorsChanged,
     flushMicrotasks,
     installFakeGlobal,
+    intentWriteCount,
     pendingPlannerBody,
     setMonitorConnectorIndex,
     shortcutSettings,
 } from "./support/shell-harness";
-
-class StubIntentStore implements WorldIntentStore {
-    readonly enabled = true;
-    desired: WorldIntentDesire[] = [];
-    durable = new Map<string, string | null>();
-    writeCount = 0;
-    private pendingSettle: ((ok: boolean) => void) | null = null;
-    private flightSnapshot: Array<readonly [string, string | null]> = [];
-
-    isHydrated = (): boolean => true;
-    seed = (): void => undefined;
-    recordsForReport = (live: ReadonlySet<string>): Array<{ win: string; data: string }> =>
-        [...this.durable.entries()]
-            .filter(([win, data]) => live.has(win) && data !== null)
-            .map(([win, data]) => ({ win, data: data as string }));
-    setDesired = (desires: ReadonlyArray<WorldIntentDesire>): boolean => {
-        this.desired = desires.map((d) => ({ win: d.win, data: d.data }));
-        return true;
-    };
-    needsWrite = (): boolean => this.desired.some((d) => this.durable.get(d.win) !== d.data);
-    persist = (onSettled?: (ok: boolean) => void): void => {
-        this.writeCount += 1;
-        this.flightSnapshot = this.desired.map((d) => [d.win, d.data] as const);
-        this.pendingSettle = onSettled ?? null;
-    };
-    settle(ok: boolean): void {
-        if (ok) {
-            for (const [win, data] of this.flightSnapshot) {
-                this.durable.set(win, data);
-            }
-        }
-        const cb = this.pendingSettle;
-        this.pendingSettle = null;
-        cb?.(ok);
-    }
-    stop = (): void => undefined;
-}
 
 function visRow(
     win: string,
@@ -107,7 +70,6 @@ interface Rig {
     depP: FakeWindow;
     depD: FakeWindow;
     state: RuntimeState;
-    store: StubIntentStore;
     ffcBooleans: Record<string, boolean>;
     out: string;
     ws: string;
@@ -138,9 +100,16 @@ function hasPendingCapture(): boolean {
 
 // A hidden window's ancestors must all be hidden: an inhibited
 // modal under a visible parent is the section 5 crash shape.
+// The new-window hold is the documented exception (it inhibits
+// only the newcomer, bounded by its deadline), so held windows
+// are exempt from the ancestor-closed check; the fake's
+// focused-or-ancestor recording still applies to them.
 function assertModalInvariant(rig: Rig, step: string): void {
     for (const win of rig.display.windows) {
         if (win.mappedInhibitCount <= 0) {
+            continue;
+        }
+        if (rig.state.visibility?.isHeldNewcomer(win as unknown as WindowLike) === true) {
             continue;
         }
         let ancestor: FakeWindow | null = (win.transientForWin as FakeWindow | null) ?? null;
@@ -152,7 +121,7 @@ function assertModalInvariant(rig: Rig, step: string): void {
             ancestor = (ancestor.transientForWin as FakeWindow | null) ?? null;
         }
     }
-    assert.deepEqual(rig.display.inhibitViolations, [], `${step}: inhibit of a focused family member`);
+    assert.deepEqual(rig.display.inhibitViolations, [], `${step}: inhibit of the focus or its ancestor`);
 }
 
 function glueTimeout(interval: number): { id: number } | null {
@@ -180,20 +149,15 @@ async function setup(): Promise<Rig> {
     const scope = installFakeGlobal(display, manager);
     scope.get_pointer = (): [number, number] => [100, 400];
     const ext = new OmnitilerExtension();
-    await bootParked(ext);
+    await bootOwnedParked(ext);
     const state = (ext as unknown as { _state: RuntimeState })._state;
-    const store = new StubIntentStore();
-    state.ownedMode = true;
-    armOwnedVisibility(state);
-    state.intentStore = store;
-    state.intentGate = createGnomeIntentGate(state, store);
     assert.equal(state.visibilityArmed, true);
     // Seed: the arriving family starts ledger-hidden.
     assert.equal(state.visibility?.hideFamilyContaining(arrP as unknown as WindowLike), true);
     assert.equal(arrP.mappedInhibitCount, 1);
     assert.equal(arrD.mappedInhibitCount, 1);
     display.modelShowPass();
-    const rig: Rig = { ext, scope, display, manager, arrP, arrD, depP, depD, state, store, ffcBooleans, out: "", ws: "" };
+    const rig: Rig = { ext, scope, display, manager, arrP, arrD, depP, depD, state, ffcBooleans, out: "", ws: "" };
     assertModalInvariant(rig, "seed");
     return rig;
 }
@@ -232,23 +196,18 @@ async function setupPrimary(): Promise<Rig & { primary: { value: number } }> {
     setMonitorConnectorIndex("DP-1", 0);
     setMonitorConnectorIndex("HDMI-1", 1);
     const ext = new OmnitilerExtension();
-    await bootParked(ext);
+    await bootOwnedParked(ext);
     // Complete the boot DisplayConfig fetch so boot reports join
     // outputs (and the primary) through the proved roster.
     completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
     await flushMicrotasks();
     const state = (ext as unknown as { _state: RuntimeState })._state;
-    const store = new StubIntentStore();
-    state.ownedMode = true;
-    armOwnedVisibility(state);
-    state.intentStore = store;
-    state.intentGate = createGnomeIntentGate(state, store);
     assert.equal(state.visibilityArmed, true);
     assert.equal(state.visibility?.hideFamilyContaining(arrP as unknown as WindowLike), true);
     assert.equal(arrP.mappedInhibitCount, 1);
     assert.equal(arrD.mappedInhibitCount, 1);
     display.modelShowPass();
-    const rig: Rig = { ext, scope, display, manager, arrP, arrD, depP, depD, state, store, ffcBooleans, out: "", ws: "" };
+    const rig: Rig = { ext, scope, display, manager, arrP, arrD, depP, depD, state, ffcBooleans, out: "", ws: "" };
     assertModalInvariant(rig, "seed");
     return { ...rig, primary };
 }
@@ -615,13 +574,13 @@ describe("owned hotplug pause (section 7)", () => {
             await answer(rig, [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300])], {
                 intent: [{ win: "71", data: "bytes-a" }],
             });
-            assert.equal(rig.store.writeCount, 1, "intent write in flight, apply held");
+            assert.equal(intentWriteCount(), 1, "intent write in flight, apply held");
             assert.deepEqual(rig.arrP.moveCalls, []);
 
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            rig.store.settle(true);
+            await answerPendingIntentWrite(true);
             await flushMicrotasks();
             assertModalInvariant(rig, "intent settle");
             __flushGlue();
@@ -720,7 +679,7 @@ describe("owned hotplug pause (section 7)", () => {
                 rig.manager.workspaces[0] as WorkspaceLike,
             );
             win.transientForWin = rig.arrP as unknown as WindowLike;
-            rig.display.windows.push(win);
+            rig.display.addWindow(win);
             rig.display.fire("window-created", rig.display as never, win as never);
             assert.equal(win.mappedInhibitCount, 1, "newcomer held under its hidden parent");
             assert.equal(rig.state.visibility?.isHeldNewcomer(win as unknown as WindowLike), true);
@@ -1032,7 +991,7 @@ describe("owned hotplug pause (section 7)", () => {
                 rig.manager.workspaces[0] as WorkspaceLike,
             );
             win.transientForWin = rig.arrP as unknown as WindowLike;
-            rig.display.windows.push(win);
+            rig.display.addWindow(win);
             rig.display.fire("window-created", rig.display as never, win as never);
             assert.equal(win.mappedInhibitCount, 1, "newcomer held under its hidden parent during the pause");
             assert.ok(glueTimeout(2000) !== null, "2 s hold timer armed during the pause");
