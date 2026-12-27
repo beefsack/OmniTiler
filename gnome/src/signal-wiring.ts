@@ -278,6 +278,20 @@ export function wireSignals(state: RuntimeState): void {
                 if (state.disposed) {
                     return;
                 }
+                // Owned mode (design section 3): the handshake
+                // shape is constant, so a readable gate change
+                // skips the rebind entirely - no generation bump,
+                // no session reset, no hidden-window release.
+                // noteInvalid only re-proves on the next capture,
+                // whose gate check re-tracks the pair so the
+                // primary-only sticky projection refreshes. An
+                // unreadable read falls through to the fence
+                // below (section 7: invalid settings gates
+                // release all), exactly as native mode does.
+                if (state.ownedMode === true && readWorkspaceGates(state) !== null) {
+                    noteInvalid(state);
+                    return;
+                }
                 clearRetained(state);
                 state.settingsGeneration += 1;
                 // New generation is unaccepted until the rebind

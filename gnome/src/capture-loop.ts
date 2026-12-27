@@ -2011,25 +2011,34 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // (no guessed report, no mode-less flight) and rebinds -
             // an unreadable gate binds nothing until a later
             // readable event, a changed gate redeclares
-            // capabilities first.
+            // capabilities first. Owned mode is the exception
+            // (design section 3): its capabilities are constant,
+            // so a proved readable change only re-tracks the
+            // bound pair here and this capture proceeds under
+            // the fresh gates - no rebind, no release. An
+            // unreadable owned gate withholds exactly as native.
             const freshGates = readWorkspaceGates(state);
             const boundGates = state.workspaceGates;
             if (freshGates === null || boundGates === null
                 || freshGates[0] !== boundGates[0] || freshGates[1] !== boundGates[1]) {
-                if (freshGates === null) {
-                    state.log.debug("event=workspace-gates-unreadable-capture-withheld");
+                if (state.ownedMode === true && freshGates !== null && boundGates !== null) {
+                    state.workspaceGates = freshGates;
                 } else {
-                    state.log.warn("event=workspace-gates-changed-capture-withheld");
-                    // A proved change invalidates the old settings
-                    // acceptance before the rebind flight, mirroring
-                    // the workspace-settings change handler: no
-                    // capture may ride the stale bound mode while
-                    // the new capabilities are still handshaking.
-                    state.settingsGeneration += 1;
-                    applyCapturePauseLane(state);
+                    if (freshGates === null) {
+                        state.log.debug("event=workspace-gates-unreadable-capture-withheld");
+                    } else {
+                        state.log.warn("event=workspace-gates-changed-capture-withheld");
+                        // A proved change invalidates the old settings
+                        // acceptance before the rebind flight, mirroring
+                        // the workspace-settings change handler: no
+                        // capture may ride the stale bound mode while
+                        // the new capabilities are still handshaking.
+                        state.settingsGeneration += 1;
+                        applyCapturePauseLane(state);
+                    }
+                    requestBind(state);
+                    break;
                 }
-                requestBind(state);
-                break;
             }
             if (!client.awaitingProof) {
                 const snapshot = currentSettingsSnapshot(state);

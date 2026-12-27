@@ -39,7 +39,7 @@ import {
 import { GnomeVisibility, type VisibilityHost } from "../src/visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "../src/world-intent";
 import { __flushGlue } from "./gjs/GLib";
-import { __appearPlanner } from "./gjs/Gio";
+import { __appearPlanner, __fireMutterChanged } from "./gjs/Gio";
 import { __resetMain, layoutManager } from "./gjs/main";
 import MetaFake from "./gjs/Meta";
 import { gjsFake } from "./gjs/state";
@@ -56,13 +56,16 @@ import {
 import {
     acceptCapture,
     acceptPlannerBind,
+    bootOwnedParked,
     bootParked,
     cleanGlobal,
+    completeDisplayConfig,
     completeIntentSeed,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
     refusePendingResume,
+    setMonitorConnectorIndex,
     shortcutSettings,
     waitForPendingPlannerBody,
 } from "./support/shell-harness";
@@ -1031,6 +1034,109 @@ describe("developer switch through enable()", () => {
             logs.restore();
             rig.ext.disable();
             cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F8: owned Mutter gate changes refresh sticky truth without rebind or release", async () => {
+        // Design section 3: the rebind on dynamic-workspaces /
+        // workspaces-only-on-primary changes is skipped in owned
+        // mode. Real owned enable (bootOwnedParked) with the
+        // secondary window ledger-hidden: both fake Mutter
+        // changes must keep the session and the inhibit standing,
+        // riding a refresh capture whose primary-only sticky
+        // truth (true under all-outputs, null on the proved
+        // secondary under primary-only) follows the new gates.
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}, {}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(1);
+        const ws0 = manager.workspaces[0] as WorkspaceLike;
+        const pri = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, ws0);
+        const sec = new FakeWindow(72, "App", { x: 1920, y: 0, width: 200, height: 200 }, ws0);
+        sec.monitor = 1;
+        sec.onAllWorkspaces = true;
+        // The sticky probe stays shown (a sticky family is never
+        // hidden); the hidden witness is a separate ordinary
+        // window on the secondary monitor.
+        const hid = new FakeWindow(73, "App", { x: 2200, y: 0, width: 200, height: 200 }, ws0);
+        hid.monitor = 1;
+        const display = new FakeDisplay(manager, [pri, sec, hid], pri);
+        display.monitorGeometries = [
+            { x: 0, y: 0, width: 1920, height: 1080 },
+            { x: 1920, y: 0, width: 1280, height: 1024 },
+        ];
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        setMonitorConnectorIndex("HDMI-1", 0);
+        setMonitorConnectorIndex("DP-1", 1);
+        const ext = new OmnitilerExtension();
+        try {
+            await bootOwnedParked(ext);
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            const state = stateOf({ ext, scope, win: pri, state: null as unknown as RuntimeState });
+            assert.equal(state.ownedMode, true);
+            assert.deepEqual(state.workspaceGates, [false, true], "boot gates are the schema defaults");
+            // Ledger-hide the ordinary secondary window, then
+            // model the calc-showing pass so its raw hidden
+            // reads true.
+            assert.equal(state.visibility?.hideFamilyContaining(hid as unknown as WindowLike), true);
+            assert.equal(hid.mappedInhibitCount, 1);
+            display.modelShowPass();
+            const handshakes = (): number =>
+                gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length;
+            const nextCapture = async (): Promise<Record<string, unknown>> => {
+                for (let attempt = 0; attempt < 12
+                    && !gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed);
+                    attempt += 1) {
+                    display.fire("notify::focus-window");
+                    await flushMicrotasks();
+                    __flushGlue();
+                    await flushMicrotasks();
+                }
+                return waitForPendingPlannerBody("DescribeWorld");
+            };
+            const secSticky = (cap: Record<string, unknown>): unknown => {
+                const report = cap.report as { windows?: Array<{ win?: string; sticky?: unknown }> };
+                return report.windows?.find((row) => row.win === "72")?.sticky;
+            };
+            const generation = state.settingsGeneration;
+            const bootHandshakes = handshakes();
+            // Baseline (all-outputs): the on-all secondary reads
+            // its effective sticky truthfully.
+            assert.equal(secSticky(await nextCapture()), true, "all-outputs secondary sticky reads true");
+            await acceptCapture();
+            // dynamic-workspaces flips: no rebind, no release, a
+            // refresh capture rides the new gates.
+            gjsFake.mutterBooleans.set("dynamic-workspaces", false);
+            __fireMutterChanged("changed::dynamic-workspaces");
+            await flushMicrotasks();
+            assert.equal(hid.mappedInhibitCount, 1, "dynamic-workspaces change must not reveal the hidden window");
+            assert.equal(handshakes(), bootHandshakes, "dynamic-workspaces change must not rebind owned mode");
+            assert.equal(state.settingsGeneration, generation, "dynamic-workspaces change keeps the generation");
+            assert.equal(state.client?.bound, true, "session stays bound across the dynamic-workspaces change");
+            assert.equal(secSticky(await nextCapture()), true, "refresh capture still reads the secondary sticky");
+            assert.deepEqual(state.workspaceGates, [false, false], "refresh capture re-tracks the dynamic gate");
+            await acceptCapture();
+            // workspaces-only-on-primary flips: same session, and
+            // the refresh capture reports the ambiguous secondary
+            // pin as sticky null under the proved primary.
+            gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+            __fireMutterChanged("changed::workspaces-only-on-primary");
+            await flushMicrotasks();
+            assert.equal(hid.mappedInhibitCount, 1, "workspaces-only-on-primary change must not reveal the hidden window");
+            assert.equal(handshakes(), bootHandshakes, "workspaces-only-on-primary change must not rebind owned mode");
+            assert.equal(state.settingsGeneration, generation, "workspaces-only-on-primary change keeps the generation");
+            assert.equal(state.client?.bound, true, "session stays bound across the workspaces-only-on-primary change");
+            assert.equal(secSticky(await nextCapture()), null, "primary-only secondary sticky refreshes to null");
+            assert.deepEqual(state.workspaceGates, [true, false], "refresh capture re-tracks the primary-only gate");
+            await acceptCapture();
+            assert.equal(hid.mappedInhibitCount, 1, "hidden window stays hidden through both gate changes");
+            assert.deepEqual(display.inhibitViolations, []);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
         }
     });
 
