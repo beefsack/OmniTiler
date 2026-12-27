@@ -581,6 +581,13 @@ export class GnomeInputTracker {
         // capture from spending the entry.
         if (this.ffcLastToken !== token || (this.ffcCaptureToken !== undefined && this.ffcCaptureToken !== token)) {
             this.ffcLastToken = token;
+            // The wake spends the capture-side entry check: while
+            // its capture is held (or never lands), same-window
+            // motion must stay silent - the wake token alone
+            // dedups until a capture lands and re-seeds the
+            // capture token. A crossing out and back still wakes
+            // on the wake token.
+            this.ffcCaptureToken = undefined;
             this.wake();
         }
     }

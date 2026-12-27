@@ -838,6 +838,63 @@ describe("focus-follows-cursor crossings", () => {
         assert.equal(harness.pickCalls, picksBefore);
     });
 
+    it("a held capture wakes once per crossing, not per moved frame", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        harness.tracker.setFocusFollowsCursor(true);
+
+        // Capture lands on win-a: both dedup tokens say win-a.
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 1);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a" });
+
+        // Cross into win-b while the wake's capture is held: the
+        // crossing wakes once, and continued motion within win-b
+        // stays silent even though no capture has landed since.
+        harness.pointer = [250, 50];
+        harness.pickActor = windowActorChain(winB);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2);
+        harness.pointer = [260, 50];
+        noteAndRun(harness);
+        harness.pointer = [280, 60];
+        noteAndRun(harness);
+        harness.pointer = [300, 60];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 2, "held capture must not re-wake per moved frame");
+
+        // Crossing out and back before any capture lands still
+        // wakes on each entry: the held crossing is not lost.
+        harness.pointer = [60, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 3);
+        harness.pointer = [320, 50];
+        harness.pickActor = windowActorChain(winB);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 4);
+
+        // The held capture never completes: same-window motion
+        // stays silent indefinitely.
+        harness.pointer = [340, 50];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 4);
+
+        // When a capture finally lands on win-b, motion within
+        // win-b stays silent and a real crossing wakes again.
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [340, 50], cursorHit: "win-b" });
+        harness.pointer = [350, 50];
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 4);
+        harness.pointer = [70, 50];
+        harness.pickActor = windowActorChain(winA);
+        noteAndRun(harness);
+        assert.equal(harness.wakes, 5);
+    });
+
     it("a stationary pointer wakes nothing, but capture facts publish the fresh pick", () => {
         const harness = makeHarness();
         const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
