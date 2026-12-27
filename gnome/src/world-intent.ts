@@ -6,7 +6,6 @@
 import GLib from "gi://GLib";
 import {
     createWorldIntentStore,
-    INTENT_STORE_TIMEOUT_MS,
     type WorldIntentStore,
     type WorldIntentStoreTransport,
 } from "../../ts/world-client/src/index";
@@ -16,26 +15,27 @@ import { constNumber, type RuntimeState } from "./runtime-state";
 import { IntentApplyGate } from "./intent-apply-gate";
 
 export function createGnomeIntentStore(state: RuntimeState): WorldIntentStore | null {
-    const transport = state.transport;
-    if (transport === null) {
+    if (state.transport === null) {
         return null;
     }
     const storeTransport: WorldIntentStoreTransport = {
         route: { service: PLANNER_SERVICE, object: PLANNER_OBJECT, iface: PLANNER_INTERFACE },
+        // Via the bound client's intent lane, not the raw transport,
+        // so failures take the normal transport-failure path.
         call: (_service, _path, _iface, method, payload, callback): void => {
             if (state.disposed) {
                 callback(null);
                 return;
             }
-            try {
-                transport.call(method, payload, { timeoutMs: INTENT_STORE_TIMEOUT_MS }).then(
-                    (reply: string): void => { callback(reply); },
-                    (): void => { callback(null); },
-                );
-            } catch (error) {
-                void error;
+            const client = state.client;
+            if (client === null) {
                 callback(null);
+                return;
             }
+            client.callIntentRequest(method, payload).then(
+                (reply: string): void => { callback(reply); },
+                (): void => { callback(null); },
+            );
         },
         scheduleOnce: (delayMs: number, callback: () => void): (() => void) => {
             let id: number | null = null;

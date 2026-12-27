@@ -675,7 +675,12 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
         const broker = new FakeIntentBroker();
         const state = createState();
         state.transport = broker;
-        state.client = { generation: "gen-1" } as unknown as RuntimeState["client"];
+        state.client = {
+            generation: "gen-1",
+            // The store adapter now routes through the client's
+            // intent lane; the fake broker is that lane's transport.
+            callIntentRequest: (method: string, payload: string): Promise<string> => broker.call(method, payload),
+        } as unknown as RuntimeState["client"];
         const store1 = createGnomeIntentStore(state);
         assert.ok(store1 !== null);
         store1.seed("gen-1");

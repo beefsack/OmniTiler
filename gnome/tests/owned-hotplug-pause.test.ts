@@ -1047,8 +1047,7 @@ describe("owned hotplug pause (section 7)", () => {
             assert.equal(rig.state.ownedHotplugPaused, true);
             assert.equal(rig.arrP.mappedInhibitCount, 1);
 
-            const notifyFail = (rig.state.client as unknown as { onTransportFailure?: (method: string, kind: string) => void }).onTransportFailure;
-            notifyFail?.("DescribeWorld", "timeout");
+            assert.equal(__completeNextPlannerCall(new Error("call timed out"), "WaitWorldWake"), true, "pending WaitWorldWake");
             await flushMicrotasks();
             assert.equal(rig.arrP.mappedInhibitCount, 0, "transport failure releases hidden windows");
             assert.equal(rig.arrD.mappedInhibitCount, 0);

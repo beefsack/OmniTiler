@@ -556,19 +556,30 @@ class StubTransport implements GnomeDbusTransport {
         resolve: (reply: string) => void;
         reject: (error: Error) => void;
     }> = [];
+    private readonly intents: Array<{
+        resolve: (reply: string) => void;
+        reject: (error: Error) => void;
+    }> = [];
+    private handshakeSeq = 0;
 
     call(method: string, payload: string): Promise<string> {
         const body = JSON.parse(payload) as Record<string, unknown>;
         if (method === "DiscoverWorld" && body["type"] === "handshake") {
+            this.handshakeSeq += 1;
             return Promise.resolve(JSON.stringify({
                 type: "handshake-reply",
                 v: 4,
                 adapter: body["adapter"],
                 req: body["req"],
-                gen: "gen-stub",
+                gen: `gen-stub-${this.handshakeSeq}`,
                 ready: false,
                 kind: "",
             }));
+        }
+        if (method === "ReadFloatIntent" || method === "WriteFloatIntent") {
+            const resolvers = Promise.withResolvers<string>();
+            this.intents.push({ resolve: resolvers.resolve, reject: resolvers.reject });
+            return resolvers.promise;
         }
         if (method === "DiscoverWorld" && body["type"] === "settings") {
             return Promise.resolve(JSON.stringify({
@@ -617,6 +628,12 @@ class StubTransport implements GnomeDbusTransport {
 
     failDescribe(index: number, error: Error): void {
         const entry = this.describes[index];
+        assert.ok(entry !== undefined);
+        entry.reject(error);
+    }
+
+    failIntent(index: number, error: Error): void {
+        const entry = this.intents[index];
         assert.ok(entry !== undefined);
         entry.reject(error);
     }
@@ -923,6 +940,43 @@ describe("thin client over fake gio", () => {
         stub.resolveDescribe(1);
         const secondOutcome = await second;
         assert.equal(secondOutcome.status, "ok", JSON.stringify(secondOutcome));
+        client.dispose();
+    });
+
+    it("R1: a stale intent rejection after a same-owner re-handshake never notifies", async () => {
+        const stub = new StubTransport();
+        const failures: Array<readonly [string, string]> = [];
+        const client = new GnomeWorldClient({
+            transport: stub,
+            identity: IDENTITY,
+            capabilities: capabilities(),
+            adapterIdProvider: () => "gnome-test-adapter",
+            onTransportFailure: (method: string, kind: string): void => {
+                failures.push([method, kind]);
+            },
+        });
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal(client.generation, "gen-stub-1");
+        const stale = client.callIntentRequest("WriteFloatIntent", "{}");
+        // Same owner, no reset: the second handshake adopts gen-2
+        // with no epoch bump, so only a generation fence can stop
+        // the gen-1 intent flight releasing gen-2 authority.
+        assert.equal((await client.handshake()).status, "ok");
+        assert.equal(client.generation, "gen-stub-2");
+        stub.failIntent(0, new GnomeTransportError("timeout", "call timed out"));
+        await assert.rejects(
+            stale,
+            (error: unknown) => error instanceof GnomeTransportError && error.kind === "timeout",
+        );
+        assert.deepEqual(failures, [], "obsolete gen-1 intent rejection must not notify under gen-2");
+        // A rejection sent under the current generation still notifies.
+        const current = client.callIntentRequest("ReadFloatIntent", "{}");
+        stub.failIntent(1, new GnomeTransportError("timeout", "call timed out"));
+        await assert.rejects(
+            current,
+            (error: unknown) => error instanceof GnomeTransportError && error.kind === "timeout",
+        );
+        assert.deepEqual(failures, [["ReadFloatIntent", "timeout"]]);
         client.dispose();
     });
 

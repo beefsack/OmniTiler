@@ -18,21 +18,25 @@ import { buildLiveIndex, fenceLocalAuthority, requestBind } from "../src/capture
 import type { RuntimeState } from "../src/runtime-state";
 import { OWNED_DEV_ENV_KEY, advanceCounter, armOwnedVisibility, cancelShowSettleWait, ownedIntentReady } from "../src/runtime-state";
 import { __flushGlue } from "./gjs/GLib";
-import { __completeNextPlannerCall, __firePrepareForSleep } from "./gjs/Gio";
+import { __appearPlanner, __completeNextPlannerCall, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
 import { __fireOverview, __resetMain, layoutManager, overview, sessionMode } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
 import { FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import {
+    acceptBaselineSettings,
     acceptCapture,
     answerPendingIntentWrite,
     bootOwnedParked,
     bootParked,
     cleanGlobal,
+    completeIntentSeed,
+    completePendingHandshake,
     intentWriteCount,
     flushMicrotasks,
     installFakeGlobal,
     pendingPlannerBody,
     shortcutSettings,
+    waitForPendingPlannerBody,
 } from "./support/shell-harness";
 
 function visRow(
@@ -265,6 +269,13 @@ function wrapUnsetFocus(rig: Rig): void {
         rig.order.push("unset-focus");
         original(time);
     };
+}
+
+// Fake D-Bus request deadline: the pending call's Gio callback
+// delivers a timeout error through the real transport classify
+// path (never a direct client-callback invocation).
+function failPendingPlannerCall(method: string): void {
+    assert.equal(__completeNextPlannerCall(new Error("call timed out"), method), true, `pending ${method}`);
 }
 
 function counts(rig: Rig): { arrP: number; arrD: number; depP: number; depD: number } {
@@ -637,12 +648,10 @@ describe("owned visibility release paths", () => {
         const rig = await setup();
         try {
             await convergeHidden(rig);
-            const notify = (rig.state.client as unknown as {
-                onTransportFailure?: (method: string, kind: string) => void;
-            }).onTransportFailure;
-            assert.equal(typeof notify, "function");
-            notify?.("DescribeWorld", "timeout");
+            failPendingPlannerCall("WaitWorldWake");
+            await flushMicrotasks();
             assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+            assert.equal(pendingPlannerBody("DiscoverWorld").type, "handshake", "transport failure queued a rebind handshake");
         } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);
@@ -692,7 +701,8 @@ describe("owned release and supersede fences (review B1/B2)", () => {
             await trigger(rig);
             await answerTwoPhase(rig, { focus: true });
             // Phase 2 is parked behind the redraw later.
-            (rig.state.client as unknown as { onTransportFailure(method: string, kind: string): void }).onTransportFailure("DescribeWorld", "timeout");
+            failPendingPlannerCall("WaitWorldWake");
+            await flushMicrotasks();
             assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "release shows every ledgered family");
             rig.order.length = 0;
             rig.display.modelShowPass();
@@ -712,7 +722,8 @@ describe("owned release and supersede fences (review B1/B2)", () => {
             await answerTwoPhase(rig, { focus: true, intent: [{ win: "71", data: "bytes-a" }] });
             await flushMicrotasks();
             assert.deepEqual(rig.order, [], "held behind the intent write");
-            (rig.state.client as unknown as { onTransportFailure(method: string, kind: string): void }).onTransportFailure("DescribeWorld", "timeout");
+            failPendingPlannerCall("WaitWorldWake");
+            await flushMicrotasks();
             assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
             rig.order.length = 0;
             await answerPendingIntentWrite(true);
@@ -2188,8 +2199,8 @@ describe("owned new-window hold (section 5)", () => {
             await convergeHidden(rig3);
             const c = spawn(rig3, 93);
             assert.equal(c.mappedInhibitCount, 1);
-            const notifyFail = (rig3.state.client as unknown as { onTransportFailure?: (m: string, k: string) => void }).onTransportFailure;
-            notifyFail?.("DescribeWorld", "timeout");
+            failPendingPlannerCall("WaitWorldWake");
+            await flushMicrotasks();
             assert.equal(c.mappedInhibitCount, 0, "transport failure released the hold");
             __flushGlue();
             assert.equal(c.mappedInhibitCount, 0);
@@ -2283,6 +2294,134 @@ describe("owned new-window hold (section 5)", () => {
         } finally {
             ext.disable();
             cleanGlobal(scope);
+        }
+    });
+});
+
+// F4: intent-lane RPC failures must take the same transport
+// failure path as every other call (release hidden windows,
+// rebind) instead of settling only inside the store/gate while
+// retained hides stay down behind a hung broker. Failures are
+// delivered as fake D-Bus request timeouts on the real owned
+// enable (bootOwnedParked rig), never as direct client callbacks.
+describe("intent-lane transport failure (F4)", () => {
+    it("F4 WriteFloatIntent timeout releases retained hides and rebinds under a new generation", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            await trigger(rig);
+            await answerTwoPhase(rig, { intent: [{ win: "71", data: "bytes-a" }] });
+            await waitForPendingPlannerBody("WriteFloatIntent");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "departing family retained hidden behind the gate");
+            const framesBefore = rig.arrP.moveCalls.length;
+            failPendingPlannerCall("WriteFloatIntent");
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "intent timeout released every hidden window");
+            assert.equal(pendingPlannerBody("DiscoverWorld").type, "handshake", "intent timeout queued a rebind handshake");
+            // The held gen-1 apply never lands after the release.
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(rig.arrP.moveCalls.length, framesBefore, "no frame written by the fenced held apply");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+            // The rebind retires gen-1: fresh handshake, intent
+            // re-seed, and a capture under gen-2 only.
+            await completePendingHandshake("gen-2");
+            await acceptBaselineSettings();
+            await completeIntentSeed();
+            assert.equal(rig.state.client?.generation, "gen-2");
+            await waitForPendingPlannerBody("DescribeWorld");
+            await acceptCapture(currentFullRows(rig));
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F4 ReadFloatIntent timeout during a rebind releases retained hides and requeues the bind", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            fenceLocalAuthority(rig.state, "rebind");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "rebind fence keeps hides inside the deadline");
+            requestBind(rig.state);
+            await completePendingHandshake("gen-2");
+            await acceptBaselineSettings();
+            await waitForPendingPlannerBody("ReadFloatIntent");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "seed round pending with hides retained");
+            failPendingPlannerCall("ReadFloatIntent");
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "read timeout released retained hides");
+            assert.equal(pendingPlannerBody("DiscoverWorld").type, "handshake", "read timeout queued a fresh bind");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F4 stale WriteFloatIntent failure under new authority releases and rebinds nothing", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            await trigger(rig);
+            await answerTwoPhase(rig, { intent: [{ win: "71", data: "bytes-a" }] });
+            await waitForPendingPlannerBody("WriteFloatIntent");
+            // Owner vanish resets gen-1 (the in-flight intent call
+            // is cancelled) and releases through the fence; the
+            // replacement owner binds gen-2, re-seeds, and hides
+            // the departing family again under new authority.
+            __vanishPlanner();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+            __appearPlanner(":1.43");
+            await flushMicrotasks();
+            await completePendingHandshake("gen-2");
+            await acceptBaselineSettings();
+            await completeIntentSeed();
+            await waitForPendingPlannerBody("DescribeWorld");
+            scopeFromPending(rig);
+            await answerTwoPhase(rig, { focus: true });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "new generation hides again");
+            assert.equal(rig.state.client?.generation, "gen-2");
+            // The stale gen-1 write now fails: cancelled and
+            // superseded-epoch settlements never notify, so new
+            // authority (hides, generation, binder) is untouched.
+            failPendingPlannerCall("WriteFloatIntent");
+            await flushMicrotasks();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 });
+            assert.equal(rig.state.client?.generation, "gen-2");
+            assert.equal(
+                gjsFake.plannerCalls.some((call) => call.method === "DiscoverWorld" && !call.completed),
+                false,
+                "no rebind queued by the stale failure",
+            );
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("F4 WriteFloatIntent failure landing after disposal queues nothing", async () => {
+        const rig = await setup();
+        try {
+            await convergeHidden(rig);
+            await trigger(rig);
+            await answerTwoPhase(rig, { intent: [{ win: "71", data: "bytes-a" }] });
+            await waitForPendingPlannerBody("WriteFloatIntent");
+            rig.ext.disable();
+            const callsBefore = gjsFake.plannerCalls.length;
+            failPendingPlannerCall("WriteFloatIntent");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsBefore, "disposed client sent nothing new");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
         }
     });
 });

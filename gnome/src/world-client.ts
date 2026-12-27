@@ -18,6 +18,9 @@ import {
     buildWaitRequest,
     compareU64,
     encodeInlineCommands,
+    INTENT_READ_METHOD,
+    INTENT_STORE_TIMEOUT_MS,
+    INTENT_WRITE_METHOD,
     incrementU64,
     isCanonicalU64,
     isCoreWorldReply,
@@ -540,8 +543,11 @@ export class GnomeWorldClient {
     }
 
     // Single timeout stack: the Gio timeout_msec inside the transport
-    // call. This client owns no timer of its own.
-    private async transportCall(method: string, payload: string, timeoutMs: number): Promise<string> {
+    // call. This client owns no timer of its own. fenceGeneration is
+    // the intent lane's generation captured at send (undefined on
+    // every other lane): a same-owner re-handshake adopts a new gen
+    // with no epoch bump, so the epoch guard alone cannot fence it.
+    private async transportCall(method: string, payload: string, timeoutMs: number, fenceGeneration?: string | null): Promise<string> {
         const epoch = this.epoch;
         try {
             return await this.transport.call(method, payload, { timeoutMs });
@@ -549,7 +555,8 @@ export class GnomeWorldClient {
             const failure = error instanceof GnomeTransportError
                 ? error
                 : new GnomeTransportError("unavailable", "service unavailable");
-            if (!this.disposed && epoch === this.epoch && failure.kind !== "cancelled") {
+            if (!this.disposed && epoch === this.epoch && failure.kind !== "cancelled"
+                && (fenceGeneration === undefined || fenceGeneration === this.gen)) {
                 try {
                     this.onTransportFailure?.(method, failure.kind);
                 } catch (notifyError) {
@@ -558,6 +565,17 @@ export class GnomeWorldClient {
             }
             throw failure;
         }
+    }
+
+    // Intent-store lane (Read/WriteFloatIntent only), at the store's
+    // 2 s bound on the single Gio timeout stack. The generation
+    // captured at send fences the failure notification alongside
+    // transportCall's epoch guard. Other methods refuse locally, unsent.
+    async callIntentRequest(method: string, payload: string): Promise<string> {
+        if (method !== INTENT_READ_METHOD && method !== INTENT_WRITE_METHOD) {
+            throw new GnomeTransportError("unsupported", "intent lane only");
+        }
+        return this.transportCall(method, payload, INTENT_STORE_TIMEOUT_MS, this.gen);
     }
 
     private clearCaptureReplay(): void {
