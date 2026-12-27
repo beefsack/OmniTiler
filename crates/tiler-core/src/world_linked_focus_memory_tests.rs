@@ -4585,6 +4585,114 @@ fn batched_same_display_send_out_then_select_source_focuses_leftover() {
 }
 
 #[test]
+fn batched_stay_send_out_then_global_unique_swap_focuses_survivor() {
+    // A stay-send leaves the source workspace shown, so selecting it
+    // from the other display still takes the occupied swap route.
+    // The swap must focus the remaining window, not the one sent away.
+    let mut engine = global_unique_engine();
+    let first = accepted(
+        &mut engine,
+        &report_global_unique(1, click_send_windows(), "win-a", None, None),
+    );
+    let current_a = click_view(&first, "out-a").expect("view a");
+    let current_b = click_view(&first, "out-b").expect("view b");
+    assert_ne!(current_a, current_b);
+    let spare_b = first
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-b")
+        .map(|row| row.id.clone())
+        .find(|id| *id != current_b)
+        .expect("spare on out-b");
+    accepted(
+        &mut engine,
+        &report_global_unique(
+            2,
+            click_send_windows(),
+            "win-b2",
+            Some(10),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b2".to_owned())),
+            }),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report_global_unique(3, click_send_windows(), "win-a2", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report_global_unique(4, click_send_windows(), "win-a", None, None),
+    );
+    let src_b = DomainKey {
+        output: OutputId("out-b".to_owned()),
+        workspace: WorkspaceId(current_b.clone()),
+    };
+    assert_eq!(
+        engine.world.focus.last_active_window.get(&src_b),
+        Some(&WindowId("win-b2".to_owned())),
+        "precondition: out-b's shown workspace slot remembers win-b2"
+    );
+    assert_eq!(
+        remembered_window(&engine, &src_b),
+        Some(WindowId("win-b2".to_owned())),
+        "precondition: out-b's shown workspace remembers win-b2"
+    );
+    let send = WorldCommand::Send {
+        window: crate::directional::WindowSubject::Window(WindowId("win-b2".to_owned())),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: crate::directional::WorkspaceId(spare_b.clone()),
+        follow: false,
+    };
+    let (reply, settlements) = run_click_batched(
+        &mut engine,
+        &report_global_unique(5, click_send_windows(), "win-b2", Some(20), Some(send)),
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            click_select("out-a", &current_b),
+        )],
+    );
+    let seqs: Vec<u64> = settlements.iter().map(|entry| entry.seq).collect();
+    assert_eq!(seqs, vec![20, 21], "both batch commands settle");
+    assert!(
+        settlements
+            .iter()
+            .all(|entry| !matches!(entry.disposition, CommandDisposition::Refused(_))),
+        "both batch commands execute: {settlements:?}"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId("win-b2".to_owned()))
+            .map(|member| member.home.clone()),
+        Some(DomainKey {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(spare_b.clone()),
+        }),
+        "stay-send committed win-b2 out of the swapped-in workspace"
+    );
+    assert_eq!(
+        click_view(&reply, "out-a").as_deref(),
+        Some(current_b.as_str()),
+        "swap brings the sent-from workspace to out-a"
+    );
+    assert_eq!(
+        click_view(&reply, "out-b").as_deref(),
+        Some(current_a.as_str()),
+        "swap sends out-a's workspace to out-b"
+    );
+    let request = reply.focus_request.expect("swap focuses survivor");
+    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(request.cmd_seq, Some(21));
+    assert_eq!(
+        request.cause,
+        crate::world_report::FocusRequestCause::ExplicitCommand
+    );
+}
+
+#[test]
 fn batched_send_in_then_reselect_target_focuses_slot() {
     // Reverse direction (guard): win-a2 is focused, then sent (stay)
     // into out-b's shown workspace earlier in the batch. Selecting
