@@ -550,6 +550,51 @@ paths; selected intent and doc assertions are never evidence.
   `S(S-ours-mou)`; queued.
 - Variant hook: provisional/TBD (edge-resize hook, to discuss).
 
+#### R-MOU-02 minimum variant: pointer border drag past the minimum size
+
+- Given (tree profiles): `H[A*,B]` on one workspace; drag the shared
+  edge so A shrinks toward its minimum (and fresh repeat growing A
+  so B shrinks). Ordinary windows, shipped defaults.
+- When: pointer border drag continues past the point where the
+  shrinking side reaches its native minimum.
+- Observe: where the drag stops - refused step, clamped ratio/size, or
+  1px floor; whether the other participant keeps the remainder.
+- Then COSMIC (`epoch-1.11.0`): the pointer grab clamps the pair it
+  drags: a pair totalling under 720 (vertical split) / 480
+  (horizontal split) is not resized, and either share stops at
+  360 / 240 with the other keeping the remainder
+  (`src/shell/layout/tiling/grabs/resize.rs:411-437`). The keyboard
+  `resize` path uses the same limits
+  (`src/shell/layout/tiling/mod.rs:2581-2600`).
+- Then Hyprland/Dwindle (`v0.57.2`): tiled drag goes through
+  `CDwindleAlgorithm::resizeTarget` under shipped
+  `dwindle:smart_resizing=true` (`ConfigValues.cpp:780`), clamping
+  splitRatio to 0.1..1.9
+  (`src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp:312-385`);
+  floating drag clamps size to the window minimum (default 20px,
+  `MIN_WINDOW_SIZE`, `src/layout/supplementary/DragController.cpp:415-454`).
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): the graphical drag ends in
+  `resize_neighboring_cons`, which refuses the resize when either
+  participant would fall below 1px in the resizing direction
+  (`src/resize.c:138-165`); no sane-size floor.
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): the tiled pointer drag calls
+  `container_resize_tiled` (`sway/input/seatop_resize_tiling.c:98-101`),
+  which refuses the whole step when any sibling would cross
+  `MIN_SANE_W` 100 / `MIN_SANE_H` 60 (`sway/commands/resize.c:66-141`;
+  `include/sway/tree/node.h:8-9`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: TBD; no source audit of this leg.
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: pointer-resize outcomes TBD (see R-MOU-02 Ours leg).
+- Then Ours Windows: same inventory-only verb; native outcome TBD.
+- Variant hook: pointer-resize floor (refused step versus clamp
+  versus 1px).
+
 ### R-MOU-03: drag across outputs and onto a workspace target
 
 - Given (tree profiles): `L:WS1=H[A,B*]`, `R:WS2=H[C]`, hidden WS3
@@ -636,3 +681,94 @@ paths; selected intent and doc assertions are never evidence.
 - Then Ours Windows: same inventory-only verb, host journey TBD.
   `S(S-ours-mou)`; queued.
 - Variant hook: provisional/TBD (cross-output-drop hook, to discuss).
+
+#### R-MOU-03 client-move variant: window moves itself across a display boundary
+
+- Given: floating window F shown on L's workspace; the client (or an
+  external actor) issues a geometry move whose centre lands on R,
+  whose shown workspace is WS2. Fresh repeat: F on a hidden workspace.
+- When: the configure/move request is processed (no WM drag).
+- Observe: membership - destination shown workspace, or unchanged
+  with geometry only.
+- Then COSMIC (`epoch-1.11.0`): mapped floating X11 configure
+  requests keep current position (resize only); no membership
+  change (`src/xwayland.rs:918-992`).
+- Then Hyprland/Dwindle (`v0.57.2`): floating only; when the
+  window's centre lands on another monitor whose active workspace
+  is visible and non-special, the workspace is reassigned to that
+  monitor's active workspace; hidden-workspace windows get geometry
+  only (`src/desktop/view/window/Window.cpp:962-1018`).
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): floating configure (and `_NET_MOVERESIZE_WINDOW`)
+  goes through `floating_reposition`, which reassigns to the
+  destination output's shown workspace mid-move
+  (`src/floating.c:489-522,754-772`; `src/handlers.c:929-960`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): client `request_move` begins the floating-move
+  seatop, so the same destination-active-workspace reassignment as
+  drag applies (`sway/tree/container.c:1113-1145`;
+  `sway/input/seatop_move_floating.c:37-42`); plain configure
+  geometry has no reassignment hook found.
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: TBD; no source audit of this leg.
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: membership follows the observed native workspace
+  (recorded outside-move rule in R-MOU-03); native journey TBD.
+- Then Ours Windows: same shared model; native outcome TBD.
+- Variant hook: client self-move adopting the destination shown
+  workspace versus geometry-only.
+
+### R-MOU-04: pointer entry after a window is revealed under a resting pointer
+
+- Given (tree profiles): `H[A,B]`, A focused, shipped focus-follows-mouse
+  defaults per profile; pointer rests over B's frame without moving.
+  B is then revealed under the resting pointer by leaving fullscreen
+  (B was fullscreen-focused and exits, or A was fullscreen over B).
+  Fresh repeat: B revealed by a workspace switch to B's workspace.
+- Given (column profiles): same fixture in shipped column layouts;
+  shipped defaults apply; viewport recorded.
+- When: after the reveal, move the pointer within B without leaving
+  B's frame; then leave B and re-enter it.
+- Observe: whether motion within the revealed window focuses B, or
+  focus requires a leave-and-re-enter crossing; whether the reveal
+  alone (no motion) focuses B.
+- Then COSMIC (`epoch-1.11.0`): pointer motion compares the element
+  under the previous and new positions and focuses only when they
+  differ, so after a reveal both points are inside B and motion within
+  B does not focus it; leave-and-re-enter is required
+  (`src/input/mod.rs:511-520`).
+- Then Hyprland/Dwindle (`v0.57.2`): at shipped defaults
+  (`follow_mouse=1`, `mouse_refocus=1`) motion within the revealed
+  window refocuses it; with `mouse_refocus=0` entry-only applies and
+  leave-and-re-enter is required (`src/managers/input/InputManager.cpp:262-264,672-691`).
+- Then bspwm: TBD; no source audit of this leg at a current release.
+- Then i3 (`4.25.1`): focus follows EnterNotify only; reconfiguration
+  generated enter events are ignored and motion within a client window
+  is ignored, so a revealed window under a resting pointer is not
+  focused until entered (`src/handlers.c:127-210`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): layout/fullscreen transitions rebase the resting
+  pointer (`handle_rebase` reseeds the previous node under the cursor
+  without an unwinding focus), and default `focus_follows_mouse yes`
+  requires hovered node to differ from the previous node, so motion
+  within the revealed window does not focus it
+  (`sway/input/seatop_default.c:588-599,1105-1122`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg (host pointer focus
+  is host-owned, see R-MOU-01).
+- Then karousel/Lazy: TBD; host KWin journey, not audited.
+- Then paneru: TBD; host macOS journey, not audited.
+- Then Ours KDE: a window appearing under the pointer, for example
+  after leaving fullscreen, has not been entered: the pointer must
+  leave and come back before it takes focus (User 2026-12-27
+  amendment, [focus decision](../../decisions/focus.md#focus-follows-cursor)).
+  Native journey TBD.
+- Then Ours Windows: same shared amendment; native journey TBD.
+- Variant hook: revealed-under-resting-pointer entry (distinct from
+  R-MOU-01 hover, where the pointer crosses into an already-shown
+  window).

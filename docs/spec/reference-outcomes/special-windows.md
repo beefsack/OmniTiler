@@ -79,6 +79,50 @@ transient (no dialog flag) is a different fixture and is not claimed.
   queued.
 - Variant hook: provisional/TBD (dialog-float hook, to discuss).
 
+#### R-SPC-01 send variant: send a modal dialog, with and without follow
+
+- Given: as R-SPC-01, but modal dialog D for parent P is mapped and
+  focused on WS1; WS2 occupied. Fresh minimised leg: D minimised.
+- When: send D to WS2 without follow; fresh repeat with follow.
+  Minimised leg: send D with follow.
+- Observe: which window moves (D alone or D with P); focus after the
+  send (D, P, or unchanged); in the minimised leg, whether the view
+  follows or D is focused/unminimised.
+- Then COSMIC (`epoch-1.11.0`): only D moves (no modal-to-parent
+  coupling); follow focuses D (`src/shell/mod.rs:3461,3674-3782`).
+  Minimised D is pushed to the destination workspace's minimised list
+  and returns before any follow switch or focus, so neither happens
+  (`src/shell/mod.rs:3542-3578`).
+- Then Hyprland/Dwindle (`v0.57.2`): only D moves; follow focuses D
+  (`src/desktop/state/GlobalWindowController.cpp:38-85`;
+  `src/config/shared/actions/ConfigActions.cpp:383-439`). No minimised
+  state exists (see R-MNZ-01), so the minimised leg has no counterpart;
+  modal parent blocking refuses focusing a blocked parent instead
+  (`src/desktop/state/FocusState.cpp:88-93`).
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): only D moves; i3 has no built-in follow verb, so
+  focus stays on the source workspace (`src/con.c:1357-1464`). No
+  minimised state (see R-MNZ-01).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): only D moves; no built-in follow, so stay
+  behaviour focuses the source workspace (`sway/commands/move.c:198-239,562-574,598-608`).
+  No minimised state (see R-MNZ-01).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: TBD; no source audit of this leg.
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: sending a modal dialog sends the window it blocks in
+  GNOME tiler-owned mode only (both move, a refused root refuses the
+  send; [modal-send divergence](../../decisions/tier1-divergences.md#tier-1-divergences));
+  on host-owned hosts only the sent window moves. A minimised modal
+  dialog sent with follow moves with its root on non-host-owned hosts,
+  follows the view, and focuses nothing (code-established
+  `focus_fenced` path); native outcome TBD.
+- Then Ours Windows: same shared send subject; native outcome TBD.
+- Variant hook: modal-dialog send coupling and follow focus.
+
 ### R-SPC-02: open a typed splash window; fresh utility variant
 
 - Given (tree profiles): `H[A*]`, no custom rules. U typed splash;

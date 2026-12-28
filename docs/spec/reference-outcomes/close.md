@@ -311,6 +311,42 @@ is the observation-driven proposal, never the native verb.
   `S(S-ours-flt-target)`; queued.
 - Variant hook: provisional/TBD (float-close hook, to discuss).
 
+#### R-CLOSE-04 modal-dialog variant: close a modal dialog after intervening focus
+
+- Given: tiles A (parent P) and X on WS1; modal dialog D transient for
+  P, floating and focused. Focus history: P, then D, then X (external
+  activation), then D again. Fresh repeat with D non-modal.
+- When: close D.
+- Observe: focus survivor - modal parent P (redirecting to any other
+  modal child of P) or MRU survivor X; tiles unchanged in both legs.
+- Then COSMIC (`epoch-1.11.0`): modal D focused at close refocuses its
+  parent P, redirecting to another modal child of P if one remains;
+  non-modal D takes the ordinary MRU survivor X
+  (`src/shell/mod.rs:2303-2323,3245-3254`; `src/shell/focus/mod.rs:583-601`).
+- Then Hyprland/Dwindle (`v0.57.2`): floating D takes the history
+  reverse-scan survivor X at shipped `focus_on_close=0`
+  (`src/desktop/view/window/Window.cpp:1695-1725`;
+  `src/layout/algorithm/Algorithm.cpp:231-241`).
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): no parent/modal check; the workspace focus head
+  MRU survivor X is focused (`src/tree.c:266`; `src/con.c:1651-1685`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): no parent/modal check; the seat focus-stack MRU
+  survivor X is focused (`sway/input/seat.c:234-316`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: TBD; no source audit of this leg.
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: MRU survivor on the closing display's current
+  workspace, with no modal/parent exception (selected close-focus
+  rule, [Tier 1 divergences](../../decisions/tier1-divergences.md#tier-1-divergences));
+  native journey TBD.
+- Then Ours Windows: same shared MRU rule; native outcome TBD.
+- Variant hook: modal-parent exception versus plain MRU on dialog
+  close.
+
 ### R-CLOSE-05: close a maximized or fullscreen window
 
 - Given (tree profiles): `H[A,B*]`; prepare `B:max`; fresh variant

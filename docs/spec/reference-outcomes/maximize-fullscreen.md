@@ -363,8 +363,9 @@ rectangles where geometry is load-bearing.
 - Observe: whether the overlay fences focus (B retained vs sibling
   access); what the move acts on (hidden-tree move, refusal, overlay
   clearing) and the actual focused mover.
-- Then COSMIC: Focus left is fenced: the tiled maximized B early-returns
-  `FocusResult::None` with no traversal, and the Left fallback requests an
+- Then COSMIC (`epoch-1.11.0`): Focus left is fenced: the tiled maximized B early-returns
+  `FocusResult::None` with no traversal (`src/shell/mod.rs:4300-4306`, reached from
+  `Action::Focus` at `src/input/actions.rs:746-748`), and the Left fallback requests an
   output switch that finds no next output on the single output, so focus
   stays B. Move right then unmaximizes B first (tiling-origin maxima) and
   dispatches the now-ordinary mover through the floating-then-tiling move
@@ -373,7 +374,7 @@ rectangles where geometry is load-bearing.
   at `H[A,H[B*,C]]` with focus staying B (`Done`, no focus write).
   `S(S-cos-maxmove)` + `S(S-cos-maxpolicy)` + `S(S-cos-focus-fallback)` +
   `S(S-cos-move)`.
-- Then Hyprland/Dwindle: Focus left is fenced under shipped defaults (`movefocus_cycles_fullscreen=false`: the directional query skips non-allowed tiled candidates while the non-layout-managed covering maximized window exists, so no target is found and focus stays B); move right on the still-maximized B refuses (`Can't move fullscreen window`, no state change and no overlay clearing), so the focused mover stays B with the overlay retained. `S(S-hyp-focus)` + `S(S-hyp-moveswap)` + `S(S-hyp-fs)`.
+- Then Hyprland/Dwindle (`v0.57.2`): Focus left is fenced under shipped defaults (`binds:movefocus_cycles_fullscreen=false`, `src/config/values/ConfigValues.cpp:636`: the directional query skips non-allowed tiled candidates while the non-layout-managed covering maximized window exists, so no target is found and focus stays B; `src/desktop/state/WindowQuery.cpp:117-127`); move right on the still-maximized B refuses (`Can't move fullscreen window`, no state change and no overlay clearing), so the focused mover stays B with the overlay retained (`Actions::moveInDirection`, `src/config/shared/actions/ConfigActions.cpp:560-566`, reached from the `hl.window.move` direction verb). Outcomes rechecked at `v0.57.2` 2026-12-28; historical `S(S-hyp-focus)` + `S(S-hyp-moveswap)` + `S(S-hyp-fs)` pins superseded for these legs.
 - Then bspwm: no-counterpart (no maximize command/state in source;
   monocle is a desktop layout, maximize flags are not tree state, so
   the preparation is impossible). `S(S-bsp-layout)` + `S(S-bsp-admit)`.

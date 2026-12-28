@@ -228,18 +228,26 @@ offline); workspace send still refuses cross-output (`S(S-ours-out)` pinned base
   focus X, second child, not a swap); unflagged form without `--follow`
   stays on the source, `--follow` focuses A on L.
   `S(S-bsp-send)` + `S(S-bsp-xfer)`.
-- Then i3: carries A to L's visible workspace at TAIL (nodes
-  `[X,A]`); mover-focused follow via `workspace_show` focuses A on
-  L, same default wrapper/follow as the R-OUT-01 crossing.
-  `S(S-i3-move)` + `S(S-i3-outmove)`.
+- Then i3: carries A to L's visible workspace (at TAIL); the explicit
+  verb then restores focus to the source workspace - step 7 of
+  `con_move_to_workspace` leaves focus on the current workspace
+  (`src/con.c:1427-1470`). Correction 2026-12-28 (transcript audit):
+  follow on an exhausted directional move is the R-OUT-01 outcome,
+  not this verb's; the earlier mover-focused wording was wrong.
+  Historical `S(S-i3-move)` + `S(S-i3-outmove)` pins superseded.
 - Then xmonad/Tall+Navigation2D: carries via `windowToScreen`
   (`shiftWin`: `insertUp` A above L target focus X, so L order `[A*,X]`
   with A the focused element there; source `delete'` is `filter (/=A)`,
   so source refocuses positionally down to sole B); no view switch
   (stay-like; no follow variant). `S(S-xmo-scope)` + `S(S-xmo-close)`.
-- Then sway: carries A to L's active workspace at TAIL; focus stays
-  on the mover A on L, same default wrapper/follow as the R-OUT-01
-  crossing. `S(S-sway-move)` + `S(S-sway-outmove)`.
+- Then sway: carries A to L's active workspace (at TAIL); the explicit
+  verb restores focus to the source workspace's focus-inactive node
+  when the mover was focused (`sway/commands/move.c:598-608`, in
+  `cmd_move`'s move path, `sway/commands/move.c:963`). Correction
+  2026-12-28 (transcript audit): follow is the directional-exhausted
+  outcome (R-OUT-01), not this verb's; the earlier mover-focused
+  wording was wrong. Historical `S(S-sway-move)` + `S(S-sway-outmove)`
+  pins superseded.
 - Then qtile/Columns: carries via `togroup` (source `remove`, target
   `add`, not a swap); shipped follow form switches via `toscreen`
   with mover focus. `S(S-qti-group)` + `S(S-qti-add)`.
@@ -554,6 +562,61 @@ Windows wiring delivered offline `fda618f`, 2026-10-14
 journeys pending. Pinned baseline source keys remain historical; dated delivery
 evidence is linked separately in the platform cells.
 
+### R-OUT-06b: return after the disconnect-active workspace is gone
+
+- Given (all profiles): L/R occupied with distinct workspaces; R shows
+  r1, r2, r3 and r3 is R's active workspace at disconnect. Disconnect R
+  (as in R-OUT-06). While R is away, r3 is destroyed (its last window
+  closes or it is explicitly removed). Reconnect R. No window focused
+  at return is on a returning workspace (that leg is R-OUT-06 (iv)).
+- When: reconnect R after r3's removal.
+- Observe: which workspace R shows on return; whether a fresh empty
+  workspace is created instead of showing a surviving returning one.
+- Then COSMIC (`epoch-1.11.0`): a fresh `WorkspaceSet` is created with
+  `active = 0`, reclaimed workspaces are appended, and index 0 is
+  activated - always the first reclaimed workspace, never a remembered
+  active one (`src/shell/mod.rs:899-950`).
+- Then Hyprland/Dwindle (`v0.57.2`): `workspaceDestroyed` erases both
+  the remembered active workspace and the return-monitor entry for
+  r3 (`LifecyclePolicy.cpp:122-125`), so no remembered-active restore
+  is possible. On reconnect (`LifecyclePolicy.cpp:39-93`): surviving
+  returning workspaces are rebound to R first; then, only if the
+  monitor has no active workspace yet (`:76-79` early return), the
+  default is selected - a configured default workspace wins and is
+  shown (moved to R if needed); otherwise the lowest free numbered
+  identity (candidates skip existing workspaces,
+  `LifecyclePolicyAdapter.cpp:104-120`) is created fresh on R and
+  activated. So a fresh workspace is created exactly when no
+  configured default exists, no remembered active survives, and R
+  acquired no active workspace during rebind; another returning
+  workspace is shown only via the configured-default or
+  already-active paths, never as a remembered-active fallback.
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): no automatic return affinity (static
+  `workspace ... output` assignments only); assigned workspaces moving
+  to R show the first (`TAILQ_FIRST`) if none is visible, then
+  `previous_focus` is restored (`src/randr.c:456-525`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): the shown workspace is the most recently focused
+  surviving workspace on R from the seat focus stack, else the first
+  workspace (`items[0]`) (`sway/tree/output.c:31-58`,
+  `sway/desktop/output.c:76-86`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD (host GNOME Shell/Mutter owns reconnect; see
+  R-OUT-06).
+- Then karousel/Lazy: fixture-inapplicable (single-screen profile).
+- Then paneru: TBD (macOS display reconnect is host-owned; see
+  R-OUT-06).
+- Then Ours KDE: workspaces return with then-current contents
+  ([output reconnection](../../decisions/workspaces.md#output-reconnection));
+  which workspace a returning display shows when its disconnect-active
+  workspace is gone is not established there - native outcome TBD.
+- Then Ours Windows: same shared return rule; native outcome TBD.
+- Variant hook: returning-display fallback when the remembered active
+  workspace no longer exists (distinct from R-OUT-06 (iv)).
+
 ### R-OUT-07: explicit send before local exhaustion with remembered Y
 
 - Given (tree leg): aligned full rectangles L `(0,0,1920,1080)` and
@@ -867,3 +930,60 @@ evidence is linked separately in the platform cells.
   `S(S-ours-focus)` + `S(S-ours-out)`;
   [focus decision](../../decisions/focus.md#cross-output-directional-focus).
 - Variant hook: fullscreen/maximized destination-focus eligibility and rank.
+
+### R-OUT-12: total output loss, then a different replacement output
+
+- Given (all profiles): every output disconnects (total loss), with
+  occupied workspaces and windows preserved by the WM. A different
+  output (new identity, not the original) then connects. The original
+  output returns later, after the replacement.
+- When: disconnect all outputs; connect the replacement; use it; then
+  reconnect the original output.
+- Observe: whether the replacement adopts the preserved workspaces and
+  windows (and shows the preserved active workspace) or mints blank
+  workspaces while the old list waits; what reconnecting the original
+  output then does.
+- Then COSMIC (`epoch-1.11.0`): on last-output removal the whole
+  `WorkspaceSet` is saved as `backup_set`; any new output takes it,
+  binds it to that output preserving preferred outputs, and activates
+  its preserved active index. In OutputBound mode a returning original
+  output later pulls back workspaces preferring it
+  (`src/shell/mod.rs:975-1041,892-898,943-949,924-938`).
+- Then Hyprland/Dwindle (`v0.57.2`): last-monitor disconnect creates a
+  headless FALLBACK monitor holding the workspaces. A different real
+  monitor connecting recovers orphaned workspaces onto it (the
+  FALLBACK disconnect moves all remaining workspaces there without
+  overwriting return addresses); a returning original monitor moves
+  its workspaces back (`src/state/FallbackState.cpp:27-40,56-66,114,134-139`;
+  `src/state/workspace/LifecyclePolicy.cpp:39-61,113-115`).
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): with no active RandR outputs the root output
+  holds all workspaces via `move_content`; a different output
+  appearing disables the root output and moves all workspaces and
+  windows onto it. The original output returning does not auto-return
+  workspaces (`src/randr.c:860-918,931-940,991-1018`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): on last-output disable all non-empty workspaces
+  move to `root->fallback_output` keeping output priorities; any
+  different output enabling drains them unconditionally via
+  `restore_workspaces`. A returning original output later pulls back
+  workspaces whose highest-priority available output it is
+  (`sway/tree/output.c:205-256,279-299,59-86,31-57`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD (host GNOME Shell/Mutter owns output loss; see
+  R-OUT-06).
+- Then karousel/Lazy: fixture-inapplicable (single-screen profile).
+- Then paneru: TBD (macOS display loss is host-owned; see R-OUT-06).
+- Then Ours KDE: in separate modes preserved rings stay intact on
+  total loss and a different joining display receives the displaced
+  workspaces while physical-return identity is kept, so the original
+  display's workspaces go back on its return
+  ([output reconnection](../../decisions/workspaces.md#output-reconnection)).
+  Shared-mode adoption of the last shared ring by a replacement
+  display is not established in that decision; native outcome TBD.
+- Then Ours Windows: same shared model; replacement-adoption and
+  native outcomes TBD.
+- Variant hook: total-loss adoption by a replacement output (distinct
+  from R-OUT-06, which keeps one survivor output).

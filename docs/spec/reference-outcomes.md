@@ -679,6 +679,37 @@ Local-source citation keys (file:line at the existing matrix pins):
   `sway/commands.c:286-291` (default command subject),
   `sway/commands/move.c:427-434` (reject empty-workspace subject).
 
+Current-release addendum (2026-12-27/28 source audit at `COSMIC epoch-1.11.0`,
+`Hyprland v0.57.2`, `i3 4.25.1`, `sway 1.12`; the `EW-*` keys above remain at
+their historical pins): selecting an empty workspace clears client keyboard
+focus on the same display and on another display, and a following implicit
+`close`, `send`, or `float` then has no subject. Cross-output: COSMIC's
+next-output path clears focus synchronously when the destination focus stack
+is empty (`src/input/actions.rs:561-583`); Hyprland clears explicitly even
+when the empty workspace was already shown on the other display
+(`src/config/shared/actions/ConfigActions.cpp:1052-1068`, with
+`src/output/Monitor.cpp:1377-1393`). Same display: COSMIC's numbered switch
+does not clear synchronously, but focus refresh (throttled at 150ms,
+`src/lib.rs:345-359`) clears to none afterwards, with an incidental
+pre-refresh window for `Close` only; the other three clear synchronously.
+Following window commands no-op or refuse: Hyprland `closeWindow`,
+`killWindow`, `floatWindow`, `moveToWorkspace` return immediately on a null
+focused window (`ConfigActions.cpp:201-204,214-217,237-240,383-386`); i3
+`cmd_kill` no-ops, `cmd_floating` refuses the workspace node, and `move`
+errors "Nothing to move: workspace empty" (`src/commands.c:1153,1234,252`;
+`src/floating.c:245-248,471`); sway `cmd_kill` no-ops, `cmd_floating` refuses
+("Can't float an empty workspace"), `cmd_move` fails ("Can't move an empty
+workspace") (`sway/commands/kill.c:20-28`; `sway/commands/floating.c:25-27`;
+`sway/commands/move.c:430-434`); COSMIC `Close` and floating toggle are
+immediate no-ops and send returns without a subject
+(`src/input/actions.rs:181-185,1030-1037`; `src/shell/mod.rs:3368`). Pager or
+bar workspace clicks run the same activation and empty-clearing path as
+keyboard selection in COSMIC (`src/wayland/handlers/workspace.rs:24-40`) and
+Hyprland (`CMonitor::changeWorkspace`, `src/output/Monitor.cpp:1330-1399`);
+no Tier 1 tiler waits for sibling windows to be shown before focusing the
+selection target. i3/sway pager legs and the other Tier 2/3 profiles remain
+TBD for this addendum.
+
 <a id="rapid-unlanded-workspace-arrival"></a>
 ### Rapid switching before arrival focus lands
 
@@ -6757,8 +6788,12 @@ Legend:
   selected 2026-11-01: cross from fullscreen/maximized origins to adjacent
   outputs and preserve eligible fullscreen/maximized destination state;
   native acceptance and unsupported reference details remain TBD):
-  plus R-MAX-13 sticky on fullscreen (selected 2026-12-28):
-  58+67+14+8+2+6+1+2+2+2+1 = 163.
+  plus R-MAX-13 sticky on fullscreen (selected 2026-12-28),
+  plus 3 numbered backfill scenarios from past Tier 1 checks
+  (R-OUT-12, R-MOU-04, R-WS-28; 2026-12-28) and 1 lettered
+  sub-scenario (R-OUT-06b, counted like R-OUT-05a/06a outside the
+  numbered total):
+  58+67+14+8+2+6+1+2+2+2+1+3 = 166.
   Their 238 Then bullets distinguish selected targets (with delivery evidence where available)
   from reference outcomes that were TBD at addition. Established source-fill
   legs now vote under the ordinary evidence rule; current counts are in the
@@ -6791,8 +6826,11 @@ Legend:
 - 522 historical wide-table cells at baseline `e160894` (eight references
   plus combined Ours per row) are migrated to GWT without retrospectively
   assigning the new status classes. Present form: 58 historical scenarios
-  x 14 profiles = 812 Then bullets; 163 scenarios x 14 = 2282 Then bullets
-  (+28 explicit-swap-leg bullets). Expansion record's total coverage count
+  x 14 profiles = 812 Then bullets; 166 scenarios x 14 = 2324 Then bullets
+  (+28 explicit-swap-leg bullets; variant and lettered-sub-scenario
+  legs noted separately: R-OUT-06b 14, R-SPC-01 send 14, R-CLOSE-04
+  modal-dialog 14, R-WS-09 minimised 14, R-MOU-02 minimum 14 and
+  R-MOU-03 client-move 14). Expansion record's total coverage count
   remains 1720 as baseline provenance; baseline assessed cells were not a
   uniform 125x14 grid. Baseline semantic-status totals above exclude the 22
   decision discriminators and the later Q3/Q4/R-WS-27/R-MAX-10/12/13/R-OUT-11 additions.
@@ -6818,9 +6856,11 @@ decision 2026-10-09 with reference outcomes TBD), plus R-MIN-04 and
   plus R-MAX-10/11 fullscreen-toggle discriminators (160 total; selected Ours
   behavior, Tier 1 source outcomes recorded), plus R-MAX-12 and R-OUT-11
   (162 total; combined outcomes partly source-traced, remaining details TBD),
-  plus R-MAX-13 (163 total; Tier 1 source-traced, native outcomes TBD).
+  plus R-MAX-13 (163 total; Tier 1 source-traced, native outcomes TBD),
+  plus 3 numbered backfill scenarios (166 total; R-OUT-12, R-MOU-04,
+  R-WS-28) and lettered R-OUT-06b.
 This index retains purpose, row-addition rule, notation,
-profiles, evidence tags/legend, variant hooks, and deferred. All 163
+profiles, evidence tags/legend, variant hooks, and deferred. All 166
 scenarios use the GWT form below; no wide-table rows remain.
 Areas follow the approved priority order; column mechanics follows, and
 minimum-size stays a supplemental file (not nested in resize).
@@ -6832,14 +6872,14 @@ minimum-size stays a supplemental file (not nested in resize).
 | Move | [move.md](reference-outcomes/move.md) | R-MOV-01..13 (13) | R-MOV-09..13 added 2026-10-07; reference source legs filled, unsupported legs TBD; KDE items 3/5 delivered offline; Windows item 3 delivered 2026-10-11 (`755aab8`), native Settings/no-rebuild observed, physical moves pending; Windows item 5 pending |
 | Resize | [resize.md](reference-outcomes/resize.md) | R-RSZ-01..04 (4) | none (landed in piece B4) |
 | Layout commands | [layout-commands.md](reference-outcomes/layout-commands.md) | R-LAY-01..06 (6) | R-LAY-01/05/06 KDE implemented offline; Windows item 4 delivered 2026-10-11 (base `755aab8` + delivery commit), native Settings/owner adoption observed, physical toggle/OS suppression pending; reference source legs filled, unsupported legs TBD |
-| Workspaces | [workspaces.md](reference-outcomes/workspaces.md) | R-WS-01..27 (27) | KDE items 1/2 delivered, item 1 single-output user-confirmed, item 2 offline only; Q4 R-WS-12/21..26 implemented offline under user-selected NORMATIVE D1-D9; R-WS-27 selection delivered offline in shared/KDE and Windows. Windows local R-WS-12/21..27 including D8/G-37 delivered offline 2026-10-14 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md)); non-local item 12 including mode-aware hotplug offline-complete 2026-10-15, single-output native CLI regression passed in all modes ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)); physical two-output journeys and unsupported outcomes TBD |
+| Workspaces | [workspaces.md](reference-outcomes/workspaces.md) | R-WS-01..28 (28) | KDE items 1/2 delivered, item 1 single-output user-confirmed, item 2 offline only; Q4 R-WS-12/21..26 implemented offline under user-selected NORMATIVE D1-D9; R-WS-27 selection delivered offline in shared/KDE and Windows. Windows local R-WS-12/21..27 including D8/G-37 delivered offline 2026-10-14 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md)); non-local item 12 including mode-aware hotplug offline-complete 2026-10-15, single-output native CLI regression passed in all modes ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)); physical two-output journeys and unsupported outcomes TBD |
 | Minimize | [minimize.md](reference-outcomes/minimize.md) | R-MNZ-01..03 (3) | none (landed) |
 | Maximise / fullscreen | [maximize-fullscreen.md](reference-outcomes/maximize-fullscreen.md) | R-MAX-01..13 (13) | R-MAX-10/11 fullscreen-toggle behavior selected User 2026-10-28; R-MAX-12 parent orientation selected User 2026-11-27; R-MAX-13 sticky refusal on fullscreen kept User 2026-12-28; complete native outcomes TBD |
 | Groups / stacks | [groups-stacks.md](reference-outcomes/groups-stacks.md) | R-GRP-01..03 (3) | none (R-GRP-02..03 landed with scrolling backfill) |
 | Floating | [floating.md](reference-outcomes/floating.md) | R-FLT-01..14 (14) | none (R-FLT-12..14 landed with scrolling backfill) |
 | Close / reflow | [close.md](reference-outcomes/close.md) | R-CLOSE-01..05 (5) | none (R-CLOSE-03..05 landed with scrolling backfill). R-CLOSE-03 carries an additive multi-output sole-close leg reusing the same scenario ID; scenario count unchanged (5) |
-| Multi-output | [multi-output.md](reference-outcomes/multi-output.md) | R-OUT-01..11 (11) | R-OUT-07 added 2026-10-07; R-OUT-11 selected 2026-11-01: cross from fullscreen/maximized origins to adjacent outputs, eligible overlay destinations preserve state; native journey and unsupported references remain TBD; KDE item 5 R-OUT-01/04/07 delivered offline; Windows wiring pending |
-| Mouse | [mouse.md](reference-outcomes/mouse.md) | R-DRAG-01..08 + R-MOU-01..03 (11) | none (R-MOU-01..03 landed with scrolling backfill) |
+| Multi-output | [multi-output.md](reference-outcomes/multi-output.md) | R-OUT-01..12 (12) | R-OUT-07 added 2026-10-07; R-OUT-11 selected 2026-11-01: cross from fullscreen/maximized origins to adjacent outputs, eligible overlay destinations preserve state; native journey and unsupported references remain TBD; KDE item 5 R-OUT-01/04/07 delivered offline; Windows wiring pending |
+| Mouse | [mouse.md](reference-outcomes/mouse.md) | R-DRAG-01..08 + R-MOU-01..04 (12) | none (R-MOU-01..03 landed with scrolling backfill) |
 | Special windows | [special-windows.md](reference-outcomes/special-windows.md) | R-SPC-01..13 (13) | R-SPC-04/06..13 KDE and Windows implemented offline under selected D1-D8/G-05; Windows prerequisite a41fcb5 plus runtime delivery 2026-10-11. R-SPC-11/12 lifecycle/enable and R-SPC-13 fixed-origin maximized restart discriminate readings; Windows hydrated-override overlay route is approved shared policy User 2026-10-17, option A (not implemented). Native and unsupported reference outcomes TBD |
 | Activation | [activation.md](reference-outcomes/activation.md) | R-ACT-01..02 (2) | none (landed; no backfill: no prior rows) |
 | Restart / persistence | [restart-persistence.md](reference-outcomes/restart-persistence.md) | R-START-01..03 + R-CTL-01..07 + R-RST-01..04 (14) | Q3 KDE intentional membership implemented offline under user-selected NORMATIVE D1-D4 (User 2026-10-08; fixed-window tile-override persistence pending); R-RST-03/04 cover frame drift and automatic-vs-intent origin; startup-vs-restart-vs-reload discriminator table added (no new scenario); native, Windows and unsupported reference legs TBD |
@@ -7086,7 +7126,7 @@ results stay TBD until KDE-tested.
 | --- | --- | --- |
 | Focus A; admit ordinary B while native stays A; skip the issuing publication and two unchanged-baseline publications; apply only the latest; then issue a follow-up implicit command | Approved 2026-11-11: one retained attempt for B; the follow-up implicit command resolves against the execution-time logical cursor, not stale observed A. This supersedes the suppressed-admission expectation in the macOS platform-fit row above, not FIFO semantics ([design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)) | Reference-WM and native actuation outcomes TBD; genuine skipped-publication latest-only proof is still required for every cause. No candidate-selection expansion selected |
 | FIFO focus-right then a trailing orientation change in the same batch, contrasted with focus-right followed by the same orientation change in the next batch; repeat each leg with a refused command instead of the orientation change; skip the issuing publication; then issue an implicit-subject command | Approved 2026-11-11: trailing non-focus commands and refused commands without a focus decision never cancel pending focus in any batch (one exception, User 2026-12-25: an accepted send without follow that moves the pending target cancels it at acceptance; a refused send cancels nothing); the later implicit subject still reflects the preceding accepted focus choice. Only a newer focus decision, an observed user focus change, a view change or target loss making the target ineligible, or that stay-send supersedes ([design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)) | Reference-WM and native outcomes TBD |
-| Focus B in a batch, then send B without follow to an already-shown workspace (same display; repeat cross-display); repeat with the send refused and with follow | User 2026-12-25: the accepted stay-send cancels B's pending focus at acceptance and the logical cursor stops naming B; focus stays on the source workspace, on shared-roster and non-shared hosts alike. A refused send cancels nothing; send with follow is unchanged ([focus decision](../decisions/focus.md#send-without-follow-cancels-pending-focus-on-the-sent-window)) | Reference-WM and native outcomes TBD |
+| Focus B in a batch, then send B without follow to an already-shown workspace (same display; repeat cross-display); repeat with the send refused and with follow | User 2026-12-25: the accepted stay-send cancels B's pending focus at acceptance and the logical cursor stops naming B; focus stays on the source workspace, on shared-roster and non-shared hosts alike. A refused send cancels nothing; send with follow is unchanged ([focus decision](../decisions/focus.md#send-without-follow-cancels-pending-focus-on-the-sent-window)) | Tier 1 (2026-12-25 source audit at `COSMIC epoch-1.11.0`, `Hyprland v0.57.2`, `i3 4.25.1`, `sway 1.12`): all four keep focus on the source workspace after a stay-send, so the next command applies there (i3 `src/con.c:1357-1464`; sway `sway/commands/move.c:598-608`; Hyprland `src/config/shared/actions/ConfigActions.cpp:383-439`; COSMIC `src/shell/mod.rs:3323-3472` + `src/shell/focus/mod.rs:582-726`). Native outcomes TBD |
 | Positively close B selecting MRU survivor C while an ordinary newcomer N arrives in the same report | Approved 2026-11-11: one retained winner only. Same-report precedence is explicit-command, then automatic-admission, then positive-close, then focus-follows-cursor, so N wins over C ([design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)) | Reference-WM and native outcomes TBD |
 | Positively close focused B selecting MRU survivor C while genuinely entering hover target D in the same report; skip the issuing publication; issue an implicit non-focus command | Approved precedence retains C over D; the execution cursor and the later implicit command's subject are C too. Core regression proves the retained id survives and the implicit action affects C, not D ([design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)) | Reference-WM and native outcomes TBD |
 | Hover B to pending; move the pointer over the already-pending B and repeat unchanged B reports; settle or refuse B, then move to C and back to B | Approved 2026-11-11: pointer movement over the already-pending target and unchanged reports keep the id and never retry; each fresh qualifying entry after leaving the live target and returning mints a new id. Replaces lifetime ffc-<token> spent identity ([design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)) | Reference-WM and native outcomes TBD |

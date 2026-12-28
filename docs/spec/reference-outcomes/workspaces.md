@@ -641,6 +641,44 @@ verb inventory); selected intent and doc assertions are never evidence.
   ([discriminators](../reference-outcomes.md#windows-single-output-dogfood-discriminators)).
 - Variant hook: provisional/TBD (return-focus hook, to discuss).
 
+#### R-WS-09 minimised variant: return to a workspace whose remembered window is minimised
+
+- Given: WS2's focus-stack head / remembered window is minimised
+  (COSMIC only; other Tier 1 tilers have no minimised state, see
+  profile legs). Select WS2 from WS1.
+- When: workspace switch completes.
+- Observe: whether the minimised window is focused/unminimised, or
+  the next eligible window (or none) takes focus.
+- Then COSMIC (`epoch-1.11.0`): never the minimised window; the
+  focus-stack lookup filters `alive && !is_minimized`, so the next
+  visible stack entry (or none) is focused
+  (`src/shell/focus/mod.rs:129-139`).
+- Then Hyprland/Dwindle (`v0.57.2`): no minimised state (Wayland
+  `setMinimized` is a no-op, `src/desktop/view/window/WaylandBackend.cpp:366-368`);
+  return focus is the workspace's last-focused/candidate as in
+  R-WS-09.
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): no minimised state; scratchpad-hidden cons are
+  outside the workspace tree and cannot be reached by descend-focus
+  on switch (`src/workspace.c:438-495`); they are shown and focused
+  only by the explicit scratchpad-show verb (`src/scratchpad.c:84-207`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): no minimised state; scratchpad-hidden
+  containers are detached from workspaces and are not switch-focus
+  targets; scratchpad show puts one on the focused workspace and
+  focuses it (`sway/tree/workspace.c:731-743`; `sway/tree/root.c:157-204`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: TBD; no source audit of this leg.
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: minimised members are never unminimised or focused
+  by a workspace switch (recorded eligibility rule in R-WS-09);
+  native journey TBD.
+- Then Ours Windows: same shared eligibility rule; native outcome TBD.
+- Variant hook: minimised head skipped versus focused on return.
+
 ### R-WS-10: send B away; empty middle retained vs removed
 
 - Given (tree profiles): occupied WS1, WS2, WS3; shown `WS2=H[B*]`.
@@ -2275,6 +2313,63 @@ are TBD. The [acceptance gate](https://github.com/beefsack/OmniTiler/blob/aae24f
 includes independent rosters, the API-present/setting-off control, and partial
 apply. The 2026-11-10 matrix above is historical evidence, not a slot-route
 oracle.
+
+### R-WS-28: select a workspace already shown on another output
+
+- Given (all profiles): L shows WS1 and is focused; R shows WS2.
+  Ordinary occupied workspaces, no rules, shipped defaults.
+- When: from L, select WS2 (already shown on R) by its native
+  numbered/name verb. Fresh repeat selecting WS1 from R.
+- Observe: whether the selection switches focus/output to the owning
+  output (both outputs keep showing their workspaces), or the two
+  outputs swap shown workspaces; focus after.
+- Then COSMIC (`epoch-1.11.0`): the numbered verb activates an index
+  on the active output only (`Action::Workspace` ->
+  `Shell::activate(&seat.active_output(), idx, ...)`,
+  `src/input/actions.rs:187-200`). OutputBound: that is the active
+  output's own workspace at that index; the owning output is never
+  focused and nothing swaps. Global: the same index is activated on
+  every output (`src/shell/mod.rs:1778-1812`), still without changing
+  the active output. Focus stays on the issuing output in both modes.
+- Then Hyprland/Dwindle (`v0.57.2`): the ordinary workspace verb
+  (`hl.focus` -> `dsp_changeWorkspace` ->
+  `Actions::changeWorkspace`, `LuaBindingsDispatchers.cpp:1108-1110,1137-1146`)
+  focuses the owning monitor instead of swapping: it calls
+  `rawMonitorFocus` on the workspace's owner and changes that
+  monitor's workspace (`ConfigActions.cpp:1027-1068`). Named variant:
+  `hl.focus{workspace, on_current_monitor=true}` ->
+  `changeWorkspaceOnCurrentMonitor` swaps the two monitors' active
+  workspaces when the target is shown on the other monitor
+  (`ConfigActions.cpp:1133-1155`) - a separate verb, not the shipped
+  numbered default.
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): no swap; `workspace_show` focuses the workspace
+  on its owning output synchronously (`src/workspace.c:438-495`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): no swap; `workspace_switch` focuses the
+  workspace on its owning output (`sway/tree/workspace.c:731-743`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: fixture-inapplicable (single-screen profile).
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: per mode ([workspace scope vocabulary](../../decisions/workspaces.md#workspace-scope-vocabulary);
+  [scope persistence](../../decisions/workspaces.md#workspace-scope-persistence-and-hotplug)):
+  `global-unique` exchanges the two views - selecting a workspace
+  visible on R from L swaps, so L shows WS2 and R shows WS1, instead
+  of duplicating (`plan_global_swap`, `crates/tiler-core/src/workspace_scope.rs:1106-1127`);
+  `per-output-local` addresses only L's own set, so this fixture's
+  foreign-scoped target refuses with no view change; `shared` has one
+  ring and view, so selecting WS2 shows it on both displays. Native
+  journey TBD.
+- Then Ours Windows: same shared model and per-mode outcomes
+  (global-unique preserves the visible-elsewhere swap rule); native
+  outcome TBD.
+- Variant hook: swap-on-select (ours global-unique; Hyprland named
+  variant only) versus focus-the-owning-output (Tier 1 ordinary
+  verbs). Previous-workspace behaviour immediately after a swap
+  remains unchecked in Tier 1 source.
 
 ## KDE aligned-grid discriminators (2026-10-18 decisions; evidence 2026-10-19)
 
