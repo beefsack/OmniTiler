@@ -82,6 +82,7 @@
 
 ### Workspace scope persistence and hotplug
 - Decision: Windows item 12 stores schema-v1 `core.workspace.mode` using per-output-local default, global-unique, shared; missing backfills local, invalid refuses. Settings has one three-choice selector. Apply saves immediately but running owner adopts only on restart and reports restart-required drift. Global-unique preserves scoped numbering and KDE visible-elsewhere swap rule, with no new addressing; a saved KDE `global-unique` mode does not fall back to per-output-local. Local/global-unique retain per-output history/rings; shared has one. Shared hotplug mirrors KDE without project displacement/return mapping; disconnected output history is discarded while shared history remains. Startup shared view uses first live output in stable key order, converges other output-bound domains and primes one history without recording startup. Whole-workspace migration refuses shared before writes or native settings mutation.
+- Amendment (User 2026-12-28): In Shared mode, if every display is lost and a different one connects, it takes over the last shared workspace list and shown workspace. An old display that returns later joins the current list.
 - Why: not recorded.
 - Assumes / revisit if: primary/focused-output startup alternatives remain TBD; shared mode refuses whole-workspace migration before writes.
 - Status: active, 2026-10-15

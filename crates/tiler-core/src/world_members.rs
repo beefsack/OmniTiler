@@ -153,14 +153,39 @@ impl WorldTransaction<'_> {
 
     /// Drop members whose home output left the live set without a
     /// displacement record (true cleanup, never silent absence elsewhere).
+    /// Shared exception: a member still present this report (fact or
+    /// held row) whose home output was lost keeps its home while the
+    /// retained shared ring still carries its workspace, so a
+    /// replacement display can adopt the membership; absent members
+    /// still drop here.
     pub(crate) fn prune_members_off_live(&mut self, live: &BTreeSet<String>) {
-        self.world.workspace.members.retain(|_, state| {
+        let shared = self.connection.workspace_mode_setting()
+            == crate::workspace_scope::WorkspaceMode::Shared;
+        let mut present: BTreeSet<WindowId> = self.world.staged.facts.keys().cloned().collect();
+        for held in &self.world.staged.held_windows {
+            present.insert(held.window.clone());
+        }
+        let known: BTreeSet<(String, String)> = self
+            .world
+            .workspace
+            .mapping
+            .iter()
+            .flat_map(|(output, ring)| {
+                ring.iter()
+                    .map(move |workspace| (output.clone(), workspace.clone()))
+            })
+            .collect();
+        self.world.workspace.members.retain(|window, state| {
             live.contains(&state.home.output.0)
                 || self
                     .world
                     .workspace
                     .displaced
                     .contains_key(&state.home.output.0)
+                || (shared
+                    && present.contains(window)
+                    && known
+                        .contains(&(state.home.output.0.clone(), state.home.workspace.0.clone())))
         });
         let members = &self.world.workspace.members;
         self.world
@@ -337,7 +362,7 @@ impl WorldTransaction<'_> {
             // view adoption and never collapses (write authority is
             // fenced at publish; keeping the home invents no proof).
             // Unknown output never adopts: no fabricated homing.
-            let adopt = if !self.connection.host_owned_workspace_domains()
+            let mut adopt = if !self.connection.host_owned_workspace_domains()
                 && receipt.is_none()
                 && home_output
                     .as_ref()
@@ -351,6 +376,36 @@ impl WorldTransaction<'_> {
             } else {
                 None
             };
+            // Shared replacement: a retained home on a lost output
+            // (absent from this report) whose workspace the fact's
+            // live display now carries adopts that workspace, not
+            // the shown view.
+            if adopt.is_some()
+                && self.connection.workspace_mode_setting()
+                    == crate::workspace_scope::WorkspaceMode::Shared
+                && let Some(home) = self
+                    .world
+                    .workspace
+                    .members
+                    .get(window)
+                    .map(|state| state.home.clone())
+                && !self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .any(|screen| screen.output == home.output)
+                && !self
+                    .world
+                    .staged
+                    .held_screens
+                    .iter()
+                    .any(|screen| screen.output == home.output)
+                && let Some(output) = fact.output.as_ref()
+                && self.known_workspace(output, &home.workspace.0)
+            {
+                adopt = Some(home.workspace.0.clone());
+            }
             // Holds do not change provenance; exclusions retire the pin
             // with membership. Rule-only sticky suspends the rule
             // classification, not the underlying admission pin.

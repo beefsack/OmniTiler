@@ -981,9 +981,10 @@ evidence is linked separately in the platform cells.
   workspaces while physical-return identity is kept, so the original
   display's workspaces go back on its return
   ([output reconnection](../../decisions/workspaces.md#output-reconnection)).
-  Shared-mode adoption of the last shared ring by a replacement
-  display is not established in that decision; native outcome TBD.
-- Then Ours Windows: same shared model; replacement-adoption and
-  native outcomes TBD.
+  In Shared mode, the replacement takes over the last shared workspace
+  list and shown workspace. An original display returning later joins
+  the current list ([workspace scope persistence and hotplug](../../decisions/workspaces.md#workspace-scope-persistence-and-hotplug)).
+  Native outcome TBD.
+- Then Ours Windows: same Shared-mode outcome; native outcome TBD.
 - Variant hook: total-loss adoption by a replacement output (distinct
   from R-OUT-06, which keeps one survivor output).

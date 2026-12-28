@@ -2211,7 +2211,10 @@ fn shared_gap_zero_screen_direct_replacement_return_adopts_last_carrier() {
         None,
     );
     let ring_b = ring_of(&replaced, "out-b");
-    assert_ne!(ring_b, ring_a, "premise: replacement minted a fresh ring");
+    assert_eq!(
+        ring_b, ring_a,
+        "premise: direct replacement adopts the last shared ring (2026-12-28)"
+    );
     let away = step(
         &mut engine,
         3,
@@ -2798,4 +2801,176 @@ fn shared_held_only_report_preserves_carrier_authority() {
             "returning screen adopts held carrier state, not its stale mirror"
         );
     }
+}
+
+/// Approved Shared replacement (2026-12-28, option A): every display
+/// is lost, then a different display connects. The replacement takes
+/// over the last shared ring and shown workspace, with window
+/// membership intact; an old display returning later joins the
+/// current list and view.
+#[test]
+fn shared_total_loss_different_display_adopts_last_ring_view_and_members() {
+    let (mut engine, out_a, out_b, win_a, win_b, ring0) = shared_pair();
+    let out_c = screen("out-c", 1600, 800, 600);
+    // Move the shared view off the head and admit a window there, so
+    // both the shown workspace and non-head membership are pinned.
+    let shown = step(
+        &mut engine,
+        2,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        Some(trailing_cmd("out-b")),
+    );
+    let spare = view_of(&shown, "out-b").expect("trailing view");
+    assert_ne!(spare, ring0[0], "premise: shown workspace is not the head");
+    let win_b2 = fact("win-b2", "out-b", rect(800, 0, 400, 300));
+    let before_loss = step(
+        &mut engine,
+        3,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone(), win_b2.clone()],
+        "",
+        None,
+    );
+    let ring_before_loss = ring_of(&before_loss, "out-b");
+    assert_eq!(
+        ring_before_loss.len(),
+        3,
+        "premise: occupying the spare appended a trailing workspace"
+    );
+    assert_eq!(
+        home_of(&before_loss, "win-b2"),
+        Some(("out-b".to_owned(), spare.clone())),
+        "premise: new window homed on the shown spare"
+    );
+    let toggled = step(
+        &mut engine,
+        4,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone(), win_b2.clone()],
+        "",
+        Some(toggle_cmd("out-b", &spare)),
+    );
+    assert_eq!(
+        tiling_of(&toggled, "out-b", &spare),
+        Some(TilingMode::Floating),
+        "premise: shown spare toggled floating"
+    );
+    // Every display lost (twice; screens held, windows retained),
+    // then only the new display connects, carrying the surviving
+    // windows.
+    for seq in [5, 6] {
+        // Inventory-incomplete with held window rows: the windows
+        // are unreadable while every display is lost, not closed,
+        // so their homes retain.
+        let mut loss = report(seq, vec![], vec![], vec![], vec![], "", None, None);
+        loss.held_screens = vec![held_row("out-a", 0), held_row("out-b", 1)];
+        loss.held_windows = vec![
+            HeldWindowRow {
+                window: WindowId("win-a".to_owned()),
+                ordinal: 0,
+                output: Some(OutputId("out-a".to_owned())),
+                has_native_workspace: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::Unreadable,
+            },
+            HeldWindowRow {
+                window: WindowId("win-b".to_owned()),
+                ordinal: 1,
+                output: Some(OutputId("out-b".to_owned())),
+                has_native_workspace: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::Unreadable,
+            },
+            HeldWindowRow {
+                window: WindowId("win-b2".to_owned()),
+                ordinal: 2,
+                output: Some(OutputId("out-b".to_owned())),
+                has_native_workspace: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::Unreadable,
+            },
+        ];
+        loss.inventory_complete = false;
+        accepted(&mut engine, &loss);
+    }
+    let win_a_on_c = fact("win-a", "out-c", rect(1600, 0, 400, 300));
+    let win_b2_on_c = fact("win-b2", "out-c", rect(1600, 0, 400, 300));
+    let replaced = step(
+        &mut engine,
+        7,
+        vec![out_c.clone()],
+        vec![win_a_on_c.clone(), win_b2_on_c.clone()],
+        "",
+        None,
+    );
+    assert_eq!(
+        tiling_of(&replaced, "out-c", &spare),
+        Some(TilingMode::Floating),
+        "replacement display adopts the shown workspace tiling mode"
+    );
+    assert_eq!(
+        ring_of(&replaced, "out-c"),
+        ring_before_loss,
+        "replacement display adopts the last shared ring"
+    );
+    assert_eq!(
+        view_of(&replaced, "out-c").as_deref(),
+        Some(spare.as_str()),
+        "replacement display shows the last shown workspace"
+    );
+    assert_eq!(
+        home_of(&replaced, "win-a"),
+        Some(("out-c".to_owned(), ring0[0].clone())),
+        "window membership survives onto the replacement display"
+    );
+    assert_eq!(
+        home_of(&replaced, "win-b2"),
+        Some(("out-c".to_owned(), spare.clone())),
+        "shown-workspace membership survives onto the replacement display"
+    );
+    // Switch on the replacement, then an old display returns: it
+    // joins the current list and view, not its stale copies.
+    let switched = step(
+        &mut engine,
+        8,
+        vec![out_c.clone()],
+        vec![win_a_on_c.clone(), win_b2_on_c.clone()],
+        "",
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-c".to_owned()),
+            workspace: WorkspaceId(ring0[0].clone()),
+        }),
+    );
+    assert_eq!(
+        view_of(&switched, "out-c").as_deref(),
+        Some(ring0[0].as_str())
+    );
+    let win_b_on_c = fact("win-b", "out-c", rect(1600, 0, 400, 300));
+    let rejoined = step(
+        &mut engine,
+        9,
+        vec![out_a.clone(), out_c.clone()],
+        vec![win_b_on_c, win_a_on_c, win_b2_on_c],
+        "",
+        None,
+    );
+    for output in ["out-a", "out-c"] {
+        assert_eq!(
+            ring_of(&rejoined, output),
+            ring_before_loss,
+            "returning old display joins the current ring on {output}"
+        );
+        assert_eq!(
+            view_of(&rejoined, output).as_deref(),
+            Some(ring0[0].as_str()),
+            "returning old display joins the current view on {output}"
+        );
+    }
+    assert_eq!(
+        home_of(&rejoined, "win-b"),
+        Some(("out-c".to_owned(), ring0[0].clone())),
+        "window carried onto the replacement keeps its workspace membership"
+    );
 }

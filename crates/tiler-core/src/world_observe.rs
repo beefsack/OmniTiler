@@ -1095,10 +1095,37 @@ impl WorldTransaction<'_> {
             if &key.output == fact_output {
                 return Some(key);
             }
-            if let Some(remapped) = self.rehome_displaced(key)
+            if let Some(remapped) = self.rehome_displaced(key.clone())
                 && &remapped.output == fact_output
             {
                 return Some(remapped);
+            }
+            // Shared replacement display: the retained home output is
+            // lost (absent from this report's screens and held
+            // screens) while the window now reports on a live display
+            // carrying the adopted shared ring. The logical workspace
+            // is global in Shared mode, so membership follows the
+            // window onto the replacement display.
+            if self.connection.workspace_mode_setting()
+                == crate::workspace_scope::WorkspaceMode::Shared
+                && !self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .any(|screen| screen.output == key.output)
+                && !self
+                    .world
+                    .staged
+                    .held_screens
+                    .iter()
+                    .any(|screen| screen.output == key.output)
+                && self.known_workspace(fact_output, &key.workspace.0)
+            {
+                return Some(DomainKey {
+                    output: fact_output.clone(),
+                    workspace: key.workspace.clone(),
+                });
             }
         }
         self.effective_view(fact_output).map(|view| DomainKey {

@@ -142,13 +142,15 @@ impl WorldTransaction<'_> {
     /// (disconnect-report or previous-report commands, trailing
     /// creation, pruning, selections in incomplete-screen reports),
     /// so it can be stale and must never win over the last carrier.
-    /// With `allow_retained_carrier` (convergence pre, where a live
-    /// carrier establishes a known owner has returned) an absent
+    /// With `allow_retained_carrier` (convergence pre) an absent
     /// carrier's retained ring/view is adopted instead - this covers
-    /// a known owner returning alone after a zero-screen report.
+    /// a known owner returning alone after a zero-screen report and,
+    /// per the approved 2026-12-28 Shared replacement rule, a
+    /// different display connecting after every display was lost: it
+    /// takes over the last shared ring and shown workspace, and an
+    /// old display returning later joins that current list.
     /// Post convergence passes `false`: pre has already adopted or
-    /// minted, so a brand-new display never resurrects a retained
-    /// ring. With no carrier (boot) the first live carrier stands.
+    /// minted. With no carrier (boot) the first live carrier stands.
     pub(crate) fn shared_canonical_source(
         &self,
         ordered: &[String],
@@ -165,7 +167,7 @@ impl WorldTransaction<'_> {
             if ordered.contains(carrier) && has_ring(carrier) {
                 return Some(carrier.clone());
             }
-            if allow_retained_carrier && has_ring(carrier) && ordered.iter().any(&has_ring) {
+            if allow_retained_carrier && has_ring(carrier) {
                 return Some(carrier.clone());
             }
         }
@@ -511,13 +513,28 @@ impl WorldTransaction<'_> {
         if shared {
             let mut ordered = live.clone();
             ordered.sort();
-            let inhabited = ordered.iter().any(|output| {
-                self.world
-                    .workspace
-                    .mapping
-                    .get(output)
-                    .is_some_and(|ring| !ring.is_empty())
-            });
+            let retained_carrier = self
+                .world
+                .workspace
+                .last_shared_carrier
+                .as_ref()
+                .is_some_and(|carrier| {
+                    !ordered.contains(carrier)
+                        && self
+                            .world
+                            .workspace
+                            .mapping
+                            .get(carrier)
+                            .is_some_and(|ring| !ring.is_empty())
+                });
+            let inhabited = retained_carrier
+                || ordered.iter().any(|output| {
+                    self.world
+                        .workspace
+                        .mapping
+                        .get(output)
+                        .is_some_and(|ring| !ring.is_empty())
+                });
             // The shared ring is global state mirrored per output, so a
             // disconnected output's mirror is never a canonical source
             // while a live carrier exists. It is kept equal to the
@@ -525,8 +542,9 @@ impl WorldTransaction<'_> {
             // homes on the lost display anchor on that mirror while
             // the display is away; see `shared_canonical_source` for
             // which carrier is canonical. With no live carrier (total
-            // disconnect) the retained copies stand until an owner
-            // returns, and the one shared history persists throughout.
+            // disconnect) the retained copies stand until an owner or
+            // a replacement display returns, and the one shared
+            // history persists throughout.
             if inhabited && let Some(source) = self.shared_canonical_source(&ordered, true) {
                 let canonical = self
                     .world
@@ -576,6 +594,29 @@ impl WorldTransaction<'_> {
                     self.world.floating_scopes.retain(|key| {
                         key.output.0 != output || canonical.contains(&key.workspace.0)
                     });
+                }
+                // A retained carrier handing over to a replacement
+                // display carries its per-workspace tiling modes with
+                // the ring; the live outputs have no entries of their
+                // own yet.
+                if !ordered.contains(&source) {
+                    for workspace in &canonical {
+                        let source_key = DomainKey {
+                            output: OutputId(source.clone()),
+                            workspace: WorkspaceId(workspace.clone()),
+                        };
+                        if let Some(mode) = self.world.workspace.tiling.get(&source_key).copied() {
+                            for output in &ordered {
+                                self.world.workspace.tiling.insert(
+                                    DomainKey {
+                                        output: OutputId(output.clone()),
+                                        workspace: WorkspaceId(workspace.clone()),
+                                    },
+                                    mode,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if !inhabited {
