@@ -604,9 +604,7 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
         let setter: FrameSetter = "refused";
         let post: string | null = null;
         let arrival: WorldArrivalBracket[] = provenArrival;
-        if (expired) {
-            noCallReason = "focus-show-blocked";
-        } else if (win === null) {
+        if (win === null) {
             noCallReason = "focus-identity-stale";
         } else if (observedByWin.get(targetId) === undefined || observedRow === undefined) {
             noCallReason = "focus-identity-stale";
@@ -670,6 +668,10 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             const veto = focusAdmissionVeto(focusRequest.cause, fullscreen, minimized, observedFullscreen);
             if (noCallReason === null && veto !== null) {
                 noCallReason = veto;
+            }
+            if (noCallReason === null && expired) {
+                noCallReason = "focus-show-blocked";
+                out.focusDeadlineSpent = true;
             }
             // Ordinary activation can switch workspaces. Require
             // fresh raw showability and home proof unless the

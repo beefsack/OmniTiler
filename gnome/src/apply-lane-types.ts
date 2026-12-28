@@ -185,6 +185,7 @@ export interface ApplyOutcome {
     deferredOverview: boolean;
     stopped: boolean;
     focusFeedback: WorldFocusFeedback | null;
+    focusDeadlineSpent?: true;
     frames: WorldFrameAttempt[];
     members: WorldMemberAttempt[];
     views: WorldViewAttempt[];

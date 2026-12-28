@@ -2716,7 +2716,7 @@ function runSyncApplyOutcomeDetailed(
         // a signal-seeded guess.
         const feedback = outcome.focusFeedback;
         if (state.ownedMode === true && !outcome.stopped) {
-            finishOwnedFocusApply(state, request, feedback?.disposition.kind, () => structuralInvalid(state));
+            finishOwnedFocusApply(state, request, feedback?.disposition.kind, () => structuralInvalid(state), outcome.focusDeadlineSpent);
             noteOwnedFocusLateReadiness(state);
         }
         if (feedback !== null && request !== null && request !== undefined && feedback.id === request.id

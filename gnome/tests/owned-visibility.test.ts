@@ -3437,7 +3437,7 @@ describe("owned hidden-window activation (section 6)", () => {
     }
 
     for (const timerFirst of [false, true]) {
-        it(`focuses a ready window at 500 ms with ${timerFirst ? "timer" : "apply"} first`, async () => {
+        it(`focuses a window ready at 498 ms with ${timerFirst ? "timer" : "apply"} first`, async () => {
             const rig = await setup();
             try {
                 seedTimes(rig, 20000);
@@ -3447,11 +3447,13 @@ describe("owned hidden-window activation (section 6)", () => {
                 assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
                 await awaitPendingCapture(rig);
                 const request = await answerSwitch(rig);
+                __setMonotonicMs(20498);
                 rig.depP.showing_on_its_workspace = showing;
                 rig.display.modelShowPass();
                 __setMonotonicMs(20500);
                 if (timerFirst) __flushGlue();
                 await awaitPendingCapture(rig);
+                __setMonotonicMs(timerFirst ? 20520 : 20505);
                 await answerSwitch(rig, request);
                 assert.equal(rig.depP.activated, true);
                 assert.equal(rig.state.ownedFocusDeadline.expiryCount, 0);
@@ -3461,6 +3463,81 @@ describe("owned hidden-window activation (section 6)", () => {
             }
         });
     }
+
+    for (const resolution of ["superseded", "closed", "minimised", "delayed-final", "blocked-at-limit"] as const) {
+        it(`settles the deadline safely when ${resolution}`, async () => {
+            const rig = await setup();
+            try {
+                seedTimes(rig, 20000);
+                await convergeSettled(rig);
+                const showing = rig.depP.showing_on_its_workspace.bind(rig.depP);
+                rig.depP.showing_on_its_workspace = () => false;
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+                const request = await answerSwitch(rig);
+                const logs: string[] = [];
+                rig.state.log = createOmnitilerLogger({ debugLogging: () => false, emit: line => logs.push(line) });
+                if (resolution === "delayed-final") {
+                    rig.depP.showing_on_its_workspace = showing;
+                    rig.display.modelShowPass();
+                } else if (resolution === "minimised") {
+                    rig.depP.minimized = true;
+                }
+                __setMonotonicMs(20500);
+                __flushGlue();
+                await awaitPendingCapture(rig);
+                if (resolution === "closed") {
+                    rig.depP.destroyed = true;
+                } else if (resolution === "blocked-at-limit") {
+                    __setMonotonicMs(20505);
+                    rig.depP.showing_on_its_workspace = showing;
+                    rig.display.modelShowPass();
+                }
+                if (resolution === "superseded") {
+                    await acceptCapture({ ...actWsRows(rig), obs: String(actObs += 1) });
+                } else {
+                    if (resolution !== "blocked-at-limit") __setMonotonicMs(20601);
+                    await answerSwitch(rig, request);
+                }
+                assert.equal(rig.depP.activated, false);
+                const expiries = logs.filter(line => line.includes("event=owned-focus-readiness-expired"));
+                const spent = resolution === "delayed-final" || resolution === "blocked-at-limit" ? 1 : 0;
+                assert.equal(rig.state.ownedFocusDeadline.expiryCount, spent);
+                assert.equal(expiries.length, spent);
+                if (resolution === "delayed-final") {
+                    assert.match(expiries[0]!, /elapsed_ms=500 limit_ms=500 unready_members=0 reasons=arrival-unproven/);
+                } else if (resolution === "blocked-at-limit") {
+                    assert.match(expiries[0]!, /elapsed_ms=500 limit_ms=500 unready_members=1 reasons=hidden:1/);
+                    await awaitPendingCapture(rig);
+                    await answerSwitch(rig, request);
+                    assert.equal(rig.state.ownedFocusDeadline.expiryCount, 1);
+                }
+                assert.equal(rig.state.ownedFocusDeadline.late.size, 0);
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
+        });
+    }
+
+    it("reschedules an early deadline source for only the remaining time", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.depP.showing_on_its_workspace = () => false;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig);
+            __setMonotonicMs(20499);
+            __flushGlue();
+            const wake = gjsFake.glueQueue.find(entry => entry.id === rig.state.ownedFocusDeadline.wait?.source);
+            assert.equal(wake?.interval, 1);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
 
     it("delivers one terminal focus receipt even without visibility progress", async () => {
         const rig = await setup();
@@ -3499,12 +3576,15 @@ describe("owned hidden-window activation (section 6)", () => {
             rig.depP.showing_on_its_workspace = () => false;
             await awaitPendingCapture(rig);
             const request = await answerSwitch(rig);
+            // Drive the deadline directly rather than issuing 17 capture and apply cycles.
             const expire = (index: number): void => {
                 const now = 21000 + index * 500;
                 __setMonotonicMs(now);
-                finishOwnedFocusApply(rig.state, { ...request, id: `late-${index}` }, undefined, () => {});
+                const pick = { ...request, id: `late-${index}` };
+                finishOwnedFocusApply(rig.state, pick, undefined, () => {});
                 __setMonotonicMs(now + 500);
                 __flushGlue();
+                finishOwnedFocusApply(rig.state, pick, "not-called", () => {}, true);
             };
             for (let index = 0; index < 17; index += 1) expire(index);
             assert.deepEqual([...rig.state.ownedFocusDeadline.late.keys()],
@@ -3542,12 +3622,14 @@ describe("owned hidden-window activation (section 6)", () => {
             __flushGlue();
             assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-expired")), false);
             await awaitPendingCapture(rig);
+            __setMonotonicMs(20520);
             await answerSwitch(rig, request);
             assert.equal(rig.depP.activated, false);
-            assert.equal(logs.filter(line => line.includes("unready_members=0 reasons=arrival-unproven")).length, 1);
+            assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-expired")), false);
             await awaitPendingCapture(rig);
             await answerSwitch(rig, request);
             assert.deepEqual(rig.state.retained.focus.map(row => row.disposition), [{ kind: "not-called", reason: "focus-show-blocked" }]);
+            assert.equal(logs.filter(line => line.includes("unready_members=0 reasons=arrival-unproven")).length, 1);
         } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);
@@ -3592,9 +3674,12 @@ describe("owned hidden-window activation (section 6)", () => {
                     ? { ...original!, out: "mismatched-output" }
                     : { ...original!, frame: [123, 456, 789, 100] as [number, number, number, number] };
                 rig.depP.appId = "/private/bin/fixture";
-                finishOwnedFocusApply(rig.state, { ...request, id: "diagnostic", afterShown: { ...request.afterShown!, members: [member] } }, undefined, () => {});
+                // Drive diagnostics directly; the fake planner needn't publish synthetic member mismatches.
+                const pick = { ...request, id: "diagnostic", afterShown: { ...request.afterShown!, members: [member] } };
+                finishOwnedFocusApply(rig.state, pick, undefined, () => {});
                 __setMonotonicMs(20500);
                 __flushGlue();
+                finishOwnedFocusApply(rig.state, pick, "not-called", () => {}, true);
                 const [expiry] = logs.filter(line => line.includes("event=owned-focus-readiness-expired"));
                 assert.match(expiry!, new RegExp(`app=null .*unready_members=1 reasons=${blocker}:1`));
                 assert.equal(logs.some(line => line.includes("/private/")), false);
@@ -3637,6 +3722,7 @@ describe("owned hidden-window activation (section 6)", () => {
                 }
                 __setMonotonicMs(20500);
                 __flushGlue();
+                assert.equal(rig.state.ownedFocusDeadline.expiryCount, 0);
                 await awaitPendingCapture(rig);
                 await answerSwitch(rig, request);
                 assert.equal(rig.display.focus, null);

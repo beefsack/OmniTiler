@@ -5,6 +5,8 @@ import { appIdFor, windowLivenessOk } from "./observe";
 import type { RuntimeState } from "./runtime-state";
 
 const OWNED_FOCUS_READINESS_LIMIT_MS = 500;
+// Allow one broker round trip to prove an otherwise ready arrival.
+const OWNED_FOCUS_FINAL_APPLY_GRACE_MS = 100;
 const LATE_READINESS_MAX_AGE_MS = 30_000;
 const LATE_READINESS_CAPACITY = 16;
 type Request = NonNullable<WorldReply["focusRequest"]>;
@@ -16,6 +18,7 @@ interface Wait {
     readonly members: WorldAfterShown["members"];
     readonly started: number;
     source: number | null;
+    limit: { at: number; elapsedMs: number; count: number; reasons: Map<string, number>; targetMinimised: boolean } | null;
     expired: boolean;
     spent: boolean;
 }
@@ -124,24 +127,28 @@ export function noteOwnedFocusLateReadiness(state: RuntimeState, shownId?: strin
     }
 }
 
-function expire(state: RuntimeState, wait: Wait): void {
-    if (wait.expired) {
-        return;
-    }
-    stop(wait);
-    wait.expired = true;
+function captureLimit(state: RuntimeState, wait: Wait): NonNullable<Wait["limit"]> {
+    const at = GLib.get_monotonic_time();
     const reasons = new Map<string, number>();
+    let count = 0;
+    let targetMinimised = false;
     for (const member of wait.members) {
         const reason = memberBlocker(state, member);
         if (reason !== null) {
+            count += 1;
+            targetMinimised ||= reason === "minimised" && member.win === wait.target;
             reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
         }
     }
+    return { at, elapsedMs: Math.floor((at - wait.started) / 1000), count, reasons, targetMinimised };
+}
+
+function recordExpiry(state: RuntimeState, wait: Wait, limit: NonNullable<Wait["limit"]>): void {
+    const { at, elapsedMs, count, reasons } = limit;
     const deadline = state.ownedFocusDeadline;
     deadline.expiryCount += 1;
-    const count = [...reasons.values()].reduce((sum, n) => sum + n, 0);
     const summary = [...reasons].map(([reason, n]) => `${reason}:${n}`).join(",") || "arrival-unproven";
-    state.log.warn(`event=owned-focus-readiness-expired ${identity(state, wait)} elapsed_ms=${elapsed(wait)} limit_ms=${OWNED_FOCUS_READINESS_LIMIT_MS} unready_members=${count} reasons=${summary} session_count=${deadline.expiryCount}`);
+    state.log.warn(`event=owned-focus-readiness-expired ${identity(state, wait)} elapsed_ms=${elapsedMs} limit_ms=${OWNED_FOCUS_READINESS_LIMIT_MS} unready_members=${count} reasons=${summary} session_count=${deadline.expiryCount}`);
     if (count > 0 && !reasons.has("missing")) {
         if (deadline.late.size >= LATE_READINESS_CAPACITY) {
             const oldest = deadline.late.keys().next();
@@ -149,7 +156,7 @@ function expire(state: RuntimeState, wait: Wait): void {
                 deadline.late.delete(oldest.value);
             }
         }
-        deadline.late.set(wait.id, { wait, expiredAt: GLib.get_monotonic_time() });
+        deadline.late.set(wait.id, { wait, expiredAt: at });
     }
 }
 
@@ -158,7 +165,16 @@ export function ownedFocusDeadlineDisposition(state: RuntimeState, id: string): 
     if (wait === null || wait.id !== id) {
         return undefined;
     }
-    return wait.spent ? "spent" : wait.expired ? "expired" : undefined;
+    if (wait.spent) {
+        return "spent";
+    }
+    if (!wait.expired && (wait.limit !== null || elapsed(wait) >= OWNED_FOCUS_READINESS_LIMIT_MS)) {
+        const limit = wait.limit ??= captureLimit(state, wait);
+        wait.expired = limit.count > 0
+            || GLib.get_monotonic_time() - limit.at > OWNED_FOCUS_FINAL_APPLY_GRACE_MS * 1000;
+        stop(wait);
+    }
+    return wait.expired ? "expired" : undefined;
 }
 
 export function finishOwnedFocusApply(
@@ -166,6 +182,7 @@ export function finishOwnedFocusApply(
     request: Request | null,
     disposition: "called" | "not-called" | undefined,
     wake: () => void,
+    deadlineSpent = false,
 ): void {
     retireOwnedFocusDeadline(state, request);
     const deadline = state.ownedFocusDeadline;
@@ -179,6 +196,9 @@ export function finishOwnedFocusApply(
                 }
                 deadline.wait = null;
             } else {
+                if (deadlineSpent && !current.spent && current.limit !== null && !current.limit.targetMinimised) {
+                    recordExpiry(state, current, current.limit);
+                }
                 current.spent = true;
             }
         }
@@ -186,7 +206,9 @@ export function finishOwnedFocusApply(
     }
     if (current !== null) {
         if (!current.expired && elapsed(current) >= OWNED_FOCUS_READINESS_LIMIT_MS) {
-            expire(state, current);
+            current.limit ??= captureLimit(state, current);
+            current.expired = true;
+            stop(current);
             wake();
         }
         return;
@@ -196,22 +218,22 @@ export function finishOwnedFocusApply(
     }
     const wait: Wait = {
         id: request.id, out: request.out, target: request.target, members: request.afterShown.members,
-        started: GLib.get_monotonic_time(), source: null, expired: false, spent: false,
+        started: GLib.get_monotonic_time(), source: null, limit: null, expired: false, spent: false,
     };
     deadline.wait = wait;
-    wait.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, OWNED_FOCUS_READINESS_LIMIT_MS, () => {
-        if (deadline.wait === wait && elapsed(wait) < OWNED_FOCUS_READINESS_LIMIT_MS) {
-            return true;
-        }
+    const onDeadline = (): boolean => {
         wait.source = null;
         if (deadline.wait === wait && !wait.expired) {
-            // If the members are already ready, let one last apply prove
-            // the full arrival. Its remaining wait, if any, expires.
-            if (wait.members.some(member => memberBlocker(state, member) !== null)) {
-                expire(state, wait);
+            const remaining = OWNED_FOCUS_READINESS_LIMIT_MS - elapsed(wait);
+            if (remaining > 0) {
+                wait.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, remaining, onDeadline);
+            } else {
+                wait.limit = captureLimit(state, wait);
+                wait.expired = wait.limit.count > 0;
+                wake();
             }
-            wake();
         }
         return false;
-    });
+    };
+    wait.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, OWNED_FOCUS_READINESS_LIMIT_MS, onDeadline);
 }
