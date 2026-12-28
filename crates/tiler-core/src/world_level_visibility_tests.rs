@@ -1621,6 +1621,1175 @@ fn focus_owned_suppressed_selects_first_in_shared_mode() {
     assert!(!row(&later, "w1").visibility.expect("w1 hides").shown);
 }
 
+fn boot_and_send_away(
+    caps: HostCapabilities,
+    facts: Vec<WindowFact>,
+    away_names: &[&str],
+) -> (WorldEngine, String, String) {
+    let mut engine = engine_with_caps(caps);
+    let boot = accepted(&mut engine, &report(1, facts.clone(), None, None, ""));
+    let ring = ring_ids(&boot, "out-a");
+    assert!(ring.len() >= 2, "owned plus trailing: {ring:?}");
+    let (home, away) = (ring[0].clone(), ring[1].clone());
+    for (seq, name) in (2..).zip(away_names) {
+        let _ = send(&mut engine, seq, name, &away, facts.clone());
+    }
+    (engine, home, away)
+}
+
+fn away_hidden(fact: &mut WindowFact) {
+    fact.visibility.visible = Some(false);
+    fact.visibility.suppression_owned = Some(true);
+}
+
+fn member_names(reply: &crate::world_report::WorldReplyV4) -> Vec<String> {
+    reply
+        .focus_request
+        .as_ref()
+        .and_then(|effect| effect.after_shown.as_ref())
+        .map(|after| after.members.iter().map(|m| m.win.0.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn scoped_pick_excludes_unrelated_sibling_but_switch_waits_for_it() {
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        sfact("w3", "out-a", 200),
+    ];
+    let (mut engine, home, away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, w3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("scoped pick is granted");
+    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned()],
+        "unrelated sibling w3 must not gate pick readiness"
+    );
+    let after = effect.after_shown.as_ref().expect("awaited on show");
+    assert!(
+        after
+            .selected
+            .iter()
+            .any(|s| s.out.0 == "out-a" && s.ws == away),
+        "destination view stays in the focus proof: {after:?}"
+    );
+    assert!(
+        after
+            .departing
+            .iter()
+            .any(|s| s.out.0 == "out-a" && s.ws == home),
+        "departing view stays recorded: {after:?}"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .next()
+        .expect("retained binding")
+        .clone();
+    assert!(binding.scoped_pick);
+    assert!(
+        binding.switch_members.iter().any(|m| m.window.0 == "w3"),
+        "switch settlement still owns the sibling: {:?}",
+        binding.switch_members
+    );
+    // Focus proof over the target alone: proven feedback plus target
+    // and departing-hide verdicts latch arrival-ready, but the switch
+    // does not settle while sibling w3 has no verdict.
+    let rev = focused.state_revision;
+    let grant_frame = row(&focused, "w2").effective_frame;
+    let mut w3_stuck = sfact("w3", "out-a", 999);
+    w3_stuck.visibility.visible = Some(true);
+    let mut proving = report(
+        5,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3_stuck],
+        None,
+        None,
+        "",
+    );
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 5),
+        vis_confirmed("w2", true, rev, 5),
+    ];
+    proving.focus_feedback = vec![proven_feedback(
+        &effect.id,
+        "w2",
+        effect.issued_revision,
+        5,
+        grant_frame,
+    )];
+    let arrived = accepted(&mut engine, &proving);
+    assert!(
+        arrived.switch_settled.is_empty(),
+        "switch must not settle early: {arrived:?}"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .next()
+        .expect("binding survives sibling");
+    assert!(binding.arrival_ready, "target alone proves arrival");
+    // The sibling's correlated failed verdict settles the switch as
+    // completed-with-failures, focus still proven.
+    let mut failed_w3 = vis_confirmed("w3", true, rev, 6);
+    failed_w3.post.as_mut().unwrap().visibility.visible = Some(false);
+    let mut settling = report(
+        6,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w2", "out-a", 100),
+            sfact("w3", "out-a", 200),
+        ],
+        None,
+        None,
+        "",
+    );
+    settling.visibility_attempts = vec![failed_w3];
+    let settled = accepted(&mut engine, &settling);
+    assert_eq!(settled.switch_settled.len(), 1, "one terminal: {settled:?}");
+    let event = &settled.switch_settled[0];
+    assert_eq!(
+        event.outcome,
+        crate::world_report::SwitchOutcome::CompletedWithFailures
+    );
+    assert_eq!(event.failed, vec![WindowId("w3".to_owned())]);
+    assert_eq!(event.focus, crate::world_report::SwitchFocus::Proven);
+}
+
+#[test]
+fn scoped_pick_retains_modal_family_and_parent() {
+    // Target is one modal child of w2; parent w2 and sibling modal
+    // child w4 join the family, unrelated w1 (home) does not.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let mut w4 = sfact("w4", "out-a", 300);
+    transient(&mut w4, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3, w4];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3", "w4"]);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let mut f2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut f2);
+    let mut f4 = sfact("w4", "out-a", 300);
+    transient(&mut f4, "w2");
+    away_hidden(&mut f4);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), f2, f3, f4],
+            Some(5),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned(), "w3".to_owned(), "w4".to_owned()],
+        "modal parent, target and modal sibling all gate the pick"
+    );
+}
+
+#[test]
+fn scoped_pick_unreadable_modal_dialog_joins_known_family() {
+    // w3 is transient to w2 with a known owner link, but its modal
+    // fact is unreadable. That known dialog evidence must join the
+    // family: dropping it would let the pick prove focus while a
+    // known dialog of the target is still stuck.
+    let mut w3 = sfact("w3", "out-a", 200);
+    w3.transient = Some(true);
+    w3.modal = None;
+    w3.owner = Some(WindowId("w2".to_owned()));
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut f3 = sfact("w3", "out-a", 200);
+    f3.transient = Some(true);
+    f3.modal = None;
+    f3.owner = Some(WindowId("w2".to_owned()));
+    away_hidden(&mut f3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, f3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned(), "w3".to_owned()],
+        "unreadable modal dialog with known owner joins the family; focus={:?}",
+        focused.focus_request
+    );
+}
+
+fn modal_family_grant(target_unreadable: bool) -> (WorldEngine, crate::world_report::WorldReplyV4) {
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    if target_unreadable {
+        w3.modal = None;
+    }
+    let mut w4 = sfact("w4", "out-a", 300);
+    transient(&mut w4, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3, w4];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3", "w4"]);
+    let hidden = |fact: &mut WindowFact| {
+        transient(fact, "w2");
+        away_hidden(fact);
+    };
+    let mut f3 = sfact("w3", "out-a", 200);
+    hidden(&mut f3);
+    if target_unreadable {
+        f3.modal = None;
+    }
+    let mut f2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut f2);
+    let mut f4 = sfact("w4", "out-a", 300);
+    hidden(&mut f4);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), f2, f3, f4],
+            Some(5),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    (engine, focused)
+}
+
+fn retained_binding(engine: &WorldEngine) -> crate::world_selection::RetainedSelection {
+    engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .next()
+        .expect("retained binding")
+        .clone()
+}
+
+fn sibling_grant() -> (WorldEngine, crate::world_report::WorldReplyV4) {
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        sfact("w3", "out-a", 200),
+    ];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, w3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    (engine, focused)
+}
+
+#[test]
+fn scoped_pick_stuck_modal_member_withholds_proof_until_family_arrives() {
+    let (mut engine, focused) = modal_family_grant(false);
+    let effect = focused.focus_request.clone().expect("grant");
+    let rev = focused.state_revision;
+    let frames: std::collections::BTreeMap<String, Option<Rect>> = ["w2", "w3", "w4"]
+        .iter()
+        .map(|w| (w.to_string(), row(&focused, w).effective_frame))
+        .collect();
+    let f2 = sfact("w2", "out-a", 100);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    let mut f4 = sfact("w4", "out-a", 300);
+    transient(&mut f4, "w2");
+    away_hidden(&mut f4);
+    let mut stuck = report(6, vec![sfact("w1", "out-a", 0), f2, f3, f4], None, None, "");
+    stuck.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 6),
+        vis_confirmed("w2", true, rev, 6),
+        vis_confirmed("w3", true, rev, 6),
+    ];
+    let stuck_reply = accepted(&mut engine, &stuck);
+    assert!(
+        stuck_reply.switch_settled.is_empty(),
+        "stuck modal sibling w4 must withhold settlement: {stuck_reply:?}"
+    );
+    let binding = retained_binding(&engine);
+    assert!(!binding.arrival_ready, "no focus proof while w4 is stuck");
+    assert!(
+        !binding
+            .switch_evidence
+            .contains_key(&WindowId("w4".to_owned())),
+        "w4 has no verdict yet: {:?}",
+        binding.switch_evidence
+    );
+    // Recovery: every family member shown, correlated verdicts plus a
+    // proven bracket per member settle the full switch.
+    let g2 = sfact("w2", "out-a", 100);
+    let mut g3 = sfact("w3", "out-a", 200);
+    transient(&mut g3, "w2");
+    let mut g4 = sfact("w4", "out-a", 300);
+    transient(&mut g4, "w2");
+    let mut recovery = report(
+        7,
+        vec![sfact("w1", "out-a", 0), g2.clone(), g3.clone(), g4.clone()],
+        None,
+        None,
+        "",
+    );
+    recovery.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 7),
+        vis_confirmed("w2", true, rev, 7),
+        vis_confirmed("w3", true, rev, 7),
+        vis_confirmed("w4", true, rev, 7),
+    ];
+    // Frameless frozen members still require a live bracket frame.
+    let live_frame = |w: &str, x: i32| frames[w].unwrap_or_else(|| rect(x, 0, 40, 90));
+    let mut feedback = proven_feedback(
+        &effect.id,
+        "w3",
+        effect.issued_revision,
+        7,
+        Some(live_frame("w3", 200)),
+    );
+    feedback
+        .arrival
+        .push(shown_bracket("w2", 7, Some(live_frame("w2", 100))));
+    feedback
+        .arrival
+        .push(shown_bracket("w4", 7, Some(live_frame("w4", 300))));
+    recovery.focus_feedback = vec![feedback];
+    let settled = accepted(&mut engine, &recovery);
+    assert_eq!(settled.switch_settled.len(), 1, "one terminal: {settled:?}");
+    assert_eq!(
+        settled.switch_settled[0].outcome,
+        crate::world_report::SwitchOutcome::Complete,
+        "event: {:?}",
+        settled.switch_settled[0]
+    );
+    assert_eq!(
+        settled.switch_settled[0].focus,
+        crate::world_report::SwitchFocus::Proven
+    );
+    assert!(settled.switch_settled[0].failed.is_empty());
+    let _ = (g2, g3, g4);
+}
+
+#[test]
+fn scoped_pick_unreadable_modal_target_keeps_known_parent() {
+    let (_engine, focused) = modal_family_grant(true);
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned(), "w3".to_owned(), "w4".to_owned()],
+        "unreadable modal target still roots at its known parent w2"
+    );
+}
+
+#[test]
+fn scoped_pick_unreadable_nested_target_roots_at_ultimate_ancestor() {
+    // Z (unreadable modal) -> M (modal) -> R; S (modal) -> M. The
+    // whole known family roots at R, not at the first modal ancestor.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let mut w4 = sfact("w4", "out-a", 300);
+    transient(&mut w4, "w3");
+    let mut w5 = sfact("w5", "out-a", 400);
+    w5.transient = Some(true);
+    w5.modal = None;
+    w5.owner = Some(WindowId("w3".to_owned()));
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        w3,
+        w4,
+        w5,
+    ];
+    let (mut engine, _home, _away) =
+        boot_and_send_away(caps_both(), facts, &["w2", "w3", "w4", "w5"]);
+    let mut f2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut f2);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let mut f4 = sfact("w4", "out-a", 300);
+    transient(&mut f4, "w3");
+    away_hidden(&mut f4);
+    let mut f5 = sfact("w5", "out-a", 400);
+    f5.transient = Some(true);
+    f5.modal = None;
+    f5.owner = Some(WindowId("w3".to_owned()));
+    away_hidden(&mut f5);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![sfact("w1", "out-a", 0), f2, f3, f4, f5],
+            Some(6),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w5".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    assert_eq!(
+        member_names(&focused),
+        vec![
+            "w2".to_owned(),
+            "w3".to_owned(),
+            "w4".to_owned(),
+            "w5".to_owned()
+        ],
+        "nested unreadable target roots at ultimate ancestor R=w2; focus={:?}",
+        focused.focus_request
+    );
+}
+
+#[test]
+fn scoped_pick_broken_target_chain_never_scopes_to_singleton() {
+    // Target's modal root is held at grant: its chain is broken.
+    // Scoping must never collapse to the singleton target; the
+    // fail-closed outcome is unscoped/no singleton proof.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let mut grant = report(
+        4,
+        vec![sfact("w1", "out-a", 0), f3],
+        Some(4),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        }),
+        "w1",
+    );
+    grant.held_windows = vec![HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    let focused = accepted(&mut engine, &grant);
+    let names = member_names(&focused);
+    assert!(
+        names.len() != 1 || names[0] != "w3",
+        "broken chain must not scope to the singleton target; focus={:?}",
+        focused.focus_request
+    );
+    if let Some(binding) = engine.world.settlement.retained_selection.values().next() {
+        assert!(
+            !binding.scoped_pick,
+            "broken family never scopes (focusless or unscoped): {binding:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_pick_correlated_feedback_held_member_withholds_as_before() {
+    // Non-level host: legacy arrival proof for a held frozen member
+    // withholds via staged homing (pre-existing behaviour). The
+    // scoped-only feedback block must not change this outcome.
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        sfact("w3", "out-a", 200),
+    ];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_neutral(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, w3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused.focus_request.clone().expect("legacy grant");
+    let rev = focused.state_revision;
+    let frame2 = row(&focused, "w2")
+        .effective_frame
+        .unwrap_or_else(|| rect(100, 0, 40, 90));
+    let frame3 = row(&focused, "w3")
+        .effective_frame
+        .unwrap_or_else(|| rect(200, 0, 40, 90));
+    let mut w1 = sfact("w1", "out-a", 0);
+    away_hidden(&mut w1);
+    let mut proving = report(5, vec![w1, sfact("w2", "out-a", 100)], None, None, "");
+    proving.held_windows = vec![HeldWindowRow {
+        window: WindowId("w3".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 5),
+        vis_confirmed("w2", true, rev, 5),
+        vis_confirmed("w3", true, rev, 5),
+    ];
+    let mut feedback = proven_feedback(&effect.id, "w2", effect.issued_revision, 5, Some(frame2));
+    feedback.arrival.push(shown_bracket("w3", 5, Some(frame3)));
+    proving.focus_feedback = vec![feedback];
+    let settled = accepted(&mut engine, &proving);
+    assert_eq!(settled.switch_settled.len(), 1, "terminal: {settled:?}");
+    assert_eq!(
+        settled.switch_settled[0].focus,
+        crate::world_report::SwitchFocus::Unproven,
+        "legacy correlated feedback outcome is unchanged by scoped proof blocking"
+    );
+}
+
+#[test]
+fn scoped_pick_minimized_family_member_preserves_focus_grant_and_proof() {
+    // A known non-target family member minimized at grant cannot be
+    // waited for by the freeze loop, so it is filtered from the
+    // frozen members; the target's focus grant and proof are
+    // preserved, and the member's switch obligation still settles
+    // (as a failed verdict) rather than disappearing.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let mut w4 = sfact("w4", "out-a", 300);
+    transient(&mut w4, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3, w4];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3", "w4"]);
+    let mut f2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut f2);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let mut f4 = sfact("w4", "out-a", 300);
+    transient(&mut f4, "w2");
+    away_hidden(&mut f4);
+    f4.minimized = Some(true);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), f2, f3, f4],
+            Some(5),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused
+        .focus_request
+        .clone()
+        .expect("minimized sibling must not withhold the target grant");
+    assert_eq!(effect.target.0, "w3");
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned(), "w3".to_owned()],
+        "minimized sibling w4 is filtered from frozen members by the freeze loop"
+    );
+    let binding = retained_binding(&engine);
+    assert!(
+        binding.scoped_pick && binding.effect.is_some(),
+        "binding: {binding:?}"
+    );
+    assert!(
+        binding.switch_members.iter().any(|m| m.window.0 == "w4"),
+        "switch obligations unchanged: minimized sibling still settles: {:?}",
+        binding.switch_members
+    );
+    // Frozen relatives prove focus; the minimized sibling's failed
+    // correlated verdict settles the switch CompletedWithFailures.
+    let rev = focused.state_revision;
+    let frame_of = |w: &str, x: i32| {
+        row(&focused, w)
+            .effective_frame
+            .unwrap_or_else(|| rect(x, 0, 40, 90))
+    };
+    let mut failed_w4 = vis_confirmed("w4", true, rev, 6);
+    failed_w4.post.as_mut().unwrap().visibility.visible = Some(false);
+    let mut proving = report(
+        6,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w2", "out-a", 100),
+            sfact("w3", "out-a", 200),
+            sfact("w4", "out-a", 300),
+        ],
+        None,
+        None,
+        "",
+    );
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 6),
+        vis_confirmed("w2", true, rev, 6),
+        vis_confirmed("w3", true, rev, 6),
+        failed_w4,
+    ];
+    let mut feedback = proven_feedback(
+        &effect.id,
+        "w3",
+        effect.issued_revision,
+        6,
+        Some(frame_of("w3", 200)),
+    );
+    feedback
+        .arrival
+        .push(shown_bracket("w2", 6, Some(frame_of("w2", 100))));
+    proving.focus_feedback = vec![feedback];
+    let settled = accepted(&mut engine, &proving);
+    assert_eq!(settled.switch_settled.len(), 1, "terminal: {settled:?}");
+    assert_eq!(
+        settled.switch_settled[0].outcome,
+        crate::world_report::SwitchOutcome::CompletedWithFailures,
+        "event: {settled:?}"
+    );
+    assert_eq!(
+        settled.switch_settled[0].focus,
+        crate::world_report::SwitchFocus::Proven,
+        "target proof preserved despite minimized sibling: {settled:?}"
+    );
+    assert_eq!(
+        settled.switch_settled[0].failed,
+        vec![WindowId("w4".to_owned())],
+        "minimized sibling reported failed, not dropped: {settled:?}"
+    );
+}
+
+#[test]
+fn scoped_pick_minimized_parent_preserves_child_focus_grant() {
+    // Target is the modal child w3; its parent w2 is minimized at
+    // grant. The parent cannot freeze, so the freeze loop filters
+    // it; the child's grant is preserved over {w3} alone.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut f2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut f2);
+    f2.minimized = Some(true);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), f2, f3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = focused
+        .focus_request
+        .clone()
+        .expect("minimized parent must not withhold the child grant");
+    assert_eq!(effect.target.0, "w3");
+    assert_eq!(
+        member_names(&focused),
+        vec!["w3".to_owned()],
+        "minimized parent filtered by the freeze loop: {:?}",
+        focused.focus_request
+    );
+    let binding = retained_binding(&engine);
+    assert!(
+        binding.scoped_pick && binding.effect.is_some(),
+        "binding: {binding:?}"
+    );
+    assert!(
+        binding.switch_members.iter().any(|m| m.window.0 == "w2"),
+        "parent switch obligation unchanged: {:?}",
+        binding.switch_members
+    );
+}
+
+// Elsewhere-output, elsewhere-workspace (same output) and
+// sticky-on-another-output relatives cannot be constructed through
+// these fixtures without hand-seeding staged homing: `report`
+// carries one screen and ingest homes transients from their root.
+// Those states are left to the freeze loop's existing row filters
+// (row output / shown / authority), not hand-seeded here.
+#[test]
+fn scoped_pick_relative_states_follow_freeze_loop_filters() {
+    // Shared fixture: target w3, parent w2, sibling child w4. Only
+    // w4's grant fact varies. Relatives the freeze loop can wait
+    // for (controlled shown row, not minimized) freeze and block
+    // proof as members; relatives it cannot wait for are filtered
+    // without withholding the target grant.
+    type RelativeCase = (&'static str, fn(&mut WindowFact), Vec<&'static str>);
+    let cases: [RelativeCase; 2] = [
+        (
+            "fullscreen sibling freezes",
+            |f: &mut WindowFact| f.fullscreen = Some(true),
+            vec!["w2", "w3", "w4"],
+        ),
+        (
+            "uncontrolled sibling (unreadable visibility) filtered",
+            |f: &mut WindowFact| {
+                f.visibility.visible = None;
+                f.visibility.suppression_owned = None;
+            },
+            vec!["w2", "w3"],
+        ),
+    ];
+    for (label, mutate, expected) in cases {
+        let mut w3 = sfact("w3", "out-a", 200);
+        transient(&mut w3, "w2");
+        let mut w4 = sfact("w4", "out-a", 300);
+        transient(&mut w4, "w2");
+        let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3, w4];
+        let (mut engine, _home, _away) =
+            boot_and_send_away(caps_both(), facts, &["w2", "w3", "w4"]);
+        let mut f2 = sfact("w2", "out-a", 100);
+        away_hidden(&mut f2);
+        let mut f3 = sfact("w3", "out-a", 200);
+        transient(&mut f3, "w2");
+        away_hidden(&mut f3);
+        let mut f4 = sfact("w4", "out-a", 300);
+        transient(&mut f4, "w2");
+        away_hidden(&mut f4);
+        mutate(&mut f4);
+        let focused = accepted(
+            &mut engine,
+            &report(
+                5,
+                vec![sfact("w1", "out-a", 0), f2, f3, f4],
+                Some(5),
+                Some(WorldCommand::Focus {
+                    window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+                }),
+                "w1",
+            ),
+        );
+        assert!(
+            focused.focus_request.is_some(),
+            "{label}: target grant preserved: {:?}",
+            focused.focus_request
+        );
+        let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        assert_eq!(member_names(&focused), expected, "{label}");
+        let binding = retained_binding(&engine);
+        assert!(
+            binding.switch_members.iter().any(|m| m.window.0 == "w4"),
+            "{label}: switch obligations unchanged: {:?}",
+            binding.switch_members
+        );
+    }
+}
+
+#[test]
+fn scoped_pick_missing_link_target_roots_at_self() {
+    // Canonical missing link: the target parents a modal child and
+    // has no owner link of its own. It is its own root, not broken,
+    // so scoping applies over {root target, modal child}.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut f2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut f2);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), f2, f3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned(), "w3".to_owned()],
+        "missing-link root still scopes over its modal child: {:?}",
+        focused.focus_request
+    );
+    assert!(retained_binding(&engine).scoped_pick);
+}
+
+#[test]
+fn scoped_pick_held_screen_withholds_observed_proof() {
+    // A held screen at the destination output blocks scoped
+    // observed proof even when every member fact looks clean:
+    // domain/output holds are not the unrelated-held-sibling case.
+    let (mut engine, focused) = sibling_grant();
+    let frame2 = row(&focused, "w2").effective_frame;
+    let frame3 = row(&focused, "w3").effective_frame;
+    let mut w1 = sfact("w1", "out-a", 0);
+    away_hidden(&mut w1);
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.rect = frame2;
+    let mut w3 = sfact("w3", "out-a", 200);
+    w3.rect = frame3;
+    let mut proving = report(5, vec![w1, w2, w3], None, None, "w2");
+    proving.screens.clear();
+    proving.held_screens = vec![crate::world_report::HeldScreenRow {
+        output: OutputId("out-a".to_owned()),
+        ordinal: 0,
+        diagnostic: crate::world_report::RowDiagnostic {
+            scope: crate::world_report::AuthorityScope::Output(OutputId("out-a".to_owned())),
+            row: crate::world_report::RowDiagnosticLane::Screen,
+            id: Some("out-a".to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }];
+    let reply = accepted(&mut engine, &proving);
+    assert!(
+        reply.switch_settled.is_empty(),
+        "held destination screen must withhold scoped observed proof: {reply:?}"
+    );
+    let binding = retained_binding(&engine);
+    assert!(
+        binding.scoped_pick,
+        "binding survives, unproven: {binding:?}"
+    );
+}
+
+#[test]
+fn scoped_pick_unrelated_held_sibling_does_not_block_target_proof() {
+    let (mut engine, focused) = sibling_grant();
+    let effect = focused.focus_request.clone().expect("grant");
+    let rev = focused.state_revision;
+    let grant_frame = row(&focused, "w2").effective_frame;
+    let mut w1 = sfact("w1", "out-a", 0);
+    away_hidden(&mut w1);
+    let mut proving = report(5, vec![w1, sfact("w2", "out-a", 100)], None, None, "");
+    proving.held_windows = vec![HeldWindowRow {
+        window: WindowId("w3".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 5),
+        vis_confirmed("w2", true, rev, 5),
+    ];
+    proving.focus_feedback = vec![proven_feedback(
+        &effect.id,
+        "w2",
+        effect.issued_revision,
+        5,
+        grant_frame,
+    )];
+    let arrived = accepted(&mut engine, &proving);
+    assert!(
+        arrived.switch_settled.is_empty(),
+        "full switch still waits for the held sibling: {arrived:?}"
+    );
+    let binding = retained_binding(&engine);
+    assert!(
+        binding.arrival_ready,
+        "held unrelated sibling w3 must not block target focus proof"
+    );
+}
+
+#[test]
+fn scoped_pick_held_destination_withholds_focus_proof() {
+    let (mut engine, focused) = sibling_grant();
+    let effect = focused.focus_request.clone().expect("grant");
+    let rev = focused.state_revision;
+    let grant_frame = row(&focused, "w2").effective_frame;
+    let mut w1 = sfact("w1", "out-a", 0);
+    away_hidden(&mut w1);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    let mut proving = report(5, vec![w1, w3], None, None, "");
+    proving.held_windows = vec![HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 5),
+        vis_confirmed("w2", true, rev, 5),
+        vis_confirmed("w3", true, rev, 5),
+    ];
+    proving.focus_feedback = vec![proven_feedback(
+        &effect.id,
+        "w2",
+        effect.issued_revision,
+        5,
+        grant_frame,
+    )];
+    let reply = accepted(&mut engine, &proving);
+    assert_eq!(reply.switch_settled.len(), 1, "terminal: {reply:?}");
+    assert_ne!(
+        reply.switch_settled[0].focus,
+        crate::world_report::SwitchFocus::Proven,
+        "genuinely held destination must not prove focus"
+    );
+    assert_eq!(
+        reply.switch_settled[0].outcome,
+        crate::world_report::SwitchOutcome::CompletedWithFailures
+    );
+}
+
+#[test]
+fn scoped_pick_failed_target_verdict_withholds_focus_proof() {
+    let (mut engine, focused) = sibling_grant();
+    let rev = focused.state_revision;
+    let mut failed_w2 = vis_confirmed("w2", true, 5, 5);
+    failed_w2.revision = rev;
+    failed_w2.post.as_mut().unwrap().visibility.visible = Some(false);
+    let mut proving = report(
+        5,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w2", "out-a", 100),
+            sfact("w3", "out-a", 200),
+        ],
+        None,
+        None,
+        "w2",
+    );
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 5),
+        failed_w2,
+        vis_confirmed("w3", true, rev, 5),
+    ];
+    let reply = accepted(&mut engine, &proving);
+    assert!(
+        reply.switch_settled.is_empty(),
+        "failed target must withhold the terminal: {reply:?}"
+    );
+    let binding = retained_binding(&engine);
+    assert_eq!(
+        binding
+            .switch_evidence
+            .get(&WindowId("w2".to_owned()))
+            .copied(),
+        Some(crate::world_selection::SwitchMemberVerdict::Failed)
+    );
+}
+
+#[test]
+fn scoped_pick_newer_pick_wins_over_older_pick() {
+    // A rapid second pick to the same destination is dispatched
+    // direct (the first pick's view flight already targets it): the
+    // newer target gets the focus request, and the older scoped
+    // binding must never prove focus for its superseded target.
+    let (mut engine, first) = sibling_grant();
+    assert_eq!(first.focus_request.as_ref().unwrap().target.0, "w2");
+    let first_binding = retained_binding(&engine);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    let second = accepted(
+        &mut engine,
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), w2, w3],
+            Some(5),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = second.focus_request.clone().expect("newer pick granted");
+    assert_eq!(effect.target.0, "w3");
+    let rev = first.state_revision;
+    let attempts: Vec<_> = first_binding
+        .switch_members
+        .iter()
+        .map(|m| vis_confirmed(&m.window.0, m.shown, rev, 6))
+        .collect();
+    let mut proving = report(
+        6,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w2", "out-a", 100),
+            sfact("w3", "out-a", 200),
+        ],
+        None,
+        None,
+        "w3",
+    );
+    proving.visibility_attempts = attempts;
+    let reply = accepted(&mut engine, &proving);
+    assert!(
+        reply.switch_settled.is_empty(),
+        "superseded first pick must never settle proven: {reply:?}"
+    );
+    let binding = retained_binding(&engine);
+    assert_eq!(
+        binding.effect.as_ref().unwrap().target.0,
+        "w2",
+        "older binding holds unproven, never upgraded to the newer pick"
+    );
+    assert!(!binding.arrival_ready);
+}
+
+#[test]
+fn non_level_host_pick_keeps_legacy_whole_shown_set() {
+    // Without level-triggered visibility, the same pick still freezes
+    // every controlled shown sibling.
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        sfact("w3", "out-a", 200),
+    ];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_neutral(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, w3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w2".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    assert_eq!(
+        member_names(&focused),
+        vec!["w2".to_owned(), "w3".to_owned()],
+        "legacy hosts keep the whole shown set"
+    );
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .next()
+        .expect("retained binding");
+    assert!(!binding.scoped_pick);
+}
+
+#[test]
+fn whole_workspace_migration_is_not_a_scoped_pick() {
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        sfact("w3", "out-a", 200),
+    ];
+    let (mut engine, _home, away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut settle = report(
+        4,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w2", "out-a", 100),
+            sfact("w3", "out-a", 200),
+        ],
+        None,
+        None,
+        "",
+    );
+    settle.member_attempts = vec![
+        proving_attempt("op-2", "w2", &_home, &away),
+        proving_attempt("op-3", "w3", &_home, &away),
+    ];
+    let _ = accepted(&mut engine, &settle);
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.visibility.visible = Some(true);
+    let mut migrated_report = report(
+        5,
+        vec![sfact("w1", "out-a", 0), w2, sfact("w3", "out-a", 200)],
+        Some(5),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-a".to_owned()),
+            target_output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(away.clone()),
+        }),
+        "w2",
+    );
+    migrated_report.screens.push(screen("out-b", 800));
+    let (migrated_outcome, _) = engine.handle_report(&migrated_report, &[]);
+    let migrated = match migrated_outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("migration rejected: {other:?}"),
+    };
+    let _ = &migrated;
+    let _ = migrated;
+    let binding = engine
+        .world
+        .settlement
+        .retained_selection
+        .values()
+        .next()
+        .expect("migration binding");
+    assert!(!binding.scoped_pick, "migration never scopes");
+    let mut names: Vec<String> = binding
+        .members
+        .iter()
+        .map(|member| member.window.0.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["w2".to_owned(), "w3".to_owned()],
+        "whole-workspace migration freezes its full shown set"
+    );
+}
+
 #[test]
 fn sticky_null_on_proved_static_secondary_admits_only_for_native_sticky_non_host_owned() {
     let run = |caps: HostCapabilities, primary: Option<&str>| {

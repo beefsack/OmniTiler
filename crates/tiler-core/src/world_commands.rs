@@ -1840,6 +1840,7 @@ impl WorldTransaction<'_> {
                 rev,
                 obs: self.world.staged.observation.observation_seq,
                 follow_mover: false,
+                scoped_pick: false,
                 view_plan: BTreeMap::new(),
             })
         } else {

@@ -1599,6 +1599,7 @@ impl WorldTransaction<'_> {
             rev,
             obs: self.world.staged.observation.observation_seq,
             follow_mover: false,
+            scoped_pick: self.connection.level_triggered_visibility(),
             view_plan: BTreeMap::new(),
         });
         // Best-effort memory, same contract as the direct focus lane.

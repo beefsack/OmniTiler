@@ -350,6 +350,7 @@ impl WorldTransaction<'_> {
                 rev,
                 obs,
                 follow_mover: false,
+                scoped_pick: false,
                 view_plan: BTreeMap::new(),
             });
     }
@@ -788,6 +789,7 @@ impl WorldTransaction<'_> {
             rev: self.world.state_revision + 1,
             obs: self.world.staged.observation.observation_seq,
             follow_mover: false,
+            scoped_pick: false,
             view_plan,
         });
         CommandApplied::NoEffect
@@ -1337,6 +1339,7 @@ impl WorldTransaction<'_> {
                 rev,
                 obs: self.world.staged.observation.observation_seq,
                 follow_mover: false,
+                scoped_pick: false,
                 view_plan,
             });
             return CommandApplied::NoEffect;
@@ -1374,6 +1377,7 @@ impl WorldTransaction<'_> {
             rev,
             obs: self.world.staged.observation.observation_seq,
             follow_mover: false,
+            scoped_pick: false,
             view_plan,
         };
         self.scratch.pending_selection = Some(pending);

@@ -264,6 +264,7 @@ impl WorldTransaction<'_> {
         let focus_output = pending.focus_home.output.clone();
         let host_owned = self.connection.host_owned_workspace_domains();
         let mut members: Vec<FrozenArrivalMember> = Vec::new();
+        let mut scoped_pick_effective = false;
         if effect.is_some() {
             if host_owned {
                 members = self.host_arrival_snapshot(&pending, windows);
@@ -294,7 +295,72 @@ impl WorldTransaction<'_> {
                             .collect::<BTreeSet<WindowId>>()
                     })
                     .unwrap_or_default();
+                // Level-triggered scoped pick: readiness covers the
+                // target and its modal family (root plus every window
+                // rooting there). Resolution follows the full known
+                // owner chain: known-modal links and unreadable-modal
+                // transient links both continue to the ultimate
+                // proven-non-modal root; a proven non-modal or
+                // no-link window stops there. Broken chains (cycle,
+                // held/excluded/absent owner) root nowhere. Canonical
+                // modal policy for other lanes is unchanged; this is
+                // scoped-freeze local. Switch settlement stays unscoped.
+                let scoped_root = |window: &WindowId| -> Option<WindowId> {
+                    let mut visited: BTreeSet<WindowId> = BTreeSet::from([window.clone()]);
+                    let mut current = window.clone();
+                    loop {
+                        let fact = self.world.staged.facts.get(&current)?;
+                        let follows = fact.modal == Some(true)
+                            || (fact.modal.is_none() && fact.transient == Some(true));
+                        if !follows {
+                            return Some(current);
+                        }
+                        let Some(owner) = fact.owner.clone() else {
+                            return Some(current);
+                        };
+                        if !visited.insert(owner.clone())
+                            || self.is_held_window(&owner)
+                            || self.is_excluded_window(&owner)
+                        {
+                            return None;
+                        }
+                        let derived = self.derived_for(&owner);
+                        if derived.excluded
+                            || derived.own_excluded
+                            || !self.world.staged.facts.contains_key(&owner)
+                        {
+                            return None;
+                        }
+                        current = owner;
+                    }
+                };
+                // Apply the same arrival eligibility to known relatives
+                // as to other windows. A broken target chain cannot
+                // authorise a pick, but an absent link is its own root.
+                let mut scoped_family: Option<BTreeSet<WindowId>> = None;
+                let mut withhold_focus = false;
+                if pending.scoped_pick
+                    && let Some(focus) = pending.focus.as_ref()
+                {
+                    match scoped_root(focus) {
+                        None => withhold_focus = true,
+                        Some(root) => {
+                            let mut family: BTreeSet<WindowId> =
+                                BTreeSet::from([focus.clone(), root.clone()]);
+                            for candidate in self.world.staged.facts.keys() {
+                                if scoped_root(candidate).as_ref() == Some(&root) {
+                                    family.insert(candidate.clone());
+                                }
+                            }
+                            scoped_family = Some(family);
+                        }
+                    }
+                }
+                scoped_pick_effective = scoped_family.is_some();
                 for row in windows {
+                    if withhold_focus {
+                        continue;
+                    }
                     if row.output != focus_output {
                         continue;
                     }
@@ -315,6 +381,12 @@ impl WorldTransaction<'_> {
                         .facts
                         .get(&row.lifetime)
                         .is_none_or(|fact| fact.minimized == Some(true))
+                    {
+                        continue;
+                    }
+                    if scoped_family
+                        .as_ref()
+                        .is_some_and(|family| !family.contains(&row.lifetime))
                     {
                         continue;
                     }
@@ -370,11 +442,30 @@ impl WorldTransaction<'_> {
                 // Freeze it at the retained destination under the same
                 // fail-closed gates as the host-owned fallback.
                 if pending.follow_mover
+                    && !withhold_focus
                     && let Some(focus) = pending.focus.as_ref()
                     && !members.iter().any(|member| member.window == *focus)
                     && let Some(member) = self.follow_mover_member(&pending, windows)
                 {
                     members.push(member);
+                }
+                // A broken chain or unfrozen target leaves the switch
+                // focusless without dropping its visibility obligations.
+                if let Some(focus) = pending.focus.as_ref()
+                    && (withhold_focus
+                        || (scoped_pick_effective
+                            && !members.iter().any(|member| &member.window == focus)))
+                {
+                    scoped_pick_effective = false;
+                    members.clear();
+                    effect = None;
+                    if self.world.focus.pending_focus.as_ref().is_some_and(|slot| {
+                        slot.cause == crate::world_report::FocusRequestCause::ExplicitCommand
+                            && slot.cmd_seq == pending.command_seq
+                            && &slot.target == focus
+                    }) {
+                        self.world.focus.pending_focus = None;
+                    }
                 }
             }
             members.sort_by(|a, b| a.window.cmp(&b.window));
@@ -455,6 +546,7 @@ impl WorldTransaction<'_> {
             }
         }
         let parent_op = pending.parent_op.clone();
+        let scoped_pick = scoped_pick_effective;
         let home = pending.focus_home.clone();
         let rev = pending.rev;
         let obs = pending.obs;
@@ -475,6 +567,7 @@ impl WorldTransaction<'_> {
                 switch_evidence: BTreeMap::new(),
                 feedback: None,
                 arrival_ready: false,
+                scoped_pick,
                 view_targets,
                 view_raw: BTreeMap::new(),
                 selected,

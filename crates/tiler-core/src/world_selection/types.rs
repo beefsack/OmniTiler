@@ -37,6 +37,9 @@ pub(crate) struct PendingSelection {
     /// target's actual staged home at grant (ordinary sticky selections
     /// keep the actual home).
     pub follow_mover: bool,
+    /// Level-triggered pick lane only (never wire): freeze scopes
+    /// readiness to the target's modal family.
+    pub scoped_pick: bool,
     /// Per-output frozen native view obligations computed atomically before
     /// the command: each output that admitted an eligible view flight, its
     /// logical home, and the exact detached destination the adapter was
@@ -239,6 +242,9 @@ pub(crate) struct RetainedSelection {
     pub switch_evidence: BTreeMap<WindowId, SwitchMemberVerdict>,
     pub feedback: Option<FocusFeedback>,
     pub arrival_ready: bool,
+    /// Frozen `scoped_pick`: proof covers the modal family, settlement
+    /// still waits every switch member.
+    pub scoped_pick: bool,
     pub view_targets: BTreeMap<OutputId, SelectionViewTarget>,
     pub view_raw: BTreeMap<OutputId, PropertyAttempt>,
     /// Frozen selected homes plus affected outputs from the granting

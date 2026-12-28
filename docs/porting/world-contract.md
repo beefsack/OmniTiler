@@ -2009,7 +2009,8 @@ v2 presentation relay are unchanged.
   and frozen application dependencies instead of `awaitShown:true`: issuing
   observation, required members with lifetime/home/frame, native-view targets
   and affected selected/departing scopes. This is a projection of existing
-  selection state, not a new work id or selection policy; a later snapshot
+  selection state, using the focus prerequisites in the Normative apply rule,
+  not a new work id or wire field; a later snapshot
   carries these dependencies even if the parent transfer has settled. Freeze the
   projection above at the existing post-layout selection snapshot, including its
   issuing departing scopes; keep terminal/evidence bookkeeping separate. Never
@@ -2557,6 +2558,13 @@ v2 presentation relay are unchanged.
    every controlled desired-shown window on its output in the issuing
    revision's snapshot has a fresh arrival bracket or reported no-call reason.
    Any failed/blocked required show withholds focus. Spend before native dispatch.
+   Exception (User 2026-12-28): on a host declaring `levelTriggeredVisibility`,
+   an explicit pick that reveals a window waits only for the destination view,
+   the picked window and its known modal relatives that meet the existing arrival
+   eligibility rules. An ineligible relative doesn't withhold focus. If the
+   picked window can't be frozen as a required member, or its known owner chain
+   is broken, the switch completes without a focus request. Switch completion
+   still requires every window in the switch.
 4. Across outputs, hides wait for every outstanding retained request with
    frozen dependencies from the same or an earlier revision. After proven
    foreground they run staged.

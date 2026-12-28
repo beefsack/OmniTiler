@@ -765,6 +765,7 @@ impl WorldTransaction<'_> {
                                 rev,
                                 obs: self.world.staged.observation.observation_seq,
                                 follow_mover: true,
+                                scoped_pick: false,
                                 view_plan: BTreeMap::new(),
                             });
                         self.note_command(command_seq);

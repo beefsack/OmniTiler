@@ -40,6 +40,13 @@ impl WorldTransaction<'_> {
             }
         };
         let attempts = &self.world.staged.observation.property_attempts;
+        // Scoped bindings only: a held, closed or excluded frozen
+        // member cannot prove arrival on a bracket alone. Borrowed
+        // staged rows (no per-report allocation); legacy and
+        // host-owned bindings keep their existing feedback policy.
+        let held_windows = &self.world.staged.held_windows;
+        let closes = &self.world.staged.closes;
+        let excluded = &self.world.staged.excluded;
         for binding in settlement.retained_selection.values_mut() {
             // First exact-correlated canonical view evidence per obligated
             // output latches here (same pre-rollback position as feedback and
@@ -103,6 +110,15 @@ impl WorldTransaction<'_> {
                             .members
                             .iter()
                             .any(|member| member.window == effect.target)
+                    {
+                        binding.arrival_ready = false;
+                    }
+                    if binding.scoped_pick
+                        && binding.members.iter().any(|member| {
+                            held_windows.iter().any(|row| row.window == member.window)
+                                || closes.contains(&member.window)
+                                || excluded.contains(&member.window)
+                        })
                     {
                         binding.arrival_ready = false;
                     }
@@ -461,7 +477,35 @@ impl WorldTransaction<'_> {
         {
             return false;
         }
-        if binding
+        // Scoped picks: a held frozen member, a held visibility
+        // attempt for a member, or a held/unreadable domain or held
+        // screen at a member home blocks. A held unrelated sibling
+        // alone (none of those at a member home) does not.
+        if binding.scoped_pick {
+            let staged = &self.world.staged;
+            if binding.members.iter().any(|member| {
+                staged
+                    .held_windows
+                    .iter()
+                    .any(|row| row.window == member.window)
+                    || staged.held_attempts.iter().any(|row| {
+                        row.lane == crate::world_report::AttemptLaneV4::Visibility
+                            && row
+                                .identity
+                                .first()
+                                .is_some_and(|id| id == &member.window.0)
+                    })
+                    || staged
+                        .held_screens
+                        .iter()
+                        .any(|screen| screen.output == member.home.output)
+                    || staged.domains.iter().any(|domain| {
+                        domain.key == member.home && (!domain.readable || domain.hold.is_some())
+                    })
+            }) {
+                return false;
+            }
+        } else if binding
             .selected
             .iter()
             .any(|home| held_scopes.contains(home))
@@ -577,9 +621,23 @@ impl WorldTransaction<'_> {
         {
             return false;
         }
-        if !binding.switch_members.iter().all(|member| {
-            binding.switch_evidence.get(&member.window) == Some(&SwitchMemberVerdict::Confirmed)
-        }) {
+        // Scoped picks prove focus over the frozen family only; switch
+        // settlement still waits every frozen switch member.
+        let switch_ready = if binding.scoped_pick {
+            binding.members.iter().all(|member| {
+                !binding
+                    .switch_members
+                    .iter()
+                    .any(|switch| switch.window == member.window)
+                    || binding.switch_evidence.get(&member.window)
+                        == Some(&SwitchMemberVerdict::Confirmed)
+            })
+        } else {
+            binding.switch_members.iter().all(|member| {
+                binding.switch_evidence.get(&member.window) == Some(&SwitchMemberVerdict::Confirmed)
+            })
+        };
+        if !switch_ready {
             return false;
         }
         if !report.foreground_known

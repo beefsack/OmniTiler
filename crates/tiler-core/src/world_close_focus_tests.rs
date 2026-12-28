@@ -3398,6 +3398,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
             switch_evidence: std::collections::BTreeMap::new(),
             feedback: None,
             arrival_ready: false,
+            scoped_pick: false,
             view_targets: std::collections::BTreeMap::new(),
             view_raw: std::collections::BTreeMap::new(),
             selected: vec![destination.clone()],
