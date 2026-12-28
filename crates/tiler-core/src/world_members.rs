@@ -167,6 +167,12 @@ impl WorldTransaction<'_> {
         let shared = self.connection.workspace_mode_setting()
             == crate::workspace_scope::WorkspaceMode::Shared;
         let retain_present = shared || self.world.staged.screens.is_empty();
+        // An incomplete zero-screen report proves nothing about absent
+        // windows: retain their lifetime homes (while the ring still
+        // carries the home) until a later report proves otherwise. A
+        // complete zero-screen report drops absent members below.
+        let retain_absent = self.world.staged.screens.is_empty()
+            && !self.world.staged.observation.inventory_complete;
         let mut present: BTreeSet<WindowId> = self.world.staged.facts.keys().cloned().collect();
         for held in &self.world.staged.held_windows {
             present.insert(held.window.clone());
@@ -188,8 +194,7 @@ impl WorldTransaction<'_> {
                     .workspace
                     .displaced
                     .contains_key(&state.home.output.0)
-                || (retain_present
-                    && present.contains(window)
+                || ((retain_absent || (retain_present && present.contains(window)))
                     && known
                         .contains(&(state.home.output.0.clone(), state.home.workspace.0.clone())))
         });

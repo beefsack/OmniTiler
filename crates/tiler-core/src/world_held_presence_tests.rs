@@ -1389,3 +1389,160 @@ fn present_window_transfer_not_stalled_by_incomplete_inventory() {
         reply.transfers
     );
 }
+
+fn mode_engine(mode_token: &str) -> WorldEngine {
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            crate::connection::RawSettingValue::String(mode_token.to_owned()),
+        )],
+    )
+    .expect("generation")
+}
+
+fn panel(output: &str, x: i32, identity_of: &str) -> crate::world_report::ScreenReport {
+    let mut screen = screen(output, x);
+    screen.identity = crate::world_report::OutputIdentity {
+        manufacturer: Some("Synthetic Panels".to_owned()),
+        model: Some("Panel-27".to_owned()),
+        serial: Some(format!("serial-{identity_of}")),
+        connector: Some(format!("conn-{identity_of}")),
+    };
+    screen
+}
+
+#[test]
+fn zero_screen_output_facts_protect_mapping_then_retire_on_return() {
+    // F2 private-state proof: facts for rings still in the mapping
+    // survive a genuine zero-screen report, transfer protection to
+    // the displaced rule on the replacement report, and retire for
+    // the old handles once the physical panels return renamed.
+    let mut engine = mode_engine("per-output-local");
+    let boot = report_full(
+        1,
+        1,
+        vec![panel("out-a", 0, "out-a"), panel("out-b", 800, "out-b")],
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        Vec::new(),
+        "",
+        None,
+        None,
+    );
+    accepted(&mut engine, &boot);
+    let facts = &engine.world.workspace.output_facts;
+    assert!(facts.contains_key("out-a") && facts.contains_key("out-b"));
+
+    let zero = report_full(
+        2,
+        2,
+        Vec::new(),
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        Vec::new(),
+        "",
+        None,
+        None,
+    );
+    assert!(zero.inventory_complete);
+    accepted(&mut engine, &zero);
+    let facts = &engine.world.workspace.output_facts;
+    assert!(
+        facts.contains_key("out-a") && facts.contains_key("out-b"),
+        "zero-screen protects mapping outputs' facts: {:?}",
+        facts.keys().collect::<Vec<_>>()
+    );
+
+    let replacement = report_full(
+        3,
+        3,
+        vec![panel("out-c", 1600, "out-c")],
+        vec![fact("win-a", "out-c", 1600), fact("win-b", "out-c", 1600)],
+        Vec::new(),
+        "",
+        None,
+        None,
+    );
+    accepted(&mut engine, &replacement);
+    assert!(
+        engine.world.workspace.displaced.contains_key("out-a")
+            && engine.world.workspace.displaced.contains_key("out-b"),
+        "replacement-only report displaces both lost origins"
+    );
+
+    let returned = report_full(
+        4,
+        4,
+        vec![
+            panel("out-a2", 0, "out-a"),
+            panel("out-c", 1600, "out-c"),
+            panel("out-b2", 800, "out-b"),
+        ],
+        vec![fact("win-a", "out-a2", 0), fact("win-b", "out-b2", 800)],
+        Vec::new(),
+        "",
+        None,
+        None,
+    );
+    accepted(&mut engine, &returned);
+    let facts = &engine.world.workspace.output_facts;
+    assert!(
+        !facts.contains_key("out-a") && !facts.contains_key("out-b"),
+        "old-handle facts retire after the renamed physical return: {:?}",
+        facts.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        facts.contains_key("out-a2") && facts.contains_key("out-b2") && facts.contains_key("out-c"),
+        "live handles keep facts: {:?}",
+        facts.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn shared_zero_screen_complete_drops_absent_lifetime_incomplete_retains() {
+    // F5 in Shared mode, read directly: a complete zero-screen report
+    // drops absent members; an incomplete one retains them.
+    for complete in [true, false] {
+        let mut engine = mode_engine("shared");
+        let boot = report_full(
+            1,
+            1,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+            Vec::new(),
+            "",
+            None,
+            None,
+        );
+        accepted(&mut engine, &boot);
+        assert!(
+            engine
+                .world
+                .workspace
+                .members
+                .contains_key(&WindowId("win-b".to_owned()))
+        );
+        let mut zero = report_full(2, 2, Vec::new(), Vec::new(), Vec::new(), "", None, None);
+        zero.inventory_complete = complete;
+        accepted(&mut engine, &zero);
+        let retained = engine
+            .world
+            .workspace
+            .members
+            .contains_key(&WindowId("win-b".to_owned()))
+            && engine
+                .world
+                .workspace
+                .members
+                .contains_key(&WindowId("win-a".to_owned()));
+        assert_eq!(
+            retained, !complete,
+            "shared zero-screen complete={complete}: absent lifetime retained={retained}"
+        );
+    }
+}

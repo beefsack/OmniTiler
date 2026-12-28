@@ -1562,10 +1562,21 @@ impl WorldTransaction<'_> {
             }
         }
         // Prune retained output facts to live screens plus displaced
-        // origins still needing placement.
-        self.world.workspace.output_facts.retain(|output, _| {
+        // origins still needing placement. A report with no readable
+        // screen (genuine zero-screen or held screens only) also
+        // protects the facts of outputs whose rings still sit in the
+        // mapping: no displacement can snapshot their physical
+        // identities yet, and a later replacement-only report needs
+        // them before the displaced rule takes over. Facts outside
+        // the mapping carry no ring awaiting placement and retire
+        // here; protected facts retire once screens return, via the
+        // live/displaced rule (or on the origin's return).
+        let no_readable_screen = self.world.staged.screens.is_empty();
+        let workspace = &mut self.world.workspace;
+        workspace.output_facts.retain(|output, _| {
             live_set.contains(output.as_str())
-                || self.world.workspace.displaced.contains_key(output)
+                || workspace.displaced.contains_key(output)
+                || (no_readable_screen && workspace.mapping.contains_key(output))
         });
     }
 

@@ -3916,6 +3916,181 @@ fn separate_complete_zero_screen_with_surviving_fact_and_held_row_retains_homes(
 }
 
 #[test]
+fn separate_zero_screen_then_replacement_then_physical_return_reclaims_ring() {
+    // F2: a zero-screen report (genuine, or held screens only) must not
+    // drop the retained output facts before a later replacement-only
+    // report displaces the lost rings: the displacement snapshot needs
+    // the original physical identity so the original panels, returning
+    // later under renamed handles, reclaim their rings.
+    fn renamed_panel(handle: &str, identity_handle: &str, x: i32) -> ScreenReport {
+        let mut screen = screen_panel(handle, x, 800, 600);
+        screen.identity.serial = Some(format!("serial-{identity_handle}"));
+        screen.identity.connector = Some(format!("conn-{identity_handle}"));
+        screen
+    }
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        for held in [false, true] {
+            let mut pair = separate_pair(mode);
+            let mut zero = if held {
+                held_total_loss(2, &[("win-a", "out-a", 0), ("win-b", "out-b", 1)])
+            } else {
+                report(
+                    2,
+                    vec![],
+                    vec![pair.win_a.clone(), pair.win_b.clone()],
+                    vec![],
+                    vec![],
+                    "",
+                    None,
+                    None,
+                )
+            };
+            if held {
+                zero.inventory_complete = false;
+            }
+            accepted(&mut pair.engine, &zero);
+            let replaced = step(
+                &mut pair.engine,
+                3,
+                vec![pair.out_c.clone()],
+                vec![
+                    fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                    fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+                ],
+                "",
+                None,
+            );
+            let ring_c = ring_of(&replaced, "out-c");
+            for id in pair.ring_a.iter().chain(pair.ring_b.iter()) {
+                assert!(
+                    ring_c.contains(id),
+                    "{mode:?} held={held}: displaced {id} hosted on out-c: {ring_c:?}"
+                );
+            }
+            // The original panels return under renamed handles, same
+            // physical identities as at boot.
+            let returned = step(
+                &mut pair.engine,
+                4,
+                vec![
+                    renamed_panel("out-a2", "out-a", 0),
+                    pair.out_c.clone(),
+                    renamed_panel("out-b2", "out-b", 800),
+                ],
+                vec![
+                    fact("win-a", "out-a2", rect(0, 0, 400, 300)),
+                    fact("win-b", "out-b2", rect(800, 0, 400, 300)),
+                ],
+                "",
+                None,
+            );
+            assert_eq!(
+                ring_of(&returned, "out-a2"),
+                pair.ring_a,
+                "{mode:?} held={held}: out-a ring reclaimed by its physical panel"
+            );
+            assert_eq!(
+                ring_of(&returned, "out-b2"),
+                pair.ring_b,
+                "{mode:?} held={held}: out-b ring reclaimed by its physical panel"
+            );
+            assert_eq!(
+                home_of(&returned, "win-a"),
+                Some(("out-a2".to_owned(), pair.home_a.clone())),
+                "{mode:?} held={held}: win-a back home"
+            );
+            assert_eq!(
+                home_of(&returned, "win-b"),
+                Some(("out-b2".to_owned(), pair.home_b.clone())),
+                "{mode:?} held={held}: win-b back home"
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_screen_incomplete_retains_lifetime_complete_drops() {
+    // F5: an incomplete zero-screen report proves nothing about absent
+    // windows, so their lifetime homes survive onto a later
+    // replacement; a complete zero-screen report drops them.
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        for complete in [false, true] {
+            let mut pair = separate_pair(mode);
+            let mut zero = report(2, vec![], vec![], vec![], vec![], "", None, None);
+            zero.inventory_complete = complete;
+            accepted(&mut pair.engine, &zero);
+            let replaced = step(
+                &mut pair.engine,
+                3,
+                vec![pair.out_c.clone()],
+                vec![
+                    fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                    fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+                ],
+                "",
+                None,
+            );
+            if complete {
+                assert_ne!(
+                    home_of(&replaced, "win-a").map(|home| home.1),
+                    Some(pair.home_a.clone()),
+                    "{mode:?}: complete zero-screen drops win-a lifetime"
+                );
+                assert_ne!(
+                    home_of(&replaced, "win-b").map(|home| home.1),
+                    Some(pair.home_b.clone()),
+                    "{mode:?}: complete zero-screen drops win-b lifetime"
+                );
+            } else {
+                assert_eq!(
+                    home_of(&replaced, "win-a"),
+                    Some(("out-c".to_owned(), pair.home_a.clone())),
+                    "{mode:?}: incomplete zero-screen retains win-a lifetime"
+                );
+                assert_eq!(
+                    home_of(&replaced, "win-b"),
+                    Some(("out-c".to_owned(), pair.home_b.clone())),
+                    "{mode:?}: incomplete zero-screen retains win-b lifetime"
+                );
+            }
+        }
+    }
+    // Shared: the approved transfer rule adopts the retained shared
+    // ring on a replacement display after an incomplete zero-screen
+    // report.
+    let (mut engine, _out_a, _out_b, _win_a, _win_b, ring0) = shared_pair();
+    let mut zero = report(2, vec![], vec![], vec![], vec![], "", None, None);
+    zero.inventory_complete = false;
+    accepted(&mut engine, &zero);
+    let replaced = step(
+        &mut engine,
+        3,
+        vec![screen("out-c", 1600, 800, 600)],
+        vec![
+            fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+            fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+        ],
+        "",
+        None,
+    );
+    assert_eq!(
+        ring_of(&replaced, "out-c"),
+        ring0,
+        "shared: replacement adopts the retained ring after incomplete zero-screen"
+    );
+    assert_eq!(
+        home_of(&replaced, "win-a"),
+        Some(("out-c".to_owned(), ring0[0].clone())),
+        "shared: win-a lifetime retained onto the replacement"
+    );
+    assert_eq!(
+        home_of(&replaced, "win-b"),
+        Some(("out-c".to_owned(), ring0[0].clone())),
+        "shared: win-b lifetime retained onto the replacement"
+    );
+}
+
+#[test]
 fn separate_survivor_present_displacement_and_return() {
     for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
         let mut pair = separate_pair(mode);
