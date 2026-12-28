@@ -615,6 +615,7 @@ export PIPEWIRE_RUNTIME_DIR="$pipewire_runtime"
 dbus-run-session -- bash -euo pipefail -c '
   broker="$1" uuid="$2" mode="$3" display="$4"
   gsettings set org.gnome.shell enabled-extensions "[\"$uuid\"]"
+  gsettings set org.gnome.shell welcome-dialog-last-shown-version "999999"
   "$broker" planner-service --host gnome --debug &
   broker_pid=$!
   trap '\''if jobs -pr | grep -Fxq "$broker_pid"; then kill "$broker_pid"; fi; wait "$broker_pid" || :'\'' EXIT

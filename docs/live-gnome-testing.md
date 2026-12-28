@@ -926,6 +926,7 @@ Screenshots showed end states; nothing here shows whether a flash is visible.
   unscoped.
 - X11 modality needs `_NET_WM_STATE_MODAL` set before mapping.
 - Without clearing the private keyfile's `wm`, `mutter` and `shell`
-  keybindings and marking the welcome dialog seen, chords silently do nothing.
+  keybindings, chords silently do nothing. The launcher suppresses the
+  welcome dialog in the private settings.
 - Mutter ignores `move_to_monitor` on an already minimised Wayland window; X11
   honours it.
