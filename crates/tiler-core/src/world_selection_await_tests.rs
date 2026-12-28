@@ -2971,6 +2971,7 @@ fn unrelated_output_grant_cannot_shield_stale_scope() {
             switch_evidence: std::collections::BTreeMap::new(),
             feedback: None,
             arrival_ready: false,
+            observed_focus: false,
             scoped_pick: false,
             view_targets: std::collections::BTreeMap::new(),
             view_raw: std::collections::BTreeMap::new(),

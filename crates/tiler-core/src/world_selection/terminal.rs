@@ -106,10 +106,11 @@ impl WorldState {
 /// obligations are vacuously terminal. The feedback gate applies only when
 /// an effect was minted; without one the focus reports
 /// [`SwitchFocus::Unproven`]. A focus-bearing binding without correlated
-/// feedback terminates only on same-report observed foreground convergence;
-/// otherwise it holds. One output's refusal or settled verdict never
-/// retires a sibling's pending obligation: the terminal waits for every
-/// planned output. Outcome is [`SwitchOutcome::Complete`] iff nothing
+/// feedback terminates only on observed foreground convergence, which a
+/// scoped pick may have latched earlier. Otherwise it holds. One output's
+/// refusal or settled verdict never retires a sibling's pending obligation:
+/// the terminal waits for every planned output.
+/// Outcome is [`SwitchOutcome::Complete`] iff nothing
 /// failed, no focus proof was required-or-missing, and no native refusal
 /// latched.
 pub(super) fn selection_terminal(
@@ -141,7 +142,7 @@ pub(super) fn selection_terminal(
                     FocusVerdict::Refused => SwitchFocus::Refused,
                     FocusVerdict::Unproven => SwitchFocus::Unproven,
                 }
-            } else if observed_focus {
+            } else if observed_focus || binding.observed_focus {
                 SwitchFocus::Proven
             } else {
                 return None;

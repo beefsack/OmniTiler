@@ -1780,6 +1780,92 @@ fn scoped_pick_excludes_unrelated_sibling_but_switch_waits_for_it() {
 }
 
 #[test]
+fn scoped_pick_observed_proof_latched_before_unrelated_sibling_arrives() {
+    // Finding 3: the scoped target is observed focused at its frozen
+    // frame with no focus_feedback while unrelated sibling w3's switch
+    // verdict is still pending. That actual proof must latch and retire
+    // the pending request before the all-member terminal gate, so a
+    // later user foreground move elsewhere cannot erase it: when the
+    // sibling finally arrives the switch completes Proven.
+    let (mut engine, focused) = sibling_grant();
+    let rev = focused.state_revision;
+    let frame2 = row(&focused, "w2").effective_frame;
+    let mut w1 = sfact("w1", "out-a", 0);
+    away_hidden(&mut w1);
+    let mut w2 = sfact("w2", "out-a", 100);
+    w2.rect = frame2;
+    let mut w3 = sfact("w3", "out-a", 200);
+    w3.visibility.visible = Some(false);
+    let mut proving = report(5, vec![w1, w2, w3], None, None, "w2");
+    proving.visibility_attempts = vec![
+        vis_confirmed("w1", false, rev, 5),
+        vis_confirmed("w2", true, rev, 5),
+    ];
+    let home = focused
+        .workspaces
+        .iter()
+        .find(|w| w.order == 0)
+        .expect("home row")
+        .id
+        .clone();
+    let away = focused
+        .workspaces
+        .iter()
+        .find(|w| w.order == 1)
+        .expect("away row")
+        .id
+        .clone();
+    proving.member_attempts = vec![
+        proving_attempt("op-2", "w2", &home, &away),
+        proving_attempt("op-3", "w3", &home, &away),
+    ];
+    let arrived = accepted(&mut engine, &proving);
+    assert!(
+        arrived.switch_settled.is_empty(),
+        "switch still waits for sibling w3: {arrived:?}"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "observed scoped proof must retire the pending focus request before the all-member gate"
+    );
+    // The user foreground moves elsewhere before the sibling arrives;
+    // the sibling then confirms. The latched historical proof must
+    // still complete the switch as Proven, not hold forever.
+    let mut settling = report(
+        6,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w2", "out-a", 100),
+            sfact("w3", "out-a", 200),
+        ],
+        None,
+        None,
+        "w1",
+    );
+    if let Some(w2) = settling.windows.iter_mut().find(|w| w.window.0 == "w2") {
+        w2.rect = frame2;
+    }
+    settling.visibility_attempts = vec![vis_confirmed("w3", true, rev, 6)];
+    let settled = accepted(&mut engine, &settling);
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w1".to_owned())),
+        "the later foreground choice owns the cursor"
+    );
+    assert_eq!(settled.switch_settled.len(), 1, "terminal: {settled:?}");
+    assert_eq!(
+        settled.switch_settled[0].focus,
+        crate::world_report::SwitchFocus::Proven,
+        "latched observed proof survives the later user move: {:?}",
+        settled.switch_settled[0]
+    );
+    assert_eq!(
+        settled.switch_settled[0].outcome,
+        crate::world_report::SwitchOutcome::Complete
+    );
+}
+
+#[test]
 fn scoped_pick_retains_modal_family_and_parent() {
     // Target is one modal child of w2; parent w2 and sibling modal
     // child w4 join the family, unrelated w1 (home) does not.

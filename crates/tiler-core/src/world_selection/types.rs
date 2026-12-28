@@ -242,6 +242,12 @@ pub(crate) struct RetainedSelection {
     pub switch_evidence: BTreeMap<WindowId, SwitchMemberVerdict>,
     pub feedback: Option<FocusFeedback>,
     pub arrival_ready: bool,
+    /// Latched same-report observed-focus proof (no correlated
+    /// feedback): set at the report that proves the target foreground
+    /// at its frozen arrival, before the all-member switch terminal
+    /// gate, so a later user foreground move cannot erase proof that
+    /// already happened while an unrelated member was still pending.
+    pub observed_focus: bool,
     /// Frozen `scoped_pick`: proof covers the modal family, settlement
     /// still waits every switch member.
     pub scoped_pick: bool,

@@ -327,23 +327,43 @@ impl WorldTransaction<'_> {
                         .or_insert(SwitchMemberVerdict::Confirmed);
                 }
             }
+            // Snapshot proof lives only on this report. Correlated focus
+            // feedback keeps precedence and its own retained arrival.
+            let (observed_focus, latch_effect) = {
+                let Some(current) = self.world.settlement.retained_selection.get(&output) else {
+                    continue;
+                };
+                let mut diagnostics = self.diagnostics.take();
+                let ready = fresh
+                    && current.feedback.is_none()
+                    && report.is_some_and(|report| {
+                        self.observed_selection_focus_ready(
+                            current,
+                            report,
+                            predecessor,
+                            reborrow_sink(&mut diagnostics),
+                        )
+                    });
+                self.diagnostics = diagnostics;
+                let latch = ready && current.scoped_pick;
+                (ready, latch.then(|| current.effect.clone()).flatten())
+            };
+            // Actual observed proof latches and retires the pending
+            // request now, before the all-member terminal gate below:
+            // a still-pending unrelated member must not leave the
+            // proof to be re-proven on a later report, where a user
+            // foreground move elsewhere would erase it.
+            if let Some(effect) = latch_effect {
+                if let Some(binding) = self.world.settlement.retained_selection.get_mut(&output) {
+                    binding.observed_focus = true;
+                }
+                if let Some(report) = report {
+                    self.retire_observed_selection_focus(&effect, report);
+                }
+            }
             let Some(current) = self.world.settlement.retained_selection.get(&output) else {
                 continue;
             };
-            // Snapshot proof lives only on this report. Correlated focus
-            // feedback keeps precedence and its own retained arrival.
-            let mut diagnostics = self.diagnostics.take();
-            let observed_focus = fresh
-                && current.feedback.is_none()
-                && report.is_some_and(|report| {
-                    self.observed_selection_focus_ready(
-                        current,
-                        report,
-                        predecessor,
-                        reborrow_sink(&mut diagnostics),
-                    )
-                });
-            self.diagnostics = diagnostics;
             let Some(event) = selection_terminal(&output, current, observed_focus) else {
                 continue;
             };

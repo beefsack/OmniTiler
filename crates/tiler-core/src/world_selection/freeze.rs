@@ -567,6 +567,7 @@ impl WorldTransaction<'_> {
                 switch_evidence: BTreeMap::new(),
                 feedback: None,
                 arrival_ready: false,
+                observed_focus: false,
                 scoped_pick,
                 view_targets,
                 view_raw: BTreeMap::new(),
