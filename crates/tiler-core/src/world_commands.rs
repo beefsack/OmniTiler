@@ -227,6 +227,28 @@ impl WorldTransaction<'_> {
                         message: MSG_FOCUS,
                     };
                 }
+                // Level scoped path, fenced fallthrough: the owned-
+                // suppression lane above bails when the target home is
+                // a held scope, so a broken owner chain never reaches
+                // the freeze-time guard there. For a still-hidden
+                // (suppression-owned, not visible) target with no
+                // proven modal root, publishing the direct ungated
+                // focus below would ask the host to focus it before
+                // it is shown. Withhold the effect (and the record);
+                // intact chains, shown targets, and legacy hosts are
+                // unchanged.
+                if self.connection.level_triggered_visibility()
+                    && suppression_owned
+                    && self
+                        .world
+                        .staged
+                        .facts
+                        .get(window)
+                        .is_some_and(|fact| fact.visibility.visible == Some(false))
+                    && self.scoped_modal_root(window).is_none()
+                {
+                    return CommandApplied::NoEffect;
+                }
                 self.note_command(command_seq);
                 // Best-effort memory: a fail-closed skip leaves stale memory
                 // with the accepted effect unchanged.

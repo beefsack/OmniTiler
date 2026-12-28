@@ -1602,6 +1602,19 @@ impl WorldTransaction<'_> {
             scoped_pick: self.connection.level_triggered_visibility(),
             view_plan: BTreeMap::new(),
         });
+        // Level scoped path: when route eligibility already refused
+        // the gated (awaitShown) effect, the pending selection carries
+        // no focus, so the freeze-time broken-chain guard would never
+        // run. A broken owner chain must not fall through to the
+        // ungated effect below: keep the focusless switch (already
+        // retained above), record nothing, and publish no focus.
+        // Intact chains and legacy (non-level) hosts are unchanged.
+        if !eligible
+            && self.connection.level_triggered_visibility()
+            && self.scoped_modal_root(window).is_none()
+        {
+            return CommandApplied::NoEffect;
+        }
         // Best-effort memory, same contract as the direct focus lane.
         // Known-minimised windows never reach here (refused above).
         let _ = self.record_command_focus(window, held_scopes);

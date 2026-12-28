@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use crate::connection::{ApplicationIdentity, HandshakeRequest, HostCapabilities, ProtocolKind};
 use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
+use crate::session::DomainKey;
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
@@ -2214,6 +2215,311 @@ fn scoped_pick_broken_target_chain_never_scopes_to_singleton() {
             "broken family never scopes (focusless or unscoped): {binding:?}"
         );
     }
+}
+
+fn assert_withheld_target_clears_pending_and_cursor(variant: &str) {
+    // Item 1: level suppression, non-host-owned. w1 shown on home;
+    // w2/w3 on away, readable, not excluded/held/minimised. w3 is
+    // focused cross-workspace. Eligibility for w3 is true, so the
+    // pending selection carries focus=w3; at freeze its owner chain
+    // is broken (modal cycle, or separately a missing owner), the
+    // freeze branch clears the matching pending_focus, and the
+    // logical cursor must not stay on the withheld target.
+    let facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        sfact("w3", "out-a", 200),
+    ];
+    let (mut engine, _home, away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    away_hidden(&mut w3);
+    if variant == "modal-cycle" {
+        transient(&mut w2, "w3");
+        transient(&mut w3, "w2");
+    } else {
+        transient(&mut w3, "w-missing");
+    }
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, w3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let away_key = DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(away.clone()),
+    };
+    let eligible = engine.tx(|tx| {
+        tx.selection_route_eligible(&WindowId("w3".to_owned()), &away_key, &BTreeSet::new())
+    });
+    assert!(
+        eligible,
+        "{variant}: w3 itself must be route-eligible (branch taken is the freeze withhold, not ineligibility); focus_request={:?} pending={:?} cursor={:?}",
+        focused.focus_request,
+        engine.world.focus.pending_focus,
+        engine.world.focus.logical_focus_cursor
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "{variant}: freeze must clear the matching pending_focus; pending={:?} cursor={:?} focus_request={:?}",
+        engine.world.focus.pending_focus,
+        engine.world.focus.logical_focus_cursor,
+        focused.focus_request
+    );
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w1".to_owned())),
+        "{variant}: withheld w3 must not own the cursor; observed foreground w1 reseeds it; focus_request={:?} bindings={:?}",
+        focused.focus_request,
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        focused.focus_request.is_none(),
+        "{variant}: withheld focus publishes no effect; got {:?}",
+        focused.focus_request
+    );
+}
+
+#[test]
+fn scoped_pick_withheld_target_modal_cycle_clears_pending_and_cursor() {
+    assert_withheld_target_clears_pending_and_cursor("modal-cycle");
+}
+
+#[test]
+fn scoped_pick_withheld_target_missing_owner_clears_pending_and_cursor() {
+    assert_withheld_target_clears_pending_and_cursor("missing-owner");
+}
+
+#[test]
+fn scoped_pick_ineligible_broken_chain_publishes_no_ungated_focus() {
+    // Item 2: w2 modal owner of w3 on away, w1 on home. The same
+    // grant report puts w2 in held_windows, fencing away into held
+    // scopes, so selection_route_eligible(w3) is false. The broken
+    // owner chain must still withhold the focus effect (no ungated
+    // current publication) while the focusless switch stands.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let mut grant = report(
+        4,
+        vec![sfact("w1", "out-a", 0), f3],
+        Some(4),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        }),
+        "w1",
+    );
+    grant.held_windows = vec![HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    let focused = accepted(&mut engine, &grant);
+    let away_key = DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(away.clone()),
+    };
+    let eligible = engine.tx(|tx| {
+        tx.selection_route_eligible(
+            &WindowId("w3".to_owned()),
+            &away_key,
+            &BTreeSet::from([away_key.clone()]),
+        )
+    });
+    assert!(
+        !eligible,
+        "held away scope must make w3 route-ineligible; focus_request={:?}",
+        focused.focus_request
+    );
+    assert!(
+        focused.focus_request.is_none(),
+        "broken owner chain (held w2) must not publish an ungated focus effect; got {:?} pending={:?} cursor={:?} bindings={:?}",
+        focused.focus_request,
+        engine.world.focus.pending_focus,
+        engine.world.focus.logical_focus_cursor,
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "no pending focus may survive the withheld ineligible grant; pending={:?} cursor={:?}",
+        engine.world.focus.pending_focus,
+        engine.world.focus.logical_focus_cursor
+    );
+    assert_ne!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w3".to_owned())),
+        "withheld w3 must not own the cursor; cursor={:?}",
+        engine.world.focus.logical_focus_cursor
+    );
+}
+
+#[test]
+fn scoped_pick_ineligible_intact_chain_keeps_ungated_focus() {
+    // Negative control for the command-lane guard: level host,
+    // w3 route-ineligible for a non-chain reason (fullscreen known
+    // on a non-state-neutral host), owner chain intact (w3 -> w2,
+    // both present and unheld). The ungated effect is unchanged.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, away) = boot_and_send_away(caps_level(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    f3.fullscreen = Some(true);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, f3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let away_key = DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(away),
+    };
+    let eligible = engine.tx(|tx| {
+        tx.selection_route_eligible(&WindowId("w3".to_owned()), &away_key, &BTreeSet::new())
+    });
+    assert!(
+        !eligible,
+        "fullscreen must make w3 ineligible on a non-state-neutral host"
+    );
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("intact chain keeps the existing ungated effect");
+    assert_eq!(effect.target, WindowId("w3".to_owned()));
+    assert!(
+        effect.after_shown.is_none(),
+        "intact control stays ungated: {effect:?}"
+    );
+}
+
+#[test]
+fn scoped_pick_ineligible_broken_chain_command_lane_withholds_and_switches() {
+    // Reachability probe for the command-lane guard: same
+    // ineligibility as the intact control, but w3's owner is absent,
+    // so its chain is broken inside `focus_owned_suppressed` (the
+    // home is not held, so that lane is entered). Expected: no focus
+    // effect, no pending, and the focusless switch retained (a
+    // binding exists for the away output).
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, away) = boot_and_send_away(caps_level(), facts, &["w2", "w3"]);
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w-missing");
+    away_hidden(&mut f3);
+    f3.fullscreen = Some(true);
+    let focused = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![sfact("w1", "out-a", 0), w2, f3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let away_key = DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(away),
+    };
+    let eligible = engine.tx(|tx| {
+        tx.selection_route_eligible(&WindowId("w3".to_owned()), &away_key, &BTreeSet::new())
+    });
+    assert!(
+        !eligible,
+        "fullscreen must make w3 ineligible on a non-state-neutral host"
+    );
+    assert!(
+        focused.focus_request.is_none(),
+        "broken chain in the command lane must publish no focus; got {:?} pending={:?} cursor={:?} bindings={:?}",
+        focused.focus_request,
+        engine.world.focus.pending_focus,
+        engine.world.focus.logical_focus_cursor,
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "no pending focus may survive; pending={:?} bindings={:?}",
+        engine.world.focus.pending_focus,
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        !engine.world.settlement.retained_selection.is_empty(),
+        "focusless switch must be retained (command lane entered, not the direct fallthrough); focus_request={:?} cursor={:?}",
+        focused.focus_request,
+        engine.world.focus.logical_focus_cursor
+    );
+}
+
+#[test]
+fn legacy_pick_ineligible_broken_chain_keeps_ungated_focus() {
+    // Legacy negative control: same held-owner sequence as Item 2
+    // but on a non-level host (no level-triggered visibility). The
+    // guards are level-only, so the ungated effect is unchanged.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_neutral(), facts, &["w2", "w3"]);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    away_hidden(&mut f3);
+    let mut grant = report(
+        4,
+        vec![sfact("w1", "out-a", 0), f3],
+        Some(4),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        }),
+        "w1",
+    );
+    grant.held_windows = vec![HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    let focused = accepted(&mut engine, &grant);
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("legacy host keeps the existing ungated effect");
+    assert_eq!(effect.target, WindowId("w3".to_owned()));
+    assert!(
+        effect.after_shown.is_none(),
+        "legacy control stays ungated: {effect:?}"
+    );
 }
 
 #[test]

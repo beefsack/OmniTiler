@@ -198,6 +198,44 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Ultimate proven-non-modal root of the window's known owner
+    /// chain, or `None` when the chain is broken (cycle, held/excluded
+    /// owner, or an owner absent from the staged facts). Resolution
+    /// follows the full chain: known-modal links and unreadable-modal
+    /// transient links both continue to the ultimate root; a proven
+    /// non-modal or no-link window stops there. Canonical modal
+    /// policy for other lanes is unchanged; this is scoped-freeze
+    /// local (and the level command lane's pre-guard).
+    pub(crate) fn scoped_modal_root(&self, window: &WindowId) -> Option<WindowId> {
+        let mut visited: BTreeSet<WindowId> = BTreeSet::from([window.clone()]);
+        let mut current = window.clone();
+        loop {
+            let fact = self.world.staged.facts.get(&current)?;
+            let follows =
+                fact.modal == Some(true) || (fact.modal.is_none() && fact.transient == Some(true));
+            if !follows {
+                return Some(current);
+            }
+            let Some(owner) = fact.owner.clone() else {
+                return Some(current);
+            };
+            if !visited.insert(owner.clone())
+                || self.is_held_window(&owner)
+                || self.is_excluded_window(&owner)
+            {
+                return None;
+            }
+            let derived = self.derived_for(&owner);
+            if derived.excluded
+                || derived.own_excluded
+                || !self.world.staged.facts.contains_key(&owner)
+            {
+                return None;
+            }
+            current = owner;
+        }
+    }
+
     /// Freeze one pending selection (command or policy) into its retained
     /// binding under its own parent identity.
     fn freeze_one_selection(
@@ -297,43 +335,8 @@ impl WorldTransaction<'_> {
                     .unwrap_or_default();
                 // Level-triggered scoped pick: readiness covers the
                 // target and its modal family (root plus every window
-                // rooting there). Resolution follows the full known
-                // owner chain: known-modal links and unreadable-modal
-                // transient links both continue to the ultimate
-                // proven-non-modal root; a proven non-modal or
-                // no-link window stops there. Broken chains (cycle,
-                // held/excluded/absent owner) root nowhere. Canonical
-                // modal policy for other lanes is unchanged; this is
-                // scoped-freeze local. Switch settlement stays unscoped.
-                let scoped_root = |window: &WindowId| -> Option<WindowId> {
-                    let mut visited: BTreeSet<WindowId> = BTreeSet::from([window.clone()]);
-                    let mut current = window.clone();
-                    loop {
-                        let fact = self.world.staged.facts.get(&current)?;
-                        let follows = fact.modal == Some(true)
-                            || (fact.modal.is_none() && fact.transient == Some(true));
-                        if !follows {
-                            return Some(current);
-                        }
-                        let Some(owner) = fact.owner.clone() else {
-                            return Some(current);
-                        };
-                        if !visited.insert(owner.clone())
-                            || self.is_held_window(&owner)
-                            || self.is_excluded_window(&owner)
-                        {
-                            return None;
-                        }
-                        let derived = self.derived_for(&owner);
-                        if derived.excluded
-                            || derived.own_excluded
-                            || !self.world.staged.facts.contains_key(&owner)
-                        {
-                            return None;
-                        }
-                        current = owner;
-                    }
-                };
+                // rooting there). Broken chains root nowhere (see
+                // `scoped_modal_root`). Switch settlement stays unscoped.
                 // Apply the same arrival eligibility to known relatives
                 // as to other windows. A broken target chain cannot
                 // authorise a pick, but an absent link is its own root.
@@ -342,13 +345,13 @@ impl WorldTransaction<'_> {
                 if pending.scoped_pick
                     && let Some(focus) = pending.focus.as_ref()
                 {
-                    match scoped_root(focus) {
+                    match self.scoped_modal_root(focus) {
                         None => withhold_focus = true,
                         Some(root) => {
                             let mut family: BTreeSet<WindowId> =
                                 BTreeSet::from([focus.clone(), root.clone()]);
                             for candidate in self.world.staged.facts.keys() {
-                                if scoped_root(candidate).as_ref() == Some(&root) {
+                                if self.scoped_modal_root(candidate).as_ref() == Some(&root) {
                                     family.insert(candidate.clone());
                                 }
                             }
@@ -465,6 +468,13 @@ impl WorldTransaction<'_> {
                             && &slot.target == focus
                     }) {
                         self.world.focus.pending_focus = None;
+                        // The withheld target no longer owns the cursor:
+                        // reseed from the observed foreground (or a
+                        // surviving pending request). A genuinely newer
+                        // cursor elsewhere is preserved.
+                        if self.world.focus.logical_focus_cursor.as_ref() == Some(focus) {
+                            self.seed_focus_cursor();
+                        }
                     }
                 }
             }
