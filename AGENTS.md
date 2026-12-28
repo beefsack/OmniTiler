@@ -11,8 +11,12 @@
   `git show <pin>:<path>`, `git grep <pattern> <pin>`, or a worktree instead
   of web-fetching source files. Web links remain fine as citations in records.
 - Add a missing source clone as a sibling directory with full history.
-- When you check how reference WMs behave, record the result in the
-  [outcome matrix](docs/spec/reference-outcomes.md) if it isn't already covered.
+- Before reading reference WM source to answer a behaviour question, check the
+  [outcome matrix](docs/spec/reference-outcomes.md). Only read source for
+  outcomes that are missing, TBD, or need re-checking at the current release.
+- Record what you find in the matrix as part of the same piece of work, even if
+  it doesn't change a decision. Read-only agents report it for the caller to add.
+  See [Checking reference behaviour](docs/spec/reference-outcomes.md#checking-reference-behaviour).
 - New reference-WM matrix findings use latest stable release tags and inline source-version labels; see [reference source policy](docs/decisions/reference-and-shortcuts.md#reference-outcome-authority). Existing pins remain historical; KWin's separate policy is unchanged.
 
 ## Live KWin/Plasma Testing

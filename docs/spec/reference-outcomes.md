@@ -15,6 +15,21 @@ behavior or ambiguity (reference WMs disagree, or our behavior is undecided).
 Reuse existing coverage rather than duplicating a scenario with a
 trivially different start state.
 
+### Checking reference behaviour
+
+Follow this for every check of how a reference WM behaves, Tier 1 (COSMIC,
+Hyprland, i3, sway) above all:
+
+1. Search this file and the [per-area files](reference-outcomes/) for the
+   behaviour first. If the outcome is there at the current release tag, use it.
+2. Read source only for what's missing, TBD, or recorded at an older version
+   that a decision now relies on.
+3. Add the result here in the same piece of work: extend the matching scenario,
+   or add one under the row addition rule. Cite the release tag and `file:line`,
+   and leave anything not established as TBD.
+4. If the outcome settles a Tier 1 tally that a decision departs from or splits
+   evenly, update [Tier 1 divergences](../decisions/tier1-divergences.md).
+
 New reference-WM findings use latest stable release tags and inline source-version
 labels under the [reference source policy](../decisions/reference-and-shortcuts.md#reference-outcome-authority).
 Existing citation keys retain historical pins until relied on again; KDE policy is unchanged.
