@@ -451,14 +451,22 @@ impl WorldTransaction<'_> {
             // Held outputs keep disconnect-time-style facts (no geometry)
             // so displacement still places survivors without inventing a
             // proxy frame; the designated flag never marks a held output.
-            // Held identity rows are unreadable: record unknown rather
-            // than stale evidence.
+            // The held row itself is unreadable, but the last live panel
+            // identity stands as the disconnect-time snapshot a later
+            // displacement records; a readable report overwrites it.
+            let identity = self
+                .world
+                .workspace
+                .output_facts
+                .get(&held.output.0)
+                .map(|facts| facts.identity.clone())
+                .unwrap_or_else(crate::world_report::OutputIdentity::unknown);
             self.world.workspace.output_facts.insert(
                 held.output.0.clone(),
                 OutputFacts {
                     rect: None,
                     primary: false,
-                    identity: crate::world_report::OutputIdentity::unknown(),
+                    identity,
                 },
             );
         }
@@ -486,7 +494,8 @@ impl WorldTransaction<'_> {
             // ambiguity fence sees the same sibling set), then keep
             // only owned returns.
             let origins: Vec<String> = self.world.workspace.displaced.keys().cloned().collect();
-            self.matched_physical_returns(&live_refs, &origins)
+            let mut handles: BTreeSet<String> = self
+                .matched_physical_returns(&live_refs, &origins)
                 .into_iter()
                 .filter(|(origin, _)| {
                     self.world
@@ -496,7 +505,66 @@ impl WorldTransaction<'_> {
                         .is_some_and(|entry| !entry.owned.is_empty())
                 })
                 .map(|(_, handle)| handle)
-                .collect()
+                .collect();
+            // A brand-new display chosen to host a pending total-loss
+            // displacement skips the mint for the same reason a return
+            // does: the displaced units land on its empty ring below,
+            // and a minted spare would linger beside them forever.
+            // Only an origin with a member-homed unit qualifies, so a
+            // declined displacement still bootstraps its host. The
+            // scan runs only when a live screen would actually mint
+            // (missing/empty ring), with member homes indexed once,
+            // so ordinary reports pay no scan.
+            let mint_pending = self.world.staged.screens.iter().any(|screen| {
+                self.world
+                    .workspace
+                    .mapping
+                    .get(&screen.output.0)
+                    .is_none_or(Vec::is_empty)
+            });
+            if mint_pending {
+                let survivors: Vec<SurvivorInfo> = self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .map(|screen| SurvivorInfo {
+                        key: screen.output.0.clone(),
+                        rect: screen.full_rect,
+                    })
+                    .collect();
+                let homed: BTreeSet<(String, String)> = self
+                    .world
+                    .workspace
+                    .members
+                    .values()
+                    .map(|state| (state.home.output.0.clone(), state.home.workspace.0.clone()))
+                    .collect();
+                for (origin, ring) in &self.world.workspace.mapping {
+                    if live_set.contains(origin.as_str())
+                        || self.primary_only_static_output(origin)
+                        || !ring
+                            .iter()
+                            .any(|id| homed.contains(&(origin.clone(), id.clone())))
+                    {
+                        continue;
+                    }
+                    let removed_rect = self
+                        .world
+                        .workspace
+                        .output_facts
+                        .get(origin)
+                        .and_then(|facts| facts.rect);
+                    if let Some(dest) = crate::workspace_scope::choose_displaced_destination(
+                        &survivors,
+                        primary.as_deref(),
+                        removed_rect,
+                    ) {
+                        handles.insert(dest);
+                    }
+                }
+            }
+            handles
         };
         // Bootstrap: every live screen owns at least one logical workspace
         // plus a view. Fresh ids are stable within the generation. Shared

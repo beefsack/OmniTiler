@@ -31,6 +31,17 @@ fn screen(output: &str, x: i32, w: i32, h: i32) -> ScreenReport {
     }
 }
 
+fn screen_panel(output: &str, x: i32, w: i32, h: i32) -> ScreenReport {
+    let mut report = screen(output, x, w, h);
+    report.identity = tiler_core::world_report::OutputIdentity {
+        manufacturer: Some("Synthetic Panels".to_owned()),
+        model: Some("Panel-27".to_owned()),
+        serial: Some(format!("serial-{output}")),
+        connector: Some(format!("conn-{output}")),
+    };
+    report
+}
+
 fn fact(window: &str, output: &str, frame: Rect) -> WindowFact {
     WindowFact {
         window: WindowId(window.to_owned()),
@@ -2973,4 +2984,1036 @@ fn shared_total_loss_different_display_adopts_last_ring_view_and_members() {
         Some(("out-c".to_owned(), ring0[0].clone())),
         "window carried onto the replacement keeps its workspace membership"
     );
+}
+
+/// Separate modes after total loss (2026-12-28 entry 7 regression):
+/// every display is lost, a different display connects and receives
+/// the displaced workspaces, then an old display returns and its
+/// workspaces go back to it. Runs end to end for per-output-local
+/// and global-unique.
+#[test]
+fn per_output_local_total_loss_replacement_and_old_return() {
+    separate_total_loss(WorkspaceMode::PerOutputLocal);
+}
+
+#[test]
+fn global_unique_total_loss_replacement_and_old_return() {
+    separate_total_loss(WorkspaceMode::GlobalUnique);
+}
+
+fn separate_total_loss(mode: WorkspaceMode) {
+    let mut engine = synthetic_engine(mode);
+    let out_a = screen_panel("out-a", 0, 800, 600);
+    let out_b = screen_panel("out-b", 800, 800, 600);
+    let out_c = screen_panel("out-c", 1600, 800, 600);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 300));
+    let win_b = fact("win-b", "out-b", rect(800, 0, 400, 300));
+    let boot = step(
+        &mut engine,
+        1,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        None,
+    );
+    let ring_a = ring_of(&boot, "out-a");
+    let ring_b = ring_of(&boot, "out-b");
+    assert!(
+        ring_a.iter().all(|id| !ring_b.contains(id)),
+        "{mode:?} premise: separate rings {ring_a:?} {ring_b:?}"
+    );
+    let home_a = home_of(&boot, "win-a").expect("win-a home").1;
+    let home_b = home_of(&boot, "win-b").expect("win-b home").1;
+    // Total loss: held screens/windows, inventory incomplete.
+    let mut loss = report(2, vec![], vec![], vec![], vec![], "", None, None);
+    loss.held_screens = vec![held_row("out-a", 0), held_row("out-b", 1)];
+    loss.held_windows = vec![
+        HeldWindowRow {
+            window: WindowId("win-a".to_owned()),
+            ordinal: 0,
+            output: Some(OutputId("out-a".to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::Unreadable,
+        },
+        HeldWindowRow {
+            window: WindowId("win-b".to_owned()),
+            ordinal: 1,
+            output: Some(OutputId("out-b".to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    ];
+    loss.inventory_complete = false;
+    accepted(&mut engine, &loss);
+    // A different display connects alone and receives the
+    // displaced workspaces with membership intact.
+    let win_a_on_c = fact("win-a", "out-c", rect(1600, 0, 400, 300));
+    let win_b_on_c = fact("win-b", "out-c", rect(1600, 0, 400, 300));
+    let replaced = step(
+        &mut engine,
+        3,
+        vec![out_c.clone()],
+        vec![win_a_on_c, win_b_on_c],
+        "",
+        None,
+    );
+    let ring_c: Vec<String> = ring_of(&replaced, "out-c")
+        .into_iter()
+        .filter(|id| ring_a.contains(id) || ring_b.contains(id))
+        .collect();
+    assert_eq!(
+        ring_c.len(),
+        ring_a.len() + ring_b.len(),
+        "{mode:?}: replacement received both displaced rings, full ring_c={:?}",
+        ring_of(&replaced, "out-c")
+    );
+    assert_eq!(
+        home_of(&replaced, "win-a").map(|(_, ws)| ws),
+        Some(home_a.clone()),
+        "{mode:?}: win-a keeps its workspace on the replacement (ring_c={:?} view={:?})",
+        ring_of(&replaced, "out-c"),
+        view_of(&replaced, "out-c")
+    );
+    assert_eq!(
+        home_of(&replaced, "win-b").map(|(_, ws)| ws),
+        Some(home_b.clone()),
+        "{mode:?}: win-b keeps its workspace on the replacement"
+    );
+    assert!(
+        view_of(&replaced, "out-c").is_some(),
+        "{mode:?}: replacement shows a workspace"
+    );
+    // The old display returns: its workspaces go back to it.
+    let returned = step(
+        &mut engine,
+        4,
+        vec![out_a.clone(), out_c.clone()],
+        vec![
+            fact("win-a", "out-a", rect(0, 0, 400, 300)),
+            fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+        ],
+        "",
+        None,
+    );
+    assert_eq!(
+        ring_of(&returned, "out-a"),
+        ring_a,
+        "{mode:?}: returning display gets its ring back"
+    );
+    assert_eq!(
+        ring_of(&returned, "out-c"),
+        ring_b,
+        "{mode:?}: replacement keeps the other ring"
+    );
+    assert_eq!(
+        home_of(&returned, "win-a"),
+        Some(("out-a".to_owned(), home_a)),
+        "{mode:?}: win-a is back home"
+    );
+    assert_eq!(
+        home_of(&returned, "win-b"),
+        Some(("out-c".to_owned(), home_b)),
+        "{mode:?}: win-b stays on the replacement"
+    );
+}
+
+fn held_total_loss(seq: u64, held: &[(&str, &str, usize)]) -> WorldReportV4 {
+    let mut loss = report(seq, vec![], vec![], vec![], vec![], "", None, None);
+    loss.held_screens = held
+        .iter()
+        .map(|(_, output, ordinal)| held_row(output, *ordinal))
+        .collect();
+    loss.held_windows = held
+        .iter()
+        .map(|(window, output, ordinal)| HeldWindowRow {
+            window: WindowId((*window).to_owned()),
+            ordinal: *ordinal,
+            output: Some(OutputId((*output).to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::Unreadable,
+        })
+        .collect();
+    loss.inventory_complete = false;
+    loss
+}
+
+struct SeparatePair {
+    engine: WorldEngine,
+    out_a: ScreenReport,
+    out_b: ScreenReport,
+    out_c: ScreenReport,
+    win_a: WindowFact,
+    win_b: WindowFact,
+    ring_a: Vec<String>,
+    ring_b: Vec<String>,
+    home_a: String,
+    home_b: String,
+}
+
+fn separate_pair(mode: WorkspaceMode) -> SeparatePair {
+    separate_pair_with(mode, synthetic_engine(mode))
+}
+
+fn separate_pair_with(_mode: WorkspaceMode, engine: WorldEngine) -> SeparatePair {
+    let mut engine = engine;
+    let out_a = screen_panel("out-a", 0, 800, 600);
+    let out_b = screen_panel("out-b", 800, 800, 600);
+    let out_c = screen_panel("out-c", 1600, 800, 600);
+    let win_a = fact("win-a", "out-a", rect(0, 0, 400, 300));
+    let win_b = fact("win-b", "out-b", rect(800, 0, 400, 300));
+    let boot = step(
+        &mut engine,
+        1,
+        vec![out_a.clone(), out_b.clone()],
+        vec![win_a.clone(), win_b.clone()],
+        "",
+        None,
+    );
+    SeparatePair {
+        home_a: home_of(&boot, "win-a").expect("win-a home").1,
+        home_b: home_of(&boot, "win-b").expect("win-b home").1,
+        ring_a: ring_of(&boot, "out-a"),
+        ring_b: ring_of(&boot, "out-b"),
+        engine,
+        out_a,
+        out_b,
+        out_c,
+        win_a,
+        win_b,
+    }
+}
+
+fn held_loss_pair(pair: &mut SeparatePair) {
+    held_loss_pair_at(pair, 2);
+}
+
+fn held_loss_pair_at(pair: &mut SeparatePair, seq: u64) {
+    accepted(
+        &mut pair.engine,
+        &held_total_loss(seq, &[("win-a", "out-a", 0), ("win-b", "out-b", 1)]),
+    );
+}
+
+#[test]
+fn separate_sticky_fullscreen_floating_keep_displaced_homes() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut engine = synthetic_engine(mode);
+        let out_a = screen_panel("out-a", 0, 800, 600);
+        let out_b = screen_panel("out-b", 800, 800, 600);
+        let out_c = screen_panel("out-c", 1600, 800, 600);
+        let mut sticky = fact("win-s", "out-a", rect(0, 0, 400, 300));
+        sticky.sticky = Some(true);
+        let mut full = fact("win-f", "out-b", rect(800, 0, 400, 300));
+        full.fullscreen = Some(true);
+        let mut float = fact("win-d", "out-b", rect(800, 0, 400, 300));
+        float.window_type = Some(tiler_core::world_report::WindowType::Dialog);
+        let normal = fact("win-n", "out-a", rect(0, 0, 400, 300));
+        let boot = step(
+            &mut engine,
+            1,
+            vec![out_a.clone(), out_b.clone()],
+            vec![sticky.clone(), full.clone(), float.clone(), normal.clone()],
+            "",
+            None,
+        );
+        let home_s = home_of(&boot, "win-s").expect("sticky home at boot");
+        let home_f = home_of(&boot, "win-f").expect("fullscreen home at boot");
+        let home_d = home_of(&boot, "win-d").expect("floating home at boot");
+        let home_n = home_of(&boot, "win-n").expect("normal home at boot");
+        let mut loss = report(2, vec![], vec![], vec![], vec![], "", None, None);
+        loss.held_screens = vec![held_row("out-a", 0), held_row("out-b", 1)];
+        loss.held_windows = [
+            ("win-s", "out-a", 0),
+            ("win-f", "out-b", 1),
+            ("win-n", "out-a", 2),
+            ("win-d", "out-b", 3),
+        ]
+        .into_iter()
+        .map(|(window, output, ordinal)| HeldWindowRow {
+            window: WindowId(window.to_owned()),
+            ordinal,
+            output: Some(OutputId(output.to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::Unreadable,
+        })
+        .collect();
+        loss.inventory_complete = false;
+        accepted(&mut engine, &loss);
+        let on_c = |mut row: WindowFact| {
+            row.output = Some(OutputId("out-c".to_owned()));
+            row
+        };
+        let replaced = step(
+            &mut engine,
+            3,
+            vec![out_c.clone()],
+            vec![
+                on_c(sticky),
+                on_c(full),
+                on_c(float),
+                fact("win-n", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        for (window, home) in [
+            ("win-s", &home_s),
+            ("win-f", &home_f),
+            ("win-d", &home_d),
+            ("win-n", &home_n),
+        ] {
+            assert_eq!(
+                home_of(&replaced, window),
+                Some(("out-c".to_owned(), home.1.clone())),
+                "{mode:?} {window} keeps its workspace on the replacement"
+            );
+        }
+    }
+}
+
+#[test]
+fn separate_same_displays_return_after_held_loss() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        let returned = step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_a.clone(), pair.out_b.clone()],
+            vec![pair.win_a.clone(), pair.win_b.clone()],
+            "",
+            None,
+        );
+        assert_eq!(ring_of(&returned, "out-a"), pair.ring_a, "{mode:?} ring a");
+        assert_eq!(ring_of(&returned, "out-b"), pair.ring_b, "{mode:?} ring b");
+        assert_eq!(
+            home_of(&returned, "win-a"),
+            Some(("out-a".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a home"
+        );
+        assert_eq!(
+            home_of(&returned, "win-b"),
+            Some(("out-b".to_owned(), pair.home_b.clone())),
+            "{mode:?} win-b home"
+        );
+    }
+}
+
+#[test]
+fn separate_close_while_away_drops_only_the_closed_member() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        let mut report = report(
+            3,
+            vec![pair.out_c.clone()],
+            vec![fact("win-a", "out-c", rect(1600, 0, 400, 300))],
+            vec![],
+            vec![],
+            "",
+            None,
+            None,
+        );
+        report.closed = vec![WindowId("win-b".to_owned())];
+        let replaced = accepted(&mut pair.engine, &report);
+        assert_eq!(
+            home_of(&replaced, "win-a"),
+            Some(("out-c".to_owned(), pair.home_a.clone())),
+            "{mode:?}: survivor keeps its workspace on the replacement"
+        );
+        assert_eq!(
+            home_of(&replaced, "win-b"),
+            None,
+            "{mode:?}: window closed while away leaves no member row"
+        );
+    }
+}
+
+#[test]
+fn separate_new_window_on_replacement_admits_without_stealing() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        let replaced = step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_c.clone()],
+            vec![
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+                fact("win-new", "out-c", rect(1600, 0, 200, 200)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&replaced, "win-a"),
+            Some(("out-c".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a"
+        );
+        assert_eq!(
+            home_of(&replaced, "win-b"),
+            Some(("out-c".to_owned(), pair.home_b.clone())),
+            "{mode:?} win-b"
+        );
+        let new_home = home_of(&replaced, "win-new").expect("new window admitted");
+        assert_eq!(new_home.0, "out-c", "{mode:?} new window on replacement");
+        assert!(
+            ring_of(&replaced, "out-c").contains(&new_home.1),
+            "{mode:?} new window home is a ring row"
+        );
+    }
+}
+
+#[test]
+fn separate_nonfirst_view_and_home_survive_total_loss() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        let shown = step(
+            &mut pair.engine,
+            2,
+            vec![pair.out_a.clone(), pair.out_b.clone()],
+            vec![pair.win_a.clone(), pair.win_b.clone()],
+            "",
+            Some(trailing_cmd("out-a")),
+        );
+        let spare = view_of(&shown, "out-a").expect("out-a view after select");
+        assert_ne!(spare, pair.home_a, "{mode:?} premise: non-first view");
+        held_loss_pair_at(&mut pair, 3);
+        let replaced = step(
+            &mut pair.engine,
+            4,
+            vec![pair.out_c.clone()],
+            vec![
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&replaced, "win-a"),
+            Some(("out-c".to_owned(), pair.home_a.clone())),
+            "{mode:?}: member keeps its (unshown) home on the replacement"
+        );
+        let returned = step(
+            &mut pair.engine,
+            5,
+            vec![pair.out_a.clone(), pair.out_c.clone()],
+            vec![
+                pair.win_a.clone(),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            view_of(&returned, "out-a").as_deref(),
+            Some(spare.as_str()),
+            "{mode:?}: returning display reselects its displacement-time view"
+        );
+        assert_eq!(
+            home_of(&returned, "win-a"),
+            Some(("out-a".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a back home"
+        );
+    }
+}
+
+#[test]
+fn separate_empty_complete_loss_ends_lifetimes_per_contract() {
+    // Contract (docs/decisions/window-state.md): "Complete departure or
+    // explicit close ends that lifetime." An empty complete report
+    // carries no fact or held row proving survival, so membership
+    // ends; only the held/incomplete lane retains. Discriminator: a
+    // non-first shown workspace - a retained member would keep its
+    // home, a fresh admission adopts the shown view.
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        let shown = step(
+            &mut pair.engine,
+            2,
+            vec![pair.out_a.clone(), pair.out_b.clone()],
+            vec![pair.win_a.clone(), pair.win_b.clone()],
+            "",
+            Some(trailing_cmd("out-a")),
+        );
+        let spare = view_of(&shown, "out-a").expect("out-a view after select");
+        step(&mut pair.engine, 3, vec![], vec![], "", None);
+        let returned = step(
+            &mut pair.engine,
+            4,
+            vec![pair.out_a.clone()],
+            vec![pair.win_a.clone()],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&returned, "win-a"),
+            Some(("out-a".to_owned(), spare)),
+            "{mode:?}: complete departure fresh-admits to the shown view"
+        );
+    }
+}
+
+#[test]
+fn separate_both_originals_return_after_replacement_b_first() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_c.clone()],
+            vec![
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        let b_back = step(
+            &mut pair.engine,
+            4,
+            vec![pair.out_b.clone(), pair.out_c.clone()],
+            vec![
+                pair.win_b.clone(),
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            ring_of(&b_back, "out-b"),
+            pair.ring_b,
+            "{mode:?} b ring back"
+        );
+        assert_eq!(
+            home_of(&b_back, "win-b"),
+            Some(("out-b".to_owned(), pair.home_b.clone())),
+            "{mode:?} win-b back home"
+        );
+        assert_eq!(
+            home_of(&b_back, "win-a"),
+            Some(("out-c".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a still on replacement"
+        );
+        let a_back = step(
+            &mut pair.engine,
+            5,
+            vec![pair.out_a.clone(), pair.out_b.clone(), pair.out_c.clone()],
+            vec![pair.win_a.clone(), pair.win_b.clone()],
+            "",
+            None,
+        );
+        assert_eq!(
+            ring_of(&a_back, "out-a"),
+            pair.ring_a,
+            "{mode:?} a ring back"
+        );
+        assert_eq!(
+            ring_of(&a_back, "out-b"),
+            pair.ring_b,
+            "{mode:?} b ring kept"
+        );
+        assert_eq!(
+            home_of(&a_back, "win-a"),
+            Some(("out-a".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a back home"
+        );
+    }
+}
+
+#[test]
+fn separate_repeated_total_losses_keep_homes() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_c.clone()],
+            vec![
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        let mut second_loss = report(4, vec![], vec![], vec![], vec![], "", None, None);
+        second_loss.held_screens = vec![held_row("out-c", 0)];
+        second_loss.held_windows = vec![
+            HeldWindowRow {
+                window: WindowId("win-a".to_owned()),
+                ordinal: 0,
+                output: Some(OutputId("out-c".to_owned())),
+                has_native_workspace: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::Unreadable,
+            },
+            HeldWindowRow {
+                window: WindowId("win-b".to_owned()),
+                ordinal: 1,
+                output: Some(OutputId("out-c".to_owned())),
+                has_native_workspace: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::Unreadable,
+            },
+        ];
+        second_loss.inventory_complete = false;
+        accepted(&mut pair.engine, &second_loss);
+        let out_d = screen_panel("out-d", 2400, 800, 600);
+        let second = step(
+            &mut pair.engine,
+            5,
+            vec![out_d.clone()],
+            vec![
+                fact("win-a", "out-d", rect(2400, 0, 400, 300)),
+                fact("win-b", "out-d", rect(2400, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&second, "win-a").map(|h| h.1),
+            Some(pair.home_a.clone()),
+            "{mode:?} win-a workspace after second loss"
+        );
+        assert_eq!(
+            home_of(&second, "win-b").map(|h| h.1),
+            Some(pair.home_b.clone()),
+            "{mode:?} win-b workspace after second loss"
+        );
+        let a_back = step(
+            &mut pair.engine,
+            6,
+            vec![pair.out_a.clone(), out_d.clone()],
+            vec![
+                pair.win_a.clone(),
+                fact("win-b", "out-d", rect(2400, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&a_back, "win-a"),
+            Some(("out-a".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a returns home after repeated losses"
+        );
+    }
+}
+
+#[test]
+fn separate_unreadable_first_return_then_readable_reclaims() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_c.clone()],
+            vec![
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        // out-a's first report back is a held (unreadable) screen row.
+        let mut unreadable = report(
+            4,
+            vec![pair.out_c.clone()],
+            vec![fact("win-b", "out-c", rect(1600, 0, 400, 300))],
+            vec![],
+            vec![HeldWindowRow {
+                window: WindowId("win-a".to_owned()),
+                ordinal: 0,
+                output: Some(OutputId("out-a".to_owned())),
+                has_native_workspace: false,
+                diagnostic: None,
+                kind: RowDiagnosticKind::Unreadable,
+            }],
+            "",
+            None,
+            None,
+        );
+        unreadable.held_screens = vec![held_row("out-a", 0)];
+        unreadable.inventory_complete = false;
+        accepted(&mut pair.engine, &unreadable);
+        let returned = step(
+            &mut pair.engine,
+            5,
+            vec![pair.out_a.clone(), pair.out_c.clone()],
+            vec![
+                pair.win_a.clone(),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            ring_of(&returned, "out-a"),
+            pair.ring_a,
+            "{mode:?} a ring back"
+        );
+        assert_eq!(
+            home_of(&returned, "win-a"),
+            Some(("out-a".to_owned(), pair.home_a.clone())),
+            "{mode:?} win-a back home after readable return"
+        );
+    }
+}
+
+#[test]
+fn separate_hidden_member_keeps_home_through_total_loss() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        let mut hidden_b = pair.win_b.clone();
+        hidden_b.minimized = Some(true);
+        hidden_b.host_hidden = Some(true);
+        let hidden = step(
+            &mut pair.engine,
+            2,
+            vec![pair.out_a.clone(), pair.out_b.clone()],
+            vec![pair.win_a.clone(), hidden_b.clone()],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&hidden, "win-b"),
+            Some(("out-b".to_owned(), pair.home_b.clone())),
+            "{mode:?} premise: hidden member homed"
+        );
+        held_loss_pair_at(&mut pair, 3);
+        let mut hidden_b_on_c = fact("win-b", "out-c", rect(1600, 0, 400, 300));
+        hidden_b_on_c.minimized = Some(true);
+        hidden_b_on_c.host_hidden = Some(true);
+        let replaced = step(
+            &mut pair.engine,
+            4,
+            vec![pair.out_c.clone()],
+            vec![
+                fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                hidden_b_on_c,
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&replaced, "win-b"),
+            Some(("out-c".to_owned(), pair.home_b.clone())),
+            "{mode:?}: hidden survivor keeps its workspace"
+        );
+    }
+}
+
+#[test]
+fn separate_simultaneous_replacement_and_return() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        held_loss_pair(&mut pair);
+        // out-c connects in the same report out-a returns; out-b
+        // stays away, so its ring displaces onto a live survivor
+        // while out-a reclaims its own.
+        let simultaneous = step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_a.clone(), pair.out_c.clone()],
+            vec![
+                pair.win_a.clone(),
+                fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&simultaneous, "win-a"),
+            Some(("out-a".to_owned(), pair.home_a.clone())),
+            "{mode:?} returning win-a home"
+        );
+        let win_b_home = home_of(&simultaneous, "win-b").expect("win-b home");
+        assert_eq!(
+            win_b_home.1, pair.home_b,
+            "{mode:?} win-b keeps its workspace"
+        );
+        assert!(
+            ring_of(&simultaneous, &win_b_home.0).contains(&pair.home_b),
+            "{mode:?} win-b workspace hosted on its display"
+        );
+        // The returning display reclaims its owned units; the
+        // survivor-displacement spare lifecycle may retire its
+        // trailing spare beside the displaced ring (pre-existing
+        // survivor-present behaviour), so assert ownership, not
+        // exact spare identity.
+        assert!(
+            ring_of(&simultaneous, "out-a").contains(&pair.home_a),
+            "{mode:?} returning display keeps its owned workspace"
+        );
+        assert!(
+            !ring_of(&simultaneous, "out-a").contains(&pair.home_b) || win_b_home.0 == "out-a",
+            "{mode:?} displaced units host coherently"
+        );
+    }
+}
+
+#[test]
+fn separate_host_owned_total_loss_keeps_receipt_homes() {
+    use tiler_core::world_report::NativeOccupancy;
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut engine = engine_with(
+            Some(mode),
+            HostCapabilities {
+                host_owned: true,
+                native_sticky: true,
+                maximize: true,
+                ..Default::default()
+            },
+        );
+        let out_a = screen_panel("out-a", 0, 800, 600);
+        let out_b = screen_panel("out-b", 800, 800, 600);
+        let out_c = screen_panel("out-c", 1600, 800, 600);
+        let obs = |output: &str, native: &str| NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: vec![native.to_owned()],
+            current_native: Some(native.to_owned()),
+            occupancy: vec![NativeOccupancy {
+                native: native.to_owned(),
+                count: Some(2),
+            }],
+            current_known: true,
+            detached_current: None,
+        };
+        let host_fact = |window: &str, output: &str, native: &str, frame: Rect| {
+            let mut row = fact(window, output, frame);
+            row.native_workspace = NativeWorkspaceFact::Value(native.to_owned());
+            row
+        };
+        let win_a = host_fact("win-a", "out-a", "n-a", rect(0, 0, 400, 300));
+        let win_b = host_fact("win-b", "out-b", "n-b", rect(800, 0, 400, 300));
+        let boot = step_native(
+            &mut engine,
+            1,
+            vec![out_a.clone(), out_b.clone()],
+            vec![win_a.clone(), win_b.clone()],
+            vec![obs("out-a", "n-a"), obs("out-b", "n-b")],
+            "",
+            None,
+        );
+        let home_a = home_of(&boot, "win-a").expect("host-owned win-a home");
+        let home_b = home_of(&boot, "win-b").expect("host-owned win-b home");
+        let mut pair = SeparatePair {
+            engine,
+            out_a,
+            out_b,
+            out_c: out_c.clone(),
+            win_a,
+            win_b,
+            ring_a: ring_of(&boot, "out-a"),
+            ring_b: ring_of(&boot, "out-b"),
+            home_a: home_a.1,
+            home_b: home_b.1,
+        };
+        held_loss_pair(&mut pair);
+        let replaced = step_native(
+            &mut pair.engine,
+            3,
+            vec![out_c.clone()],
+            vec![
+                host_fact("win-a", "out-c", "n-c", rect(1600, 0, 400, 300)),
+                host_fact("win-b", "out-c", "n-c", rect(1600, 0, 400, 300)),
+            ],
+            vec![obs("out-c", "n-c")],
+            "",
+            None,
+        );
+        // Reply-visible hosting: both displaced rings land on the
+        // replacement. Host-owned replies report receipt truth from
+        // the first report; eventual membership convergence and
+        // the no-false-move property are pinned internally by
+        // `separate_host_owned_total_loss_converges_to_receipt_then_return`.
+        let ring_c = ring_of(&replaced, "out-c");
+        for id in pair.ring_a.iter().chain(pair.ring_b.iter()) {
+            assert!(
+                ring_c.contains(id),
+                "{mode:?} displaced workspace {id} hosted on out-c: {ring_c:?}"
+            );
+        }
+        assert_eq!(
+            home_of(&replaced, "win-a").map(|home| home.0),
+            Some("out-c".to_owned()),
+            "{mode:?} host-owned win-a admitted on the replacement"
+        );
+        assert_eq!(
+            home_of(&replaced, "win-b").map(|home| home.0),
+            Some("out-c".to_owned()),
+            "{mode:?} host-owned win-b admitted on the replacement"
+        );
+    }
+}
+
+#[test]
+fn separate_complete_zero_screen_with_surviving_fact_and_held_row_retains_homes() {
+    // Complete inventory with zero screens is not an empty-complete
+    // departure when a surviving fact or a held row proves a window
+    // still lives: win-a rides a fact naming no live output (unknown
+    // affinity, the Windows unreadable shape) or its lost output
+    // (the macOS minimized shape), win-b rides a held row. Both
+    // homes must survive onto the replacement.
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        for unknown_affinity in [true, false] {
+            let mut pair = separate_pair(mode);
+            let mut surviving = pair.win_a.clone();
+            if unknown_affinity {
+                surviving.output = None;
+                surviving.rect = None;
+            }
+            let mut report = report(
+                2,
+                vec![],
+                vec![surviving],
+                vec![],
+                vec![HeldWindowRow {
+                    window: WindowId("win-b".to_owned()),
+                    ordinal: 0,
+                    output: Some(OutputId("out-b".to_owned())),
+                    has_native_workspace: false,
+                    diagnostic: None,
+                    kind: RowDiagnosticKind::Unreadable,
+                }],
+                "",
+                None,
+                None,
+            );
+            report.inventory_complete = true;
+            accepted(&mut pair.engine, &report);
+            let replaced = step(
+                &mut pair.engine,
+                3,
+                vec![pair.out_c.clone()],
+                vec![
+                    fact("win-a", "out-c", rect(1600, 0, 400, 300)),
+                    fact("win-b", "out-c", rect(1600, 0, 400, 300)),
+                ],
+                "",
+                None,
+            );
+            assert_eq!(
+                home_of(&replaced, "win-a"),
+                Some(("out-c".to_owned(), pair.home_a.clone())),
+                "{mode:?} unknown_affinity={unknown_affinity}: fact survivor keeps home"
+            );
+            assert_eq!(
+                home_of(&replaced, "win-b"),
+                Some(("out-c".to_owned(), pair.home_b.clone())),
+                "{mode:?} unknown_affinity={unknown_affinity}: held survivor keeps home"
+            );
+        }
+    }
+}
+
+#[test]
+fn separate_survivor_present_displacement_and_return() {
+    for mode in [WorkspaceMode::PerOutputLocal, WorkspaceMode::GlobalUnique] {
+        let mut pair = separate_pair(mode);
+        let displaced = step(
+            &mut pair.engine,
+            2,
+            vec![pair.out_a.clone()],
+            vec![
+                pair.win_a.clone(),
+                fact("win-b", "out-a", rect(0, 0, 400, 300)),
+            ],
+            "",
+            None,
+        );
+        assert_eq!(
+            home_of(&displaced, "win-b"),
+            Some(("out-a".to_owned(), pair.home_b.clone())),
+            "{mode:?} survivor-present: displaced window keeps its workspace"
+        );
+        assert!(
+            ring_of(&displaced, "out-a").contains(&pair.home_b),
+            "{mode:?} survivor ring hosts the displaced workspace"
+        );
+        let returned = step(
+            &mut pair.engine,
+            3,
+            vec![pair.out_a.clone(), pair.out_b.clone()],
+            vec![pair.win_a.clone(), pair.win_b.clone()],
+            "",
+            None,
+        );
+        assert_eq!(
+            ring_of(&returned, "out-b"),
+            pair.ring_b,
+            "{mode:?} returning display reclaims its ring"
+        );
+        assert_eq!(
+            home_of(&returned, "win-b"),
+            Some(("out-b".to_owned(), pair.home_b.clone())),
+            "{mode:?} win-b back home"
+        );
+    }
+}
+
+#[test]
+fn shared_simultaneous_replacement_and_return_tiling_and_honest_absence() {
+    let (mut engine, out_a, _out_b, win_a, _win_b, ring0) = shared_pair();
+    let out_c = screen("out-c", 1600, 800, 600);
+    // Honest absence: a zero-screen report in which win-a's fact
+    // still names its lost output. Membership must not be
+    // re-homed or dropped while away.
+    step(&mut engine, 2, vec![], vec![win_a.clone()], "", None);
+    // Simultaneous: out-a returns in the same report a different
+    // display connects, carrying win-b.
+    let win_b_on_c = fact("win-b", "out-c", rect(1600, 0, 400, 300));
+    let simultaneous = step(
+        &mut engine,
+        3,
+        vec![out_a.clone(), out_c.clone()],
+        vec![win_a.clone(), win_b_on_c.clone()],
+        "",
+        None,
+    );
+    for output in ["out-a", "out-c"] {
+        assert_eq!(
+            ring_of(&simultaneous, output),
+            ring0,
+            "simultaneous return+replacement: {output} carries the shared ring"
+        );
+    }
+    assert_eq!(
+        home_of(&simultaneous, "win-a"),
+        Some(("out-a".to_owned(), ring0[0].clone())),
+        "win-a home honest across the absence"
+    );
+    assert_eq!(
+        home_of(&simultaneous, "win-b"),
+        Some(("out-c".to_owned(), ring0[0].clone())),
+        "win-b membership follows it onto the replacement"
+    );
+    // Tiling toggled from the replacement applies to the shared
+    // workspace on the returning display too.
+    let toggled = step(
+        &mut engine,
+        4,
+        vec![out_a.clone(), out_c.clone()],
+        vec![win_a.clone(), win_b_on_c],
+        "",
+        Some(WorldCommand::ToggleWorkspaceTiling {
+            output: OutputId("out-c".to_owned()),
+            workspace: WorkspaceId(ring0[0].clone()),
+        }),
+    );
+    for output in ["out-a", "out-c"] {
+        assert_eq!(
+            tiling_of(&toggled, output, &ring0[0]),
+            Some(TilingMode::Floating),
+            "shared tiling toggle visible on {output}"
+        );
+    }
 }

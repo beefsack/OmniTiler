@@ -6814,3 +6814,209 @@ fn static_migration_parent_finishes_after_refill_reclaimed_to_returned_display()
         f1_retained_ids(&engine)
     );
 }
+
+#[test]
+fn separate_host_owned_total_loss_converges_to_receipt_then_return() {
+    // Separate-mode total loss under host-owned domains: after a
+    // held/incomplete loss, a replacement display receives the
+    // displaced rings. Reply and membership report the host
+    // receipt truth (the replacement's own native unit) from the
+    // first report, with no actuated move and no duplicate home;
+    // a physical return reporting its original native desktop
+    // reconverges membership onto the original workspace.
+    let mut engine = static_engine();
+    let scr = |out: &str, x: i32, serial: &str| {
+        let mut row = screen(out, x);
+        row.identity.manufacturer = Some("Acme".to_owned());
+        row.identity.model = Some("Panel".to_owned());
+        row.identity.serial = Some(serial.to_owned());
+        row.identity.connector = Some(format!("conn-{out}"));
+        row
+    };
+    let obs = |out: &str, native: &str| NativeObservation {
+        output: OutputId(out.to_owned()),
+        native_order: vec![native.to_owned()],
+        current_native: Some(native.to_owned()),
+        occupancy: vec![NativeOccupancy {
+            native: native.to_owned(),
+            count: Some(1),
+        }],
+        current_known: true,
+        detached_current: None,
+    };
+    let mut boot = report_full(
+        1,
+        1,
+        vec![scr("out-a", 0, "SN-A"), scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "n-a", 8),
+            host_fact("win-b", "out-b", "n-b", 1928),
+        ],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    boot.native = vec![obs("out-a", "n-a"), obs("out-b", "n-b")];
+    accepted(&mut engine, &boot);
+    let home_a = member_home(&engine, "win-a").expect("win-a home at boot");
+    let _home_b = member_home(&engine, "win-b").expect("win-b home at boot");
+
+    let mut loss = report_full(2, 2, vec![], vec![], vec![], "", None, None);
+    loss.held_screens = ["out-a", "out-b"]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, output)| crate::world_report::HeldScreenRow {
+            output: OutputId(output.to_owned()),
+            ordinal,
+            diagnostic: crate::world_report::RowDiagnostic {
+                scope: crate::world_report::AuthorityScope::Output(OutputId(output.to_owned())),
+                row: crate::world_report::RowDiagnosticLane::Screen,
+                id: Some(output.to_owned()),
+                kind: RowDiagnosticKind::Unreadable,
+            },
+        })
+        .collect();
+    loss.held_windows = [("win-a", "out-a"), ("win-b", "out-b")]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (window, output))| HeldWindowRow {
+            window: WindowId(window.to_owned()),
+            ordinal,
+            output: Some(OutputId(output.to_owned())),
+            has_native_workspace: false,
+            diagnostic: None,
+            kind: RowDiagnosticKind::Unreadable,
+        })
+        .collect();
+    loss.inventory_complete = false;
+    accepted(&mut engine, &loss);
+
+    let mut replaced = report_full(
+        3,
+        3,
+        vec![scr("out-c", 3840, "SN-C")],
+        vec![
+            host_fact("win-a", "out-c", "n-c", 3848),
+            host_fact("win-b", "out-c", "n-c", 3860),
+        ],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    replaced.native = vec![obs("out-c", "n-c")];
+    let replaced_reply = accepted(&mut engine, &replaced);
+    // First reply reports host truth: both windows ride the
+    // replacement's receipt workspace, exactly once each, and no
+    // transfer actuates a move to the (unbacked) displaced units.
+    assert!(
+        replaced_reply.transfers.is_empty(),
+        "no false move issued on the replacement report: {:?}",
+        replaced_reply.transfers
+    );
+    for window in ["win-a", "win-b"] {
+        let rows: Vec<_> = replaced_reply
+            .windows
+            .iter()
+            .filter(|row| row.lifetime.0 == window)
+            .collect();
+        assert_eq!(rows.len(), 1, "{window} has exactly one reply home");
+        let receipt_home = member_home(&engine, window).expect("member home");
+        assert_eq!(
+            rows[0].workspace, receipt_home.1,
+            "{window} reply home matches its single membership home"
+        );
+    }
+    let receipt_ws = member_home(&engine, "win-a").expect("win-a home").1;
+    for seq in [4u64, 5] {
+        let mut again = report_full(
+            seq,
+            seq,
+            vec![scr("out-c", 3840, "SN-C")],
+            vec![
+                host_fact("win-a", "out-c", "n-c", 3848),
+                host_fact("win-b", "out-c", "n-c", 3860),
+            ],
+            vec![],
+            "",
+            None,
+            None,
+        );
+        again.native = vec![obs("out-c", "n-c")];
+        let reply = accepted(&mut engine, &again);
+        // Steady state: receipt membership is stable, reply rows
+        // match it exactly once per window, and still no transfer
+        // actuates a move toward the unbacked displaced units.
+        assert!(
+            reply.transfers.is_empty(),
+            "seq{seq}: no false move issued: {:?}",
+            reply.transfers
+        );
+        for window in ["win-a", "win-b"] {
+            assert_eq!(
+                member_home(&engine, window),
+                Some(("out-c".to_owned(), receipt_ws.clone())),
+                "seq{seq} {window} receipt membership stable"
+            );
+            let rows: Vec<_> = reply
+                .windows
+                .iter()
+                .filter(|row| row.lifetime.0 == window)
+                .collect();
+            assert_eq!(rows.len(), 1, "seq{seq} {window} exactly one reply home");
+            assert_eq!(
+                rows[0].workspace, receipt_ws,
+                "seq{seq} {window} reply truth"
+            );
+        }
+    }
+    let mut a_back = report_full(
+        6,
+        6,
+        vec![scr("out-a", 0, "SN-A"), scr("out-c", 3840, "SN-C")],
+        vec![
+            host_fact("win-a", "out-a", "n-a", 8),
+            host_fact("win-b", "out-c", "n-c", 3860),
+        ],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    a_back.native = vec![obs("out-a", "n-a"), obs("out-c", "n-c")];
+    let back_reply = accepted(&mut engine, &a_back);
+    // Physical return converges honestly: win-a reports its
+    // original native desktop on the reclaiming display and its
+    // membership is back on its original workspace, with no
+    // transfer actuated at any point and no duplicate homes.
+    // win-b, still physically on the replacement, stays on the
+    // receipt workspace.
+    assert!(
+        back_reply.transfers.is_empty(),
+        "no false move issued on return: {:?}",
+        back_reply.transfers
+    );
+    assert_eq!(
+        member_home(&engine, "win-a"),
+        Some(("out-a".to_owned(), home_a.1.clone())),
+        "win-a membership restored on physical return"
+    );
+    assert_eq!(
+        member_home(&engine, "win-b"),
+        Some(("out-c".to_owned(), receipt_ws.clone())),
+        "win-b stays on the replacement receipt workspace"
+    );
+    for window in ["win-a", "win-b"] {
+        let rows: Vec<_> = back_reply
+            .windows
+            .iter()
+            .filter(|row| row.lifetime.0 == window)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{window} exactly one reply home after return"
+        );
+    }
+}

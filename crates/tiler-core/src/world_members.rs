@@ -153,14 +153,20 @@ impl WorldTransaction<'_> {
 
     /// Drop members whose home output left the live set without a
     /// displacement record (true cleanup, never silent absence elsewhere).
-    /// Shared exception: a member still present this report (fact or
-    /// held row) whose home output was lost keeps its home while the
-    /// retained shared ring still carries its workspace, so a
-    /// replacement display can adopt the membership; absent members
-    /// still drop here.
+    /// Retention: a member still present this report (fact or held
+    /// row) whose home output was lost keeps its home while the
+    /// retained ring still carries its workspace. In separate modes
+    /// this is scoped to actual total loss (no readable screen this
+    /// report): with a survivor present, displacement owns the
+    /// rekey, and a merely held screen keeps the baseline behaviour
+    /// (member prunes under the hold; recovery re-admits at the
+    /// selected view). Shared keeps its baseline exception at any
+    /// screen count, since the retained shared ring mirrors every
+    /// lost home. Absent members still drop here.
     pub(crate) fn prune_members_off_live(&mut self, live: &BTreeSet<String>) {
         let shared = self.connection.workspace_mode_setting()
             == crate::workspace_scope::WorkspaceMode::Shared;
+        let retain_present = shared || self.world.staged.screens.is_empty();
         let mut present: BTreeSet<WindowId> = self.world.staged.facts.keys().cloned().collect();
         for held in &self.world.staged.held_windows {
             present.insert(held.window.clone());
@@ -182,7 +188,7 @@ impl WorldTransaction<'_> {
                     .workspace
                     .displaced
                     .contains_key(&state.home.output.0)
-                || (shared
+                || (retain_present
                     && present.contains(window)
                     && known
                         .contains(&(state.home.output.0.clone(), state.home.workspace.0.clone())))
