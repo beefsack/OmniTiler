@@ -4784,6 +4784,105 @@ fn held_source_third_place_on_target_output_retires_pending() {
     );
 }
 
+// Legacy inverse: without the level-triggered visibility
+// capability, the disconnected-source shield still covers a
+// held flight readable at a third place, so the pick is kept.
+#[test]
+fn legacy_disconnected_source_held_member_third_place_keeps_pending() {
+    let (mut engine, current_b) = migration_flight_prelude();
+    let mut third = host_report(7, "win-a", None, None);
+    third.member_attempts = vec![
+        native_attempt(
+            "op-20",
+            "win-b1",
+            "out-a",
+            &current_b,
+            crate::world_report::FrameSetter::Refused,
+        ),
+        native_attempt(
+            "op-20",
+            "win-b2",
+            "out-a",
+            &current_b,
+            crate::world_report::FrameSetter::Refused,
+        ),
+    ];
+    third.screens = vec![screen("out-a", 0)];
+    third.native = vec![host_native_obs(
+        "out-a",
+        &["native-a1", "native-a2"],
+        "native-a1",
+    )];
+    third.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-a", "native-a1", 800),
+        host_fact_for("win-b2", "out-a", "native-a1", 900),
+    ];
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        !engine
+            .world
+            .staged
+            .screens
+            .iter()
+            .any(|s| s.output.0 == "out-b")
+            && !engine
+                .world
+                .staged
+                .held_screens
+                .iter()
+                .any(|held| held.output.0 == "out-b"),
+        "setup: the source output is disconnected, absent from both lanes"
+    );
+    assert!(
+        engine
+            .world
+            .staged
+            .homing
+            .get(&WindowId("win-b2".to_owned()))
+            .is_some_and(|home| home.output.0 == "out-a" && home.workspace.0 != current_b),
+        "setup: the member's effective home is a third place on the target output: {:?}",
+        engine
+            .world
+            .staged
+            .homing
+            .get(&WindowId("win-b2".to_owned()))
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            flight.target.held
+                && matches!(
+                    &flight.target.kind,
+                    crate::world_report::TransferKind::Migration
+                )
+                && flight.members.iter().any(|member| member.0 == "win-b2")
+        }),
+        "setup: the refusal holds the migration flight: retained {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|flight| (flight.target.operation_id.clone(), flight.target.held))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.as_str()),
+        Some("win-b2"),
+        "legacy host: the displacement shield keeps the held-flight request"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "legacy host: the kept request is published"
+    );
+}
+
 // Sticky mid-flight discriminator: a send-follow mover becomes
 // sticky while its window flight is retained and its fact reports
 // a third workspace. Sticky is output-local visibility (D7:

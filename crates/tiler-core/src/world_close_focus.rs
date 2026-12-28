@@ -1534,7 +1534,10 @@ impl WorldTransaction<'_> {
         // the flight for its own reasons. A source output absent from
         // both the shown screens and the held screens is displacement,
         // not a native move: the member's survivor homing is expected
-        // there, so the shield keeps its request.
+        // there, so the shield keeps its request. Exception: with
+        // the level-triggered visibility capability, a held flight
+        // readable at a third place is dead as in the held-source
+        // case. Hosts without that capability keep the shield.
         let flight_holds = self.world.settlement.retained.iter().any(|flight| {
             flight.target.target_output == pending.output
                 && flight.target.target_workspace == pending.workspace
@@ -1551,12 +1554,13 @@ impl WorldTransaction<'_> {
                     home == &source
                         || (home.output == flight.source_output
                             && home.workspace.0 == flight.source_workspace)
-                        || (!self
-                            .world
-                            .staged
-                            .screens
-                            .iter()
-                            .any(|screen| screen.output == flight.source_output)
+                        || (!(flight.target.held && self.connection.level_triggered_visibility())
+                            && !self
+                                .world
+                                .staged
+                                .screens
+                                .iter()
+                                .any(|screen| screen.output == flight.source_output)
                             && !self
                                 .world
                                 .staged

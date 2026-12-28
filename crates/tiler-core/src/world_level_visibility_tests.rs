@@ -3534,6 +3534,266 @@ fn cross_output_follow_held_mover_never_freezes_at_destination() {
     );
 }
 
+fn cross_follow_boot() -> (WorldEngine, String, String) {
+    let mut engine = engine_with_caps(caps_both());
+    let mut boot_report = report2(
+        1,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w3", "out-b", 800),
+            sfact("w4", "out-c", 1600),
+        ],
+        None,
+        None,
+        "w1",
+    );
+    boot_report.screens.push(screen("out-c", 1600));
+    let boot = accepted(&mut engine, &boot_report);
+    let home_a = ring_ids(&boot, "out-a")[0].clone();
+    let dest_b = ring_ids(&boot, "out-b")[0].clone();
+    let mut send_report = report2(
+        2,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w3", "out-b", 800),
+            sfact("w4", "out-c", 1600),
+        ],
+        Some(2),
+        Some(WorldCommand::SendDirectional {
+            window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+            direction: crate::directional::Direction::Right,
+            follow: true,
+        }),
+        "w1",
+    );
+    send_report.screens.push(screen("out-c", 1600));
+    let sent = accepted(&mut engine, &send_report);
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("follow pick freezes at the destination");
+    assert_eq!(pending.target.0, "w1", "setup: {sent:?}");
+    assert_eq!(pending.output.0, "out-b");
+    assert_eq!(pending.workspace, dest_b);
+    (engine, home_a, dest_b)
+}
+
+fn disconnected_report(seq: u64, windows: Vec<WindowFact>) -> WorldReportV4 {
+    let mut report = report2(seq, windows, None, None, "w3");
+    report.screens = vec![screen("out-b", 800), screen("out-c", 1600)];
+    report
+}
+
+fn migration_attempt(op: &str, window: &str, source_ws: &str, target_ws: &str) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: target_ws.to_owned(),
+        disposition: FrameSetter::Refused.into(),
+        pre: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(source_ws.to_owned()),
+        }),
+        post: Some(WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(source_ws.to_owned()),
+        }),
+        attempt_ms: 7,
+    }
+}
+
+// Level-triggered owned mode: a held migration whose source output
+// is disconnected and whose member is readable on a third output
+// loses the displacement shield, so the frozen pick retires.
+#[test]
+fn level_held_migration_disconnected_source_third_place_retires_pick() {
+    let mut engine = engine_with_caps(caps_both());
+    let mut boot_report = report2(
+        1,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w3", "out-b", 800),
+            sfact("w4", "out-c", 1600),
+        ],
+        None,
+        None,
+        "w1",
+    );
+    boot_report.screens.push(screen("out-c", 1600));
+    let boot = accepted(&mut engine, &boot_report);
+    let home_a = ring_ids(&boot, "out-a")[0].clone();
+    let mut migrate = report2(
+        2,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w3", "out-b", 800),
+            sfact("w4", "out-c", 1600),
+        ],
+        Some(2),
+        Some(WorldCommand::MigrateWorkspace {
+            source_output: OutputId("out-a".to_owned()),
+            target_output: OutputId("out-b".to_owned()),
+            workspace: crate::directional::WorkspaceId(home_a.clone()),
+        }),
+        "w1",
+    );
+    migrate.screens.push(screen("out-c", 1600));
+    let migrated = accepted(&mut engine, &migrate);
+    assert!(
+        migrated
+            .transfers
+            .iter()
+            .any(|t| matches!(&t.kind, crate::world_report::TransferKind::Migration)),
+        "setup: migration flight minted in owned mode: {:?}",
+        migrated.transfers
+    );
+    let mut absent = disconnected_report(
+        3,
+        vec![sfact("w3", "out-b", 800), sfact("w4", "out-c", 1700)],
+    );
+    absent.screens.push(screen("out-a", 0));
+    absent.inventory_complete = false;
+    absent.command_seq = Some(3);
+    absent.command = Some(WorldCommand::Focus {
+        window: crate::directional::WindowSubject::Window(WindowId("w1".to_owned())),
+    });
+    absent.focused_global = "w3".to_owned();
+    let frozen = accepted(&mut engine, &absent);
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("setup: explicit pick freezes at the migration target");
+    assert_eq!(pending.target.0, "w1", "setup: {frozen:?}");
+    assert_eq!(pending.output.0, "out-b");
+    assert_eq!(pending.workspace, home_a);
+    let mut calm = disconnected_report(
+        4,
+        vec![
+            sfact("w1", "out-a", 0),
+            sfact("w3", "out-b", 800),
+            sfact("w4", "out-c", 1700),
+        ],
+    );
+    calm.screens.push(screen("out-a", 0));
+    let kept = accepted(&mut engine, &calm);
+    assert_eq!(
+        kept.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("w1"),
+        "setup: calm keep at the flight source"
+    );
+    let dest_b = home_a.clone();
+    let mut third = disconnected_report(
+        5,
+        vec![
+            sfact("w1", "out-c", 1600),
+            sfact("w3", "out-b", 800),
+            sfact("w4", "out-c", 1700),
+        ],
+    );
+    third.member_attempts = vec![migration_attempt("op-2", "w1", &home_a, &dest_b)];
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        !engine
+            .world
+            .staged
+            .screens
+            .iter()
+            .any(|s| s.output.0 == "out-a")
+            && !engine
+                .world
+                .staged
+                .held_screens
+                .iter()
+                .any(|s| s.output.0 == "out-a"),
+        "setup: source output disconnected"
+    );
+    let home_c = engine
+        .world
+        .staged
+        .homing
+        .get(&WindowId("w1".to_owned()))
+        .cloned();
+    assert!(
+        home_c.as_ref().is_some_and(|home| home.output.0 == "out-c"),
+        "setup: member readable at a third place: {home_c:?}"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            flight.target.held
+                && matches!(
+                    &flight.target.kind,
+                    crate::world_report::TransferKind::Migration
+                )
+                && flight.members.iter().any(|m| m.0 == "w1")
+        }),
+        "setup: refusal holds the migration flight: {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|f| (f.target.operation_id.clone(), f.target.held))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        engine.world.focus.pending_focus, None,
+        "held third-place pick retires in level-triggered mode"
+    );
+    assert!(
+        reply.focus_request.is_none(),
+        "no dead pick republishes: {:?}",
+        reply.focus_request
+    );
+}
+
+// Genuinely displaced control: same owned follow, source output
+// disconnected, flight unheld, member readable at the frozen
+// destination scope. The pick survives source loss.
+#[test]
+fn level_unheld_follow_displaced_member_keeps_pick() {
+    let (mut engine, _home_a, _dest_b) = cross_follow_boot();
+    let mut gone = disconnected_report(
+        3,
+        vec![
+            sfact("w1", "out-b", 800),
+            sfact("w3", "out-b", 900),
+            sfact("w4", "out-c", 1700),
+        ],
+    );
+    gone.focused_global = "w1".to_owned();
+    let reply = accepted(&mut engine, &gone);
+    assert!(
+        !engine.world.settlement.retained.iter().any(|flight| {
+            flight.target.held
+                && matches!(
+                    &flight.target.kind,
+                    crate::world_report::TransferKind::Window(w) if w.0 == "w1"
+                )
+        }),
+        "setup: flight stays unheld"
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.as_str()),
+        Some("w1"),
+        "displaced member keeps its pick"
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("w1"),
+        "kept pick republishes"
+    );
+}
+
 // --- Captured-shape regressions (live devkit capture, 2026-12-25) ---
 // Shapes replayed from broker TEMP-DUMP captures of the private GNOME
 // devkit run: two virtual outputs, extension-inhibited (suppression
