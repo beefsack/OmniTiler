@@ -6192,3 +6192,212 @@ fn swap_refusal_after_disconnect_return_restores() {
         "disconnect/return: win-b home restored",
     );
 }
+
+/// Separate-report swap refusals: the first leg's rollback publishes
+/// a fallback view on its target while the peer leg is still in
+/// flight. The peer's later refusal must not read that internal
+/// fallback as a newer selection; both outputs restore. `first_a`
+/// picks which leg refuses first. Returns the final reply views.
+fn separate_refusals_restore(first_a: bool) -> (Option<String>, Option<String>) {
+    let (mut engine, ring_a, ring_b, windows) = swap_history_scene();
+    let (home_a, home_b) = (ring_a[0].clone(), ring_b[0].clone());
+    accepted(
+        &mut engine,
+        &report(
+            9,
+            9,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &home_b)),
+        ),
+    );
+    let refuse = |engine: &mut WorldEngine, seq: u64, a: bool| {
+        let mut refused = report(
+            seq,
+            seq,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            None,
+            None,
+        );
+        refused.member_attempts = vec![if a {
+            member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &home_a)
+        } else {
+            member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &home_b)
+        }];
+        accepted(engine, &refused)
+    };
+    let first = refuse(&mut engine, 10, first_a);
+    // Premise: peer stays shown; first target shows its ring spare.
+    let (first_target, spare) = if first_a {
+        ("out-b", &ring_b[1])
+    } else {
+        ("out-a", &ring_a[1])
+    };
+    assert_eq!(
+        view_of(&first, first_target).as_deref(),
+        Some(spare.as_str()),
+        "premise: fallback on first target"
+    );
+    let reply = refuse(&mut engine, 11, !first_a);
+    let views = (view_of(&reply, "out-a"), view_of(&reply, "out-b"));
+    assert_eq!(
+        views.0.as_deref(),
+        Some(home_a.as_str()),
+        "out-a restored: views={:?} rings={:?}",
+        engine.world.workspace.views,
+        engine.world.workspace.mapping
+    );
+    assert_eq!(
+        views.1.as_deref(),
+        Some(home_b.as_str()),
+        "out-b restored: views={:?} rings={:?}",
+        engine.world.workspace.views,
+        engine.world.workspace.mapping
+    );
+    views
+}
+
+#[test]
+fn global_unique_swap_separate_refusals_a_first_restores() {
+    separate_refusals_restore(true);
+}
+
+#[test]
+fn global_unique_swap_separate_refusals_b_first_restores() {
+    separate_refusals_restore(false);
+}
+
+/// A genuine newer selection between the two refusal reports must
+/// survive the second rollback.
+#[test]
+fn global_unique_swap_separate_refusals_genuine_newer_selection_survives() {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+    );
+    let (home_a, home_b) = (
+        view_of(&first, "out-a").unwrap(),
+        view_of(&first, "out-b").unwrap(),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(4, 4, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &home_b)),
+        ),
+    );
+    let mut refused = report(6, 6, two_screens(), windows.clone(), vec![], "", None, None);
+    refused.member_attempts = vec![member_refused_swap(
+        "op-20-swap-a",
+        "win-a",
+        "out-a",
+        "out-b",
+        &home_a,
+    )];
+    let first = accepted(&mut engine, &refused);
+    let fallback = view_of(&first, "out-b").expect("fallback on out-b");
+    // Newcomer on out-b mints a distinct trailing workspace; the
+    // user then selects it: a genuine newer selection.
+    let mut with_new = windows.clone();
+    with_new.push(fact("win-c", "out-b", 900));
+    accepted(
+        &mut engine,
+        &report(
+            7,
+            7,
+            two_screens(),
+            with_new.clone(),
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    );
+    let genuine = engine.world.workspace.mapping["out-b"]
+        .iter()
+        .find(|id| **id != fallback && **id != home_b)
+        .cloned()
+        .expect("distinct out-b workspace");
+    let selected = accepted(
+        &mut engine,
+        &report(
+            8,
+            8,
+            two_screens(),
+            with_new.clone(),
+            vec![],
+            "",
+            Some(21),
+            Some(swap_command("out-b", &genuine)),
+        ),
+    );
+    assert_eq!(
+        view_of(&selected, "out-b").as_deref(),
+        Some(genuine.as_str()),
+        "premise: genuine selection executed"
+    );
+    let mut refused = report(9, 9, two_screens(), with_new, vec![], "", None, None);
+    refused.member_attempts = vec![member_refused_swap(
+        "op-20-swap-b",
+        "win-b",
+        "out-b",
+        "out-a",
+        &home_b,
+    )];
+    let reply = accepted(&mut engine, &refused);
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(genuine.as_str()),
+        "genuine selection survives; views={:?}",
+        engine.world.workspace.views
+    );
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(home_a.as_str()),
+        "peer output restores"
+    );
+}

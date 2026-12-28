@@ -46,6 +46,7 @@ impl WorldTransaction<'_> {
         // retained swap leg can guard are copied; with no swap leg
         // pending the snapshot stays empty and nothing allocates.
         self.scratch.swap_guard_views.clear();
+        self.scratch.swap_peer_fallbacks.clear();
         let retained = &self.world.settlement.retained;
         let views = &self.world.workspace.views;
         for transfer in retained.iter().filter(|transfer| transfer.swap.is_some()) {
@@ -612,6 +613,19 @@ impl WorldTransaction<'_> {
                 }
                 TransferKind::Migration => {
                     self.settle_migration(retained, &mut keep);
+                }
+            }
+        }
+        // Stamp peer-rollback fallbacks recorded this pass onto
+        // the still-live peer flights, whatever order the legs
+        // were processed in.
+        if !self.scratch.swap_peer_fallbacks.is_empty() {
+            for transfer in &mut keep {
+                if let Some(flight) = &mut transfer.swap {
+                    let key = (flight.parent_op.clone(), transfer.source_output.0.clone());
+                    if let Some(view) = self.scratch.swap_peer_fallbacks.get(&key) {
+                        flight.peer_rollback_view_on_source = Some(view.clone());
+                    }
                 }
             }
         }

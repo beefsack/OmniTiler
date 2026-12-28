@@ -84,6 +84,12 @@ pub(crate) struct TransactionScratch {
     /// pass is settlement's own doing, never a newer selection
     /// owning the output.
     pub(crate) swap_guard_views: std::collections::BTreeMap<String, String>,
+    /// Fallback views published by swap legs rolling back this
+    /// pass, keyed by (parent swap operation, peer leg's source
+    /// output). Applied to the still-live peer flights when the
+    /// pass's retained list is reassembled, so a later report's
+    /// guard reads the stamp on the flight itself.
+    pub(crate) swap_peer_fallbacks: std::collections::BTreeMap<(String, String), String>,
 }
 
 impl TransactionScratch {

@@ -89,6 +89,12 @@ pub(crate) struct SwapFlight {
     pub(crate) parent_target_output: OutputId,
     pub(crate) parent_target_workspace: String,
     pub(crate) peer_workspace: String,
+    /// View the peer leg's rollback published on this leg's source
+    /// output while this leg was still in flight (an earlier
+    /// report). That exact view is settlement's own fallback,
+    /// never a newer selection owning the output. Stamped onto
+    /// this flight by the peer rollback; `None` until then.
+    pub(crate) peer_rollback_view_on_source: Option<String>,
     /// Whether the peer side minted its own migration leg at commit.
     /// False only on a sole half-empty leg (the empty peer side has
     /// no flight): that leg's rollback un-swaps the peer's ring

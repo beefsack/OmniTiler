@@ -431,11 +431,20 @@ impl WorldTransaction<'_> {
                 // back to the committed view and must not block
                 // rollback. Ordinary migrations are not guarded here.
                 let swap = retained.swap.clone();
+                // The peer leg's own rollback fallback on this
+                // source output (stamped on this flight in an
+                // earlier report) is not a newer selection.
                 let mut source_guarded = swap.as_ref().is_some_and(|flight| {
                     self.scratch
                         .swap_guard_views
                         .get(&retained.source_output.0)
-                        .is_some_and(|view| view != &flight.peer_workspace)
+                        .is_some_and(|view| {
+                            view != &flight.peer_workspace
+                                && flight
+                                    .peer_rollback_view_on_source
+                                    .as_ref()
+                                    .is_none_or(|fallback| fallback != view)
+                        })
                 });
                 let mut target_guarded = swap.as_ref().is_some_and(|_| {
                     self.scratch
@@ -609,6 +618,7 @@ impl WorldTransaction<'_> {
                             .is_some_and(|ring| ring.iter().any(|id| id == view))
                     })
                     .unwrap_or_else(|| ws.clone());
+                let mut published_target: Option<String> = None;
                 if !source_guarded {
                     // Valid restore/fallback: never publish a source
                     // view outside the source ring (a moved-away
@@ -642,6 +652,7 @@ impl WorldTransaction<'_> {
                             .get(&retained.target.target_output.0)
                             .is_some_and(|ring| ring.iter().any(|id| id == &prev_target));
                         if known {
+                            published_target = Some(prev_target.clone());
                             self.world
                                 .workspace
                                 .views
@@ -655,6 +666,7 @@ impl WorldTransaction<'_> {
                                 .cloned()
                                 .unwrap_or_default();
                             if let Some(head) = target_ring.first().cloned() {
+                                published_target = Some(head.clone());
                                 self.world
                                     .workspace
                                     .views
@@ -675,6 +687,7 @@ impl WorldTransaction<'_> {
                             .cloned()
                             .unwrap_or_default();
                         if let Some(head) = target_ring.first().cloned() {
+                            published_target = Some(head.clone());
                             self.world
                                 .workspace
                                 .views
@@ -686,6 +699,22 @@ impl WorldTransaction<'_> {
                                 .remove(&retained.target.target_output.0);
                         }
                     }
+                }
+                // Stamp the still-live peer flight (applied when
+                // the retained list reassembles): this target is
+                // the peer leg's source, so the peer must not read
+                // this fallback as a newer selection later.
+                if let Some(flight) = &swap
+                    && flight.peer_has_flight
+                    && let Some(view) = &published_target
+                {
+                    self.scratch.swap_peer_fallbacks.insert(
+                        (
+                            flight.parent_op.clone(),
+                            retained.target.target_output.0.clone(),
+                        ),
+                        view.clone(),
+                    );
                 }
                 let source_ring = self
                     .world
