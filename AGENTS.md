@@ -8,7 +8,7 @@
 
 - Reference WM and KWin sources are cloned as sibling directories of this
   repository. Search them locally at the pin cited by the docs with
-  `git show <pin>:<path>`, `git grep <pattern> <pin>`, or a worktree instead
+  `git show <pin>:<path>` or `git grep <pattern> <pin>` instead
   of web-fetching source files. Web links remain fine as citations in records.
 - Add a missing source clone as a sibling directory with full history.
 - Before reading reference WM source to answer a behaviour question, check the
@@ -72,6 +72,10 @@
 - Work directly on `main`. Feature, port and WIP branches diverge from
   parallel platform work and cause merge conflicts, so create one only in
   exceptional circumstances and with explicit user approval.
+- Work in the main checkout, one writer at a time. Don't create clones or
+  worktrees of this repository without explicit user approval. Temporary
+  exports for testing a commit are fine if the script deletes them when it
+  finishes.
 
 ## Repository Records
 
