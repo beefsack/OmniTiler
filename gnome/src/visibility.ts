@@ -397,6 +397,7 @@ export class GnomeVisibility {
                         this.showFamilyContaining(win);
                     } catch (error) { void error; }
                 }
+                this.refreshHeldHideBaseline(win);
             }
             return false;
         };
@@ -420,6 +421,7 @@ export class GnomeVisibility {
             try {
                 this.showFamilyContaining(win);
             } catch (error) { void error; }
+            this.refreshHeldHideBaseline(win);
         }
     }
 
@@ -461,12 +463,20 @@ export class GnomeVisibility {
         entry.timerId = null;
         const wasLedgered = entry.ledgered && this.ledger.has(win);
         this.dropHeld(win);
-        if (wasLedgered && this.familyHiddenState(win) === "hidden") {
-            return;
+        if (!(wasLedgered && this.familyHiddenState(win) === "hidden")) {
+            try {
+                this.showFamilyContaining(win);
+            } catch (error) { void error; }
         }
-        try {
-            this.showFamilyContaining(win);
-        } catch (error) { void error; }
+        this.refreshHeldHideBaseline(win);
+    }
+
+    private refreshHeldHideBaseline(win: WindowLike): void {
+        // A completed hold can leave the window inhibited. Discard
+        // the hold-time baseline, which can predate startup user-time.
+        if (this.ledger.has(win)) {
+            this.ledgerAdd(win);
+        }
     }
 
     // Cancel only a pending deferred mapped release: the
@@ -639,6 +649,10 @@ export class GnomeVisibility {
         // Rolled-back hides returned earlier, bound intact.
         for (const member of members) {
             if (!this.dead.has(member) && this.held.has(member)) {
+                // Refresh the baseline on conversion: a member
+                // skipped above kept its hold-time snapshot,
+                // which may predate its startup user-time.
+                this.ledgerAdd(member);
                 this.dropHeld(member);
             }
         }

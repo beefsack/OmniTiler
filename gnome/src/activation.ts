@@ -61,7 +61,11 @@ export class GnomeHiddenActivation {
         this.forgetWindow(win);
     };
     private pending: PendingPick | null = null;
-    private awaiting: AwaitingAnswer | null = null;
+    // One fallback per picked window, bounded by the ledger:
+    // a second pick never cancels an unrelated window's
+    // unanswered fallback. Entries die with their hide
+    // episode (forgetWindow / onLedgerDrop / cancelPending).
+    private readonly awaiting = new Map<WindowLike, AwaitingAnswer>();
     private counter = 0;
     private disposed = false;
 
@@ -94,8 +98,8 @@ export class GnomeHiddenActivation {
         if (!newerThanHide(value, hideTime) || aheadOf32(value, now)) {
             return;
         }
-        // Last queued pick wins; a submitted pick keeps its
-        // fallback until this one submits and replaces it.
+        // Last queued pick wins for submission; an already
+        // submitted pick keeps its own fallback (see awaiting).
         this.cancelPendingPick();
         const entry: PendingPick = { win, generation: this.state.settingsGeneration, idleId: null };
         this.pending = entry;
@@ -123,16 +127,16 @@ export class GnomeHiddenActivation {
         if (this.pending?.win === win) {
             this.cancelPendingPick();
         }
-        if (this.awaiting?.win === win) {
-            this.cancelAwaiting();
-        }
+        this.cancelAwaiting(win);
     }
 
     // Generation loss, lock, release fences: everything
     // pending and unanswered is dropped, sources removed.
     cancelPending(): void {
         this.cancelPendingPick();
-        this.cancelAwaiting();
+        for (const win of this.awaiting.keys()) {
+            this.cancelAwaiting(win);
+        }
     }
 
     dispose(): void {
@@ -151,21 +155,22 @@ export class GnomeHiddenActivation {
         sent: readonly { readonly token: string }[],
         results: readonly WorldInlineResult[] | undefined,
     ): void {
-        const awaiting = this.awaiting;
-        if (awaiting === null) {
+        if (results === undefined || results.length === 0) {
             return;
         }
-        const index = sent.findIndex((entry) => entry.token === awaiting.token);
-        if (index < 0) {
-            return;
-        }
-        const result = results?.[index];
-        if (result === undefined || result.outcome === "not-run") {
-            return;
-        }
-        this.cancelAwaiting();
-        if (result.outcome === "failed" || result.result?.op === "rejected") {
-            this.state.log.debug("event=hidden-activation-refused");
+        for (const awaiting of this.awaiting.values()) {
+            const index = sent.findIndex((entry) => entry.token === awaiting.token);
+            if (index < 0) {
+                continue;
+            }
+            const result = results[index];
+            if (result === undefined || result.outcome === "not-run") {
+                continue;
+            }
+            this.cancelAwaiting(awaiting.win);
+            if (result.outcome === "failed" || result.result?.op === "rejected") {
+                this.state.log.debug("event=hidden-activation-refused");
+            }
         }
     }
 
@@ -204,9 +209,11 @@ export class GnomeHiddenActivation {
     }
 
     private armFallback(win: WindowLike, token: string, generation: number): void {
-        this.cancelAwaiting();
+        // A re-pick of the same window replaces only its own
+        // fallback; other windows' unanswered picks stay armed.
+        this.cancelAwaiting(win);
         const awaiting: AwaitingAnswer = { win, token, generation, timerId: null };
-        this.awaiting = awaiting;
+        this.awaiting.set(win, awaiting);
         let id: number | null = null;
         try {
             id = GLib.timeout_add(
@@ -227,10 +234,10 @@ export class GnomeHiddenActivation {
     }
 
     private fallbackFired(awaiting: AwaitingAnswer): void {
-        if (this.awaiting !== awaiting) {
+        if (this.awaiting.get(awaiting.win) !== awaiting) {
             return;
         }
-        this.awaiting = null;
+        this.awaiting.delete(awaiting.win);
         awaiting.timerId = null;
         if (this.disposed || this.state.disposed
             || awaiting.generation !== this.state.settingsGeneration
@@ -274,13 +281,14 @@ export class GnomeHiddenActivation {
         }
     }
 
-    private cancelAwaiting(): void {
-        const awaiting = this.awaiting;
-        this.awaiting = null;
-        if (awaiting !== null) {
-            this.removeSource(awaiting.timerId);
-            awaiting.timerId = null;
+    private cancelAwaiting(win: WindowLike): void {
+        const awaiting = this.awaiting.get(win);
+        if (awaiting === undefined) {
+            return;
         }
+        this.awaiting.delete(win);
+        this.removeSource(awaiting.timerId);
+        awaiting.timerId = null;
     }
 
     private removeSource(id: number | null): void {

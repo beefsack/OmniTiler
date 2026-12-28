@@ -17,7 +17,7 @@ import OmnitilerExtension from "../src/extension";
 import { buildLiveIndex, fenceLocalAuthority, requestBind } from "../src/capture-loop";
 import type { RuntimeState } from "../src/runtime-state";
 import { OWNED_DEV_ENV_KEY, advanceCounter, armOwnedVisibility, cancelShowSettleWait, ownedIntentReady } from "../src/runtime-state";
-import { __flushGlue, __setMonotonicMs } from "./gjs/GLib";
+import GLibFake, { __flushGlue, __setMonotonicMs } from "./gjs/GLib";
 import { __appearPlanner, __completeNextPlannerCall, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
 import { __fireOverview, __fireSessionUpdated, __resetMain, __setSessionLocked, layoutManager, overview, sessionMode } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
@@ -3272,6 +3272,24 @@ describe("owned hidden-window activation (section 6)", () => {
         await flushMicrotasks();
     }
 
+    // A committed reply showing the dep family whose only
+    // positional result is not-run: the inline fence commits
+    // it, but noteAnswers treats not-run as no answer.
+    async function answerShownNotRun(rig: Rig): Promise<void> {
+        const obs = String(actObs += 1);
+        await acceptCapture({
+            windows: [
+                visRow("71", rig.out, rig.ws, false, null),
+                visRow("73", rig.out, rig.ws, true, [0, 300, 200, 200]),
+            ],
+            ...actWsRows(rig),
+            obs,
+            inlineResults: [{ outcome: "not-run" }],
+        });
+        rig.display.modelShowPass();
+        await flushMicrotasks();
+    }
+
     // Core accepts focus{73}: dep family enters shown, arr exits.
     async function answerSwitch(rig: Rig): Promise<void> {
         const obs = String(actObs += 1);
@@ -3713,6 +3731,300 @@ describe("owned hidden-window activation (section 6)", () => {
         }
     });
 
+    it("held newcomer converted by a family hide refreshes its baseline: its startup user-time is not a pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const newcomer = new FakeWindow(
+                75, "App", { x: 400, y: 0, width: 150, height: 150 },
+                rig.display.manager.workspaces[0] as WorkspaceLike,
+            );
+            // Created before Mutter sets its startup user-time:
+            // the hold snapshots the unset 0 baseline.
+            rig.display.addWindow(newcomer);
+            rig.display.fire("window-created", rig.display as never, newcomer as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(newcomer as unknown as WindowLike), true, "newcomer held");
+            assert.equal(rig.state.visibility?.hideUserTimeOf(newcomer as unknown as WindowLike), 0, "hold baseline is the unset startup value");
+            // Mutter sets the startup user-time while held; the
+            // hold swallows it as a pick.
+            assert.equal(mutterSetUserTime(rig, newcomer, 19000), true);
+            newcomer.fire("notify::user-time");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            // A landed family hide converts the hold into a
+            // ledger hide: the baseline must refresh to the
+            // startup value, or an equal rewrite reads newer.
+            assert.equal(rig.state.visibility?.hideFamilyContaining(newcomer as unknown as WindowLike), true, "family hide lands on the held newcomer");
+            assert.equal(rig.state.visibility?.isHeldNewcomer(newcomer as unknown as WindowLike), false, "conversion drops the hold");
+            assert.equal(rig.state.visibility?.isLedgered(newcomer as unknown as WindowLike), true, "converted newcomer is ledger-hidden");
+            // meta_window_set_user_time with the equal value
+            // still fires notify::user-time in Mutter.
+            assert.equal(mutterSetUserTime(rig, newcomer, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "startup user-time arms no fallback after conversion");
+            // Paired positive: a genuinely newer value is a pick.
+            assert.equal(mutterSetUserTime(rig, newcomer, 19500), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "75" }],
+                "newer user-time after conversion still attempts focus",
+            );
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("held dialog kept hidden at its deadline refreshes its baseline: its startup user-time is not a pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const dialog = new FakeWindow(
+                76, "App", { x: 400, y: 0, width: 150, height: 150 },
+                rig.display.manager.workspaces[0] as WorkspaceLike,
+            );
+            dialog.windowType = 4;
+            dialog.transientForWin = rig.depP as unknown as WindowLike;
+            rig.display.addWindow(dialog);
+            rig.display.fire("window-created", rig.display as never, dialog as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), true, "dialog held");
+            assert.equal(rig.state.visibility?.hideUserTimeOf(dialog as unknown as WindowLike), 0, "hold baseline is the unset startup value");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            // The 2 s deadline fires under its hidden parent
+            // (depP stands ledger-hidden after converge): the
+            // dialog stays ledger-hidden and the baseline must
+            // refresh to the startup value.
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), false, "deadline drops the hold");
+            assert.equal(rig.state.visibility?.isLedgered(dialog as unknown as WindowLike), true, "dialog stays ledger-hidden under its parent");
+            assert.equal(dialog.mappedInhibitCount, 1, "deadline did not release the dialog");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "startup user-time arms no fallback after the deadline");
+            // Paired positive: a genuinely newer value is a pick.
+            assert.equal(mutterSetUserTime(rig, dialog, 19500), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "76" }],
+                "newer user-time after the deadline still attempts focus",
+            );
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("held dialog left ledger-hidden by a failed deadline release refreshes its baseline: its startup user-time is not a pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const dialog = new FakeWindow(
+                79, "App", { x: 400, y: 0, width: 150, height: 150 },
+                rig.display.manager.workspaces[0] as WorkspaceLike,
+            );
+            dialog.windowType = 4;
+            dialog.transientForWin = rig.arrP as unknown as WindowLike;
+            rig.display.addWindow(dialog);
+            rig.display.fire("window-created", rig.display as never, dialog as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), true, "dialog held");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            // The deadline releases into the shown family, but
+            // the dialog's uninhibit throws once: it stays
+            // ledger-hidden, a hold conversion by failed release.
+            const realUninhibit = dialog.uninhibit_mapped.bind(dialog);
+            let strikes = 1;
+            dialog.uninhibit_mapped = (): void => {
+                if (strikes > 0) {
+                    strikes -= 1;
+                    throw new Error("uninhibit refused");
+                }
+                realUninhibit();
+            };
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), false, "deadline drops the hold");
+            assert.equal(rig.state.visibility?.isLedgered(dialog as unknown as WindowLike), true, "failed release leaves the dialog ledger-hidden");
+            assert.equal(dialog.mappedInhibitCount, 1, "dialog was never released");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "startup user-time arms no fallback after failed deadline release");
+            assert.equal(mutterSetUserTime(rig, dialog, 19500), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "79" }],
+                "newer user-time after failed deadline release still attempts focus",
+            );
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("held dialog hidden by the deferred mapped fire refreshes its baseline: its startup user-time is not a pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const dialog = new FakeWindow(
+                77, "App", { x: 400, y: 0, width: 150, height: 150 },
+                rig.display.manager.workspaces[0] as WorkspaceLike,
+            );
+            dialog.windowType = 4;
+            dialog.transientForWin = rig.depP as unknown as WindowLike;
+            // The parent link reads unreadable at mapped time
+            // (family unknown, so the release defers), then
+            // recovers before the deferred fire.
+            let linkBroken = true;
+            const realTransient = dialog.get_transient_for.bind(dialog);
+            dialog.get_transient_for = (): WindowLike | null => {
+                if (linkBroken) {
+                    throw new Error("parent link unreadable");
+                }
+                return realTransient();
+            };
+            rig.display.addWindow(dialog);
+            rig.display.fire("window-created", rig.display as never, dialog as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), true, "dialog held");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            dialog.fire("notify::mapped", dialog as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), true, "mapped release deferred while the family is unknown");
+            // The link recovers under the still ledger-hidden
+            // depP before the redraw fire: the fire keeps the
+            // dialog ledger-hidden, converting the hold.
+            linkBroken = false;
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), false, "deferred fire drops the hold");
+            assert.equal(rig.state.visibility?.isLedgered(dialog as unknown as WindowLike), true, "dialog stays ledger-hidden under its parent");
+            assert.equal(dialog.mappedInhibitCount, 1, "deferred fire did not release the dialog");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "startup user-time arms no fallback after mapped-fire conversion");
+            assert.equal(mutterSetUserTime(rig, dialog, 19500), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "77" }],
+                "newer user-time after mapped-fire conversion still attempts focus",
+            );
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("held dialog converted on the no-scheduler mapped path refreshes its baseline when the release fails", async () => {
+        const rig = await setup();
+        const realIdleAdd = GLibFake.idle_add;
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const dialog = new FakeWindow(
+                78, "App", { x: 400, y: 0, width: 150, height: 150 },
+                rig.display.manager.workspaces[0] as WorkspaceLike,
+            );
+            dialog.windowType = 4;
+            dialog.transientForWin = rig.depP as unknown as WindowLike;
+            let linkBroken = false;
+            const realTransient = dialog.get_transient_for.bind(dialog);
+            dialog.get_transient_for = (): WindowLike | null => {
+                if (linkBroken) {
+                    throw new Error("parent link unreadable");
+                }
+                return realTransient();
+            };
+            rig.display.addWindow(dialog);
+            rig.display.fire("window-created", rig.display as never, dialog as never);
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), true, "dialog held");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assertNoFocusSubmitted(rig);
+            // Break the parent link only now (the creation
+            // capture has built with it intact).
+            linkBroken = true;
+            // No scheduler this turn: the laters chain throws
+            // and idle_add fails (healing the parent link as it
+            // does), so mapped releases immediately. The
+            // dialog's uninhibit then throws once, leaving it
+            // ledger-hidden: a hold conversion by failed release.
+            Object.defineProperty(rig.display, "get_compositor", {
+                value: (): never => { throw new Error("laters chain gone"); },
+                configurable: true,
+            });
+            GLibFake.idle_add = (): number => {
+                linkBroken = false;
+                throw new Error("idle_add unavailable");
+            };
+            const realUninhibit = dialog.uninhibit_mapped.bind(dialog);
+            let strikes = 1;
+            dialog.uninhibit_mapped = (): void => {
+                if (strikes > 0) {
+                    strikes -= 1;
+                    throw new Error("uninhibit refused");
+                }
+                realUninhibit();
+            };
+            dialog.fire("notify::mapped", dialog as never);
+            GLibFake.idle_add = realIdleAdd;
+            assert.equal(rig.state.visibility?.isHeldNewcomer(dialog as unknown as WindowLike), false, "immediate mapped release drops the hold");
+            assert.equal(rig.state.visibility?.isLedgered(dialog as unknown as WindowLike), true, "failed release leaves the dialog ledger-hidden");
+            assert.equal(dialog.mappedInhibitCount, 1, "dialog was never released");
+            assert.equal(mutterSetUserTime(rig, dialog, 19000), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(rig.state.visibility?.hideUserTimeOf(dialog as unknown as WindowLike), 19000, "immediate-path conversion refreshed the baseline");
+            assertNoFocusSubmitted(rig);
+            assert.equal(activationTimeouts(), 0, "startup user-time arms no fallback after immediate-path conversion");
+            assert.equal(mutterSetUserTime(rig, dialog, 19500), true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "78" }],
+                "newer user-time after immediate-path conversion still attempts focus",
+            );
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            GLibFake.idle_add = realIdleAdd;
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
     it("a committed reply with no positional result is no answer: the fallback stays armed", async () => {
         const rig = await setup();
         try {
@@ -3763,16 +4075,15 @@ describe("owned hidden-window activation (section 6)", () => {
             const body = await awaitPendingCapture(rig);
             assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
             assert.equal(activationTimeouts(), 1, "fallback armed at submission");
-            await answerNoResults(rig);
-            assert.equal(activationTimeouts(), 1, "missing result keeps the fallback armed");
-            // Core shows the family normally (ledger drop ends
-            // the pick's hide episode), then hides it again on
-            // the same generation: a new episode. The missing
-            // result left the entry unretired, so it re-presents
-            // on the next capture and core answers it there.
-            const shownBody = await awaitPendingCapture(rig);
-            assert.deepEqual(inlineCommandsOf(shownBody), [{ op: "focus", win: "73" }], "unretired entry re-presents");
-            await answerSwitch(rig);
+            // Normal show on this reply carrying only a
+            // not-run positional result for the pick: the
+            // inline fence commits the reply, but noteAnswers
+            // treats not-run as no answer and cannot cancel
+            // the fallback, so only the ledger drop on show
+            // can. (A reply with no inline lane at all would
+            // fail the fence for this sent command, and a
+            // ready result would cancel via noteAnswers.)
+            await answerShownNotRun(rig);
             assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 }, "family shown normally");
             assert.equal(activationTimeouts(), 0, "ledger drop cancelled the stale fallback");
             rig.display.fire("notify::focus-window");
@@ -3849,6 +4160,118 @@ describe("owned hidden-window activation (section 6)", () => {
             assert.deepEqual(rig.display.inhibitViolations, []);
         } finally {
             rig.state.commandQueue.length = 0;
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("second hidden pick does not cancel the first pick's unanswered fallback", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const seen: string[] = [];
+            for (const win of [rig.depP, rig.depD]) {
+                const original = win.uninhibit_mapped.bind(win);
+                win.uninhibit_mapped = (): void => {
+                    seen.push(`uninhibit:${win.stableSequence}`);
+                    original();
+                };
+            }
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            let body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }], "first flight carries only the first pick");
+            assert.equal(activationTimeouts(), 1, "first pick fallback armed");
+            const firstToken = rig.state.commandQueue[0]?.token;
+            assert.match(firstToken ?? "", /^hidden-activation:73:/, "first queued command is the 73 pick");
+            // Second pick of another hidden window before the
+            // first flight is answered: submitting it must not
+            // cancel the first window's fallback.
+            assert.equal(mutterActivate(rig, rig.depD, 19100, 20000), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(activationTimeouts(), 2, "both unanswered fallbacks stay armed");
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => [entry.command, entry.token]),
+                [
+                    [{ op: "focus", win: "73" }, firstToken],
+                    [{ op: "focus", win: "74" }, rig.state.commandQueue[1]?.token],
+                ],
+                "both picks queued in order, first pick still ahead",
+            );
+            const secondToken = rig.state.commandQueue[1]?.token;
+            assert.match(secondToken ?? "", /^hidden-activation:74:/, "second queued command is the 74 pick");
+            // First flight commits with a positional not-run for
+            // its sole command (73): no answer, fallback stays.
+            const obs = String(actObs += 1);
+            await acceptCapture({
+                windows: [
+                    visRow("71", rig.out, rig.ws, true, [0, 0, 200, 200]),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ],
+                ...actWsRows(rig),
+                obs,
+                inlineResults: [{ outcome: "not-run" }],
+            });
+            rig.display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(activationTimeouts(), 2, "not-run answers neither pick");
+            // The committed first flight retired the 73 command;
+            // the follow-up flight carries only the second pick.
+            assert.deepEqual(
+                rig.state.commandQueue.map((entry) => entry.token),
+                [secondToken],
+                "only the second pick remains queued",
+            );
+            body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "74" }], "second flight carries only the second pick");
+            // Prompt refusal answers only the second pick (its
+            // sole positional result); the first fallback survives.
+            await answerRefusal(rig);
+            assert.equal(activationTimeouts(), 1, "refusal cancels only the second pick's fallback");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 1, depD: 1 }, "still hidden while the first pick is unanswered");
+            fireActivationTimeouts();
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 }, "first pick fallback still releases its family");
+            assert.deepEqual(seen, ["uninhibit:74", "uninhibit:73"], "surviving fallback releases the family exactly once, deepest first");
+            assert.equal(activationTimeouts(), 0, "no fallback left armed");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("same-family picks: a normal show cancels every per-window fallback via ledger drop", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            let body = await awaitPendingCapture(rig);
+            assert.deepEqual(inlineCommandsOf(body), [{ op: "focus", win: "73" }]);
+            assert.equal(mutterActivate(rig, rig.depD, 19100, 20000), "raised");
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(activationTimeouts(), 2, "parent and dialog fallbacks both armed");
+            await answerNoResults(rig);
+            assert.equal(activationTimeouts(), 2, "missing result keeps both fallbacks armed");
+            assert.ok(
+                rig.state.commandQueue.some((entry) => entry.command.op === "focus" && entry.command.win === "74"),
+                "second pick is queued on the follow-up flight",
+            );
+            // Normal show carrying only a not-run result for the
+            // in-flight pick: noteAnswers cannot cancel either, so
+            // only the per-window ledger drops can.
+            await answerShownNotRun(rig);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 }, "family shown normally");
+            assert.equal(activationTimeouts(), 0, "ledger drops cancelled both fallbacks");
+            fireActivationTimeouts();
+            __flushGlue();
+            await flushMicrotasks();
+            await settleCaptures(rig);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 }, "cancelled fallbacks changed nothing after the show");
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);
         }
