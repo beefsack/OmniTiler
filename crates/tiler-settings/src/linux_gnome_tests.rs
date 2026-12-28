@@ -1447,6 +1447,14 @@ fn workspaces_field_label_and_read_failure_severity() {
     assert_eq!(item.severity, HealthSeverity::Advisory);
 }
 
+// This slot race is tested at the spawn/claim seam rather than
+// through `DBusExtensionInfoResolver` because the resolver's
+// session build always dials the session bus: a build worker
+// gated mid-flight cannot be staged through the resolver entry
+// without a live desktop (or a wedged bus), so the slot-clearing
+// invariant is pinned directly here. The resolver-entry gate and
+// deadline behaviour is covered by the tests below, which use
+// this seam only to hold the slot while the real entry runs.
 #[test]
 fn extension_build_slot_is_owned_and_cleared_by_the_worker() {
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -1457,12 +1465,17 @@ fn extension_build_slot_is_owned_and_cleared_by_the_worker() {
     // determined by the gate.
     let (started_sender, started_receiver) = mpsc::channel::<()>();
     let (gate_sender, gate_receiver) = mpsc::channel::<()>();
-    let receiver = spawn_extension_build(Instant::now() + Duration::from_secs(30), move || {
-        started_sender.send(()).expect("started signal");
-        // Release is a send or the gate sender dropping.
-        gate_receiver.recv().ok();
-        7_u8
-    })
+    let receiver = spawn_extension_build(
+        Instant::now() + Duration::from_secs(30),
+        &|| true,
+        move || {
+            started_sender.send(()).expect("started signal");
+            // Release is a send or the gate sender dropping.
+            gate_receiver.recv().ok();
+            7_u8
+        },
+    )
+    .expect("gate open")
     .expect("spawn gated build");
     started_receiver.recv().expect("worker started");
     // The slot was claimed before the spawn returned.
@@ -1477,9 +1490,9 @@ fn extension_build_slot_is_owned_and_cleared_by_the_worker() {
     ));
     // A concurrent caller waits for the in-flight build instead of
     // getting a false no-discovery result.
-    let (claimed_sender, claimed_receiver) = mpsc::channel::<bool>();
+    let (claimed_sender, claimed_receiver) = mpsc::channel::<Result<bool, ()>>();
     let waiter = std::thread::spawn(move || {
-        let claimed = claim_extension_build(Instant::now() + Duration::from_secs(30));
+        let claimed = claim_extension_build(Instant::now() + Duration::from_secs(30), &|| true);
         claimed_sender.send(claimed).expect("claimed signal");
     });
     assert!(matches!(
@@ -1488,17 +1501,413 @@ fn extension_build_slot_is_owned_and_cleared_by_the_worker() {
     ));
     drop(gate_sender);
     assert_eq!(receiver.recv().expect("build result"), 7);
-    assert!(claimed_receiver.recv().expect("waiter claim"));
+    assert_eq!(claimed_receiver.recv().expect("waiter claim"), Ok(true));
     waiter.join().expect("waiter thread");
     // The waiter now holds the slot with no worker behind it; give
     // it back for other tests.
     EXTENSION_BUILD_IN_FLIGHT.store(false, AtomicOrdering::SeqCst);
     // A panicking worker still clears the slot (drop guard drops
     // before the sender, so the disconnect below happens after).
-    let panicking = spawn_extension_build(Instant::now() + Duration::from_secs(30), || -> u8 {
-        panic!("extension build boom")
-    })
+    let panicking = spawn_extension_build(
+        Instant::now() + Duration::from_secs(30),
+        &|| true,
+        || -> u8 { panic!("extension build boom") },
+    )
+    .expect("gate open")
     .expect("spawn panicking build");
     assert!(matches!(panicking.recv(), Err(mpsc::RecvError)));
     assert!(!EXTENSION_BUILD_IN_FLIGHT.load(AtomicOrdering::SeqCst));
+}
+
+// Resolver-entry regressions run in a re-execed child process
+// (run_child): the build slot is a process static, so isolation
+// keeps them from racing the parent-process slot test at default
+// threading, and the child's environment is the only safe way to
+// point the session resolver at a private bus (this crate forbids
+// the unsafe that env::set_var needs). The seam worker below
+// only holds the slot; the code under assertion is the resolver.
+const CHILD_ENV: &str = "OMNITILER_EXTENSION_TEST_CHILD";
+/// Bus directory handed to the slow child: it derives its
+/// `ready`/`release`/`dispatched` marker files from this.
+const DIR_ENV: &str = "OMNITILER_EXTENSION_TEST_DIR";
+const TEST_EXTENSION_PATH: &str = "/tmp/omnitiler-test-extension";
+
+struct FakeExtensionInfo {
+    delay: Duration,
+    dispatched: Option<PathBuf>,
+}
+
+#[zbus::interface(name = "org.gnome.Shell.Extensions")]
+impl FakeExtensionInfo {
+    #[zbus(name = "GetExtensionInfo")]
+    fn get_extension_info(&self, _uuid: String) -> HashMap<String, zbus::zvariant::OwnedValue> {
+        if let Some(file) = &self.dispatched {
+            let _ = std::fs::write(file, b"dispatched");
+        }
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        HashMap::from([(
+            "path".to_owned(),
+            zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(TEST_EXTENSION_PATH))
+                .expect("owned path value"),
+        )])
+    }
+}
+
+/// A spawned child that is killed and reaped on drop, including
+/// on panic paths (a failed ready wait, a startup failure);
+/// optionally removes its directory afterwards. Shared by the
+/// bus daemon and the re-execed resolver child.
+struct ReapedChild {
+    // `Option` so `wait_with_output` can take ownership of the
+    // child; once taken, the guard has nothing left to reap.
+    child: Option<std::process::Child>,
+    dir: Option<PathBuf>,
+}
+
+impl ReapedChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child
+            .as_mut()
+            .expect("child already consumed")
+            .try_wait()
+    }
+
+    fn wait_with_output(&mut self) -> std::io::Result<std::process::Output> {
+        self.child
+            .take()
+            .expect("child already consumed")
+            .wait_with_output()
+    }
+}
+
+impl Drop for ReapedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Packaged session config for the `dbus-daemon` on PATH, when
+/// present: the same discovery as the daemon-control private bus,
+/// for environments where `--session`'s compiled-in config path
+/// does not exist.
+fn packaged_session_config() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        let candidate = dir.join("dbus-daemon");
+        if !std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            continue;
+        }
+        let resolved = std::fs::canonicalize(candidate).ok()?;
+        let config = resolved
+            .parent()?
+            .parent()?
+            .join("share/dbus-1/session.conf");
+        return config.is_file().then_some(config);
+    }
+    None
+}
+
+/// Private bus plus fake server. The daemon guard is installed
+/// from before serving starts, so a startup panic still kills,
+/// reaps and cleans up.
+struct PrivateBus {
+    _daemon: ReapedChild,
+    address: String,
+    dir: PathBuf,
+    _server: Option<zbus::blocking::Connection>,
+}
+
+impl PrivateBus {
+    /// Start a private bus and serve the fake extension info on
+    /// it. `--print-address=1` is the ready signal: the daemon
+    /// prints its address only once listening, so no connect
+    /// retry or polling is needed. `dispatched_name` is a file
+    /// the fake creates on entry, proving the call was dispatched.
+    fn start(delay: Duration, dispatched_name: Option<&str>) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::SystemTime;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "omnitiler-extension-bus-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create private bus dir");
+        let socket_arg = format!("--address=unix:path={}", dir.join("bus.sock").display());
+        let mut command = Command::new("dbus-daemon");
+        match packaged_session_config() {
+            Some(config) => {
+                command.arg(format!("--config-file={}", config.display()));
+            }
+            None => {
+                command.arg("--session");
+            }
+        }
+        let child = command
+            .args(["--nofork", "--print-address=1"])
+            .arg(socket_arg)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start dbus-daemon");
+        let mut bus = Self {
+            _daemon: ReapedChild {
+                child: Some(child),
+                dir: Some(dir.clone()),
+            },
+            address: String::new(),
+            dir: dir.clone(),
+            _server: None,
+        };
+        let mut stdout = bus
+            ._daemon
+            .child
+            .as_mut()
+            .expect("daemon child")
+            .stdout
+            .take()
+            .expect("daemon stdout");
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(&mut stdout).read_line(&mut line);
+            let _ = sender.send(line);
+        });
+        bus.address = match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) if !line.trim().is_empty() => line.trim().to_owned(),
+            _ => panic!("dbus-daemon did not report its address"),
+        };
+        let dispatched = dispatched_name.map(|name| dir.join(name));
+        bus._server = Some(
+            zbus::blocking::connection::Builder::address(bus.address.as_str())
+                .and_then(|builder| {
+                    builder
+                        .serve_at(
+                            SHELL_EXTENSIONS_PATH,
+                            FakeExtensionInfo { delay, dispatched },
+                        )?
+                        .name(SHELL_EXTENSIONS_BUS)?
+                        .build()
+                })
+                .expect("serve fake extension info"),
+        );
+        bus
+    }
+}
+
+fn wait_for_file(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Re-exec this test binary running only `test_name`, with the
+/// child marker (and any `envs`) set and, for a bus test, the
+/// session address pointed at `bus`. When `ready` and `release`
+/// are given, waits for `ready` (the child's resolver thread is
+/// entering the lookup with the slot held), holds a further
+/// 800 ms so the wait consumes deadline budget, then creates
+/// `release`. The child's assertions decide the scenario; the
+/// `ReapedChild` guard kills and reaps it on timeout and on any
+/// panic (including a missing ready marker). Returns
+/// spawn-to-exit wall time.
+fn run_child(
+    test_name: &str,
+    bus: Option<&PrivateBus>,
+    envs: &[(&str, &std::ffi::OsStr)],
+    ready: Option<&Path>,
+    release: Option<&Path>,
+) -> Duration {
+    use std::process::{Command, Stdio};
+    let started = Instant::now();
+    let mut command = Command::new(std::env::current_exe().expect("test binary path"));
+    command
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(bus) = bus {
+        command.env("DBUS_SESSION_BUS_ADDRESS", &bus.address);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let mut child = ReapedChild {
+        child: Some(command.spawn().expect("spawn child test process")),
+        dir: None,
+    };
+    if let (Some(ready), Some(release)) = (ready, release) {
+        wait_for_file(ready, "child never reached its lookup");
+        std::thread::sleep(Duration::from_millis(800));
+        std::fs::write(release, b"release").expect("create release file");
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let output = loop {
+        match child.try_wait().expect("poll child test process") {
+            Some(_) => break child.wait_with_output().expect("child output"),
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            None => panic!("child test process {test_name} exceeded its 15 s bound"),
+        }
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "child resolver scenario {test_name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    elapsed
+}
+
+fn in_child() -> bool {
+    std::env::var_os(CHILD_ENV).is_some()
+}
+
+#[test]
+fn extension_path_gated_stops_promptly_when_gate_closes_during_slot_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::mpsc;
+    const NAME: &str =
+        "linux_gnome::tests::extension_path_gated_stops_promptly_when_gate_closes_during_slot_wait";
+    if !in_child() {
+        run_child(NAME, None, &[], None, None);
+        return;
+    }
+    let (started_sender, started_receiver) = mpsc::channel::<()>();
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
+    let held = spawn_extension_build(
+        Instant::now() + Duration::from_secs(30),
+        &|| true,
+        move || {
+            started_sender.send(()).expect("started signal");
+            release_receiver.recv().ok();
+            7_u8
+        },
+    )
+    .expect("gate open")
+    .expect("spawn gated slot holder");
+    started_receiver.recv().expect("slot holder started");
+    // Counting gate: admits the first checks, then closes inside
+    // the slot wait regardless of scheduler timing.
+    let gate_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counting_gate = std::sync::Arc::clone(&gate_calls);
+    let gate = move || counting_gate.fetch_add(1, AtomicOrdering::SeqCst) < 3;
+    let (done_sender, done_receiver) = mpsc::channel::<(Duration, Result<Option<PathBuf>, ()>)>();
+    let resolver_thread = std::thread::spawn(move || {
+        let started = Instant::now();
+        let result = DBusExtensionInfoResolver.extension_path_gated(&gate);
+        done_sender
+            .send((started.elapsed(), result))
+            .expect("outcome signal");
+    });
+    let outcome = done_receiver.recv_timeout(Duration::from_millis(750)).ok();
+    drop(release_sender);
+    assert_eq!(held.recv().expect("slot holder result"), 7);
+    resolver_thread.join().expect("resolver thread");
+    let (elapsed, result) = outcome.expect("resolver stopped promptly after gate closed");
+    assert_eq!(result, Err(()), "superseded caller reports gate-closed");
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "gate closure took {elapsed:?} to stop the slot wait"
+    );
+}
+
+#[test]
+fn extension_path_resolves_through_private_bus() {
+    const NAME: &str = "linux_gnome::tests::extension_path_resolves_through_private_bus";
+    if in_child() {
+        assert_eq!(
+            DBusExtensionInfoResolver.extension_path(),
+            Some(PathBuf::from(TEST_EXTENSION_PATH))
+        );
+        return;
+    }
+    let bus = PrivateBus::start(Duration::ZERO, None);
+    run_child(NAME, Some(&bus), &[], None, None);
+}
+
+#[test]
+fn extension_path_single_deadline_spans_slot_wait_and_method_call() {
+    use std::sync::mpsc;
+    const NAME: &str =
+        "linux_gnome::tests::extension_path_single_deadline_spans_slot_wait_and_method_call";
+    if in_child() {
+        let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("bus dir"));
+        let ready = dir.join("ready");
+        let release = dir.join("release");
+        let dispatched = dir.join("dispatched");
+        let (started_sender, started_receiver) = mpsc::channel::<()>();
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let held = spawn_extension_build(
+            Instant::now() + Duration::from_secs(30),
+            &|| true,
+            move || {
+                started_sender.send(()).expect("started signal");
+                release_receiver.recv().ok();
+                7_u8
+            },
+        )
+        .expect("gate open")
+        .expect("spawn gated slot holder");
+        started_receiver.recv().expect("slot holder started");
+        // The resolver thread signals readiness just before
+        // entering the lookup; the slot is already held, so its
+        // claim must wait from that point. The parent releases
+        // the slot 800 ms after the signal.
+        let (done_sender, done_receiver) =
+            mpsc::channel::<(Duration, Result<Option<PathBuf>, ()>)>();
+        let resolver_thread = std::thread::spawn(move || {
+            let _ = std::fs::write(&ready, b"ready");
+            let started = Instant::now();
+            let result = DBusExtensionInfoResolver.extension_path_gated(&|| true);
+            done_sender
+                .send((started.elapsed(), result))
+                .expect("outcome signal");
+        });
+        wait_for_file(&release, "parent never released the slot");
+        drop(release_sender);
+        assert_eq!(held.recv().expect("slot holder result"), 7);
+        let (elapsed, result) = done_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("resolver outcome within bound");
+        resolver_thread.join().expect("resolver thread");
+        assert_eq!(result, Ok(None), "past-deadline slow reply is dropped");
+        assert!(
+            elapsed < Duration::from_millis(2600),
+            "lookup took {elapsed:?}, past its single 2 s deadline"
+        );
+        assert!(
+            dispatched.exists(),
+            "method was dispatched before the deadline return"
+        );
+        return;
+    }
+    let bus = PrivateBus::start(Duration::from_millis(2500), Some("dispatched"));
+    let ready = bus.dir.join("ready");
+    let release = bus.dir.join("release");
+    let envs = [(DIR_ENV, bus.dir.as_os_str())];
+    let elapsed = run_child(NAME, Some(&bus), &envs, Some(&ready), Some(&release));
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "child scenario took {elapsed:?} in wall time"
+    );
 }

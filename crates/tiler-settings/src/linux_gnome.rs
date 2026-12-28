@@ -207,30 +207,53 @@ impl Drop for ExtensionBuildGuard {
 /// finish until `deadline`. A concurrent caller therefore waits
 /// for a healthy in-flight build and then builds itself, instead
 /// of getting a false no-discovery result; only a build still in
-/// flight at the deadline makes this return `false` (no second
-/// build worker is ever stacked).
-fn claim_extension_build(deadline: Instant) -> bool {
+/// flight at the deadline makes this return `Ok(false)` (no second
+/// build worker is ever stacked). The gate is consulted before
+/// every claim attempt, so a superseded caller stops promptly
+/// (`Err(())`) instead of waiting out the deadline, and never
+/// claims the slot.
+fn claim_extension_build(deadline: Instant, gate: &dyn Fn() -> bool) -> Result<bool, ()> {
     loop {
+        if !gate() {
+            return Err(());
+        }
+        // Deadline before claiming, and sleep capped to what
+        // remains: a claim is never taken, nor a spawn handed
+        // back, past the caller's budget.
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        if remaining.is_zero() {
+            return Ok(false);
+        }
         if !EXTENSION_BUILD_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return true;
+            return Ok(true);
         }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
 }
 
 /// Claim the build slot and spawn `work` on a worker that owns the
-/// slot until it exits. Returns `None` if another build is still
-/// in flight at `deadline`, or if spawning fails (the slot is
-/// cleared in that case: no worker exists to clear it).
+/// slot until it exits. `Err(())` means the gate closed (before
+/// the claim, during the slot wait, or just after claiming, in
+/// which last case the just-claimed slot is handed back because
+/// no worker exists to clear it yet). `Ok(None)` means another
+/// build was still in flight at `deadline`, or spawning failed
+/// (the slot is likewise cleared by this helper, no worker
+/// existing to clear it).
 fn spawn_extension_build<T: Send + 'static>(
     deadline: Instant,
+    gate: &dyn Fn() -> bool,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Option<std::sync::mpsc::Receiver<T>> {
-    if !claim_extension_build(deadline) {
-        return None;
+) -> Result<Option<std::sync::mpsc::Receiver<T>>, ()> {
+    match claim_extension_build(deadline, gate) {
+        Err(()) => return Err(()),
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+    }
+    if !gate() {
+        EXTENSION_BUILD_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Err(());
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -240,10 +263,10 @@ fn spawn_extension_build<T: Send + 'static>(
             let _ = sender.send(work());
         });
     match spawned {
-        Ok(_) => Some(receiver),
+        Ok(_) => Ok(Some(receiver)),
         Err(_) => {
             EXTENSION_BUILD_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
-            None
+            Ok(None)
         }
     }
 }
@@ -258,9 +281,9 @@ impl ExtensionInfoResolver for DBusExtensionInfoResolver {
 
 impl DBusExtensionInfoResolver {
     /// Gate-checked discovery for the fenced reapply entry: the gate
-    /// runs before the session connection, before the proxy is
-    /// built, and before the `GetExtensionInfo` call is dispatched,
-    /// so an already-superseded caller performs no D-Bus I/O.
+    /// runs before the lookup, throughout the build-slot wait, and
+    /// repeatedly while the lookup worker runs, so a superseded
+    /// caller stops promptly and dispatches no further D-Bus I/O.
     /// `Err(())` means the gate closed; `Ok(None)` keeps the ungated
     /// failure semantics (no bus, no interface, unknown uuid).
     fn extension_path_gated(&self, gate: &dyn Fn() -> bool) -> Result<Option<PathBuf>, ()> {
@@ -272,49 +295,93 @@ impl DBusExtensionInfoResolver {
         if !gate() {
             return Err(());
         }
-        // Bound the session build: a `zbus` build has no timeout of
-        // its own, so it runs on a worker under a receive deadline
-        // and owns the build slot until it exits (a caller timeout
-        // here only stops waiting; the worker clears the slot). The
-        // connection then carries a method timeout, so the
-        // `GetExtensionInfo` call below is bounded too. This runs at
-        // backend load and per gated reapply, not on a polling path.
+        // One deadline bounds the whole lookup (slot wait, build,
+        // call); no phase re-budgets. Build and call run on the
+        // single slot-owning worker because a `zbus` build has no
+        // timeout of its own and its method timeout is fixed at
+        // build time, so neither alone holds the caller's bound.
+        // The caller polls gate and deadline; on either it sets
+        // `abort` (the worker then dispatches nothing further) and
+        // returns promptly. A call genuinely already dispatched
+        // may still finish on the worker after the caller returns,
+        // bounded by the method timeout set from the remaining
+        // budget; the worker clears the slot when it exits.
         let deadline = Instant::now() + DBUS_TIMEOUT;
-        let Some(receiver) = spawn_extension_build(deadline, move || {
-            zbus::blocking::connection::Builder::session()
-                .and_then(|builder| builder.method_timeout(DBUS_TIMEOUT).build())
-                .map_err(|_| ())
-        }) else {
-            return Ok(None);
+        let abort = Arc::new(AtomicBool::new(false));
+        let worker_abort = Arc::clone(&abort);
+        let receiver = match spawn_extension_build(deadline, gate, move || {
+            let aborted = || worker_abort.load(Ordering::SeqCst);
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() || aborted() {
+                return None;
+            }
+            let Ok(connection) = zbus::blocking::connection::Builder::session()
+                .and_then(|builder| builder.method_timeout(remaining).build())
+            else {
+                return None;
+            };
+            if aborted() {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            let Ok(proxy) = zbus::blocking::Proxy::new(
+                &connection,
+                SHELL_EXTENSIONS_BUS,
+                SHELL_EXTENSIONS_PATH,
+                SHELL_EXTENSIONS_INTERFACE,
+            ) else {
+                return None;
+            };
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() || aborted() {
+                return None;
+            }
+            let Ok(reply) = proxy.call_method("GetExtensionInfo", &(GNOME_EXTENSION_UUID,)) else {
+                return None;
+            };
+            let Ok(info) = reply
+                .body()
+                .deserialize::<HashMap<String, zbus::zvariant::OwnedValue>>()
+            else {
+                return None;
+            };
+            extension_path_from_info(&info)
+        }) {
+            Err(()) => return Err(()),
+            Ok(None) => return Ok(None),
+            Ok(Some(receiver)) => receiver,
         };
-        let connection = match receiver.recv_timeout(DBUS_TIMEOUT) {
-            Ok(Ok(connection)) => connection,
-            _ => return Ok(None),
-        };
-        if !gate() {
-            return Err(());
+        loop {
+            if !gate() {
+                abort.store(true, Ordering::SeqCst);
+                return Err(());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                abort.store(true, Ordering::SeqCst);
+                return Ok(None);
+            };
+            // A disconnect is a finished worker with no result,
+            // so it takes the same post-receive recheck as a
+            // value: the gate may have closed, or the deadline
+            // crossed, while the receive was in flight, and
+            // neither may publish a success. No abort is set on
+            // either path - the worker has already finished.
+            let received = match receiver.recv_timeout(remaining.min(Duration::from_millis(5))) {
+                Ok(path) => path,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            };
+            if !gate() {
+                return Err(());
+            }
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                return Ok(None);
+            }
+            return Ok(received);
         }
-        let Ok(proxy) = zbus::blocking::Proxy::new(
-            &connection,
-            SHELL_EXTENSIONS_BUS,
-            SHELL_EXTENSIONS_PATH,
-            SHELL_EXTENSIONS_INTERFACE,
-        ) else {
-            return Ok(None);
-        };
-        if !gate() {
-            return Err(());
-        }
-        let Ok(reply) = proxy.call_method("GetExtensionInfo", &(GNOME_EXTENSION_UUID,)) else {
-            return Ok(None);
-        };
-        let Ok(info) = reply
-            .body()
-            .deserialize::<HashMap<String, zbus::zvariant::OwnedValue>>()
-        else {
-            return Ok(None);
-        };
-        Ok(extension_path_from_info(&info))
     }
 }
 
