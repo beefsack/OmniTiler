@@ -87,30 +87,6 @@ impl WorldTransaction<'_> {
         } else {
             self.world.workspace.live_topology.clear();
         }
-        // Bound selection revisions: an entry is only needed while
-        // its output is live (including held) or a retained swap
-        // flight still snapshots it on either leg output.
-        let live: BTreeSet<String> =
-            Self::live_output_order(&self.world.staged.screens, &self.world.staged.held_screens)
-                .into_iter()
-                .collect();
-        let referenced: BTreeSet<String> = self
-            .world
-            .settlement
-            .retained
-            .iter()
-            .filter(|retained| retained.swap.is_some())
-            .flat_map(|retained| {
-                [
-                    retained.source_output.0.clone(),
-                    retained.target.target_output.0.clone(),
-                ]
-            })
-            .collect();
-        self.world
-            .workspace
-            .select_revisions
-            .retain(|output, _| live.contains(output) || referenced.contains(output));
     }
 
     /// Live FULL rectangles as shared selector entries, in stable output

@@ -73,13 +73,14 @@ pub(crate) const MAX_LIFETIME_RECOVERY_RETRIES: u8 = 3;
 
 /// Typed identity of one GlobalUnique swap migration leg: the
 /// swap's parent operation (whose `View` flight a rollback may
-/// revoke), the parent `View`'s target output and workspace, the
-/// peer workspace swapped into this flight's source output, and
-/// the per-output selection revisions captured at swap commit. A
-/// select executed after the swap bumps its output's revision
-/// (see `WorkspaceState::select_revisions`), so rollback can tell
-/// a still-valid newer selection from the swap-committed view even
-/// after the newer selection's own binding has settled. Ordinary
+/// revoke), the parent `View`'s target output and workspace, and
+/// the peer workspace swapped into this flight's source output.
+/// Rollback guards compare the retained view each output shows
+/// now with the view this swap committed there (this leg's target
+/// workspace on the target output, the peer workspace on the
+/// source output): a different shown view is a still-valid newer
+/// selection, while the committed view itself proves nothing
+/// newer stands, however the output got back to it. Ordinary
 /// transfers carry no swap fact; settlement never derives swap
 /// identity from operation-id spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,8 +89,6 @@ pub(crate) struct SwapFlight {
     pub(crate) parent_target_output: OutputId,
     pub(crate) parent_target_workspace: String,
     pub(crate) peer_workspace: String,
-    pub(crate) source_select_seq: u64,
-    pub(crate) target_select_seq: u64,
     /// Whether the peer side minted its own migration leg at commit.
     /// False only on a sole half-empty leg (the empty peer side has
     /// no flight): that leg's rollback un-swaps the peer's ring

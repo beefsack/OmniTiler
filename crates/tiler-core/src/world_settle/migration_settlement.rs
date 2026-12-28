@@ -417,48 +417,32 @@ impl WorldTransaction<'_> {
                     keep.push(held);
                     return;
                 }
-                // A select issued after the swap owns its output:
+                // A selection newer than the swap owns its output:
                 // rollback still restores ring membership, but it must
                 // not overwrite that newer view or discard its logical
-                // toggle. The guard reads the per-output selection
-                // revision snapshotted typed on the swap flight at
-                // commit, never the newer selection's transient
-                // binding (which may already have settled): a bumped
-                // revision means a select executed after the swap.
-                // Ordinary migrations are not guarded here.
+                // toggle. The guard compares the view the output
+                // shows now with the view this swap committed there
+                // (the peer workspace on the source output, this
+                // leg's target workspace on the target output): a
+                // different shown view is a still-valid newer
+                // selection, while the committed view itself proves
+                // nothing newer stands, however the output got back
+                // to it - a post-swap select the host refused settles
+                // back to the committed view and must not block
+                // rollback. Ordinary migrations are not guarded here.
                 let swap = retained.swap.clone();
-                let seq_bumped = |output: &crate::directional::OutputId, snap: u64| {
-                    self.world
-                        .workspace
-                        .select_revisions
-                        .get(&output.0)
-                        .copied()
-                        .unwrap_or(0)
-                        != snap
-                };
                 let mut source_guarded = swap.as_ref().is_some_and(|flight| {
-                    seq_bumped(&retained.source_output, flight.source_select_seq)
+                    self.scratch
+                        .swap_guard_views
+                        .get(&retained.source_output.0)
+                        .is_some_and(|view| view != &flight.peer_workspace)
                 });
-                let mut target_guarded = swap.as_ref().is_some_and(|flight| {
-                    seq_bumped(&retained.target.target_output, flight.target_select_seq)
+                let mut target_guarded = swap.as_ref().is_some_and(|_| {
+                    self.scratch
+                        .swap_guard_views
+                        .get(&retained.target.target_output.0)
+                        .is_some_and(|view| view != &ws)
                 });
-                // Overlap ownership (B3): a superseded target output
-                // still showing this workspace owns it now (a later
-                // swap kept it there); removing/restoring would
-                // strand it nowhere. Latest desired state wins.
-                let target_owns = target_guarded
-                    && self
-                        .world
-                        .workspace
-                        .views
-                        .get(&retained.target.target_output.0)
-                        .is_some_and(|view| view == &ws)
-                    && self
-                        .world
-                        .workspace
-                        .mapping
-                        .get(&retained.target.target_output.0)
-                        .is_some_and(|ring| ring.iter().any(|id| id == &ws));
                 // Genuinely moved away: a later swap ringed this
                 // workspace on an output that is neither this
                 // flight's source nor target. That newer operation
@@ -470,39 +454,37 @@ impl WorldTransaction<'_> {
                         && *output != retained.target.target_output.0
                         && ring.iter().any(|id| id == &ws)
                 });
-                let restore_unit = !target_owns && !moved_away;
-                if !target_owns {
-                    if let Some(ring) = self
+                let restore_unit = !moved_away;
+                if let Some(ring) = self
+                    .world
+                    .workspace
+                    .mapping
+                    .get_mut(&retained.target.target_output.0)
+                {
+                    ring.retain(|id| id != &ws);
+                }
+                // Latest ownership wins: if a later swap already
+                // ringed this workspace elsewhere, restoring it
+                // here would duplicate ring membership.
+                let elsewhere = self
+                    .world
+                    .workspace
+                    .mapping
+                    .values()
+                    .any(|ring| ring.iter().any(|id| id == &ws));
+                if !elsewhere {
+                    let source_ring = self
                         .world
                         .workspace
                         .mapping
-                        .get_mut(&retained.target.target_output.0)
-                    {
-                        ring.retain(|id| id != &ws);
-                    }
-                    // Latest ownership wins: if a later swap already
-                    // ringed this workspace elsewhere, restoring it
-                    // here would duplicate ring membership.
-                    let elsewhere = self
-                        .world
-                        .workspace
-                        .mapping
-                        .values()
-                        .any(|ring| ring.iter().any(|id| id == &ws));
-                    if !elsewhere {
-                        let source_ring = self
-                            .world
-                            .workspace
-                            .mapping
-                            .entry(retained.source_output.0.clone())
-                            .or_default();
-                        if !source_ring.iter().any(|id| id == &ws) {
-                            let at = retained
-                                .migration_source_index
-                                .unwrap_or(source_ring.len())
-                                .min(source_ring.len());
-                            source_ring.insert(at, ws.clone());
-                        }
+                        .entry(retained.source_output.0.clone())
+                        .or_default();
+                    if !source_ring.iter().any(|id| id == &ws) {
+                        let at = retained
+                            .migration_source_index
+                            .unwrap_or(source_ring.len())
+                            .min(source_ring.len());
+                        source_ring.insert(at, ws.clone());
                     }
                 }
                 // Sole half-empty leg: the empty peer side minted no
@@ -571,19 +553,18 @@ impl WorldTransaction<'_> {
                 {
                     target_guarded = false;
                 }
-                // Partial swap failure: the peer leg arrived (or is
-                // still committed) and its workspace is still shown on
-                // this flight's source output, ringed there. Keep it
-                // visible: overwriting the source view here would hide
-                // the confirmed arrival on a workspace no display
-                // shows. If the peer leg later refuses too, its own
+                // Partial swap failure: the peer leg is still
+                // committed on this flight's source output, its
+                // workspace still shown and ringed there. Keep it
+                // visible: overwriting the source view here would
+                // hide the peer workspace while its leg is in
+                // flight. If the peer leg later refuses too, its own
                 // rollback restores this source view as its target.
                 if !source_guarded
                     && let Some(flight) = &swap
                     && self
-                        .world
-                        .workspace
-                        .views
+                        .scratch
+                        .swap_guard_views
                         .get(&retained.source_output.0)
                         .is_some_and(|view| view == &flight.peer_workspace)
                     && self.known_workspace(&retained.source_output, &flight.peer_workspace)

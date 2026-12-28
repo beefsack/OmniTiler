@@ -41,6 +41,27 @@ impl WorldTransaction<'_> {
         // independently of the frozen selection binding's destination
         // visibility/focus completion.
         self.settle_property_attempts(crate::world_attempts::PropertyAttemptPhase::Members);
+        // Freeze the views swap rollback guards read, before any leg's
+        // rollback writes a restore view this pass. Only outputs a
+        // retained swap leg can guard are copied; with no swap leg
+        // pending the snapshot stays empty and nothing allocates.
+        self.scratch.swap_guard_views.clear();
+        let retained = &self.world.settlement.retained;
+        let views = &self.world.workspace.views;
+        for transfer in retained.iter().filter(|transfer| transfer.swap.is_some()) {
+            for output in [
+                transfer.source_output.0.as_str(),
+                transfer.target.target_output.0.as_str(),
+            ] {
+                if !self.scratch.swap_guard_views.contains_key(output)
+                    && let Some(view) = views.get(output)
+                {
+                    self.scratch
+                        .swap_guard_views
+                        .insert(output.to_owned(), view.clone());
+                }
+            }
+        }
         let mut keep: Vec<RetainedTransfer> = Vec::new();
         for mut retained in std::mem::take(&mut self.world.settlement.retained) {
             let raw = retained.pending_member.clone();

@@ -3566,7 +3566,6 @@ fn global_unique_host_owned_swap_refusal_preserves_native_switch_on_out_a() {
     swap.native = natives0.clone();
     let swapped = accepted(&mut engine, &swap);
     assert_eq!(view_of(&swapped, "out-a").as_deref(), Some(view_b.as_str()));
-    let rev_after_swap = engine.world.workspace.select_revisions["out-a"];
     // User natively switches out-a to its spare desktop.
     let natives1 = host_owned_two_natives("native-a-1", "native-b-0");
     let mut switched = report(
@@ -3585,10 +3584,6 @@ fn global_unique_host_owned_swap_refusal_preserves_native_switch_on_out_a() {
         view_of(&reply, "out-a").as_deref(),
         Some(spare_a.as_str()),
         "premise: native switch on out-a adopted"
-    );
-    assert_ne!(
-        engine.world.workspace.select_revisions["out-a"], rev_after_swap,
-        "premise: proved external adoption bumps out-a selection revision"
     );
     assert!(
         !engine
@@ -3689,7 +3684,6 @@ fn global_unique_host_owned_half_empty_swap_refusal_preserves_native_switch_on_o
         vec!["op-20-swap-b"],
         "premise: only the occupied peer mints a flight"
     );
-    let rev_after_swap = engine.world.workspace.select_revisions["out-b"];
     // User natively switches out-b to its spare desktop.
     let natives1 = host_owned_two_natives("native-a-0", "native-b-1");
     let mut switched = report(4, 4, two_screens(), windows.clone(), vec![], "", None, None);
@@ -3699,10 +3693,6 @@ fn global_unique_host_owned_half_empty_swap_refusal_preserves_native_switch_on_o
         view_of(&reply, "out-b").as_deref(),
         Some(spare_b.as_str()),
         "premise: idle native switch on out-b adopted"
-    );
-    assert_ne!(
-        engine.world.workspace.select_revisions["out-b"], rev_after_swap,
-        "premise: idle adoption bumps out-b selection revision"
     );
     // The sole leg refuses.
     let mut failed = report(5, 5, two_screens(), windows, vec![], "", None, None);
@@ -4339,200 +4329,1866 @@ fn global_unique_swap_both_occupied_refusal_restores_previous_toggles() {
     }
 }
 
-/// Selection revisions are per-output swap-rollback guards: entries
-/// for disconnected outputs with no retained swap referencing them
-/// prune on disconnect, while a retained (held) swap keeps the
-/// entry its rollback snapshot still needs.
-#[test]
-fn select_revisions_pruned_on_disconnect_unless_retained_swap_references_output() {
-    // No retained swap: the disconnected output entry prunes.
-    {
-        let mut engine = global_unique_engine();
-        let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-        accepted(
-            &mut engine,
-            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-        );
-        accepted(
-            &mut engine,
-            &report(
-                2,
-                2,
-                two_screens(),
-                windows.clone(),
-                vec![],
-                "win-a",
-                None,
-                None,
-            ),
-        );
-        accepted(
-            &mut engine,
-            &report(
-                3,
-                3,
-                two_screens(),
-                windows.clone(),
-                vec![],
-                "",
-                Some(10),
-                Some(WorldCommand::SelectTrailing {
-                    output: Some(OutputId("out-b".to_owned())),
-                }),
-            ),
-        );
-        assert!(
-            engine
-                .world
-                .workspace
-                .select_revisions
-                .contains_key("out-b"),
-            "premise: out-b selection recorded a revision"
-        );
-        accepted(
-            &mut engine,
-            &report(
-                4,
-                4,
-                vec![screen("out-a", 0)],
-                vec![fact("win-a", "out-a", 0)],
-                vec![],
-                "",
-                None,
-                None,
-            ),
-        );
-        assert!(
-            !engine
-                .world
-                .workspace
-                .select_revisions
-                .contains_key("out-b"),
-            "disconnected output revision pruned: {:?}",
-            engine.world.workspace.select_revisions
-        );
+fn host_view_ref(output: &str, native: &str) -> crate::world_report::ViewRef {
+    crate::world_report::ViewRef::Native {
+        output: OutputId(output.to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(native).expect("native id"),
     }
-    // Retained swap referencing the disconnected target: entry kept
-    // while the leg holds, pruned after it settles.
-    {
-        let mut engine = global_unique_engine();
-        let first = accepted(
-            &mut engine,
-            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-        );
-        let home_a = view_of(&first, "out-a").expect("home a");
-        let home_b = view_of(&first, "out-b").expect("home b");
-        accepted(
-            &mut engine,
-            &report(
-                2,
-                2,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_view_attempt(
+    op: &str,
+    output: &str,
+    target_workspace: &str,
+    refused: bool,
+    pre_native: &str,
+    post_native: &str,
+    baseline_native: &str,
+) -> crate::world_report::ViewAttempt {
+    crate::world_report::ViewAttempt {
+        operation_id: op.to_owned(),
+        target_output: OutputId(output.to_owned()),
+        target_workspace: target_workspace.to_owned(),
+        disposition: if refused {
+            FrameSetter::Refused
+        } else {
+            FrameSetter::Accepted
+        },
+        pre: Some(host_view_ref(output, pre_native)),
+        post: Some(host_view_ref(output, post_native)),
+        baseline: Some(host_view_ref(output, baseline_native)),
+        attempt_ms: 5,
+        post_member: None,
+    }
+}
+
+/// Native desk id belonging to a logical workspace in the
+/// host-owned focused scene: ids are minted per logical at boot
+/// (ws-1..ws-4) and travel with the workspace across outputs.
+fn desk_of(logical: &str) -> &'static str {
+    match logical {
+        "ws-1" => "native-a-0",
+        "ws-2" => "native-a-1",
+        "ws-3" => "native-b-0",
+        "ws-4" => "native-b-1",
+        other => panic!("unknown logical {other}"),
+    }
+}
+
+fn bound_desk(engine: &WorldEngine, output: &str, logical: &str) -> Option<String> {
+    engine
+        .world
+        .settlement
+        .native_map
+        .iter()
+        .find(|((out, _), bound)| out == output && *bound == logical)
+        .map(|((_, desk), _)| desk.clone())
+}
+
+fn desk_for(engine: &WorldEngine, output: &str, logical: &str) -> String {
+    if let Some(desk) = bound_desk(engine, output, logical) {
+        return desk;
+    }
+    match (output, logical) {
+        ("out-a", "ws-3") => "native-a-9".to_owned(),
+        ("out-b", "ws-1") => "native-b-9".to_owned(),
+        _ => desk_of(logical).to_owned(),
+    }
+}
+
+/// Desk order for one output: ring desks in ring order, then the
+/// output's remaining boot desk trailing. The trailing desk keeps
+/// its boot binding alive in convergence (an unlisted desk's
+/// binding prunes, and windows still on it could no longer prove
+/// homing); it maps to a logical ringed on the peer output, so
+/// ring reorder ignores it.
+fn desk_order(engine: &WorldEngine, output: &str) -> Vec<String> {
+    let mut order: Vec<String> = engine.world.workspace.mapping[output]
+        .iter()
+        .map(|logical| desk_for(engine, output, logical))
+        .collect();
+    let trailing = if output == "out-a" {
+        "native-a-0"
+    } else {
+        "native-b-0"
+    };
+    if !order.iter().any(|desk| desk == trailing) {
+        order.push(trailing.to_owned());
+    }
+    order
+}
+
+/// Coherent native rows for the retained rings with the given
+/// logicals current: each output's desk order follows its ring;
+/// migrated logicals use the desk bound by `bind_created_desks`.
+fn natives_at(
+    engine: &WorldEngine,
+    logical_a: &str,
+    logical_b: &str,
+) -> Vec<crate::world_report::NativeObservation> {
+    let row = |output: &str, current: &str| {
+        let order = desk_order(engine, output);
+        let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+        host_owned_native_row(output, &order_refs, &desk_for(engine, output, current))
+    };
+    vec![row("out-a", logical_a), row("out-b", logical_b)]
+}
+
+/// Bind a fresh desk for each swapped logical on its new output
+/// through the ordinary creation-attempt lane: the swap publish
+/// retains one creation desire per migrated logical, and the
+/// adapter answers with a correlated accepted creation naming the
+/// new desk. Caller picks the binding report's current logicals:
+/// an echo naming a pending select's target confirms that flight
+/// here, so scenes keep currents off the target under test.
+fn bind_created_desks(
+    engine: &mut WorldEngine,
+    seq: u64,
+    windows: Vec<WindowFact>,
+    view_a: &str,
+    view_b: &str,
+    current_a: &str,
+    current_b: &str,
+) {
+    let mut attempts = Vec::new();
+    let mut orders: Vec<(String, Vec<String>)> = Vec::new();
+    for (logical, output, created) in [
+        (view_b, "out-a", "native-a-9"),
+        (view_a, "out-b", "native-b-9"),
+    ] {
+        let (operation_id, order_before) = engine
+            .world
+            .settlement
+            .retained_creations
+            .iter()
+            .find(|retained| {
+                retained.logical_workspace == logical && retained.target_output.0 == output
+            })
+            .map(|retained| (retained.operation_id.clone(), retained.order_before.clone()))
+            .unwrap_or_else(|| panic!("no retained creation for {logical} on {output}"));
+        let mut order_after: Vec<String> = engine.world.workspace.mapping[output]
+            .iter()
+            .map(|member| {
+                if member == logical {
+                    created.to_owned()
+                } else {
+                    desk_for(engine, output, member)
+                }
+            })
+            .collect();
+        let trailing = if output == "out-a" {
+            "native-a-0"
+        } else {
+            "native-b-0"
+        };
+        if !order_after.iter().any(|desk| desk == trailing) {
+            order_after.push(trailing.to_owned());
+        }
+        orders.push((output.to_owned(), order_after.clone()));
+        attempts.push(crate::world_report::NativeCreationAttempt {
+            operation_id,
+            logical_workspace: logical.to_owned(),
+            target_output: OutputId(output.to_owned()),
+            setter: FrameSetter::Accepted,
+            order_before,
+            order_after,
+            created_native: Some(created.to_owned()),
+            attempt_ms: 5,
+        });
+    }
+    let row = |output: &str, current: &str| {
+        let order = &orders
+            .iter()
+            .find(|(name, _)| name == output)
+            .expect("order kept")
+            .1;
+        let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+        host_owned_native_row(output, &order_refs, &desk_for(engine, output, current))
+    };
+    let mut binding = report(
+        seq,
+        seq,
+        two_screens(),
+        windows,
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    binding.native = vec![row("out-a", current_a), row("out-b", current_b)];
+    binding.creation_attempts = attempts;
+    accepted(engine, &binding);
+    assert_eq!(
+        bound_desk(engine, "out-a", view_b).as_deref(),
+        Some("native-a-9"),
+        "creation binds the swapped desk on out-a"
+    );
+    assert_eq!(
+        bound_desk(engine, "out-b", view_a).as_deref(),
+        Some("native-b-9"),
+        "creation binds the swapped desk on out-b"
+    );
+}
+
+fn accepted_batched(
+    engine: &mut WorldEngine,
+    report: &WorldReportV4,
+    batched: &[crate::world_report::BatchedCommand],
+) -> crate::world_report::WorldReplyV4 {
+    match engine.handle_report(report, batched).0 {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    }
+}
+
+/// Refused post-swap core select (claim 1): a select issued after
+/// the swap commits and is then refused by the host settles the
+/// view back to the swap-committed view. That refusal is not a
+/// newer standing selection, so when the swap leg then refuses,
+/// rollback must restore membership and views normally. Covered
+/// with the refusal in its own report and in the same report as
+/// the swap refusal, on the command output (out-a) and mirrored
+/// (out-b).
+#[test]
+fn global_unique_host_owned_refused_post_swap_select_then_swap_refusal_restores() {
+    for same_report in [false, true] {
+        for refuse_a in [false, true] {
+            let label = format!("same_report={same_report} refuse_a={refuse_a}");
+            let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+            let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+            let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+            let spare_b = engine.world.workspace.mapping["out-b"][1].clone();
+            let home_windows = vec![
+                host_owned_window("win-a", "out-a", "native-a-0", 0),
+                host_owned_window("win-b", "out-b", "native-b-0", 800),
+            ];
+            let select_cmd = if refuse_a {
+                swap_command("out-b", &spare_b)
+            } else {
+                swap_command("out-a", &spare_a)
+            };
+            // Both legs refuse: each leg restores only its own
+            // workspace, so the full pre-swap state needs both.
+            let swap_attempts = vec![
+                host_owned_member_attempt(
+                    "op-20-swap-a",
+                    "win-a",
+                    "out-b",
+                    &view_a,
+                    true,
+                    "out-a",
+                    "native-a-0",
+                    "out-a",
+                    "native-a-0",
+                ),
+                host_owned_member_attempt(
+                    "op-20-swap-b",
+                    "win-b",
+                    "out-a",
+                    &view_b,
+                    true,
+                    "out-b",
+                    "native-b-0",
+                    "out-b",
+                    "native-b-0",
+                ),
+            ];
+            let mut swap = report(
+                4,
+                4,
                 two_screens(),
-                vec![fact("win-a", "out-a", 0)],
-                vec![],
-                "win-a",
-                None,
-                None,
-            ),
-        );
-        accepted(
-            &mut engine,
-            &report(
-                3,
-                3,
-                two_screens(),
-                vec![fact("win-a", "out-a", 0)],
+                home_windows.clone(),
                 vec![],
                 "",
                 Some(20),
-                Some(swap_command("out-a", &home_b)),
-            ),
-        );
-        assert!(
-            engine
-                .world
-                .workspace
-                .select_revisions
-                .contains_key("out-b")
-        );
-        let mut unplugged = report(
-            4,
-            4,
-            vec![screen("out-a", 0)],
-            vec![fact("win-a", "out-a", 0)],
-            vec![],
-            "",
-            None,
-            None,
-        );
-        unplugged.member_attempts = vec![member_refused_swap(
-            "op-20-swap-a",
-            "win-a",
-            "out-a",
-            "out-b",
-            &home_a,
-        )];
-        accepted(&mut engine, &unplugged);
-        assert!(
-            engine
+                Some(swap_command("out-a", &view_b)),
+            );
+            swap.native = natives0.clone();
+            accepted(&mut engine, &swap);
+            let (select_output, spare, swap_view, other_home) = if refuse_a {
+                ("out-b", &spare_b, &view_a, &view_b)
+            } else {
+                ("out-a", &spare_a, &view_b, &view_a)
+            };
+            // Bind the crossed desks before the newer select: a
+            // bind echo after it would retire op-21 before its
+            // refusal arrives.
+            bind_created_desks(
+                &mut engine,
+                5,
+                home_windows.clone(),
+                &view_a,
+                &view_b,
+                &view_b,
+                &view_a,
+            );
+            let mut select = report(
+                6,
+                6,
+                two_screens(),
+                home_windows.clone(),
+                vec![],
+                "",
+                Some(21),
+                Some(select_cmd.clone()),
+            );
+            select.native = natives_at(&engine, &view_b, &view_a);
+            let swapped = accepted(&mut engine, &select);
+            assert_eq!(
+                view_of(&swapped, select_output).as_deref(),
+                Some(spare.as_str()),
+                "{label}: premise newer select executed"
+            );
+            assert!(
+                engine
+                    .world
+                    .settlement
+                    .retained
+                    .iter()
+                    .any(|r| r.target.operation_id == "op-21"),
+                "{label}: premise op-21 still armed before refusal: retained={:?}",
+                engine
+                    .world
+                    .settlement
+                    .retained
+                    .iter()
+                    .map(|r| r.target.operation_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let settled_desk = desk_for(&engine, select_output, swap_view);
+            let select_attempt = host_view_attempt(
+                "op-21",
+                select_output,
+                spare,
+                true,
+                &settled_desk,
+                &settled_desk,
+                &settled_desk,
+            );
+            let refused_natives = natives_at(&engine, &view_b, &view_a);
+            let mut refused = report(
+                7,
+                7,
+                two_screens(),
+                home_windows.clone(),
+                vec![],
+                "",
+                None,
+                None,
+            );
+            refused.native = refused_natives.clone();
+            refused.view_attempts = vec![select_attempt];
+            if same_report {
+                refused.member_attempts = swap_attempts.clone();
+            }
+            let reply = accepted(&mut engine, &refused);
+            if same_report {
+                assert_eq!(
+                    view_of(&reply, select_output).as_deref(),
+                    Some(other_home.as_str()),
+                    "{label}: same-report rollback restores the pre-swap view"
+                );
+            } else {
+                assert_eq!(
+                    view_of(&reply, select_output).as_deref(),
+                    Some(swap_view.as_str()),
+                    "{label}: refused select settles back to the swap view"
+                );
+                let mut failed = report(
+                    8,
+                    8,
+                    two_screens(),
+                    home_windows.clone(),
+                    vec![],
+                    "",
+                    None,
+                    None,
+                );
+                failed.native = refused_natives.clone();
+                failed.member_attempts = swap_attempts.clone();
+                let reply = accepted(&mut engine, &failed);
+                assert_eq!(
+                    view_of(&reply, select_output).as_deref(),
+                    Some(other_home.as_str()),
+                    "{label}: rollback after refused select restores the pre-swap view"
+                );
+                let other_output = if refuse_a { "out-a" } else { "out-b" };
+                assert_eq!(
+                    view_of(&reply, other_output).as_deref(),
+                    Some(swap_view.as_str()),
+                    "{label}: peer output also restores its pre-swap view"
+                );
+            }
+            assert!(
+                engine.world.workspace.mapping[select_output].contains(other_home),
+                "{label}: refused unit restores to {select_output} ring: {:?}",
+                engine.world.workspace.mapping[select_output]
+            );
+        }
+    }
+}
+
+/// Two selects after the swap: when both are refused (one report
+/// carrying both attempts), the swap view stands and rollback
+/// proceeds. When only the second is refused, the first select
+/// still stands and rollback preserves its view.
+#[test]
+fn global_unique_host_owned_two_post_swap_selects_refusals_decide_by_final_view() {
+    // Both refused, sequential reports.
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted(&mut engine, &swap);
+    // Bind before the post-swap selects: a bind echo after them
+    // would retire op-22 before its refusal arrives. Within the
+    // select batch op-22 supersedes op-21, so only op-22's refusal
+    // below is genuine; op-21's attempt is inert by supersession.
+    bind_created_desks(
+        &mut engine,
+        5,
+        home_windows.clone(),
+        &view_a,
+        &view_b,
+        &view_b,
+        &view_a,
+    );
+    let mut selects = report(
+        6,
+        6,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(21),
+        Some(swap_command("out-a", &spare_a)),
+    );
+    selects.native = natives_at(&engine, &view_b, &view_a);
+    accepted_batched(
+        &mut engine,
+        &selects,
+        &[crate::world_report::BatchedCommand::new(
+            22,
+            swap_command("out-a", &view_b),
+        )],
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-22")
+            && !engine
                 .world
                 .settlement
                 .retained
                 .iter()
-                .any(|r| r.target.operation_id == "op-20-swap-a"),
-            "premise: sole leg held across the disconnect"
-        );
-        assert!(
-            engine
-                .world
-                .workspace
-                .select_revisions
-                .contains_key("out-b"),
-            "retained swap keeps its target revision: {:?}",
-            engine.world.workspace.select_revisions
-        );
-        let restored = accepted(
-            &mut engine,
-            &report(
-                5,
-                5,
-                two_screens(),
-                vec![fact("win-a", "out-a", 0)],
-                vec![],
-                "",
-                None,
-                None,
-            ),
-        );
-        assert_eq!(
-            view_of(&restored, "out-a").as_deref(),
-            Some(home_a.as_str()),
-            "held rollback restores on return"
-        );
-        assert_eq!(
-            view_of(&restored, "out-b").as_deref(),
-            Some(home_b.as_str())
-        );
-        accepted(
-            &mut engine,
-            &report(
-                6,
-                6,
-                vec![screen("out-a", 0)],
-                vec![fact("win-a", "out-a", 0)],
-                vec![],
-                "",
-                None,
-                None,
-            ),
-        );
-        assert!(
-            !engine
-                .world
-                .workspace
-                .select_revisions
-                .contains_key("out-b"),
-            "settled swap no longer retains the disconnected revision"
-        );
-    }
+                .any(|r| r.target.operation_id == "op-21"),
+        "premise: op-22 armed, op-21 superseded: retained={:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|r| r.target.operation_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let mut both_refused = report(
+        7,
+        7,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    let desk_swap = desk_for(&engine, "out-a", &view_b);
+    both_refused.native = natives_at(&engine, &view_b, &view_a);
+    both_refused.view_attempts = vec![
+        host_view_attempt(
+            "op-21", "out-a", &spare_a, true, &desk_swap, &desk_swap, &desk_swap,
+        ),
+        host_view_attempt(
+            "op-22", "out-a", &view_b, true, &desk_swap, &desk_swap, &desk_swap,
+        ),
+    ];
+    let reply = accepted(&mut engine, &both_refused);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_b.as_str()),
+        "both selects refused: the swap view stands"
+    );
+    let mut failed = report(
+        8,
+        8,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.native = natives_at(&engine, &view_b, &view_a);
+    failed.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-20-swap-a",
+            "win-a",
+            "out-b",
+            &view_a,
+            true,
+            "out-a",
+            "native-a-0",
+            "out-a",
+            "native-a-0",
+        ),
+        host_owned_member_attempt(
+            "op-20-swap-b",
+            "win-b",
+            "out-a",
+            &view_b,
+            true,
+            "out-b",
+            "native-b-0",
+            "out-b",
+            "native-b-0",
+        ),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_a.as_str()),
+        "both selects refused: swap rollback restores the pre-swap view"
+    );
+    assert!(
+        engine.world.workspace.mapping["out-b"].contains(&view_b),
+        "win-b unit restores to out-b ring: {:?}",
+        engine.world.workspace.mapping["out-b"]
+    );
+
+    // Second refused only: the first select still stands.
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted(&mut engine, &swap);
+    bind_created_desks(
+        &mut engine,
+        5,
+        home_windows.clone(),
+        &view_a,
+        &view_b,
+        &spare_a,
+        &view_a,
+    );
+    let mut selects = report(
+        6,
+        6,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(21),
+        Some(swap_command("out-a", &spare_a)),
+    );
+    selects.native = natives_at(&engine, &spare_a, &view_a);
+    accepted_batched(
+        &mut engine,
+        &selects,
+        &[crate::world_report::BatchedCommand::new(
+            22,
+            swap_command("out-a", &view_b),
+        )],
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-22"),
+        "premise: op-22 armed before its refusal: retained={:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|r| r.target.operation_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let mut second_refused = report(
+        7,
+        7,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    let desk_spare = desk_for(&engine, "out-a", &spare_a);
+    second_refused.native = natives_at(&engine, &spare_a, &view_a);
+    second_refused.view_attempts = vec![host_view_attempt(
+        "op-22",
+        "out-a",
+        &view_b,
+        true,
+        &desk_spare,
+        &desk_spare,
+        &desk_spare,
+    )];
+    let reply = accepted(&mut engine, &second_refused);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "second refused select settles back to the first select view"
+    );
+    let mut failed = report(
+        8,
+        8,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.native = natives_at(&engine, &spare_a, &view_a);
+    failed.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-20-swap-a",
+            "win-a",
+            "out-b",
+            &view_a,
+            true,
+            "out-a",
+            "native-a-0",
+            "out-a",
+            "native-a-0",
+        ),
+        host_owned_member_attempt(
+            "op-20-swap-b",
+            "win-b",
+            "out-a",
+            &view_b,
+            true,
+            "out-b",
+            "native-b-0",
+            "out-b",
+            "native-b-0",
+        ),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "first select still stands: rollback preserves its view"
+    );
+    assert!(
+        !engine.world.workspace.mapping["out-a"].contains(&view_b),
+        "membership still restores: {:?}",
+        engine.world.workspace.mapping["out-a"]
+    );
+    assert_ne!(
+        engine
+            .world
+            .workspace
+            .history
+            .logical_previous("out-a")
+            .as_deref(),
+        Some(spare_a.as_str()),
+        "logical Previous must not equal the shown workspace"
+    );
+    let _ = view_a;
+}
+
+/// Outside switch after a refused select: the host refuses the
+/// select, then the user pager-switches the output natively
+/// before the refusal drains; the switch echo lands in the same
+/// report as the refused attempt and stands. When the swap leg
+/// then refuses, rollback preserves the switch.
+#[test]
+fn global_unique_host_owned_outside_switch_after_refused_select_preserved() {
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted_batched(
+        &mut engine,
+        &swap,
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            swap_command("out-a", &spare_a),
+        )],
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-21"),
+        "op-21 retained before refusal report: retained={:?} views={:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|r| r.target.operation_id.clone())
+            .collect::<Vec<_>>(),
+        engine.world.workspace.views,
+    );
+    let mut refused = report(
+        6,
+        6,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    let desk_swap = desk_for(&engine, "out-a", &view_b);
+    let natives1 = natives_at(&engine, &spare_a, &view_a);
+    refused.native = natives1.clone();
+    refused.view_attempts = vec![host_view_attempt(
+        "op-21", "out-a", &spare_a, true, &desk_swap, &desk_swap, &desk_swap,
+    )];
+    let reply = accepted(&mut engine, &refused);
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-21"),
+        "op-21 retired by the refusal report, not before it"
+    );
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "premise: outside switch stands with the refused select"
+    );
+    let mut failed = report(
+        7,
+        7,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.native = natives1.clone();
+    failed.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-20-swap-a",
+            "win-a",
+            "out-b",
+            &view_a,
+            true,
+            "out-a",
+            "native-a-0",
+            "out-a",
+            "native-a-0",
+        ),
+        host_owned_member_attempt(
+            "op-20-swap-b",
+            "win-b",
+            "out-a",
+            &view_b,
+            true,
+            "out-b",
+            "native-b-0",
+            "out-b",
+            "native-b-0",
+        ),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "outside switch still stands: rollback preserves it"
+    );
+    assert!(
+        engine.world.workspace.mapping["out-b"].contains(&view_b),
+        "membership still restores: {:?}",
+        engine.world.workspace.mapping["out-b"]
+    );
+    let _ = view_a;
+}
+
+/// Chained swaps: a second swap after the first settles, then its
+/// leg refuses. Rollback of the second swap restores the first
+/// swap's crossed state.
+#[test]
+fn global_unique_host_owned_chained_swap_refusal_restores_first_swap() {
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap1 = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap1.native = natives0.clone();
+    accepted(&mut engine, &swap1);
+    // Bind a fresh desk for each crossed logical on its new output
+    // before arrivals: window descriptors must name the desk bound
+    // to the logical they occupy, or staged homing receipts name
+    // the boot logical of that desk instead and never prove source
+    // or target keys for the second swap.
+    bind_created_desks(
+        &mut engine,
+        5,
+        home_windows.clone(),
+        &view_a,
+        &view_b,
+        &view_b,
+        &view_a,
+    );
+    let crossed_windows = vec![
+        host_owned_window("win-a", "out-b", "native-b-9", 0),
+        host_owned_window("win-b", "out-a", "native-a-9", 800),
+    ];
+    let mut arrived = report(
+        6,
+        6,
+        two_screens(),
+        crossed_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    arrived.native = natives_at(&engine, &view_b, &view_a);
+    arrived.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-20-swap-a",
+            "win-a",
+            "out-b",
+            &view_a,
+            false,
+            "out-a",
+            "native-a-0",
+            "out-b",
+            "native-b-9",
+        ),
+        host_owned_member_attempt(
+            "op-20-swap-b",
+            "win-b",
+            "out-a",
+            &view_b,
+            false,
+            "out-b",
+            "native-b-0",
+            "out-a",
+            "native-a-9",
+        ),
+    ];
+    let reply = accepted(&mut engine, &arrived);
+    assert_eq!(view_of(&reply, "out-a").as_deref(), Some(view_b.as_str()));
+    assert_eq!(view_of(&reply, "out-b").as_deref(), Some(view_a.as_str()));
+    // Second swap back, then its win-b leg refuses.
+    let mut swap2 = report(
+        7,
+        7,
+        two_screens(),
+        crossed_windows.clone(),
+        vec![],
+        "",
+        Some(30),
+        Some(swap_command("out-a", &view_a)),
+    );
+    swap2.native = natives_at(&engine, &view_b, &view_a);
+    let swapped2 = accepted(&mut engine, &swap2);
+    assert_eq!(
+        view_of(&swapped2, "out-a").as_deref(),
+        Some(view_a.as_str())
+    );
+    let mut failed = report(
+        8,
+        8,
+        two_screens(),
+        crossed_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    // Rows aligned to the current rings by position (staging zips
+    // order against ring), with the created desks kept present so
+    // the refusal attempts' pre desks still resolve to the source
+    // logicals. Currents are the swap-back views' desks.
+    let aligned_row = |output: &str, current: &str, extra: &str| {
+        // Two ring logicals share the boot desk binding in this
+        // fixture (the spare was bound to it at spawn); a snapshot
+        // order may not repeat a native, so the later duplicate
+        // position carries a fresh spare desk id instead.
+        let mut order: Vec<String> = Vec::new();
+        for (index, logical) in engine.world.workspace.mapping[output].iter().enumerate() {
+            let desk = desk_for(&engine, output, logical);
+            if order.contains(&desk) {
+                let suffix = if output == "out-a" { "a" } else { "b" };
+                order.push(format!("native-{suffix}-{}", 10 + index));
+            } else {
+                order.push(desk);
+            }
+        }
+        if !order.iter().any(|desk| desk == extra) {
+            order.push(extra.to_owned());
+        }
+        let order_refs: Vec<&str> = order.iter().map(String::as_str).collect();
+        let current_position = engine.world.workspace.mapping[output]
+            .iter()
+            .position(|logical| logical == current)
+            .expect("current logical ringed");
+        host_owned_native_row(output, &order_refs, order[current_position].as_str())
+    };
+    failed.native = vec![
+        aligned_row("out-a", &view_a, "native-a-9"),
+        aligned_row("out-b", &view_b, "native-b-9"),
+    ];
+    // Both legs latched refused: leg-a carries win-b back to out-b,
+    // leg-b carries win-a back to out-a (op suffix by leg, member
+    // by the leg's own member list).
+    failed.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-30-swap-a",
+            "win-b",
+            "out-b",
+            &view_b,
+            true,
+            "out-a",
+            "native-a-9",
+            "out-a",
+            "native-a-9",
+        ),
+        host_owned_member_attempt(
+            "op-30-swap-b",
+            "win-a",
+            "out-a",
+            &view_a,
+            true,
+            "out-b",
+            "native-b-9",
+            "out-b",
+            "native-b-9",
+        ),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_b.as_str()),
+        "second swap rollback restores the first swap view on out-a"
+    );
+    assert!(
+        engine.world.workspace.mapping["out-a"].contains(&view_b),
+        "win-b unit stays ringed on out-a: {:?}",
+        engine.world.workspace.mapping["out-a"]
+    );
+}
+
+/// Third-location adoption (claim 2): during the swap parent View
+/// attempt the host reports an accepted post at a third workspace
+/// (the user switched again mid-attempt), and a swap leg refuses
+/// in the same report. The adopted outside view must be recorded
+/// so the same-report rollback preserves it instead of
+/// overwriting it with the pre-swap view.
+#[test]
+fn global_unique_host_owned_third_location_adoption_survives_same_report_refusal() {
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted(&mut engine, &swap);
+    let natives1 = host_owned_two_natives("native-a-1", "native-b-0");
+    let mut report5 = report(
+        5,
+        5,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    report5.native = natives1.clone();
+    report5.view_attempts = vec![host_view_attempt(
+        "op-20",
+        "out-a",
+        &view_b,
+        false,
+        "native-a-0",
+        "native-a-1",
+        "native-a-0",
+    )];
+    report5.member_attempts = vec![host_owned_member_attempt(
+        "op-20-swap-b",
+        "win-b",
+        "out-a",
+        &view_b,
+        true,
+        "out-b",
+        "native-b-0",
+        "out-b",
+        "native-b-0",
+    )];
+    let reply = accepted(&mut engine, &report5);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(spare_a.as_str()),
+        "third-location switch survives the same-report rollback"
+    );
+    assert!(
+        engine.world.workspace.mapping["out-b"].contains(&view_b),
+        "membership still restores: {:?}",
+        engine.world.workspace.mapping["out-b"]
+    );
+    assert!(
+        engine.world.workspace.mapping["out-a"].contains(&spare_a),
+        "adopted workspace stays ringed on out-a: {:?}",
+        engine.world.workspace.mapping["out-a"]
+    );
+    let mut calm = report(6, 6, two_screens(), home_windows, vec![], "", None, None);
+    calm.native = natives1;
+    let reply = accepted(&mut engine, &calm);
+    assert_eq!(view_of(&reply, "out-a").as_deref(), Some(spare_a.as_str()));
+    // Previous reconciles from observed history (workspaces.md
+    // history decision): the attempt preimage is the pre-swap view
+    // desk, so the swap view was never observed on out-a and the
+    // observed previous is the pre-swap view - which the rollback
+    // leaves out of out-a scope, clearing the toggle. There is no
+    // observed transition through the swap view to record.
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .history
+            .logical_previous("out-a")
+            .as_deref(),
+        None,
+        "observed previous left scope at rollback: toggle clears"
+    );
+    let _ = view_a;
+}
+
+/// Same-view reselection after the swap: the user selects away
+/// to the spare and back to the swap-committed view, both
+/// accepted, then the swap leg refuses. The view-comparison
+/// guard sees only the committed view standing, so rollback
+/// undoes the swap in full and restores both displays and their
+/// workspace lists: an explicit return to the committed view
+/// does not preserve the swap, because the refused leg's
+/// windows never moved and the committed view alone is not a
+/// newer selection owning the output.
+#[test]
+fn global_unique_host_owned_reselect_committed_view_then_swap_refusal_rolls_back() {
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let spare_a = engine.world.workspace.mapping["out-a"][1].clone();
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted_batched(
+        &mut engine,
+        &swap,
+        &[crate::world_report::BatchedCommand::new(
+            21,
+            swap_command("out-a", &spare_a),
+        )],
+    );
+    bind_created_desks(
+        &mut engine,
+        5,
+        home_windows.clone(),
+        &view_a,
+        &view_b,
+        &spare_a,
+        &view_a,
+    );
+    // The away select is confirmed by echo naming its target in
+    // the bind report: spare stands on out-a.
+    let desk_spare = desk_for(&engine, "out-a", &spare_a);
+    let desk_swap = desk_for(&engine, "out-a", &view_b);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .views
+            .get("out-a")
+            .map(String::as_str),
+        Some(spare_a.as_str()),
+        "premise: away select shown after bind report"
+    );
+    // Back select to the committed view, accepted.
+    let mut back = report(
+        6,
+        6,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(22),
+        Some(swap_command("out-a", &view_b)),
+    );
+    back.native = natives_at(&engine, &spare_a, &view_a);
+    let reply = accepted(&mut engine, &back);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_b.as_str()),
+        "premise: return select executed"
+    );
+    let mut back_accepted = report(
+        7,
+        7,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    back_accepted.native = natives_at(&engine, &view_b, &view_a);
+    back_accepted.view_attempts = vec![host_view_attempt(
+        "op-22",
+        "out-a",
+        &view_b,
+        false,
+        &desk_spare,
+        &desk_swap,
+        &desk_spare,
+    )];
+    let reply = accepted(&mut engine, &back_accepted);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_b.as_str()),
+        "premise: return select accepted and shown"
+    );
+    // Both swap legs refuse: full rollback to the pre-swap state,
+    // even though the return select was explicitly accepted last.
+    let mut failed = report(
+        8,
+        8,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    failed.native = natives_at(&engine, &view_b, &view_a);
+    failed.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-20-swap-a",
+            "win-a",
+            "out-b",
+            &view_a,
+            true,
+            "out-a",
+            "native-a-0",
+            "out-a",
+            "native-a-0",
+        ),
+        host_owned_member_attempt(
+            "op-20-swap-b",
+            "win-b",
+            "out-a",
+            &view_b,
+            true,
+            "out-b",
+            "native-b-0",
+            "out-b",
+            "native-b-0",
+        ),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_a.as_str()),
+        "pinned current rule: committed view has no newer standing selection"
+    );
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(view_b.as_str()),
+        "pinned current rule: peer output restores pre-swap view"
+    );
+    assert!(
+        engine.world.workspace.mapping["out-a"].contains(&view_a),
+        "membership restores to out-a ring: {:?}",
+        engine.world.workspace.mapping["out-a"]
+    );
+}
+
+/// Refusal-first partial swap (host-owned): leg-a
+/// refuses while leg-b is still in flight (win-b still on out-b).
+/// The peer workspace stays shown on out-a, so the parent View and
+/// pending focus must survive this report.
+#[test]
+fn global_unique_swap_leg_refuses_first_peer_stays_shown_host_owned() {
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted(&mut engine, &swap);
+    let mut refused = report(
+        5,
+        5,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        None,
+        None,
+    );
+    refused.native = natives0.clone();
+    refused.member_attempts = vec![host_owned_member_attempt(
+        "op-20-swap-a",
+        "win-a",
+        "out-b",
+        &view_a,
+        true,
+        "out-a",
+        "native-a-0",
+        "out-a",
+        "native-a-0",
+    )];
+    let reply = accepted(&mut engine, &refused);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_b.as_str()),
+        "peer workspace stays shown on out-a after refusal-first; views={:?} rings={:?} staged={:?}",
+        engine.world.workspace.views,
+        engine.world.workspace.mapping,
+        engine.world.staged.homing,
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-20"),
+        "parent View op-20 retained; retained={:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|r| r.target.operation_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .and_then(|p| p.cmd_seq),
+        Some(20),
+        "pending focus survives refusal-first",
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().and_then(|f| f.cmd_seq),
+        Some(20),
+        "focus republishes in refusal reply",
+    );
+}
+
+/// Refusal-first partial swap (native-free).
+#[test]
+fn global_unique_swap_leg_refuses_first_peer_stays_shown() {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+    );
+    let home_a = view_of(&first, "out-a").expect("home a");
+    let home_b = view_of(&first, "out-b").expect("home b");
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(4, 4, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &home_b)),
+        ),
+    );
+    let mut refused = report(6, 6, two_screens(), windows.clone(), vec![], "", None, None);
+    refused.member_attempts = vec![member_refused_swap(
+        "op-20-swap-a",
+        "win-a",
+        "out-a",
+        "out-b",
+        &home_a,
+    )];
+    let reply = accepted(&mut engine, &refused);
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(home_b.as_str()),
+        "peer stays shown on out-a; views={:?} staged={:?}",
+        engine.world.workspace.views,
+        engine.world.staged.homing,
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .and_then(|p| p.cmd_seq),
+        Some(20),
+        "pending focus survives refusal-first",
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().and_then(|f| f.cmd_seq),
+        Some(20),
+        "focus republishes in refusal reply",
+    );
+}
+
+/// Newcomer on the swapped-in desktop (native-free): win-c opens on
+/// out-a (then showing the swapped-in ws) while the swap is
+/// pending; both legs then refuse. Rollback must restore rings
+/// and member homes regardless of the newcomer.
+#[test]
+fn global_unique_swap_newcomer_on_swapped_in_desktop_then_both_legs_refuse() {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+    );
+    let home_a = view_of(&first, "out-a").expect("home a");
+    let home_b = view_of(&first, "out-b").expect("home b");
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(4, 4, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &home_b)),
+        ),
+    );
+    // Newcomer win-c appears on out-a while the swap is pending,
+    // in the same report where both legs refuse.
+    let mut with_new = windows.clone();
+    with_new.push(fact("win-c", "out-a", 100));
+    let mut failed = report(6, 6, two_screens(), with_new, vec![], "", None, None);
+    failed.member_attempts = vec![
+        member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &home_a),
+        member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &home_b),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    let home_of = |engine: &WorldEngine, w: &str| {
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId(w.to_owned()))
+            .map(|m| (m.home.output.0.clone(), m.home.workspace.0.clone()))
+    };
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(home_a.as_str()),
+        "out-a view restored; views={:?} rings={:?} staged={:?} homes a={:?} b={:?} c={:?}",
+        engine.world.workspace.views,
+        engine.world.workspace.mapping,
+        engine.world.staged.homing,
+        home_of(&engine, "win-a"),
+        home_of(&engine, "win-b"),
+        home_of(&engine, "win-c"),
+    );
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(home_b.as_str()),
+        "out-b view restored; rings={:?}",
+        engine.world.workspace.mapping,
+    );
+    assert!(
+        engine.world.workspace.mapping["out-b"].contains(&home_b),
+        "ws-b restored to out-b ring: {:?}",
+        engine.world.workspace.mapping["out-b"],
+    );
+    assert!(
+        !engine.world.workspace.mapping["out-a"].contains(&home_b),
+        "ws-b not left in out-a ring: {:?}",
+        engine.world.workspace.mapping["out-a"],
+    );
+    assert!(
+        engine.world.workspace.mapping["out-a"].contains(&home_a),
+        "F2: ws-a restored to out-a ring: {:?}",
+        engine.world.workspace.mapping["out-a"],
+    );
+    assert_eq!(
+        home_of(&engine, "win-b"),
+        Some(("out-b".to_owned(), home_b.clone())),
+        "win-b home restored to out-b; staged={:?}",
+        engine.world.staged.homing,
+    );
+    assert_eq!(
+        home_of(&engine, "win-a"),
+        Some(("out-a".to_owned(), home_a.clone())),
+        "win-a home restored to out-a",
+    );
+}
+
+/// Newcomer on the swapped-in desktop (host-owned): a newcomer opens on
+/// the swapped-in workspace's fresh desk on out-a while the swap
+/// is pending; both legs then refuse. Rollback must restore views,
+/// rings and both moved windows' homes regardless of the newcomer.
+#[test]
+fn swap_refusal_newcomer_on_bound_target_desk_host_owned_restores() {
+    let (mut engine, view_a, view_b) = host_owned_focused_swap_scene();
+    let natives0 = host_owned_two_natives("native-a-0", "native-b-0");
+    let home_windows = vec![
+        host_owned_window("win-a", "out-a", "native-a-0", 0),
+        host_owned_window("win-b", "out-b", "native-b-0", 800),
+    ];
+    let mut swap = report(
+        4,
+        4,
+        two_screens(),
+        home_windows.clone(),
+        vec![],
+        "",
+        Some(20),
+        Some(swap_command("out-a", &view_b)),
+    );
+    swap.native = natives0.clone();
+    accepted(&mut engine, &swap);
+    bind_created_desks(
+        &mut engine,
+        5,
+        home_windows.clone(),
+        &view_a,
+        &view_b,
+        &view_b,
+        &view_a,
+    );
+    let mut with_new = home_windows.clone();
+    with_new.push(host_owned_window("win-c", "out-a", "native-a-9", 100));
+    let mut failed = report(6, 6, two_screens(), with_new, vec![], "", None, None);
+    failed.native = natives_at(&engine, &view_b, &view_a);
+    failed.member_attempts = vec![
+        host_owned_member_attempt(
+            "op-20-swap-a",
+            "win-a",
+            "out-b",
+            &view_a,
+            true,
+            "out-a",
+            "native-a-0",
+            "out-a",
+            "native-a-0",
+        ),
+        host_owned_member_attempt(
+            "op-20-swap-b",
+            "win-b",
+            "out-a",
+            &view_b,
+            true,
+            "out-b",
+            "native-b-0",
+            "out-b",
+            "native-b-0",
+        ),
+    ];
+    let reply = accepted(&mut engine, &failed);
+    let home_of = |engine: &WorldEngine, w: &str| {
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId(w.to_owned()))
+            .map(|m| (m.home.output.0.clone(), m.home.workspace.0.clone()))
+    };
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(view_a.as_str()),
+        "HO newcomer: out-a view restored; views={:?} rings={:?} staged={:?}",
+        engine.world.workspace.views,
+        engine.world.workspace.mapping,
+        engine.world.staged.homing,
+    );
+    assert_eq!(
+        view_of(&reply, "out-b").as_deref(),
+        Some(view_b.as_str()),
+        "HO newcomer: out-b view restored; rings={:?}",
+        engine.world.workspace.mapping,
+    );
+    assert!(
+        engine.world.workspace.mapping["out-b"].contains(&view_b),
+        "HO newcomer: view_b restored to out-b ring: {:?}",
+        engine.world.workspace.mapping["out-b"],
+    );
+    assert!(
+        reply
+            .transfers
+            .iter()
+            .all(|transfer| !format!("{transfer:?}").contains("win-c")),
+        "HO newcomer: no unsolicited newcomer transfer published: {:?}",
+        reply.transfers,
+    );
+    assert!(
+        !engine.world.workspace.mapping["out-a"].contains(&view_b),
+        "HO newcomer: view_b not left in out-a ring: {:?}",
+        engine.world.workspace.mapping["out-a"],
+    );
+    assert_eq!(
+        home_of(&engine, "win-b"),
+        Some(("out-b".to_owned(), view_b.clone())),
+        "HO newcomer: win-b home restored; staged={:?}",
+        engine.world.staged.homing,
+    );
+    assert_eq!(
+        home_of(&engine, "win-a"),
+        Some(("out-a".to_owned(), view_a.clone())),
+        "HO newcomer: win-a home restored",
+    );
+    // The newcomer never becomes a homed member: after the
+    // refusal report it has no member home and stages at view_b's
+    // restored output; after a calm report it is unhomed entirely
+    // (its desk unbound at rollback) with no transfer published.
+    assert_eq!(
+        home_of(&engine, "win-c"),
+        None,
+        "HO newcomer: no member home after refusal report",
+    );
+    assert_eq!(
+        engine
+            .world
+            .staged
+            .homing
+            .get(&WindowId("win-c".to_owned()))
+            .map(|key| (key.output.0.clone(), key.workspace.0.clone())),
+        Some(("out-b".to_owned(), view_b.clone())),
+        "HO newcomer: staged at restored target output after refusal; staged={:?}",
+        engine.world.staged.homing,
+    );
+    let mut calm_windows = home_windows.clone();
+    calm_windows.push(host_owned_window("win-c", "out-a", "native-a-9", 100));
+    let mut calm = report(7, 7, two_screens(), calm_windows, vec![], "", None, None);
+    calm.native = natives_at(&engine, &view_a, &view_b);
+    let calm_reply = accepted(&mut engine, &calm);
+    assert!(
+        calm_reply
+            .transfers
+            .iter()
+            .all(|transfer| !format!("{transfer:?}").contains("win-c")),
+        "HO newcomer: calm report publishes no newcomer transfer: {:?}",
+        calm_reply.transfers,
+    );
+    assert_eq!(
+        home_of(&engine, "win-c"),
+        None,
+        "HO newcomer: still no member home after calm report; staged={:?}",
+        engine.world.staged.homing,
+    );
+    assert!(
+        !engine
+            .world
+            .staged
+            .homing
+            .contains_key(&WindowId("win-c".to_owned())),
+        "HO newcomer: unhomed after calm report, not stranded on out-a: {:?}",
+        engine.world.staged.homing,
+    );
+}
+
+/// Regression: out-b disconnects while a swap is pending, then
+/// returns with both legs refused. The flight holds across the
+/// gap and rollback restores both displays on return.
+#[test]
+fn swap_refusal_after_disconnect_return_restores() {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let first = accepted(
+        &mut engine,
+        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+    );
+    let home_a = view_of(&first, "out-a").expect("home a");
+    let home_b = view_of(&first, "out-b").expect("home b");
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-b",
+            None,
+            None,
+        ),
+    );
+    accepted(
+        &mut engine,
+        &report(4, 4, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            Some(20),
+            Some(swap_command("out-a", &home_b)),
+        ),
+    );
+    // out-b disconnects while the swap is pending; both legs
+    // refuse in the disconnect report and hold across the gap.
+    let mut unplugged = report(
+        6,
+        6,
+        vec![screen("out-a", 0)],
+        vec![fact("win-a", "out-a", 0)],
+        vec![],
+        "",
+        None,
+        None,
+    );
+    unplugged.member_attempts = vec![
+        member_refused_swap("op-20-swap-a", "win-a", "out-a", "out-b", &home_a),
+        member_refused_swap("op-20-swap-b", "win-b", "out-b", "out-a", &home_b),
+    ];
+    accepted(&mut engine, &unplugged);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|r| r.target.operation_id == "op-20-swap-a"),
+        "premise: swap leg held across the disconnect; retained={:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|r| r.target.operation_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    // out-b returns; the held refusals settle on return.
+    let reply = accepted(
+        &mut engine,
+        &report(7, 7, two_screens(), windows.clone(), vec![], "", None, None),
+    );
+    assert_eq!(
+        view_of(&reply, "out-a").as_deref(),
+        Some(home_a.as_str()),
+        "disconnect/return: out-a view restored; views={:?} rings={:?}",
+        engine.world.workspace.views,
+        engine.world.workspace.mapping,
+    );
+    // The returned output reseeds its shown view on return, so
+    // out-b's view is whatever in-ring workspace seeding chose;
+    // the held rollback still restores rings and member homes.
+    let view_b_now = view_of(&reply, "out-b").expect("out-b view after return");
+    assert!(
+        engine.world.workspace.mapping["out-b"].contains(&view_b_now),
+        "disconnect/return: out-b view in its ring; rings={:?}",
+        engine.world.workspace.mapping,
+    );
+    assert!(
+        engine.world.workspace.mapping["out-a"].contains(&home_a)
+            && engine.world.workspace.mapping["out-b"].contains(&home_b)
+            && !engine.world.workspace.mapping["out-a"].contains(&home_b),
+        "disconnect/return: rings restored: {:?}",
+        engine.world.workspace.mapping,
+    );
+    let home_of = |engine: &WorldEngine, w: &str| {
+        engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId(w.to_owned()))
+            .map(|m| (m.home.output.0.clone(), m.home.workspace.0.clone()))
+    };
+    assert_eq!(
+        home_of(&engine, "win-a"),
+        Some(("out-a".to_owned(), home_a.clone())),
+        "disconnect/return: win-a home restored",
+    );
+    assert_eq!(
+        home_of(&engine, "win-b"),
+        Some(("out-b".to_owned(), home_b.clone())),
+        "disconnect/return: win-b home restored",
+    );
 }

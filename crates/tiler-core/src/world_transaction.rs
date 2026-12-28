@@ -77,6 +77,13 @@ pub(crate) struct TransactionScratch {
     /// record), with no dependence on retained-vector order. Arrival
     /// records nothing: the view-proof lane owns View retirement.
     pub(crate) swap_rollbacks: std::collections::BTreeSet<String>,
+    /// Retained views at this pass's migration-settlement entry,
+    /// before any leg's rollback writes its restore or fallback
+    /// view. Swap rollback guards read this snapshot: an
+    /// intermediate fallback written by a sibling leg in the same
+    /// pass is settlement's own doing, never a newer selection
+    /// owning the output.
+    pub(crate) swap_guard_views: std::collections::BTreeMap<String, String>,
 }
 
 impl TransactionScratch {

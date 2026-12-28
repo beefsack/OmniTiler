@@ -281,27 +281,11 @@ impl WorldTransaction<'_> {
     /// Shared mode is excluded: the canonical shared pair reconciles at
     /// the shared adoption sites (`adopt_shared_logical_view`), never
     /// once per sibling output. Sibling histories are untouched.
-    ///
-    /// `proved_external` must be true only when the caller proved a
-    /// user (external native) selection: it bumps the output's
-    /// selection revision so a later swap rollback knows a newer
-    /// selection owns the output. Genuine refusal callers pass
-    /// false: a refused core selection settling back to its
-    /// preimage is not a user selection.
     pub(crate) fn record_proved_observed_view_and_reconcile_logical(
         &mut self,
         output: &OutputId,
         logical: &str,
-        proved_external: bool,
     ) {
-        if proved_external {
-            *self
-                .world
-                .workspace
-                .select_revisions
-                .entry(output.0.clone())
-                .or_default() += 1;
-        }
         if self.connection.workspace_mode_setting() == crate::workspace_scope::WorkspaceMode::Shared
         {
             // Shared canonical pair rotates only on one coherent
@@ -867,7 +851,6 @@ impl WorldTransaction<'_> {
                     self.record_proved_observed_view_and_reconcile_logical(
                         &retained.target.target_output,
                         &logical,
-                        true,
                     );
                     self.world
                         .settlement
@@ -985,7 +968,6 @@ impl WorldTransaction<'_> {
                         self.record_proved_observed_view_and_reconcile_logical(
                             &retained.target.target_output,
                             source,
-                            false,
                         );
                     }
                 } else if echo.is_some_and(|current| {
@@ -1012,7 +994,6 @@ impl WorldTransaction<'_> {
                         self.record_proved_observed_view_and_reconcile_logical(
                             &retained.target.target_output,
                             current,
-                            true,
                         );
                     }
                     ordinary_superseded.push((
@@ -1047,7 +1028,6 @@ impl WorldTransaction<'_> {
                     self.record_proved_observed_view_and_reconcile_logical(
                         &retained.target.target_output,
                         current,
-                        true,
                     );
                 }
                 ordinary_superseded.push((
@@ -1078,7 +1058,21 @@ impl WorldTransaction<'_> {
                     continue;
                 }
                 // Newer external input proven by the raw post: settle to
-                // observed instead of fighting the user.
+                // observed instead of fighting the user. Record the post
+                // view now, in this lane, so a same-report swap refusal
+                // in migration settlement sees the adopted view instead
+                // of overwriting it with the rollback view.
+                if let Some(post) = raw_view.and_then(|attempt| {
+                    self.effective_view_post(
+                        attempt,
+                        self.connection.host_owned_workspace_domains(),
+                    )
+                }) {
+                    self.record_proved_observed_view_and_reconcile_logical(
+                        &retained.target.target_output,
+                        &post,
+                    );
+                }
                 ordinary_superseded.push((
                     retained.target.target_output.clone(),
                     retained.target.operation_id.clone(),
@@ -1159,7 +1153,6 @@ impl WorldTransaction<'_> {
                         self.record_proved_observed_view_and_reconcile_logical(
                             &retained.target.target_output,
                             echo,
-                            true,
                         );
                         ordinary_superseded.push((
                             retained.target.target_output.clone(),
@@ -1396,7 +1389,7 @@ impl WorldTransaction<'_> {
                     .then(|| (output.clone(), logical))
             })
         {
-            self.record_proved_observed_view_and_reconcile_logical(&output, &logical, false);
+            self.record_proved_observed_view_and_reconcile_logical(&output, &logical);
         }
         if self.retire_selection_binding(parent_op, command_seq) {
             // With no pending request left, seeding refreshes the logical
