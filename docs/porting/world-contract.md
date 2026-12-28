@@ -2575,6 +2575,7 @@ v2 presentation relay are unchanged.
 5. Amendment (User 2026-12-24): A `stateNeutralSuppression` host may hide
    after it has cleared native focus from every departing window, including
    for focusless selections.
+   Amendment (User 2026-12-29): If a retained `afterShown` focus request does not become ready within the host's approved readiness deadline, a `stateNeutralSuppression` host may spend it as a terminal `focus-show-blocked` not-called feedback, complete departing hides under rule 5, and ignore later readiness for that request id.
 6. At most one write per lifetime/revision/target. A disagreeing fact never
    rewrites that same target at that revision; only new intent grants a new
    authorization stamped with its existing world revision in `visibility.rev`.

@@ -15,6 +15,7 @@
 // 2 s deadline per held window.
 
 import GLib from "gi://GLib";
+import { cancelOwnedFocusDeadline } from "./owned-focus-deadline";
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowLike } from "gi://Meta";
 import { compatUnsetInputFocus, hasFunction, readRawHidden, scheduleBeforeRedraw } from "./compat";
@@ -1438,6 +1439,7 @@ export function createStateVisibility(state: RuntimeState): GnomeVisibility {
             state.ownedPhaseEpoch += 1;
             const cancel = state.ownedPhase2Cancel;
             state.ownedPhase2Cancel = null;
+            cancelOwnedFocusDeadline(state);
             try {
                 cancel?.();
             } catch (error) {

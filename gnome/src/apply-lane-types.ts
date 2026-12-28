@@ -60,6 +60,7 @@ export interface ApplyHost {
     // Tiler-owned mode (stage 4): selects the output arrival arm
     // in the selection lane. Absent reads as native host-owned.
     readonly ownedMode?: boolean;
+    readonly ownedFocusDeadline?: "expired" | "spent";
     // Live ledger membership for owned arrival samples: true only
     // while this extension holds the window inhibited. Absent
     // reads as never suppressed.

@@ -36,6 +36,60 @@ function showingHost(windows: Map<string, WindowLike>, extra: Partial<Parameters
     return applyHost({ windows, focused: null, scope: [], liveView: { out: "o0", ws: "w0" }, primaryOut: "o0", ...extra });
 }
 
+it("an unspent owned selection holds all departures, including the focused window on another output", () => {
+    const { win: picked, windows } = rig(310);
+    const localDeparture = new FakeWindow(311, "App", picked.rect, picked.workspace!);
+    const otherDeparture = new FakeWindow(312, "App", picked.rect, picked.workspace!);
+    windows.set("311", localDeparture);
+    windows.set("312", otherDeparture);
+    picked.hidden = true;
+    const hidden: WindowLike[] = [];
+    let foreground: WindowLike | null = otherDeparture;
+    const host = {
+        ...showingHost(windows, {
+            ownedMode: true,
+            hideDepartingFamily: (win) => {
+                if (win === foreground) {
+                    foreground = null;
+                }
+                hidden.push(win);
+                return true;
+            },
+        }),
+        focusedWinId: () => foreground === null ? null : String(foreground.get_stable_sequence()),
+        ownedFocusAfterFrames: true,
+    };
+    const departure = {
+        frame: null, frame_auth: "untouched" as const,
+        visibility: { shown: false, rev: "1", fallback: false },
+        visibility_auth: "controlled" as const,
+    };
+    const reply = replyShell([
+        tileRow("310", { frame: null, frame_auth: "untouched" }),
+        tileRow("311", { ...departure, ws: "ws-old" }),
+        tileRow("312", { ...departure, out: "o1", ws: "ws-other" }),
+    ], {
+        workspaces: [
+            { id: "ws-a", out: "o0", bind: "", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+        ],
+        outputs: [{ out: "o0", view: "ws-a", mode: "tiled", hold: "" }],
+        focusRequest: {
+            id: "fx-owned", target: "310", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
+            afterShown: {
+                op: "op-owned", obs: "1",
+                members: [{ win: "310", out: "o0", ws: "ws-a", frame: null }],
+                views: [{ out: "o0", ws: "ws-a" }],
+                selected: [{ out: "o0", ws: "ws-a" }],
+                departing: [{ out: "o0", ws: "ws-old" }],
+            },
+        },
+    });
+    applyWorldReply(host, reply, new Map([["310", observedFact("310", RECT)]]), false);
+    assert.equal(foreground?.get_stable_sequence(), 312, "hiding another output's departure would clear global focus");
+    assert.deepEqual(hidden, []);
+    assert.equal(picked.activated, false);
+});
+
 describe("guard 1: ordinary focus showability", () => {
     const ordinary = (seq: number): WorldReply => replyShell([tileRow(String(seq), { frame: null, frame_auth: "untouched" })], {
         focusRequest: { id: "fx-ord", target: String(seq), rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1", afterShown: null },

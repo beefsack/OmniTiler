@@ -488,7 +488,11 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
     const focusRequest = reply.focusRequest;
     let provenArrival: WorldArrivalBracket[] = [];
     let focusDeferred = false;
-    if (focusRequest !== null && focusRequest.afterShown !== null) {
+    if (host.ownedFocusDeadline === "spent") {
+        return;
+    }
+    const expired = host.ownedFocusDeadline === "expired" && focusRequest?.afterShown != null;
+    if (!expired && focusRequest !== null && focusRequest.afterShown !== null) {
         // A proved-minimized target is refused here, never
         // deferred: activate() would unminimise it, and the
         // spend block below turns the veto into a terminal
@@ -600,7 +604,9 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
         let setter: FrameSetter = "refused";
         let post: string | null = null;
         let arrival: WorldArrivalBracket[] = provenArrival;
-        if (win === null) {
+        if (expired) {
+            noCallReason = "focus-show-blocked";
+        } else if (win === null) {
             noCallReason = "focus-identity-stale";
         } else if (observedByWin.get(targetId) === undefined || observedRow === undefined) {
             noCallReason = "focus-identity-stale";

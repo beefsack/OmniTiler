@@ -165,7 +165,7 @@ export function applyWorldReply(
             return;
         }
         const refused = out.focusFeedback?.disposition.kind === "not-called";
-        const noTarget = reply.focusRequest === null || reply.focusRequest === undefined || refused;
+        const noTarget = reply.focusRequest == null || refused || host.ownedFocusDeadline === "spent";
         if (!noTarget) {
             return;
         }
@@ -575,8 +575,12 @@ export function applyWorldReply(
         spendFocusRequest(laneCtx, out);
         // Section 5 step 4, before any hide (helper above).
         clearStaleOwnedFocus();
+        // Wait across all outputs: hiding any focused departure can clear
+        // global foreground and make core retire the unspent request.
+        const waitingOnAfterShown = host.ownedFocusDeadline !== "spent"
+            && out.focusFeedback === null && reply.focusRequest?.afterShown != null;
         const hideDeparting = host.hideDepartingFamily;
-        if (hideDeparting !== undefined) {
+        if (hideDeparting !== undefined && !waitingOnAfterShown) {
             for (const row of reply.windows) {
                 const target = row.visibility;
                 if (target === null || target === undefined || target.shown !== false || row.visibility_auth !== "controlled" || row.visibility_hold !== "") {

@@ -9,6 +9,7 @@
 // bounded inline FIFO this module owns.
 
 import GLib from "gi://GLib";
+import { cancelOwnedFocusDeadline, finishOwnedFocusApply, noteOwnedFocusLateReadiness, ownedFocusDeadlineDisposition, ownedFocusMemberWaiting, retireOwnedFocusDeadline } from "./owned-focus-deadline";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
@@ -652,6 +653,7 @@ export function pauseOwnedHotplug(state: RuntimeState): void {
         }
     }
     cancelOwnedPhase2(state);
+    cancelOwnedFocusDeadline(state);
     advanceFocusBreak(state);
     cancelCaptureWake(state);
     const watermark = advanceCounter(state, "invalid");
@@ -1216,12 +1218,15 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
                 // window was captured raw-hidden as a deferred-
                 // show candidate and parked, so nothing else
                 // reliably wakes a capture when Mutter finally
-                // shows it. Any other shown (workspace switches
-                // fire it per window) spends nothing: the
-                // activation fence already covers those.
+                // shows it. A member blocking owned selection
+                // focus can also wake; all other shows spend nothing.
                 const shownId = stableSequenceId(win);
-                if (shownId !== null && state.showSettleParked.has(shownId)) {
-                    structuralInvalid(state);
+                const focusMember = shownId !== null && ownedFocusMemberWaiting(state, shownId);
+                if (shownId !== null) {
+                    noteOwnedFocusLateReadiness(state, shownId);
+                    if (state.showSettleParked.has(shownId) || focusMember) {
+                        structuralInvalid(state);
+                    }
                 }
                 return;
             }
@@ -2685,7 +2690,9 @@ function runSyncApplyOutcomeDetailed(
         state.ownFocusExpectation = reply.focusRequest?.cause === "explicit-command"
             ? reply.focusRequest.target
             : null;
-        const outcome = applyWorldReply(host, reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal);
+        const request = reply.focusRequest ?? null;
+        const deadline = host.ownedMode === true && request !== null ? ownedFocusDeadlineDisposition(state, request.id) : undefined;
+        const outcome = applyWorldReply(deadline === undefined ? host : { ...host, ownedFocusDeadline: deadline }, reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal);
         state.ownFocusExpectation = null;
         if (outcome.deferredOverview) {
             // Nothing actuated: no continuation is licensed.
@@ -2708,7 +2715,10 @@ function runSyncApplyOutcomeDetailed(
         // spend, so pre-advance stamps break instead of riding
         // a signal-seeded guess.
         const feedback = outcome.focusFeedback;
-        const request = reply.focusRequest;
+        if (state.ownedMode === true && !outcome.stopped) {
+            finishOwnedFocusApply(state, request, feedback?.disposition.kind, () => structuralInvalid(state));
+            noteOwnedFocusLateReadiness(state);
+        }
         if (feedback !== null && request !== null && request !== undefined && feedback.id === request.id
             && request.cause === "explicit-command" && feedback.disposition.kind === "called"
             && feedback.foregroundProven === true && feedback.post !== null && feedback.post === feedback.target) {
@@ -2829,6 +2839,7 @@ function applyOutcome(state: RuntimeState, reply: WorldReply, snapshot: ObserveS
     // cannot self-cancel.
     if (state.ownedMode === true) {
         cancelOwnedPhase2(state);
+        retireOwnedFocusDeadline(state, reply.focusRequest ?? null);
     }
     if (state.ownedMode === true && state.visibilityArmed === true && state.visibility !== null) {
         releaseExcludedLedgered(state, snapshot);
@@ -3797,7 +3808,7 @@ function snapshotSuppressedByUs(state: RuntimeState, reply: WorldReply): Map<str
 // departure-only applies: phase-1 progress, a frame-attempt
 // counter diff (advances per attempted write; vetoes never
 // reach it), anything written (state/view attempts, frames),
-// a focus actually called (not-called refusals never count),
+// a focus actually called or a terminal deadline spend,
 // a new member/creation receipt set (once-only bound via the
 // stored signature, so a repeating receipt cannot spin), a
 // ledger diff (a hide/show that landed), or an apply that
@@ -3817,7 +3828,10 @@ function ownedVisibilityProgress(
         const outcome = detailed.outcome;
         if (outcome.frames.length > 0 || outcome.states.length > 0 || outcome.views.length > 0) {
             progress = true;
-        } else if (outcome.focusFeedback?.disposition.kind === "called") {
+        } else if (outcome.focusFeedback?.disposition.kind === "called"
+            || (outcome.focusFeedback !== null
+                && state.ownedFocusDeadline.wait?.spent === true
+                && state.ownedFocusDeadline.wait.id === outcome.focusFeedback.id)) {
             progress = true;
         } else if (outcome.members.length > 0 || outcome.creations.length > 0) {
             const receiptKey = JSON.stringify([outcome.members, outcome.creations]);

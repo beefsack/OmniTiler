@@ -9,6 +9,7 @@ import type { BackendLike, CursorTrackerLike, DisplayLike, WindowLike, Workspace
 import type { SettingsLike } from "gi://Gio";
 import type { StageLike } from "gi://Clutter";
 import type { ApplicationIdentity, HostCapabilities, WorldInlineCommandEntry, WorldIntentStore } from "../../ts/world-client/src/index";
+import { cancelOwnedFocusDeadline, type OwnedFocusDeadline } from "./owned-focus-deadline";
 import { WorkspaceLifetimeIds, stableSequenceId, windowLivenessOk, type DisplayConfigState, type ObserveSnapshot, type OutputIdentityRow } from "./observe";
 import { silentLogger, type OmnitilerLogger } from "./log";
 import { resolveGnomeAppearance, type GnomeAppearance } from "./appearance";
@@ -645,6 +646,8 @@ export interface RuntimeState {
     // the epoch recheck at resume is the second fence.
     ownedPhaseEpoch: number;
     ownedPhase2Cancel: (() => void) | null;
+    // Frozen members whose shown signal can resume the latest unspent focus.
+    ownedFocusDeadline: OwnedFocusDeadline;
     // Signature of the last member/creation receipt set that
     // licensed a phase-2 follow-up wake. A phase 2 whose only
     // progress is an identical repeating receipt does not wake
@@ -788,6 +791,7 @@ export function createState(): RuntimeState {
         intentGate: null,
         ownedPhaseEpoch: 0,
         ownedPhase2Cancel: null,
+        ownedFocusDeadline: { wait: null, late: new Map(), expiryCount: 0 },
         ownedPhase2ReceiptKey: null,
         ownedHotplugPaused: false,
         ownedHotplugEpoch: 0,
@@ -861,6 +865,7 @@ export function clearRetained(state: RuntimeState): void {
     // callback already queued elsewhere drops on its recheck.
     state.ownedPhaseEpoch += 1;
     const ownedPhase2Cancel = state.ownedPhase2Cancel;
+    cancelOwnedFocusDeadline(state);
     state.ownedPhase2Cancel = null;
     try {
         ownedPhase2Cancel?.();

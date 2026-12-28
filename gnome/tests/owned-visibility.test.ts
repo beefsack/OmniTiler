@@ -14,9 +14,11 @@ import assert from "node:assert/strict";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import type { WorldIntentDesire, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
-import { buildLiveIndex, fenceLocalAuthority, requestBind } from "../src/capture-loop";
+import { buildLiveIndex, fenceLocalAuthority, pauseOwnedHotplug, requestBind, structuralInvalid } from "../src/capture-loop";
+import { createOmnitilerLogger } from "../src/log";
+import { finishOwnedFocusApply, noteOwnedFocusLateReadiness } from "../src/owned-focus-deadline";
 import type { RuntimeState } from "../src/runtime-state";
-import { OWNED_DEV_ENV_KEY, advanceCounter, armOwnedVisibility, cancelShowSettleWait, ownedIntentReady } from "../src/runtime-state";
+import { OWNED_DEV_ENV_KEY, advanceCounter, armOwnedVisibility, cancelShowSettleWait, clearRetained, ownedIntentReady } from "../src/runtime-state";
 import GLibFake, { __flushGlue, __setMonotonicMs } from "./gjs/GLib";
 import { __appearPlanner, __completeNextPlannerCall, __firePrepareForSleep, __vanishPlanner } from "./gjs/Gio";
 import { __fireOverview, __fireSessionUpdated, __resetMain, __setSessionLocked, layoutManager, overview, sessionMode } from "./gjs/main";
@@ -568,12 +570,16 @@ describe("owned two-phase throw injection", () => {
                     // frame; a failed arrival show never frames.
                     assert.deepEqual(rig.arrP.moveCalls, [], "no deferred frame after a failed arrival show");
                 }
-                // The thrown apply still produced its follow-up capture.
                 __flushGlue();
                 await flushMicrotasks();
-                assert.ok(hasPendingCapture(), "recapture after the throw");
-                await acceptCapture();
-                await flushMicrotasks();
+                if (mid.arrP === 1) {
+                    assert.equal(hasPendingCapture(), false, "a failed show leaves departures visible and does not spin");
+                    assert.equal(mid.depP, 0);
+                } else {
+                    assert.ok(hasPendingCapture(), "recapture after apply made progress");
+                    await acceptCapture();
+                    await flushMicrotasks();
+                }
                 // Convergence: same targets reissued on a fresh capture.
                 await trigger(rig);
                 await answerTwoPhase(rig, { focus: true });
@@ -3291,29 +3297,32 @@ describe("owned hidden-window activation (section 6)", () => {
     }
 
     // Core accepts focus{73}: dep family enters shown, arr exits.
-    async function answerSwitch(rig: Rig): Promise<void> {
+    async function answerSwitch(rig: Rig, retained?: NonNullable<WorldReply["focusRequest"]>, includeDialog = false, sourceEmpty = false): Promise<NonNullable<WorldReply["focusRequest"]>> {
         const obs = String(actObs += 1);
+        const focusRequest = retained ?? {
+            id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
+            afterShown: {
+                op: "op-73", obs,
+                members: [{ win: "73", out: rig.out, ws: rig.ws, frame: null },
+                    ...(includeDialog ? [{ win: "74", out: rig.out, ws: rig.ws, frame: null }] : [])],
+                views: [{ out: rig.out, ws: rig.ws }],
+                selected: [{ out: rig.out, ws: rig.ws }],
+                departing: [],
+            },
+        };
         await acceptCapture({
             windows: [
-                visRow("71", rig.out, rig.ws, false, null),
+                ...(sourceEmpty ? [] : [visRow("71", rig.out, rig.ws, false, null)]),
                 visRow("73", rig.out, rig.ws, true, [0, 300, 200, 200]),
             ],
             ...actWsRows(rig),
             obs,
-            inlineResults: [{ outcome: "ready", result: null }],
-            focusRequest: {
-                id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
-                afterShown: {
-                    op: "op-73", obs,
-                    members: [{ win: "73", out: rig.out, ws: rig.ws, frame: null }],
-                    views: [{ out: rig.out, ws: rig.ws }],
-                    selected: [{ out: rig.out, ws: rig.ws }],
-                    departing: [],
-                },
-            },
+            ...(retained === undefined ? { inlineResults: [{ outcome: "ready", result: null }] } : {}),
+            focusRequest,
         });
         rig.display.modelShowPass();
         await flushMicrotasks();
+        return focusRequest;
     }
 
     it("fresh pick submits focus next turn and switches, even over a focused fullscreen window", async () => {
@@ -3342,6 +3351,419 @@ describe("owned hidden-window activation (section 6)", () => {
             assert.deepEqual(rig.display.inhibitViolations, []);
         } finally {
             rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("keeps the focused departing family visible until a picked family is ready", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.display.focus = rig.arrP;
+            const showing = rig.depP.showing_on_its_workspace.bind(rig.depP);
+            const logs: string[] = [];
+            rig.state.log = createOmnitilerLogger({ debugLogging: () => true, emit: line => logs.push(line) });
+            rig.depP.activate = () => {
+                rig.display.focus = rig.depP;
+                rig.display.fire("notify::focus-window");
+            };
+            let ready = false;
+            rig.depP.showing_on_its_workspace = () => ready && showing();
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            const request = await answerSwitch(rig);
+            assert.equal(rig.display.focus?.stableSequence, 71, "an unready pick must not clear departing focus");
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request);
+            rig.display.focus = rig.arrD;
+            rig.display.fire("notify::focus-window");
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request);
+            assert.equal(rig.display.focus?.stableSequence, 72, "the departure stays clickable while the pick waits");
+            ready = true;
+            __setMonotonicMs(20100);
+            rig.display.modelShowPass();
+            rig.depP.fire("shown");
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request);
+            assert.equal(rig.display.focus?.stableSequence, 73);
+            assert.deepEqual(logs.filter(line => line.includes("event=owned-focus-readiness-complete")),
+                ['[omnitiler] debug: event=owned-focus-readiness-complete request_id=focus-73 output="o0" app="App" elapsed_ms=100']);
+            assert.deepEqual(counts(rig), { arrP: 1, arrD: 1, depP: 0, depD: 0 });
+            assert.deepEqual(rig.display.inhibitViolations, []);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    for (const newerSwitch of [false, true]) {
+        it(newerSwitch ? "drops a delayed pick when a newer switch wins" : "completes visibility when core retires a delayed focus request", async () => {
+            const rig = await setup();
+            try {
+                seedTimes(rig, 20000);
+                await convergeSettled(rig);
+                rig.display.focus = rig.arrP;
+                rig.depP.showing_on_its_workspace = () => false;
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig);
+                assert.equal(rig.display.focus?.stableSequence, 71);
+                const source = rig.state.ownedFocusDeadline.wait?.source;
+                assert.ok(source);
+                await awaitPendingCapture(rig);
+                await acceptCapture({
+                    ...actWsRows(rig),
+                    obs: String(actObs += 1),
+                    windows: [
+                        visRow("71", rig.out, rig.ws, newerSwitch, null),
+                        visRow("73", rig.out, rig.ws, !newerSwitch, null),
+                    ],
+                });
+                rig.display.modelShowPass();
+                assert.equal(rig.depP.activated, false);
+                assert.equal(gjsFake.glueQueue.some(entry => entry.id === source), false);
+                assert.deepEqual(counts(rig), newerSwitch
+                    ? { arrP: 0, arrD: 0, depP: 1, depD: 1 }
+                    : { arrP: 1, arrD: 1, depP: 0, depD: 0 });
+                assert.deepEqual(rig.display.inhibitViolations, []);
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
+        });
+    }
+
+    for (const timerFirst of [false, true]) {
+        it(`focuses a ready window at 500 ms with ${timerFirst ? "timer" : "apply"} first`, async () => {
+            const rig = await setup();
+            try {
+                seedTimes(rig, 20000);
+                await convergeSettled(rig);
+                const showing = rig.depP.showing_on_its_workspace.bind(rig.depP);
+                rig.depP.showing_on_its_workspace = () => false;
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+                const request = await answerSwitch(rig);
+                rig.depP.showing_on_its_workspace = showing;
+                rig.display.modelShowPass();
+                __setMonotonicMs(20500);
+                if (timerFirst) __flushGlue();
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig, request);
+                assert.equal(rig.depP.activated, true);
+                assert.equal(rig.state.ownedFocusDeadline.expiryCount, 0);
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
+        });
+    }
+
+    it("delivers one terminal focus receipt even without visibility progress", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.depP.uninhibit_mapped = () => { throw new Error("release refused"); };
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            const request = await answerSwitch(rig, undefined, false, true);
+            __setMonotonicMs(20500);
+            __flushGlue();
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request, false, true);
+            assert.deepEqual(rig.state.retained.focus.map(row => row.disposition), [{ kind: "not-called", reason: "focus-show-blocked" }]);
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request, false, true);
+            flushIdleOnly();
+            await flushMicrotasks();
+            assert.equal(rig.state.retained.focus.length, 0);
+            assert.equal(hasPendingCapture(), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("evicts old readiness observations by capacity and age", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const logs: string[] = [];
+            rig.state.log = createOmnitilerLogger({ debugLogging: () => false, emit: line => logs.push(line) });
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            rig.depP.showing_on_its_workspace = () => false;
+            await awaitPendingCapture(rig);
+            const request = await answerSwitch(rig);
+            const expire = (index: number): void => {
+                const now = 21000 + index * 500;
+                __setMonotonicMs(now);
+                finishOwnedFocusApply(rig.state, { ...request, id: `late-${index}` }, undefined, () => {});
+                __setMonotonicMs(now + 500);
+                __flushGlue();
+            };
+            for (let index = 0; index < 17; index += 1) expire(index);
+            assert.deepEqual([...rig.state.ownedFocusDeadline.late.keys()],
+                Array.from({ length: 16 }, (_, index) => `late-${index + 1}`));
+            __setMonotonicMs(60000);
+            rig.depP.showing_on_its_workspace = () => true;
+            rig.display.modelShowPass();
+            noteOwnedFocusLateReadiness(rig.state);
+            assert.equal(rig.state.ownedFocusDeadline.late.size, 0);
+            assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-late")), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("lets one final apply decide a persistent arrival-unproven wait", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const logs: string[] = [];
+            rig.state.log = createOmnitilerLogger({ debugLogging: () => true, emit: line => logs.push(line) });
+            const showing = rig.depP.showing_on_its_workspace.bind(rig.depP);
+            rig.depP.showing_on_its_workspace = () => false;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            const first = await answerSwitch(rig);
+            const request = { ...first, afterShown: {
+                ...first.afterShown!, selected: [...first.afterShown!.selected, { out: rig.out, ws: "unproved-workspace" }],
+            } };
+            rig.depP.showing_on_its_workspace = showing;
+            rig.display.modelShowPass();
+            __setMonotonicMs(20500);
+            __flushGlue();
+            assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-expired")), false);
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request);
+            assert.equal(rig.depP.activated, false);
+            assert.equal(logs.filter(line => line.includes("unready_members=0 reasons=arrival-unproven")).length, 1);
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request);
+            assert.deepEqual(rig.state.retained.focus.map(row => row.disposition), [{ kind: "not-called", reason: "focus-show-blocked" }]);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("does not log a completed wait when the target is refused", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const logs: string[] = [];
+            rig.state.log = createOmnitilerLogger({ debugLogging: () => true, emit: line => logs.push(line) });
+            rig.depP.showing_on_its_workspace = () => false;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            const request = await answerSwitch(rig);
+            rig.depP.minimized = true;
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig, request);
+            assert.deepEqual(rig.state.retained.focus.map(row => row.disposition), [{ kind: "not-called", reason: "focus-show-blocked" }]);
+            assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-complete")), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    for (const blocker of ["output-unproven", "frame-unproven"] as const) {
+        it(`records ${blocker} without exposing a path-like app identity`, async () => {
+            const rig = await setup();
+            try {
+                seedTimes(rig, 20000);
+                await convergeSettled(rig);
+                const logs: string[] = [];
+                rig.state.log = createOmnitilerLogger({ debugLogging: () => false, emit: line => logs.push(line) });
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+                const request = await answerSwitch(rig);
+                const [original] = request.afterShown!.members;
+                const member = blocker === "output-unproven"
+                    ? { ...original!, out: "mismatched-output" }
+                    : { ...original!, frame: [123, 456, 789, 100] as [number, number, number, number] };
+                rig.depP.appId = "/private/bin/fixture";
+                finishOwnedFocusApply(rig.state, { ...request, id: "diagnostic", afterShown: { ...request.afterShown!, members: [member] } }, undefined, () => {});
+                __setMonotonicMs(20500);
+                __flushGlue();
+                const [expiry] = logs.filter(line => line.includes("event=owned-focus-readiness-expired"));
+                assert.match(expiry!, new RegExp(`app=null .*unready_members=1 reasons=${blocker}:1`));
+                assert.equal(logs.some(line => line.includes("/private/")), false);
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
+        });
+    }
+
+    for (const blocker of ["hidden", "inhibited", "minimised"] as const) {
+        it(`expires once without focusing a family blocked by ${blocker}`, async () => {
+            const rig = await setup();
+            try {
+                const logs: string[] = [];
+                rig.state.log = createOmnitilerLogger({ debugLogging: () => false, emit: line => logs.push(line) });
+                seedTimes(rig, 20000);
+                await convergeSettled(rig);
+                rig.display.focus = rig.arrP;
+                const showing = rig.depP.showing_on_its_workspace.bind(rig.depP);
+                const uninhibit = rig.depP.uninhibit_mapped.bind(rig.depP);
+                if (blocker === "inhibited") {
+                    rig.depP.uninhibit_mapped = () => { throw new Error("release refused"); };
+                } else {
+                    rig.depP.showing_on_its_workspace = () => false;
+                }
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+                const request = await answerSwitch(rig, undefined, blocker === "minimised");
+                __setMonotonicMs(20499);
+                structuralInvalid(rig.state);
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig, request);
+                assert.equal(rig.display.focus?.stableSequence, 71);
+                assert.equal(logs.filter(line => line.includes("event=owned-focus-readiness-expired")).length, 0);
+                if (blocker === "minimised") {
+                    rig.depD.minimized = true;
+                    rig.depP.showing_on_its_workspace = showing;
+                    rig.display.modelShowPass();
+                }
+                __setMonotonicMs(20500);
+                __flushGlue();
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig, request);
+                assert.equal(rig.display.focus, null);
+                assert.equal(rig.arrP.mappedInhibitCount, 1, "departing visibility completed");
+                assert.equal(rig.depP.activated, false);
+                assert.deepEqual(rig.state.retained.focus.map(row => row.disposition), [{ kind: "not-called", reason: "focus-show-blocked" }]);
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig, request);
+                rig.depP.showing_on_its_workspace = showing;
+                rig.depP.uninhibit_mapped = uninhibit;
+                if (blocker === "inhibited") {
+                    assert.equal(rig.state.visibility!.showFamilyContaining(rig.depP), true);
+                }
+                rig.depD.minimized = false;
+                __setMonotonicMs(20600);
+                rig.display.modelShowPass();
+                const structural = rig.state.structuralCounter;
+                rig.depP.fire("shown");
+                assert.equal(rig.state.structuralCounter, structural, "late-only readiness does not invalidate");
+                structuralInvalid(rig.state);
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig, request);
+                assert.equal(rig.depP.activated, false, "late readiness never focuses the spent request");
+                const expiry = logs.filter(line => line.includes("event=owned-focus-readiness-expired"));
+                assert.equal(expiry.length, 1);
+                assert.match(expiry[0]!, new RegExp(`elapsed_ms=500 limit_ms=500 unready_members=1 reasons=${blocker}:1 session_count=1`));
+                assert.equal(logs.filter(line => line.includes("event=owned-focus-readiness-late")).length, 1);
+                assert.equal(logs.filter(line => line.includes("event=owned-focus-readiness-complete")).length, 0);
+                await settleCaptures(rig);
+                const fresh = { ...request, id: "fresh-focus-73", rev: String(actObs + 1), afterShown: null };
+                structuralInvalid(rig.state);
+                await awaitPendingCapture(rig);
+                await answerSwitch(rig, fresh);
+                assert.equal(rig.depP.activated, true, "a fresh request for the same window can activate");
+                assert.equal(logs.filter(line => line.includes("event=owned-focus-readiness-late")).length, 1);
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
+        });
+    }
+
+    for (const cancel of ["new id", "clearRetained", "hotplug", "sleep", "disable"] as const) {
+        it(`cancels the readiness deadline on ${cancel}`, async () => {
+            const rig = await setup();
+            try {
+                seedTimes(rig, 20000);
+                await convergeSettled(rig);
+                rig.depP.showing_on_its_workspace = () => false;
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+                const request = await answerSwitch(rig);
+                const source = rig.state.ownedFocusDeadline.wait?.source;
+                assert.ok(source);
+                if (cancel === "new id") {
+                    await awaitPendingCapture(rig);
+                    await answerSwitch(rig, { ...request, id: "new-focus-73" });
+                    assert.equal(rig.state.ownedFocusDeadline.wait?.id, "new-focus-73");
+                }
+                if (cancel === "clearRetained") {
+                    const remove = GLibFake.source_remove;
+                    GLibFake.source_remove = id => {
+                        remove(id);
+                        if (id === source) throw new Error("deadline source removal threw");
+                    };
+                    try {
+                        clearRetained(rig.state);
+                    } finally {
+                        GLibFake.source_remove = remove;
+                    }
+                }
+                if (cancel === "hotplug") pauseOwnedHotplug(rig.state);
+                if (cancel === "sleep") __firePrepareForSleep(true);
+                if (cancel === "disable") rig.ext.disable();
+                assert.equal(gjsFake.glueQueue.some(entry => entry.id === source), false);
+                if (cancel !== "new id") assert.equal(rig.state.ownedFocusDeadline.wait, null);
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
+        });
+    }
+
+    it("a rebind-deadline release forgets the members of a waiting pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.depP.showing_on_its_workspace = () => false;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig);
+            assert.equal(rig.state.ownedFocusDeadline.wait?.members[0]?.win, "73");
+            // Exercise the deadline release itself, without the preceding
+            // authority fence (which clears the wait independently).
+            rig.state.visibility!.armReleaseDeadline();
+            assert.equal(rig.state.visibility!.hasPendingReleaseDeadline(), true);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(rig.state.visibility!.hasPendingReleaseDeadline(), false);
+            assert.equal(rig.state.ownedFocusDeadline.wait, null);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("does not actuate a delayed pick after disable", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            rig.display.focus = rig.arrP;
+            const showing = rig.depP.showing_on_its_workspace.bind(rig.depP);
+            rig.depP.showing_on_its_workspace = () => false;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            await answerSwitch(rig);
+            assert.equal(rig.display.focus?.stableSequence, 71);
+            rig.ext.disable();
+            rig.depP.showing_on_its_workspace = showing;
+            rig.display.modelShowPass();
+            rig.depP.fire("shown");
+            await flushMicrotasks();
+            assert.equal(rig.depP.activated, false);
+            assert.deepEqual(counts(rig), { arrP: 0, arrD: 0, depP: 0, depD: 0 });
+        } finally {
             cleanGlobal(rig.scope);
         }
     });
