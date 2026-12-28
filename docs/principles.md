@@ -68,13 +68,14 @@ Durable project trade-off rules, approved by the user.
   the tiler never puts the user's game accounts at risk
   ([VISION.md](../VISION.md#gaming-and-full-screen-applications)).
 - Rule:
-  - Key on window state, not on "is this a game". Keep exclusive or borderless
-    fullscreen windows untouched (never tiled, resized, refocused, overlaid
-    with borders, highlights or panels, or moved unasked); treat windowed games
-    as ordinary windows. When a window's fullscreen state is unreadable or
-    ambiguous, prefer leaving the window alone. A window known not to be
-    fullscreen, including a maximised one, is an ordinary window, whether or
-    not it's a game.
+  - Fullscreen windows are ordinary workspace members: they switch, hide, show
+    and move with their workspace. Unless the user asks, the tiler never tiles
+    or resizes a fullscreen window, takes it out of fullscreen, takes focus
+    from it, or draws over or under it. These rules depend only on fullscreen
+    state, never on what the app is. When a window's fullscreen state is
+    unreadable or ambiguous, prefer leaving the window alone. A window known
+    not to be fullscreen, including a maximised one, is an ordinary window,
+    whether or not it's a game.
   - Explicit user actions apply to fullscreen windows as workspace members and
     always reach core ([Layering](#layering)), using the same keys without
     special cases beyond these safety rules.
@@ -145,6 +146,10 @@ Durable project trade-off rules, approved by the user.
   - Share defaults and semantics wherever possible. A behavior difference
     that is a product choice is a user setting with one shared default, never
     a per-platform behavior.
+  - A user action is explicit whether it's made through the tiler or the
+    desktop's own controls, such as a gesture, shortcut or overview. It should
+    have the same result either way. Where the host makes that impossible,
+    record the limitation with its reason.
   - Unavoidable host differences are documented, naming the host limitation
     behind each. Parity is proven by shared conformance fixtures
     ([Testing](#testing)). A host difference counts as unavoidable only
