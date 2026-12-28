@@ -17,7 +17,6 @@ import { FALLBACK_APPEARANCE, resolveGnomeAppearance, type GnomeAppearance } fro
 import type { ActiveGrabFacts } from "../src/input";
 import { buildReport } from "../src/report";
 import { createState, gnomeCapabilities } from "../src/runtime-state";
-import { applyHost } from "../src/shell-host";
 import type { WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __vanishPlanner } from "./gjs/Gio";
@@ -215,104 +214,38 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(lane.retained.creations[0]?.op, "op-6");
     });
 
-    it("creation spend retires on delivery only once the desire is gone and no receipt is pending", () => {
-        // Claim 6 / 51eb42db parity: delivery/incorporation alone is
-        // not a proven end. The spend retires only when the bound
-        // reply no longer publishes the desire, the delivered row was
-        // the last local evidence, and no deferred receipt is pending;
-        // desire absence in a reply that still carries the deferred
-        // lane (suppressed scopes) retires nothing.
+    it("creation spend stays while a deferred receipt is still pending at retirement", () => {
+        // Seam justification: this guard cannot be reached through
+        // a sent capture. The capture loop completes pending
+        // creations into the retained lane before snapshotRetained
+        // (capture-loop.ts completePendingCreations call site), so
+        // by delivery time the receipt is either delivered with
+        // that capture or still pending with no capture sent at
+        // all (an unreadable roster sends nothing). No real
+        // capture/reply sequence retires while pendingCreations
+        // still holds the op, so the pendingOps guard in
+        // retireDelivered is pinned here at the unit seam; every
+        // other retirement case drives the real capture loop in
+        // shell-bridge.test.ts.
         const row = {
             op: "op-c1", ws: "ws-c", out: "o0", setter: "accepted" as const,
             before: [] as string[], after: [] as string[], created: null, attemptMs: "1",
         };
         const delivered = { frames: [], members: [], views: [], states: [], creations: [row], focus: [] };
-        const replyWith = (ops: string[], outputs: Array<{ out: string; view: string; mode: string; hold: string }> = [{ out: "o0", view: "", mode: "tiled", hold: "" }]): WorldReply =>
-            ({ nativeCreations: ops.map((op) => ({ op, ws: "ws-c", out: "o0" })), outputs }) as unknown as WorldReply;
-        const armed = (pendingOp?: string) => {
-            const state = createState();
-            state.retained.creations = [row];
-            state.creationSpent.add("op-c1");
-            if (pendingOp !== undefined) {
-                state.pendingCreations = [{
-                    op: pendingOp, ws: "ws-c", out: "o0", setter: "accepted",
-                    before: [], attemptMs: "1",
-                }];
-            }
-            return state;
-        };
-        const stillPublished = armed();
-        retireDelivered(stillPublished, delivered, replyWith(["op-c1"]), true);
-        assert.equal(stillPublished.creationSpent.has("op-c1"), true, "desire still published retains the spend");
-        const deferred = armed("op-c1");
-        retireDelivered(deferred, delivered, replyWith([]), true);
-        assert.equal(deferred.creationSpent.has("op-c1"), true, "pending deferred receipt retains the spend");
-        const settled = armed();
-        retireDelivered(settled, delivered, replyWith([]), true);
-        assert.equal(settled.retained.creations.length, 0, "delivered row retires");
-        assert.equal(settled.creationSpent.has("op-c1"), false, "bound, unpublished, unleaked spend retires");
-    });
-
-    it("creation spend retires on the later accepted reply that ends the desire, without another receipt", () => {
-        // Claim 6 blocker: delivery while the desire is still
-        // published keeps the spend, leaving no delivered row to
-        // scan when the desire finally ends. Retirement happens on
-        // the accepted reply that proves absence, gated on reply
-        // authority: a held output row (style hold hides that
-        // output's creations core-side) proves nothing, and a stale
-        // reply's snapshot proves nothing either.
-        const row = {
-            op: "op-c1", ws: "ws-c", out: "o0", setter: "accepted" as const,
-            before: [] as string[], after: [] as string[], created: null, attemptMs: "1",
-        };
-        const delivered = { frames: [], members: [], views: [], states: [], creations: [row], focus: [] };
-        const empty = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
-        const clean = [{ out: "o0", view: "", mode: "tiled", hold: "" }];
-        const held = [{ out: "o0", view: "", mode: "tiled", hold: "unreadable" }];
-        const replyWith = (ops: string[], outputs: typeof clean): WorldReply =>
-            ({ nativeCreations: ops.map((op) => ({ op, ws: "ws-c", out: "o0" })), outputs }) as unknown as WorldReply;
+        const reply = {
+            nativeCreations: [],
+            outputs: [{ out: "o0", view: "", mode: "tiled", hold: "" }],
+        } as unknown as WorldReply;
         const state = createState();
         state.retained.creations = [row];
         state.creationSpent.add("op-c1");
-        retireDelivered(state, delivered, replyWith(["op-c1"], clean), true);
-        assert.equal(state.retained.creations.length, 0, "delivered row retires");
-        assert.equal(state.creationSpent.has("op-c1"), true, "still-published desire retains the spend");
-        retireDelivered(state, empty, replyWith([], held), true);
-        assert.equal(state.creationSpent.has("op-c1"), true, "held output hides creations: absence unproved");
-        retireDelivered(state, empty, replyWith([], clean), false);
-        assert.equal(state.creationSpent.has("op-c1"), true, "stale reply never scan-retires");
-        retireDelivered(state, empty, replyWith([], clean), true);
-        assert.equal(state.creationSpent.has("op-c1"), false, "accepted clean reply retires the spend with no new receipt");
-    });
-
-    it("refused view spends die on delivery while threw and accepted spends stay unproven", () => {
-        // Incorporation of a refused view attempt settles its
-        // flight permanently (broker-pinned in conformance.test.ts),
-        // so delivery is a death proof for refused spends only.
-        // Threw outcome is unknown (retained core-side) and
-        // accepted-unlanded may still land: both stay unproven
-        // until live arrival proves them or generation rotation.
-        const state = createState();
-        const host = applyHost(state);
-        host.markViewDispatched?.("op-v-refused", "o-A", "wa2");
-        host.markViewDispatched?.("op-v-threw", "o-A", "wa2");
-        host.markViewDispatched?.("op-v-acc", "o-A", "wa2");
-        const mk = (op: string, setter: "refused" | "threw" | "accepted") => ({
-            op, out: "o-A", ws: "ws-a2",
-            disposition: { kind: "called" as const, setter },
-            pre: null, post: null, base: null, attemptMs: "1",
-        });
-        const rows = [mk("op-v-refused", "refused"), mk("op-v-threw", "threw"), mk("op-v-acc", "accepted")];
-        state.retained.views = [...rows];
-        const delivered = { frames: [], members: [], views: rows, states: [], creations: [], focus: [] };
-        const reply = {
-            nativeCreations: [],
-            outputs: [{ out: "o-A", view: "ws-a2", mode: "tiled", hold: "" }],
-        } as unknown as WorldReply;
+        state.pendingCreations = [{
+            op: "op-c1", ws: "ws-c", out: "o0", setter: "accepted",
+            before: [], attemptMs: "1",
+        }];
         retireDelivered(state, delivered, reply, true);
-        assert.equal(state.viewUnproven.has("op-v-refused"), false, "refused delivery is a death proof");
-        assert.equal(state.viewUnproven.has("op-v-threw"), true, "threw outcome unknown: no death proof");
-        assert.equal(state.viewUnproven.has("op-v-acc"), true, "accepted may still land late");
+        assert.equal(state.retained.creations.length, 0, "delivered row retires");
+        assert.equal(state.creationSpent.has("op-c1"), true, "pending deferred receipt retains the spend");
     });
 
     it("L3: a fresh workspace claimed by two pending creations attributes to neither", () => {

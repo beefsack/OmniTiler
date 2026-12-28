@@ -22,10 +22,14 @@ import { captureObservation, normalizeScopeClassList, outputIdForConnector, Work
 import { primaryOutputId } from "../src/report";
 import { clearRetained, gnomeCapabilities, gnomeIdentity, createState, MUTTER_SCHEMA } from "../src/runtime-state";
 import { applyHost as realApplyHost, shellHost as realShellHost } from "../src/shell-host";
-import { overview as overviewFake } from "./gjs/main";
+import OmnitilerExtension from "../src/extension";
+import type { RuntimeState } from "../src/runtime-state";
+import { __completeNextPlannerCall } from "./gjs/Gio";
+import { __flushGlue } from "./gjs/GLib";
+import { overview as overviewFake, __resetMain, layoutManager } from "./gjs/main";
 import type { WorldAfterShown, WorldInlineResult, WorldReply } from "../../ts/world-client/src/index";
 import { FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
-import { cleanGlobal, installFakeGlobal } from "./support/shell-harness";
+import { acceptCapture, bootToCreation, cleanGlobal, creationReply, fakeSettings, flushMicrotasks, installFakeGlobal, pendingPlannerBody } from "./support/shell-harness";
 import { gjsFake } from "./gjs/state";
 
 describe("compat maximize branches", () => {
@@ -2155,6 +2159,177 @@ describe("apply fences", () => {
         const vetoed = applyWorldReply(host, reply, new Map(), false);
         assert.equal(calls, 0);
         assert.deepEqual(vetoed.creations, []);
+    });
+
+    // Creation-spend and refused-view retirement, driven through
+    // the real enable/capture/apply/delivery loop (bootToCreation
+    // + acceptCapture) rather than hand-seeded state: the spend
+    // fences and receipt lanes are produced by apply, delivered by
+    // the next capture's report, and retired by the bound reply.
+    async function wakeCapture(): Promise<void> {
+        const wait = pendingPlannerBody("WaitWorldWake");
+        assert.equal(__completeNextPlannerCall(JSON.stringify({ v: 4, outcome: "wake", gen: wait["gen"], cursor: "9" }), "WaitWorldWake"), true);
+        await flushMicrotasks();
+        __flushGlue();
+        await flushMicrotasks();
+    }
+    async function ensureCapture(): Promise<void> {
+        if (!gjsFake.plannerCalls.some((call) => !call.completed && call.method === "DescribeWorld")) {
+            await wakeCapture();
+        }
+    }
+    function bootRetirementRig(workspaceCount = 1): {
+        manager: FakeManager;
+        display: FakeDisplay;
+        scope: Record<string, unknown>;
+        ext: OmnitilerExtension;
+        state: () => RuntimeState;
+    } {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = fakeSettings();
+        const manager = new FakeManager(workspaceCount);
+        const win = new FakeWindow(82, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        return { manager, display, scope, ext, state: () => (ext as unknown as { _state: RuntimeState })._state };
+    }
+    const creationGone = { nativeCreations: [], outputs: [{ out: "o0", view: "ws-a", mode: "tiled", hold: "" }] } satisfies Partial<WorldReply>;
+    const creationHeld = { nativeCreations: [], outputs: [{ out: "o0", view: "ws-a", mode: "tiled", hold: "unreadable" }] } satisfies Partial<WorldReply>;
+
+    it("creation spend survives delivery while the desire is still published (real capture loop)", async () => {
+        const { manager, scope, ext, state } = bootRetirementRig();
+        try {
+            await bootToCreation(ext);
+            await acceptCapture(creationReply());
+            assert.equal(manager.appendCalls.length, 1, "creation executed once");
+            assert.equal(state().creationSpent.has("op-c1"), true);
+            assert.deepEqual(state().retained.creations.map((row) => row.op), ["op-c1"]);
+            const next = pendingPlannerBody("DescribeWorld");
+            const report = next.report as { creationAttempts?: Array<{ op?: unknown }> };
+            assert.deepEqual(report.creationAttempts?.map((row) => row.op), ["op-c1"], "receipt rides the next report");
+            await acceptCapture(creationReply());
+            assert.deepEqual(state().retained.creations, [], "delivered receipt retires");
+            assert.equal(state().creationSpent.has("op-c1"), true, "desire still published retains the spend");
+            assert.equal(manager.appendCalls.length, 1, "no second native creation on redelivery");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("creation spend retires on delivery when the desire is already gone (real capture loop)", async () => {
+        const { scope, ext, state } = bootRetirementRig();
+        try {
+            await bootToCreation(ext);
+            await acceptCapture(creationReply());
+            assert.equal(state().creationSpent.has("op-c1"), true);
+            await acceptCapture(creationGone);
+            assert.deepEqual(state().retained.creations, [], "delivered receipt retires");
+            assert.equal(state().creationSpent.has("op-c1"), false, "bound, unpublished spend retires on delivery");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("creation spend retires only on the later accepted clean reply that ends the desire (real capture loop)", async () => {
+        const { display, scope, ext, state } = bootRetirementRig();
+        try {
+            await bootToCreation(ext);
+            await acceptCapture(creationReply());
+            await acceptCapture(creationReply());
+            assert.equal(state().creationSpent.has("op-c1"), true, "still-published delivery retains the spend");
+            await wakeCapture();
+            await acceptCapture(creationHeld);
+            assert.equal(state().creationSpent.has("op-c1"), true, "held output hides creations: absence unproved");
+            await wakeCapture();
+            // A native event lands during this flight, advancing the
+            // client's floor past the sent watermark: the reply is
+            // stale at receive and must scan-retire nothing.
+            display.fire("notify::focus-window");
+            await acceptCapture(creationGone);
+            assert.equal(state().creationSpent.has("op-c1"), true, "stale reply never scan-retires");
+            await acceptCapture(creationGone);
+            assert.equal(state().creationSpent.has("op-c1"), false, "covering accepted clean reply retires the spend with no new receipt");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("deferred creation receipt completes on the next capture and its spend retires on delivery (real capture loop)", async () => {
+        const { manager, scope, ext, state } = bootRetirementRig();
+        try {
+            const append = manager.append_new_workspace.bind(manager);
+            manager.append_new_workspace = (activate: boolean, timestamp: number): WorkspaceLike => {
+                const ws = append(activate, timestamp);
+                manager.throwOnRosterRead = true;
+                return ws;
+            };
+            await bootToCreation(ext);
+            await acceptCapture(creationReply());
+            assert.deepEqual(state().pendingCreations.map((row) => row.op), ["op-c1"], "unreadable post-call roster defers the receipt");
+            assert.deepEqual(state().retained.creations, []);
+            assert.equal(state().creationSpent.has("op-c1"), true);
+            manager.throwOnRosterRead = false;
+            await wakeCapture();
+            const next = pendingPlannerBody("DescribeWorld");
+            const report = next.report as { creationAttempts?: Array<{ op?: unknown; created?: unknown }> };
+            assert.deepEqual(report.creationAttempts?.map((row) => row.op), ["op-c1"], "completed receipt rides the next report");
+            await acceptCapture(creationGone);
+            assert.deepEqual(state().pendingCreations, []);
+            assert.deepEqual(state().retained.creations, [], "delivered receipt retires");
+            assert.equal(state().creationSpent.has("op-c1"), false, "spend retires once the deferred receipt is delivered and the desire is gone");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("refused view spends die on delivery while threw and accepted spends stay unproven (real capture loop)", async () => {
+        const { manager, scope, ext, state } = bootRetirementRig(2);
+        try {
+            const wsA2 = manager.workspaces[1] as FakeWorkspace;
+            const viewReply = (op: string): Partial<WorldReply> => ({
+                workspaces: [
+                    { id: "ws-a", out: "o0", bind: "w0", scope: { kind: "output", out: "o0" }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+                    { id: "ws-a2", out: "o0", bind: "w1", scope: { kind: "output", out: "o0" }, order: 1, mode: "tiled", exist: true, hold: "", trailing: false },
+                ],
+                transfers: [{ op, kind: "view", win: "", out: "o0", ws: "ws-a2", follow: false, held: false, cmdSeq: null, parent: null }],
+            });
+            await bootToCreation(ext);
+            // Refused: no activate setter is the definite refusal.
+            Object.assign(wsA2, { activate: undefined });
+            await acceptCapture(viewReply("op-v-refused"));
+            assert.deepEqual(state().retained.views.map((row) => row.op), ["op-v-refused"]);
+            assert.equal(state().viewUnproven.has("op-v-refused"), true, "dispatch arms the unproven fence");
+            await ensureCapture();
+            await acceptCapture({ transfers: [] } satisfies Partial<WorldReply>);
+            assert.deepEqual(state().retained.views, [], "delivered view row retires");
+            assert.equal(state().viewUnproven.has("op-v-refused"), false, "refused delivery is a death proof");
+            // Threw: outcome unknown, retained core-side.
+            wsA2.activate = (): void => { throw new Error("fake activate threw"); };
+            await ensureCapture();
+            await acceptCapture(viewReply("op-v-threw"));
+            assert.equal(state().viewUnproven.has("op-v-threw"), true);
+            await ensureCapture();
+            await acceptCapture({ transfers: [] } satisfies Partial<WorldReply>);
+            assert.equal(state().viewUnproven.has("op-v-threw"), true, "threw outcome unknown: no death proof");
+            // Accepted but unlanded: setter returns, view stays put.
+            wsA2.activate = (): void => undefined;
+            await ensureCapture();
+            await acceptCapture(viewReply("op-v-acc"));
+            assert.equal(state().viewUnproven.has("op-v-acc"), true);
+            await ensureCapture();
+            await acceptCapture({ transfers: [] } satisfies Partial<WorldReply>);
+            assert.equal(state().viewUnproven.has("op-v-acc"), true, "accepted may still land late");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
     });
 
     it("removal: positive retire of an unoccupied exist:false workspace", () => {
