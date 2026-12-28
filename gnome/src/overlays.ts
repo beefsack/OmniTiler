@@ -21,6 +21,9 @@
 //   only to derive that animation origin when scale is non-unit;
 //   it never sizes or places the untransformed border. Unknown
 //   non-unit transforms drop paint instead of guessing alignment.
+//   A readable transform with a zero scale axis (open/close
+//   animation) instead parks the border hidden on its live anchor;
+//   the next frame signal re-proves every gate before promotion.
 // - Underlay `outer` and preview `rect` are core absolutes used
 //   verbatim; group/layout/preview geometry is never derived here.
 //
@@ -212,6 +215,8 @@ export interface GnomeOverlayAcceptResult {
 const WINDOW_FRAME_SIGNALS: ReadonlyArray<string> = ["position-changed", "size-changed"];
 const WINDOW_TERMINAL_SIGNALS: ReadonlyArray<string> = ["unmanaging"];
 const ACTOR_FRAME_SIGNALS: ReadonlyArray<string> = [
+    "notify::x",
+    "notify::y",
     "notify::translation-x",
     "notify::translation-y",
     "notify::scale-x",
@@ -282,6 +287,14 @@ export class GnomeOverlayRenderer {
     // native lifecycle markers still resolve the old join; the next
     // accept() clears it. Frame-signal failures do not fence.
     private borderTerminalFence = false;
+    // Zero-scale wait: the anchored subject's transform is readable
+    // but a scale axis is exactly 0 (open/close animation). The
+    // border stays hidden with its anchor connected; the next frame
+    // signal re-runs the full border evaluation (foreground, style,
+    // paint gates, geometry, z-order) before anything shows. Any
+    // anchor teardown (fail, terminal fence, invalidate,
+    // hideRetired, destroy, re-anchor) clears this with the anchor.
+    private borderZeroScaleWait = false;
     private appliedBorderStyleKey: string | null = null;
     private readonly appliedKindStyles: Record<GnomeOverlayKind, string | null> = {
         border: null,
@@ -1052,6 +1065,7 @@ export class GnomeOverlayRenderer {
     // --- border ------------------------------------------------------
 
     private disconnectAnchor(): void {
+        this.borderZeroScaleWait = false;
         const anchor = this.anchor;
         if (anchor === null) {
             return;
@@ -1157,7 +1171,23 @@ export class GnomeOverlayRenderer {
         }
         const input = this.lastInput;
         const actor = this.actors.border;
-        if (input === null || actor === null || !this.borderShownState) {
+        if (input === null || actor === null) {
+            this.disconnectAnchor();
+            this.hideKind("border");
+            return;
+        }
+        if (this.borderZeroScaleWait) {
+            // Promotion attempt: re-run the whole border evaluation
+            // (exact foreground join, fullscreen/suspended/paint
+            // gates, frame, style inputs, pin + z-order proof)
+            // rather than trusting this signal. Still-zero resolves
+            // back into the wait inside evaluateBorder; any other
+            // failed gate tears the anchor down there. Restack mode
+            // keeps the terminal fence authoritative.
+            this.evaluateBorder(input, "restack");
+            return;
+        }
+        if (!this.borderShownState) {
             this.disconnectAnchor();
             this.hideKind("border");
             return;
@@ -1194,7 +1224,14 @@ export class GnomeOverlayRenderer {
             fail();
             return;
         }
-        if (!applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor)) {
+        const outcome = applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor);
+        if (outcome === "zero-scale") {
+            // Scale collapsed to zero mid-animation: hide and wait
+            // on the live anchor instead of tearing it down. The
+            // next frame signal promotes via evaluateBorder above.
+            this.borderZeroScaleWait = true;
+            this.hideKind("border");
+        } else if (outcome !== "applied") {
             fail();
         }
     }
@@ -1255,6 +1292,26 @@ export class GnomeOverlayRenderer {
             || !this.canPaint(subjectJoin.out)) {
             return fail();
         }
+        // The live anchor, if it already names this exact join.
+        // Keeping it avoids disconnect/reconnect churn on every
+        // still-zero frame and at promotion; a mismatch is only
+        // replaced by the full path below.
+        const matchingAnchor = this.anchor !== null
+            && this.anchor.token === border.subject
+            && this.anchor.window === subjectJoin.window
+            && this.anchor.actor === subjectJoin.actor
+            ? this.anchor
+            : null;
+        // A zero-scale promotion (frame signal or restack while
+        // waiting) must never substitute a different exact
+        // window/actor for the waiting anchor: the fresh joins
+        // above proved the current foreground, but if they no
+        // longer name the anchored objects this evaluation fails
+        // closed and tears the wait down. An explicit accept is
+        // new evidence and may re-anchor below.
+        if (mode === "restack" && this.borderZeroScaleWait && this.anchor !== null && matchingAnchor === null) {
+            return fail();
+        }
         const frame = this.readFrame(subjectJoin.window);
         if (frame === null) {
             return fail();
@@ -1284,7 +1341,7 @@ export class GnomeOverlayRenderer {
                 existing !== null &&
                 this.overlayAlive(existing) &&
                 this.proveBorderAbove(existing, subjectJoin.actor) &&
-                applyBorderGeometry(existing, frame, border.outsets, subjectJoin.actor)
+                applyBorderGeometry(existing, frame, border.outsets, subjectJoin.actor) === "applied"
             ) {
                 if (this.appliedBorderStyleKey !== styleKey) {
                     try {
@@ -1295,18 +1352,39 @@ export class GnomeOverlayRenderer {
                     }
                     this.appliedBorderStyleKey = styleKey;
                 }
+                this.borderZeroScaleWait = false;
                 return true;
             }
             // Placement no longer satisfies (or geometry unproven):
-            // fall through to the full hide/pin/show path below.
+            // fall through to the full hide/pin/show path below,
+            // keeping a matching anchor connected throughout.
         }
-        this.disconnectAnchor();
+        if (matchingAnchor === null) {
+            this.disconnectAnchor();
+        }
         this.hideKind("border");
         const actor = this.ensureActor("border");
         if (actor === null) {
             return fail();
         }
-        if (!applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor)) {
+        const outcome = applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor);
+        if (outcome === "zero-scale") {
+            // Readable transform, zero scale axis: wait hidden on a
+            // live anchor. No style, pin, or show happens here;
+            // promotion re-proves all of them. A matching anchor
+            // stays connected as-is (no churn on still-zero
+            // frames); a fresh one is connected only when there
+            // was none. A terminal signal, invalidate,
+            // hideRetired, or destroy tears the anchor (and the
+            // wait) down via disconnectAnchor.
+            if (matchingAnchor === null && !this.connectAnchor(subjectJoin, border.subject)) {
+                return fail();
+            }
+            this.borderZeroScaleWait = true;
+            this.hideKind("border");
+            return false;
+        }
+        if (outcome !== "applied") {
             return fail();
         }
         // Same reused actor with unchanged style inputs keeps its
@@ -1324,9 +1402,13 @@ export class GnomeOverlayRenderer {
         if (!this.pinAbove(actor, subjectJoin.actor) || !this.proveBorderAbove(actor, subjectJoin.actor)) {
             return fail();
         }
-        if (!this.connectAnchor(subjectJoin, border.subject)) {
+        if (matchingAnchor === null && !this.connectAnchor(subjectJoin, border.subject)) {
             return fail();
         }
+        // Promotion (or a fresh show) ends any zero-scale wait;
+        // failures below tear the anchor down via fail(), which
+        // clears the wait with it.
+        this.borderZeroScaleWait = false;
         if (!this.showKind("border", actor)) {
             return fail();
         }

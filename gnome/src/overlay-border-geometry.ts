@@ -5,7 +5,13 @@
 // signal or stacking ownership. overlays.ts keeps the frame reads,
 // anchoring, pinning/proving, show/hide and fence order, and calls
 // applyBorderGeometry as one placement step. Unknown non-unit
-// transforms fail closed (drop paint) exactly as before.
+// transforms fail closed (drop paint) exactly as before. A readable
+// transform with a zero scale on either axis (window open/close
+// animation) reports "zero-scale" instead of failing, but only
+// when it is otherwise valid for a non-unit scale (known pivot,
+// readable allocation): the caller then keeps its anchor in a
+// hidden wait and re-proves every gate when the scale next moves,
+// rather than dropping the border for good.
 
 import type { NativeOverlayActorLike, NativeRectLike, NativeWindowActorLike } from "./overlays";
 
@@ -119,7 +125,7 @@ function readSourceTransform(actor: NativeWindowActorLike): SourceTransform | nu
             scale = [1, 1];
         }
     }
-    if (scale[0] <= 0 || scale[1] <= 0) {
+    if (scale[0] < 0 || scale[1] < 0) {
         return null;
     }
     let pivotGetterPresent = false;
@@ -190,28 +196,37 @@ function readActorAllocation(actor: NativeWindowActorLike): ActorAllocation | nu
     return { x: position[0], y: position[1], width: size[0], height: size[1] };
 }
 
+// "applied": border placed and transform mirrored. "zero-scale":
+// the source transform is otherwise readable and valid for its
+// non-unit scale (known pivot, readable allocation) but a scale
+// axis is exactly zero; position/size were still placed (keeping
+// the wait aligned to the live frame) but no scale/translation was
+// mirrored and the caller must not show. "invalid": fail closed,
+// drop paint.
+export type BorderGeometryOutcome = "applied" | "zero-scale" | "invalid";
+
 export function applyBorderGeometry(
     actor: NativeOverlayActorLike,
     frame: NativeRectLike,
     outsets: readonly [number, number, number, number],
     sourceActor: NativeWindowActorLike,
-): boolean {
+): BorderGeometryOutcome {
     const [outL, outT, outR, outB] = outsets;
     const width = frame.width + outL + outR;
     const height = frame.height + outT + outB;
     if (width <= 0 || height <= 0) {
-        return false;
+        return "invalid";
     }
     try {
         actor.set_position(frame.x - outL, frame.y - outT);
         actor.set_size(width, height);
     } catch (error) {
         void error;
-        return false;
+        return "invalid";
     }
     const transform = readSourceTransform(sourceActor);
     if (transform === null) {
-        return false;
+        return "invalid";
     }
     let borderTx = transform.tx;
     let borderTy = transform.ty;
@@ -219,18 +234,23 @@ export function applyBorderGeometry(
         // Same-parent affine with border pivot held at zero (its
         // origin): T_border = T_source + (1 - S) * (P_parent - B),
         // per axis, P_parent from allocation x normalized pivot.
-        // Unknown origin under non-unit scale drops paint.
+        // Unknown origin under non-unit scale drops paint. A zero
+        // axis is non-unit, so it must pass this same validation
+        // before it may wait instead of failing closed below.
         if (!transform.pivotKnown) {
-            return false;
+            return "invalid";
         }
         const allocation = readActorAllocation(sourceActor);
         if (allocation === null) {
-            return false;
+            return "invalid";
         }
         const pivotParentX = allocation.x + transform.pivotNx * allocation.width;
         const pivotParentY = allocation.y + transform.pivotNy * allocation.height;
         borderTx = transform.tx + (1 - transform.sx) * (pivotParentX - (frame.x - outL));
         borderTy = transform.ty + (1 - transform.sy) * (pivotParentY - (frame.y - outT));
+    }
+    if (transform.sx === 0 || transform.sy === 0) {
+        return "zero-scale";
     }
     try {
         actor.set_pivot_point?.(0, 0);
@@ -238,7 +258,7 @@ export function applyBorderGeometry(
         actor.set_translation?.(borderTx, borderTy, 0);
     } catch (error) {
         void error;
-        return false;
+        return "invalid";
     }
-    return true;
+    return "applied";
 }

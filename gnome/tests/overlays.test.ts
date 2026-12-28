@@ -764,6 +764,313 @@ describe("GnomeOverlayRenderer border", () => {
         assert.equal(border.visibleFlag, true);
     });
 
+    it("waits at zero scale on either axis, keeping the anchor, then promotes when each axis reaches 1", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [0, 0];
+        const waiting = harness.renderer.accept(acceptInput(projection({})));
+        assert.equal(waiting.borderShown, false);
+        const border = harness.overlay("border");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(border.showCalls, 0);
+        assert.ok(entry.window.handlerCount() > 0 && entry.actor.handlerCount() > 0);
+
+        // One axis reaching 1 is not enough: the other still waits.
+        entry.actor.scale = [1, 0];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(border.showCalls, 0);
+        assert.ok(entry.actor.handlerCount() > 0);
+
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-y");
+        assert.equal(border.visibleFlag, true);
+        assert.equal(border.showCalls, 1);
+        assert.deepEqual(border.pos, [94, 94]);
+        assert.deepEqual(border.scaleV, [1, 1]);
+        assert.ok(harness.group.childrenArr.indexOf(border) > harness.group.childrenArr.indexOf(entry.actor));
+    });
+
+    it("waits at zero height alone and promotes on the y notification without a new accept", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [1, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-y");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(border.scaleV, [1, 1]);
+    });
+
+    it("does not wait at a negative or otherwise unreadable transform", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [-1, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+
+        entry.actor.scale = [0, 0];
+        entry.actor.translationThrows = true;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+
+        // No resurrection from the dead anchor; a fresh accept recovers.
+        entry.actor.translationThrows = false;
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(harness.overlay("border").visibleFlag, false);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+    });
+
+    it("fails closed instead of waiting at zero scale with unreadable allocation or unknown pivot", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const borderless = (): void => {
+            assert.equal(entry.window.handlerCount(), 0);
+            assert.equal(entry.actor.handlerCount(), 0);
+            assert.equal(harness.overlay("border").visibleFlag, false);
+            assert.equal(harness.overlay("border").showCalls, 0);
+        };
+
+        // Zero is a non-unit scale: an unreadable allocation is
+        // invalid geometry, not an otherwise-valid wait.
+        entry.actor.scale = [0, 0];
+        entry.actor.allocationKnown = false;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        borderless();
+        entry.actor.allocationKnown = true;
+        entry.actor.emit("notify::scale-x");
+        borderless();
+
+        // Unknown pivot (no getter, no pivot properties) under a
+        // zero axis likewise fails closed rather than waiting.
+        entry.actor.scale = [0, 1];
+        const actorProps = entry.actor as unknown as Record<string, unknown>;
+        actorProps.get_pivot_point = undefined;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        borderless();
+
+        // Recovery is a fresh evaluation once the transform is
+        // readable again, not a resurrection of a wait.
+        delete actorProps.get_pivot_point;
+        entry.actor.scale = [1, 1];
+        assert.equal(harness.renderer.restack().borderShown, true);
+    });
+
+    it("keeps the exact anchor connected through still-zero frames, restack, and promotion", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        const anchorCounts = (): readonly [number, number, number, number] => [
+            entry.window.connectCalls,
+            entry.window.disconnectCalls,
+            entry.actor.connectCalls,
+            entry.actor.disconnectCalls,
+        ];
+        const settled = anchorCounts();
+        assert.equal(entry.window.handlerCount(), 3);
+        assert.equal(entry.actor.handlerCount(), 10);
+
+        // Still-zero frame signals and a restack re-evaluate
+        // without disconnecting/reconnecting the same anchor.
+        entry.actor.scale = [1, 0];
+        entry.actor.emit("notify::scale-x");
+        entry.window.emit("position-changed");
+        assert.equal(harness.renderer.restack().borderShown, false);
+        assert.deepEqual(anchorCounts(), settled);
+        assert.equal(border.visibleFlag, false);
+
+        // Promotion on the same anchor: still no reconnect churn.
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-y");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(anchorCounts(), settled);
+
+        // Dropping back to zero mid-animation and re-promoting
+        // also keeps the same connections.
+        entry.actor.scale = [0, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(anchorCounts(), settled);
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(anchorCounts(), settled);
+    });
+
+    it("does not substitute a different exact join at zero-scale promotion", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const substitute = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+
+        // The token now resolves to a different exact
+        // window/actor and the anchored actor recovers: promotion
+        // must fail closed, not pin/show above the substitute.
+        harness.currentHook = () => substitute;
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(border.showCalls, 0);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+        assert.equal(substitute.window.handlerCount(), 0);
+        assert.equal(substitute.actor.handlerCount(), 0);
+
+        // A fresh accept on the original join recovers normally.
+        harness.currentHook = null;
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        assert.equal(border.visibleFlag, true);
+    });
+
+    it("enters the wait when a shown border's scale drops to zero, then promotes on recovery", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        const border = harness.overlay("border");
+        entry.actor.scale = [0, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.ok(entry.actor.handlerCount() > 0);
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(border.scaleV, [1, 1]);
+    });
+
+    it("re-proves style, paint gate, and z-order at promotion after frame movement while waiting", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        const entryB = harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 });
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        assert.deepEqual(harness.borderStyles, []);
+
+        // Frame settles while waiting; x/y allocation signals keep arriving.
+        entry.window.frame = { x: 150, y: 120, width: 700, height: 500 };
+        entry.window.emit("position-changed");
+        entry.actor.emit("notify::x");
+        entry.actor.emit("notify::y");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(border.pos, [144, 114]);
+
+        // Another actor rises above the subject while waiting, and the
+        // stage scale (a border style input) moves.
+        harness.group.set_child_above_sibling(entryB.actor, entry.actor);
+        harness.borderScale = 2;
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(border.pos, [144, 114]);
+        assert.deepEqual(border.size, [712, 512]);
+        assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4, scaleFactor: 2 }]);
+        assert.equal(
+            harness.group.childrenArr.indexOf(border),
+            harness.group.childrenArr.indexOf(entry.actor) + 1,
+        );
+    });
+
+    it("does not promote while waiting if a safety gate has since closed", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        harness.overview = true;
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(entry.actor.handlerCount(), 0);
+        harness.overview = false;
+        assert.equal(harness.renderer.restack().borderShown, true);
+    });
+
+    it("stays waiting across restack and restyle, and promotes afterwards", () => {
+        const harness = makeHarness({ kindStyles: { border: "#111111" } });
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        assert.equal(harness.renderer.restack().borderShown, false);
+        assert.ok(entry.actor.handlerCount() > 0);
+        harness.kindStyles.border = "#222222";
+        harness.renderer.restyle();
+        assert.equal(border.visibleFlag, false);
+        assert.ok(entry.actor.handlerCount() > 0);
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-y");
+        assert.equal(border.visibleFlag, true);
+    });
+
+    it("focus loss while waiting tears the anchor down and scale recovery cannot resurrect it", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        const lost = harness.renderer.accept(acceptInput(projection({ border: hiddenBorder(), foreground: "" })));
+        assert.equal(lost.borderShown, false);
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.equal(border.showCalls, 0);
+    });
+
+    it("close while waiting fences the anchor so restack cannot promote it", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        entry.actor.scale = [0, 0];
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, false);
+        const border = harness.overlay("border");
+        entry.window.emit("unmanaging");
+        assert.equal(entry.window.handlerCount(), 0);
+        assert.equal(entry.actor.handlerCount(), 0);
+        entry.actor.scale = [1, 1];
+        assert.equal(harness.renderer.restack().borderShown, false);
+        assert.equal(border.visibleFlag, false);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+    });
+
+    it("invalidate, hideRetired, and destroy while waiting all stop any later promotion", () => {
+        for (const route of ["invalidate", "hideRetired", "destroy"] as const) {
+            const harness = makeHarness();
+            const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+            entry.actor.scale = [0, 0];
+            const input = acceptInput(projection({}));
+            assert.equal(harness.renderer.accept(input).borderShown, false);
+            const border = harness.overlay("border");
+            if (route === "invalidate") {
+                harness.renderer.invalidate();
+            } else if (route === "hideRetired") {
+                harness.renderer.hideRetired(input, ["border"]);
+            } else {
+                harness.renderer.destroy();
+            }
+            assert.equal(entry.window.handlerCount(), 0, route);
+            assert.equal(entry.actor.handlerCount(), 0, route);
+            entry.actor.scale = [1, 1];
+            entry.actor.emit("notify::scale-x");
+            entry.window.emit("position-changed");
+            assert.equal(border.visibleFlag, false, route);
+            assert.equal(border.showCalls, 0, route);
+            // hideRetired is a transient hide on a retained input, so
+            // an explicit restack may re-show; invalidate/destroy may not.
+            if (route !== "hideRetired") {
+                assert.equal(harness.renderer.restack().borderShown, false, route);
+            }
+        }
+    });
+
     it("fails closed when a present transform getter throws or is nonfinite without property proof", () => {
         const harness = makeHarness();
         const entry = harness.addWindow("win-a", "out-1", FRAME_A);
@@ -1505,7 +1812,7 @@ describe("GnomeOverlayRenderer preview and restack", () => {
         const fresh = harness.renderer.accept(input);
         assert.equal(fresh.borderShown, true);
         assert.equal(entry.window.handlerCount(), 3);
-        assert.equal(entry.actor.handlerCount(), 8);
+        assert.equal(entry.actor.handlerCount(), 10);
     });
 
     it("disconnects the border anchor when showing the border actor fails", () => {
@@ -1796,7 +2103,7 @@ describe("GnomeOverlayRenderer lifecycle", () => {
         const first = harness.overlay("border");
         assert.deepEqual(harness.borderStyles, [{ width: 6, radius: 4, scaleFactor: 1 }]);
         assert.equal(entry.window.handlerCount(), 3);
-        assert.equal(entry.actor.handlerCount(), 8);
+        assert.equal(entry.actor.handlerCount(), 10);
 
         // External destroy: every anchor signal is gone in the
         // same synchronous dispatch, before any later signal.
