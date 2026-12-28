@@ -876,3 +876,53 @@ rectangles where geometry is load-bearing.
   no-op assumption in the even split. COSMIC epoch-1.11.0 supports workspace
   tiling preservation. Alternate layout selection remains parked.
   [Decision](../../decisions/window-state.md#fullscreen-workspace-and-layout-actions).
+
+### R-MAX-13: sticky toggle on fullscreen, and fullscreen on sticky
+
+- Given: One output; WS1 shown, WS2 occupied; default settings. Fresh legs:
+  (a) ordinary floating B, fullscreen and focused on WS1; (b) as (a) with B
+  tiled; (c) floating B already sticky, not fullscreen.
+- When: (a)/(b) toggle sticky on B, select WS2, return, exit fullscreen.
+  (c) make B fullscreen, select WS2, return, exit fullscreen.
+- Observe: Whether the command is accepted; B's sticky and fullscreen flags;
+  whether B is visible on WS2; B's state after leaving fullscreen.
+- Then COSMIC (`epoch-1.11.0`): (a)/(b) no-op, the shortcut returns early when
+  the focus is fullscreen (`src/shell/mod.rs:5062-5068`). (c) B leaves the
+  sticky layer for the active workspace, so it isn't shown on WS2, and returns
+  to the sticky layer on exit (`src/shell/mod.rs:3094-3166,2829-2847`).
+- Then Hyprland/Dwindle (`v0.57.2`): (a)/(b) refused with a warning
+  (`src/config/shared/actions/ConfigActions.cpp:287-293`). (c) fullscreen is
+  refused for a pinned window by default. Named variant
+  `binds:allow_pin_fullscreen=true` unpins B while fullscreen and pins it
+  again on exit (`src/managers/fullscreen/FullscreenController.cpp:384-416`,
+  `src/config/values/ConfigValues.cpp:641`).
+- Then bspwm: TBD; no source audit of these legs.
+- Then i3 (`4.25.1`): (a) accepted with no fullscreen check; B moves to WS2
+  with the switch and no fullscreen clear, and ends another window's
+  fullscreen there. (b) the flag is set, but only floating containers are
+  moved, so B stays on WS1. (c) as (a) after the toggle.
+  `src/commands.c:1513-1546`, `src/output.c:87-123`, `src/con.c:1398-1412`.
+  Exact native focus and frames TBD.
+- Then xmonad/Tall+Navigation2D: no-counterpart (no sticky verb, as in
+  [R-FLT-02](floating.md#r-flt-02-sticky-across-a-workspace-switch)).
+- Then sway (`1.12`): (a) accepted with no fullscreen check; B moves to WS2
+  with the switch, stays fullscreen, and ends another window's fullscreen
+  there. (b) the flag is set, but sticky only takes effect on floating
+  containers, so B stays on WS1. (c) as (a) after the toggle.
+  `sway/commands/sticky.c:14-49`, `sway/tree/container.c:1380-1391,1648-1654`,
+  `sway/input/seat.c:1207-1221`, `sway/tree/workspace.c:961-972`. Exact native
+  focus and frames TBD.
+- Then qtile/Columns: no-counterpart (no sticky verb, as in R-FLT-02).
+- Then awesome/tile: TBD; no source audit of these legs.
+- Then niri: no-counterpart (no sticky verb, as in R-FLT-02).
+- Then PaperWM: TBD; no source audit of these legs.
+- Then karousel/Lazy: TBD; no source audit of these legs.
+- Then paneru: TBD (no sticky verb in `Operation`, as in R-FLT-02).
+- Then Ours KDE: (a)/(b) refused, no state change; turning sticky off is also
+  refused while fullscreen. (c) B stays sticky while fullscreen and after.
+  Core refusal `sticky_pregates` (`crates/tiler-core/src/world_sticky.rs`);
+  retained sticky state covered by `fullscreen_coexists_with_sticky_on_one_row`.
+  Native visibility on WS2 and state after exit TBD.
+- Then Ours Windows: same shared target; native outcome TBD.
+- Variant hook: refuse versus allow (User 2026-12-28 keeps the refusal; 2/2
+  Tier 1 split). [Decision](../../decisions/window-state.md#sticky-floating).

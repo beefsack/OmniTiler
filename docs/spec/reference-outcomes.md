@@ -6728,7 +6728,7 @@ Legend:
 
 ## Coverage accounting
 
-- 162 scenarios: 58 historical plus 67 expansion additions (125), 14
+- 163 scenarios: 58 historical plus 67 expansion additions (125), 14
   discriminators for USER selections 2026-10-07 (items 1-5, including 1.5;
   R-WS-15..20, R-MOV-09..13, R-LAY-05/06, R-OUT-07), 8 Q2 discriminators
   R-SPC-06..13, 2 Q3 restart research discriminators, 6 Q4 migration
@@ -6742,8 +6742,9 @@ Legend:
   selected 2026-11-01: cross from fullscreen/maximized origins to adjacent
   outputs and preserve eligible fullscreen/maximized destination state;
   native acceptance and unsupported reference details remain TBD):
-  58+67+14+8+2+6+1+2+2+2 = 162.
-  Their 224 Then bullets distinguish selected targets (with delivery evidence where available)
+  plus R-MAX-13 sticky on fullscreen (selected 2026-12-28):
+  58+67+14+8+2+6+1+2+2+2+1 = 163.
+  Their 238 Then bullets distinguish selected targets (with delivery evidence where available)
   from reference outcomes that were TBD at addition. Established source-fill
   legs now vote under the ordinary evidence rule; current counts are in the
   [source-fill consensus supplement](../research/reference-wm-consensus.md#pinned-source-fill-supplement-2026-10-09).
@@ -6775,11 +6776,11 @@ Legend:
 - 522 historical wide-table cells at baseline `e160894` (eight references
   plus combined Ours per row) are migrated to GWT without retrospectively
   assigning the new status classes. Present form: 58 historical scenarios
-  x 14 profiles = 812 Then bullets; 162 scenarios x 14 = 2268 Then bullets
+  x 14 profiles = 812 Then bullets; 163 scenarios x 14 = 2282 Then bullets
   (+28 explicit-swap-leg bullets). Expansion record's total coverage count
   remains 1720 as baseline provenance; baseline assessed cells were not a
   uniform 125x14 grid. Baseline semantic-status totals above exclude the 22
-  decision discriminators and the later Q3/Q4/R-WS-27/R-MAX-10/12/R-OUT-11 additions.
+  decision discriminators and the later Q3/Q4/R-WS-27/R-MAX-10/12/13/R-OUT-11 additions.
 - [Archived expansion record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/reference-matrix-expansion.md)
   holds final accounting, source/inventory/native-test queue and residual work.
 
@@ -6801,9 +6802,10 @@ decision 2026-10-09 with reference outcomes TBD), plus R-MIN-04 and
   R-INS-09 (158 total; D1-D10 selected 2026-10-17, native outcomes TBD),
   plus R-MAX-10/11 fullscreen-toggle discriminators (160 total; selected Ours
   behavior, Tier 1 source outcomes recorded), plus R-MAX-12 and R-OUT-11
-  (162 total; combined outcomes partly source-traced, remaining details TBD).
+  (162 total; combined outcomes partly source-traced, remaining details TBD),
+  plus R-MAX-13 (163 total; Tier 1 source-traced, native outcomes TBD).
 This index retains purpose, row-addition rule, notation,
-profiles, evidence tags/legend, variant hooks, and deferred. All 162
+profiles, evidence tags/legend, variant hooks, and deferred. All 163
 scenarios use the GWT form below; no wide-table rows remain.
 Areas follow the approved priority order; column mechanics follows, and
 minimum-size stays a supplemental file (not nested in resize).
@@ -6817,7 +6819,7 @@ minimum-size stays a supplemental file (not nested in resize).
 | Layout commands | [layout-commands.md](reference-outcomes/layout-commands.md) | R-LAY-01..06 (6) | R-LAY-01/05/06 KDE implemented offline; Windows item 4 delivered 2026-10-11 (base `755aab8` + delivery commit), native Settings/owner adoption observed, physical toggle/OS suppression pending; reference source legs filled, unsupported legs TBD |
 | Workspaces | [workspaces.md](reference-outcomes/workspaces.md) | R-WS-01..27 (27) | KDE items 1/2 delivered, item 1 single-output user-confirmed, item 2 offline only; Q4 R-WS-12/21..26 implemented offline under user-selected NORMATIVE D1-D9; R-WS-27 selection delivered offline in shared/KDE and Windows. Windows local R-WS-12/21..27 including D8/G-37 delivered offline 2026-10-14 ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-output-migration.md)); non-local item 12 including mode-aware hotplug offline-complete 2026-10-15, single-output native CLI regression passed in all modes ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-workspace-scope-hotplug.md)); physical two-output journeys and unsupported outcomes TBD |
 | Minimize | [minimize.md](reference-outcomes/minimize.md) | R-MNZ-01..03 (3) | none (landed) |
-| Maximise / fullscreen | [maximize-fullscreen.md](reference-outcomes/maximize-fullscreen.md) | R-MAX-01..12 (12) | R-MAX-10/11 fullscreen-toggle behavior selected User 2026-10-28; R-MAX-12 parent orientation selected User 2026-11-27; complete native outcomes TBD |
+| Maximise / fullscreen | [maximize-fullscreen.md](reference-outcomes/maximize-fullscreen.md) | R-MAX-01..13 (13) | R-MAX-10/11 fullscreen-toggle behavior selected User 2026-10-28; R-MAX-12 parent orientation selected User 2026-11-27; R-MAX-13 sticky refusal on fullscreen kept User 2026-12-28; complete native outcomes TBD |
 | Groups / stacks | [groups-stacks.md](reference-outcomes/groups-stacks.md) | R-GRP-01..03 (3) | none (R-GRP-02..03 landed with scrolling backfill) |
 | Floating | [floating.md](reference-outcomes/floating.md) | R-FLT-01..14 (14) | none (R-FLT-12..14 landed with scrolling backfill) |
 | Close / reflow | [close.md](reference-outcomes/close.md) | R-CLOSE-01..05 (5) | none (R-CLOSE-03..05 landed with scrolling backfill). R-CLOSE-03 carries an additive multi-output sole-close leg reusing the same scenario ID; scenario count unchanged (5) |
