@@ -8,7 +8,8 @@ use crate::directional::{OutputId, WindowId};
 use crate::size_hints::WindowSizeHints;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    HeldWindowRow, RowDiagnosticKind, ScopeAuthority, WorldCommand, WorldReplyV4, WorldReportV4,
+    AuthorityScope, HeldScreenRow, HeldWindowRow, RowDiagnostic, RowDiagnosticKind,
+    RowDiagnosticLane, ScopeAuthority, WorldCommand, WorldReplyV4, WorldReportV4,
 };
 use crate::world_v4_support_tests::{accepted, fact, report_full, screen};
 
@@ -1501,6 +1502,124 @@ fn zero_screen_output_facts_protect_mapping_then_retire_on_return() {
         "live handles keep facts: {:?}",
         facts.keys().collect::<Vec<_>>()
     );
+}
+
+fn held_screen_row(output: &str, ordinal: usize) -> HeldScreenRow {
+    HeldScreenRow {
+        output: OutputId(output.to_owned()),
+        ordinal,
+        diagnostic: RowDiagnostic {
+            scope: AuthorityScope::Output(OutputId(output.to_owned())),
+            row: RowDiagnosticLane::Screen,
+            id: Some(output.to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }
+}
+
+// A readable survivor (out-a) plus a held second output (out-b) in
+// an incomplete inventory proves nothing about out-b windows:
+// listed win-b and unlisted win-c keep their lifetime homes in
+// every mode. The complete-absence control (both screens live,
+// inventory complete, both windows absent) still retires them.
+fn assert_held_output_retention(mode: &str) {
+    let mut engine = mode_engine(mode);
+    accepted(
+        &mut engine,
+        &report_full(
+            1,
+            1,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-b", 800),
+                fact("win-c", "out-b", 840),
+            ],
+            Vec::new(),
+            "",
+            None,
+            None,
+        ),
+    );
+    let home_b = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("win-b".to_owned()))
+        .expect("win-b member at boot")
+        .home
+        .clone();
+    let home_c = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("win-c".to_owned()))
+        .expect("win-c member at boot")
+        .home
+        .clone();
+
+    let mut gap = report_full(
+        2,
+        2,
+        vec![screen("out-a", 0)],
+        vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+        Vec::new(),
+        "",
+        None,
+        None,
+    );
+    gap.held_screens = vec![held_screen_row("out-b", 0)];
+    gap.inventory_complete = false;
+    accepted(&mut engine, &gap);
+    for (window, home) in [("win-b", &home_b), ("win-c", &home_c)] {
+        let member = engine
+            .world
+            .workspace
+            .members
+            .get(&WindowId(window.to_owned()));
+        assert_eq!(
+            member.map(|state| &state.home),
+            Some(home),
+            "{mode}: {window} lifetime retained across incomplete held-output report"
+        );
+    }
+
+    let control = report_full(
+        3,
+        3,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![fact("win-a", "out-a", 0)],
+        Vec::new(),
+        "",
+        None,
+        None,
+    );
+    accepted(&mut engine, &control);
+    for window in ["win-b", "win-c"] {
+        assert!(
+            !engine
+                .world
+                .workspace
+                .members
+                .contains_key(&WindowId(window.to_owned())),
+            "{mode}: {window} retired on complete absence"
+        );
+    }
+}
+
+#[test]
+fn incomplete_held_output_shared_retains_listed_and_unlisted() {
+    assert_held_output_retention("shared");
+}
+
+#[test]
+fn incomplete_held_output_per_output_local_retains_listed_and_unlisted() {
+    assert_held_output_retention("per-output-local");
+}
+
+#[test]
+fn incomplete_held_output_global_unique_retains_listed_and_unlisted() {
+    assert_held_output_retention("global-unique");
 }
 
 #[test]

@@ -156,13 +156,16 @@ impl WorldTransaction<'_> {
     /// Retention: a member still present this report (fact or held
     /// row) whose home output was lost keeps its home while the
     /// retained ring still carries its workspace. In separate modes
-    /// this is scoped to actual total loss (no readable screen this
-    /// report): with a survivor present, displacement owns the
-    /// rekey, and a merely held screen keeps the baseline behaviour
-    /// (member prunes under the hold; recovery re-admits at the
-    /// selected view). Shared keeps its baseline exception at any
-    /// screen count, since the retained shared ring mirrors every
-    /// lost home. Absent members still drop here.
+    /// present retention is scoped to actual total loss (no readable
+    /// screen this report) or an incomplete inventory with the home
+    /// output held: incomplete evidence proves nothing about the held
+    /// output's windows, listed or unlisted, so their lifetime homes
+    /// survive until a complete report proves otherwise (a complete
+    /// held-screen report keeps the baseline prune under the hold).
+    /// Shared keeps its baseline present exception at any screen
+    /// count, since the retained shared ring mirrors every lost
+    /// home. Absent members still drop here outside the incomplete
+    /// held-output and zero-screen retentions.
     pub(crate) fn prune_members_off_live(&mut self, live: &BTreeSet<String>) {
         let shared = self.connection.workspace_mode_setting()
             == crate::workspace_scope::WorkspaceMode::Shared;
@@ -173,6 +176,19 @@ impl WorldTransaction<'_> {
         // complete zero-screen report drops absent members below.
         let retain_absent = self.world.staged.screens.is_empty()
             && !self.world.staged.observation.inventory_complete;
+        // An incomplete inventory with a held home output retains
+        // listed and unlisted members alike, in every mode; a
+        // complete inventory still retires absent lifetimes.
+        let held_outputs: BTreeSet<&str> = if self.world.staged.observation.inventory_complete {
+            BTreeSet::new()
+        } else {
+            self.world
+                .staged
+                .held_screens
+                .iter()
+                .map(|screen| screen.output.0.as_str())
+                .collect()
+        };
         let mut present: BTreeSet<WindowId> = self.world.staged.facts.keys().cloned().collect();
         for held in &self.world.staged.held_windows {
             present.insert(held.window.clone());
@@ -194,7 +210,9 @@ impl WorldTransaction<'_> {
                     .workspace
                     .displaced
                     .contains_key(&state.home.output.0)
-                || ((retain_absent || (retain_present && present.contains(window)))
+                || ((retain_absent
+                    || (retain_present && present.contains(window))
+                    || held_outputs.contains(state.home.output.0.as_str()))
                     && known
                         .contains(&(state.home.output.0.clone(), state.home.workspace.0.clone())))
         });
