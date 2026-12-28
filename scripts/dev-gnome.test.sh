@@ -142,6 +142,7 @@ printf '%s\n' "$$" > "$state/broker.pid"; printf 'broker-started\n' >> "$state/o
 trap 'printf "broker-term\n" >> "$state/order.log"; exit 0' TERM INT
 printf 'fake broker stdout line\n'; printf 'fake broker stderr line\n' >&2
 mkdir -p -- "${XDG_STATE_HOME:-$state}/omnitiler/logs" && printf 'fake broker stdout line\nfake broker stderr line\n' > "${XDG_STATE_HOME:-$state}/omnitiler/logs/broker.log"
+if [[ -f "$state/broker-flood" ]]; then for ((i=1;i<=3000;i++)); do printf 'flood-line-%04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"; done; fi
 if [[ -f "$state/broker-die" ]]; then sleep 2; printf 'broker-dying\n' >> "$state/broker.log"; exit 3; fi
 while :; do sleep 0.2; done
 BROKER_EOF
@@ -1190,5 +1191,40 @@ assert_contains "$OUT" '999999'
 [[ ! -e "$FG_STATE/broker.log" ]] || fail 'foreign-broker refusal started our broker'
 stop_fake_shell
 ok 'an existing foreign broker is refused with its bus-resolved pid'
+
+# High-volume regression: the coproc tee must mirror well over a
+# pipe buffer (64 KiB) to both the combined log and stdout, and one
+# INT must still end the session promptly (bounded wait, never a
+# second signal). On the old script the tee blocked on its unread
+# coproc stdout pipe, so the last flood line never arrived.
+fg_setup fg-flood; fg_stage_new_shell; touch -- "$FG_STATE/broker-flood"
+: > "$FG_STATE/order.log"; fg_up
+COMBINED="$(combined_log_path)"; [[ -n "$COMBINED" && -f "$COMBINED" ]] || fail 'flood case: no combined log path was printed'
+flood_seen=0
+for ((i=0;i<150;i++)); do
+  if grep -Fxq -- 'flood-line-3000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' "$COMBINED" 2>/dev/null && grep -Fxq -- 'flood-line-3000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' "$OUT" 2>/dev/null; then flood_seen=1; break; fi
+  sleep 0.1
+done
+if [[ "$flood_seen" -ne 1 ]]; then
+  kill -KILL "$FG_SCRIPT_PID" 2>/dev/null || true
+  [[ -f "$FG_STATE/broker.pid" ]] && kill -KILL "$(cat -- "$FG_STATE/broker.pid")" 2>/dev/null || true
+  wait "$FG_SCRIPT_PID" 2>/dev/null || true; FG_SCRIPT_PID=
+  fail 'flood last line did not reach both combined log and stdout (tee blocked?)'
+fi
+[[ "$(grep -c '^flood-line-' "$COMBINED")" -eq 3000 ]] || fail 'combined log does not hold every flood line'
+[[ "$(grep -c '^flood-line-' "$OUT")" -eq 3000 ]] || fail 'stdout does not hold every flood line'
+kill -INT "$FG_SCRIPT_PID"
+flood_exited=0
+for ((i=0;i<100;i++)); do kill -0 "$FG_SCRIPT_PID" 2>/dev/null || { flood_exited=1; break; }; sleep 0.1; done
+if [[ "$flood_exited" -ne 1 ]]; then kill -KILL "$FG_SCRIPT_PID" 2>/dev/null || true; wait "$FG_SCRIPT_PID" 2>/dev/null || true; FG_SCRIPT_PID=; fail 'one INT did not end the flooded foreground session within 10s'; fi
+wait_fg
+[[ "$CODE" -eq 130 ]] || fail "flood Ctrl+C exited $CODE, expected 130"
+assert_contains "$OUT" "stopped; combined log: $COMBINED"
+assert_order "$FG_STATE/order.log" 'gnome-extensions disable' 'broker-term' 'flood Ctrl+C order'
+assert_order "$FG_STATE/order.log" 'broker-term' 'shortcuts-recover' 'flood Ctrl+C shortcut restore order'
+debug_reset || fail 'flood Ctrl+C did not leave debug-logging unset/false'
+if enabled_uuid; then fail 'extension still enabled after flood Ctrl+C'; fi
+stop_fake_shell
+ok 'over 64 KiB through the coproc tee reaches both combined log and stdout complete, and one bounded INT tears down in order'
 
 printf 'dev-gnome autostart self-test: %d passed\n' "$PASS"

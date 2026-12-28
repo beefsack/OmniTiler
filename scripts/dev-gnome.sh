@@ -518,10 +518,19 @@ if [[ "$foreground" == 1 ]]; then
   printf 'just dev-gnome: starting foreground session (mode: %s, scope: %s)\njust dev-gnome: combined log: %s\n' "${fg_word:-default}" "${scope:-none}" "$combined_log"
   broker_state="$run/state"; broker_log="$broker_state/omnitiler/logs/broker.log"
   mkdir -p -- "$broker_state" || die 'could not create the private broker state directory'
-  coproc { trap '' INT TERM; exec tee -a -- "$combined_log"; }
+  # The coproc replaces stdout with a pipe nobody reads, so save a
+  # dup of the real stdout (terminal or file) for tee and send tee
+  # there instead. Writing to the coproc pipe blocked tee once it
+  # filled (64 KiB), and a blocked tee made teardown's wait hang
+  # after INT. If the terminal vanishes, tee's writes to the saved
+  # stdout fail and tee exits, which the wait -n below reports.
+  exec 4>&1
+  coproc { trap '' INT TERM; exec tee -a -- "$combined_log" >&4; }
   tee_pid=${COPROC_PID:-}
   exec 3>&${COPROC[1]}
   eval "exec ${COPROC[1]}>&-"
+  eval "exec ${COPROC[0]}>&-"
+  exec 4>&-
   if [[ "$fg_word" == trace ]]; then
     env XDG_STATE_HOME="$broker_state" OMNITILER_TRACE=1 setsid "$broker_bin" planner-service --host gnome >&3 2>&3 &
   else
