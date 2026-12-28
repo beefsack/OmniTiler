@@ -2366,6 +2366,214 @@ fn scoped_pick_ineligible_broken_chain_publishes_no_ungated_focus() {
         "withheld w3 must not own the cursor; cursor={:?}",
         engine.world.focus.logical_focus_cursor
     );
+    // Redelivery of the same command_seq 4 on owner recovery (w2
+    // present and unheld) must not execute: the withheld grant
+    // consumed the sequence, even though it published no effect.
+    let mut r2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut r2);
+    let mut r3 = sfact("w3", "out-a", 200);
+    transient(&mut r3, "w2");
+    away_hidden(&mut r3);
+    let (replay_outcome, _) = engine.handle_report(
+        &report(
+            5,
+            vec![sfact("w1", "out-a", 0), r2, r3],
+            Some(4),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+        &[],
+    );
+    let replayed = match replay_outcome {
+        WorldOutcome::CommandConsumed(reply) => reply,
+        other => panic!("redelivered seq 4 must be CommandConsumed, got {other:?}"),
+    };
+    assert!(
+        replayed.command_consumed,
+        "replay reply is command_consumed"
+    );
+    assert!(
+        replayed.focus_request.is_none(),
+        "redelivered seq 4 after recovery must not focus; got {:?} highwater={:?}",
+        replayed.focus_request,
+        engine.world.command_highwater
+    );
+    assert_eq!(
+        engine.world.command_highwater,
+        Some(4),
+        "withheld seq 4 must sit on the high-watermark"
+    );
+    assert_ne!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w3".to_owned())),
+        "redelivered seq 4 must not move the cursor to w3; cursor={:?}",
+        engine.world.focus.logical_focus_cursor
+    );
+    // A fresh sequence after recovery focuses normally.
+    let mut n2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut n2);
+    let mut n3 = sfact("w3", "out-a", 200);
+    transient(&mut n3, "w2");
+    away_hidden(&mut n3);
+    let fresh = accepted(
+        &mut engine,
+        &report(
+            6,
+            vec![sfact("w1", "out-a", 0), n2, n3],
+            Some(5),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+            }),
+            "w1",
+        ),
+    );
+    let effect = fresh
+        .focus_request
+        .as_ref()
+        .expect("fresh seq 5 after recovery must focus w3");
+    assert_eq!(effect.target.0, "w3", "fresh seq 5 focuses w3");
+    assert_eq!(
+        engine.world.command_highwater,
+        Some(5),
+        "fresh seq 5 consumed"
+    );
+}
+
+#[test]
+fn batched_newer_focus_on_other_output_keeps_cursor_over_broken_scoped_pick() {
+    // Seq 11 supersedes seq 10's focus effect before freeze, but
+    // the earlier broken-chain pick still selects its workspace.
+    let mut engine = engine_with_caps(caps_both());
+    let mut w3boot = sfact("w3", "out-a", 200);
+    transient(&mut w3boot, "w2");
+    let boot_facts = vec![
+        sfact("w1", "out-a", 0),
+        sfact("w2", "out-a", 100),
+        w3boot,
+        sfact("w4", "out-b", 0),
+    ];
+    let mut boot_report = report(1, boot_facts.clone(), None, None, "");
+    boot_report.screens.push(screen("out-b", 800));
+    let boot = accepted(&mut engine, &boot_report);
+    let ring_a = ring_ids(&boot, "out-a");
+    let away = ring_a[1].clone();
+    for (seq, name) in [(2u64, "w2"), (3, "w3")] {
+        let mut send_report = report(
+            seq,
+            boot_facts.clone(),
+            Some(seq),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId(name.to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: WorkspaceId(away.clone()),
+                follow: false,
+            }),
+            name,
+        );
+        send_report.screens.push(screen("out-b", 800));
+        let _ = accepted(&mut engine, &send_report);
+    }
+    let mut w2 = sfact("w2", "out-a", 100);
+    away_hidden(&mut w2);
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w-missing");
+    away_hidden(&mut w3);
+    let mut batch_report = report(
+        4,
+        vec![sfact("w1", "out-a", 0), w2, w3, sfact("w4", "out-b", 0)],
+        Some(10),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        }),
+        "w1",
+    );
+    batch_report.screens.push(screen("out-b", 800));
+    let (reply, settlements) = accepted_batched(
+        &mut engine,
+        &batch_report,
+        &[crate::world_report::BatchedCommand::new(
+            11,
+            WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("w4".to_owned())),
+            },
+        )],
+    );
+    assert_eq!(settlements.len(), 2);
+    for settlement in &settlements {
+        assert!(
+            matches!(
+                settlement.disposition,
+                crate::world_report::CommandDisposition::Executed(_)
+            ),
+            "batch command must execute; got {settlement:?}"
+        );
+    }
+    // The earlier selection still switches visibility without retaining
+    // a focus effect for w3.
+    let w1_shown = row(&reply, "w1")
+        .visibility
+        .expect("w1 carries a visibility target")
+        .shown;
+    let w2_shown = row(&reply, "w2")
+        .visibility
+        .expect("w2 carries a visibility target")
+        .shown;
+    let w3_row = row(&reply, "w3");
+    let w3_shown = w3_row
+        .visibility
+        .expect("w3 carries a visibility target")
+        .shown;
+    assert!(
+        w2_shown && w3_shown && !w1_shown,
+        "seq 10 must switch to away (w1_shown={w1_shown} w2_shown={w2_shown} w3_shown={w3_shown}); views={:?}",
+        engine.world.workspace.views
+    );
+    assert_eq!(
+        engine.world.workspace.views.get("out-a"),
+        Some(&w3_row.workspace),
+        "logical out-a view is the away workspace"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .values()
+            .all(|binding| {
+                binding
+                    .effect
+                    .as_ref()
+                    .is_none_or(|effect| effect.target.0 != "w3")
+            }),
+        "no retained binding may carry a w3 effect; retained={:?}",
+        engine.world.settlement.retained_selection
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_none_or(|slot| slot.target.0 != "w3"),
+        "no pending focus may name withheld w3; pending={:?}",
+        engine.world.focus.pending_focus
+    );
+    // The newer command owns the published focus and the cursor.
+    let effect = reply
+        .focus_request
+        .as_ref()
+        .expect("seq 11 focus on out-b publishes");
+    assert_eq!(effect.target.0, "w4", "newer focus wins the reply");
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w4".to_owned())),
+        "older freeze must not take the newer cursor; cursor={:?} pending={:?}",
+        engine.world.focus.logical_focus_cursor,
+        engine.world.focus.pending_focus
+    );
+    assert_eq!(engine.world.command_highwater, Some(11));
 }
 
 #[test]
