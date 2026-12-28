@@ -484,6 +484,33 @@ export function appIdFor(win: WindowLike): string | null {
     }
 }
 
+// Scoped-capture app-id read, throw evidence kept distinct from a
+// clean empty read. A throw from either getter holds the report:
+// the sandboxed id has precedence over WM_CLASS, so a throwing
+// sandboxed read cannot be overruled by a clean WM_CLASS verdict.
+// A clean read with no id returns null appId, which the capture
+// loop treats as proved out of scope. Loop-local only: appIdFor
+// and provenExcludedWindow keep their null-means-unproved meaning
+// for their other callers.
+function scopedAppIdRead(win: WindowLike): { readonly unreadable: boolean; readonly appId: string | null } {
+    try {
+        const sandboxed = win.get_sandboxed_app_id();
+        if (typeof sandboxed === "string" && sandboxed.length > 0) {
+            return { unreadable: false, appId: sandboxed };
+        }
+    } catch (error) {
+        void error;
+        return { unreadable: true, appId: null };
+    }
+    try {
+        const wmClass = win.get_wm_class();
+        return { unreadable: false, appId: typeof wmClass === "string" && wmClass.length > 0 ? wmClass : null };
+    } catch (error) {
+        void error;
+        return { unreadable: true, appId: null };
+    }
+}
+
 export function windowMatchesScope(win: WindowLike, scope: readonly string[]): boolean {
     if (scope.length === 0) {
         return true;
@@ -767,34 +794,35 @@ export function captureObservation(
             complete = false;
             continue;
         }
-        let scopedAppId: string | null = null;
-        if (scoped) {
-            // An unreadable app id cannot prove the window is out
-            // of scope: hold the whole inventory incomplete
-            // instead of silently omitting a possibly in-scope
-            // window from a complete report (core would read the
-            // omission as a departure and abandon its bindings).
-            scopedAppId = appIdFor(win);
-            if (scopedAppId === null) {
-                complete = false;
-                continue;
-            }
-            // Scope arm first: proven out-of-scope skips before
-            // any window-type read, as before.
-            if (provenExcludedWindow(null, scopedAppId, scope)) {
-                continue;
-            }
-        }
-        // Candidate boundary before identity/geometry/monitor reads
-        // (KWin parity): a readable non-candidate is excluded; an
-        // unreadable type cannot prove non-candidacy, so it holds.
+        // Candidate boundary before any app-id or identity read
+        // (KWin parity): a readable non-candidate is excluded
+        // outright, so its (often absent) app id can never hold a
+        // scoped capture; an unreadable type proves nothing, so
+        // it holds the inventory incomplete.
         const kind = windowTypeFor(win);
-        if (provenExcludedWindow(kind.candidate, scopedAppId, scope)) {
+        if (kind.candidate === false) {
             continue;
         }
         if (kind.candidate === null) {
             complete = false;
             continue;
+        }
+        if (scoped) {
+            // Only a candidate reaches the app-id read. A throwing
+            // read yielded no proof, so hold the inventory
+            // incomplete rather than silently omitting a possibly
+            // in-scope window from a complete report (core would
+            // read the omission as a departure and abandon its
+            // bindings). A clean read with no id, or a positive
+            // id outside scope, proves out of scope and skips.
+            const read = scopedAppIdRead(win);
+            if (read.unreadable) {
+                complete = false;
+                continue;
+            }
+            if (read.appId === null || provenExcludedWindow(true, read.appId, scope)) {
+                continue;
+            }
         }
         const id = stableSequenceId(win);
         if (id === null) {

@@ -202,23 +202,127 @@ describe("observe seeds and suppression readback", () => {
         assert.equal(snapshot.windows[0]?.suppressedByUs, false);
     });
 
-    it("holds the inventory incomplete when a scoped window's app id is unreadable", () => {
+    it("holds the inventory incomplete when a scoped window's app id read throws", () => {
         const manager = new FakeManager(2);
         const win = new FakeWindow(72, null, { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
         const display = new FakeDisplay(manager, [win], win);
-        // Scoped capture with an unreadable app id: the window
-        // cannot be proved out of scope, so the inventory must
-        // hold incomplete rather than omit it from a complete
-        // report (core would read that as a departure).
+        // Scoped candidate whose app-id read throws: no proof
+        // either way, so the inventory must hold incomplete
+        // rather than omit it from a complete report (core would
+        // read that as a departure). A clean null read is the
+        // opposite proof and skips; see the classless-candidate
+        // scoped test below.
+        win.get_wm_class = (): string | null => {
+            throw new Error("transiently unreadable");
+        };
+        win.get_sandboxed_app_id = (): string | null => {
+            throw new Error("transiently unreadable");
+        };
         const held = captureObservation(shellHost(display), ["App"], readyConfig());
         assert.ok(held !== null);
-        assert.equal(held.complete, false, "unreadable scope holds the inventory");
+        assert.equal(held.complete, false, "throwing app-id read holds the inventory");
         assert.equal(held.windows.length, 0, "undecidable row is not emitted");
+        win.get_wm_class = (): string | null => win.appId;
+        win.get_sandboxed_app_id = (): string | null => win.appId;
         win.appId = "Other";
         const scoped = captureObservation(shellHost(display), ["App"], readyConfig());
         assert.ok(scoped !== null);
         assert.equal(scoped.complete, true, "proved out-of-scope window leaves the inventory complete");
         assert.equal(scoped.windows.length, 0);
+    });
+
+    // Repro (review follow-up Finding 2, ordering): a readable
+    // non-candidate window (TOOLTIP = Meta.WindowType 11 in the
+    // fake) with no app id must be excluded by the candidate
+    // boundary, never hold a scoped capture incomplete. The scoped
+    // null check must not run before the candidate filter.
+    it("scoped capture stays complete when a classless tooltip window is present", () => {
+        const manager = new FakeManager(2);
+        const app = new FakeWindow(80, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const tip = new FakeWindow(81, null, { x: 10, y: 10, width: 40, height: 20 }, manager.workspaces[1] as WorkspaceLike);
+        tip.windowType = 11;
+        const display = new FakeDisplay(manager, [app, tip], app);
+        const scoped = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(scoped !== null);
+        assert.equal(scoped.complete, true, "readable non-candidate must not wedge a scoped capture");
+        assert.deepEqual(scoped.windows.map((w) => w.win), ["80"]);
+    });
+
+    // Repro (Finding 2, permanently classless foreign candidate):
+    // a NORMAL window whose app-id reads cleanly return null (no
+    // throw) is proved out of scope by that clean read, so it must
+    // not hold every scoped capture incomplete for its lifetime.
+    it("scoped capture stays complete when a foreign candidate window is permanently classless", () => {
+        const manager = new FakeManager(2);
+        const app = new FakeWindow(82, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const foreign = new FakeWindow(83, null, { x: 420, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [app, foreign], app);
+        const scoped = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(scoped !== null);
+        assert.equal(scoped.complete, true, "clean null app id on a foreign candidate proves out of scope");
+        assert.deepEqual(scoped.windows.map((w) => w.win), ["82"]);
+    });
+
+    // Guard (Finding 2 fix direction): a throwing app-id read is
+    // transiently unreadable evidence and must still hold the
+    // scoped inventory incomplete.
+    it("scoped capture still holds incomplete when the app-id read throws", () => {
+        const manager = new FakeManager(2);
+        const app = new FakeWindow(84, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const unreadable = new FakeWindow(85, null, { x: 420, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        unreadable.get_wm_class = (): string | null => {
+            throw new Error("transiently unreadable");
+        };
+        unreadable.get_sandboxed_app_id = (): string | null => {
+            throw new Error("transiently unreadable");
+        };
+        const display = new FakeDisplay(manager, [app, unreadable], app);
+        const held = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(held !== null);
+        assert.equal(held.complete, false, "throwing app-id read still holds the inventory");
+    });
+
+    // Contract: any throw in the scoped app-id read holds the
+    // report. The sandboxed id has precedence over WM_CLASS, so a
+    // throwing sandboxed read cannot be discharged by a clean
+    // WM_CLASS verdict naming a foreign app.
+    it("scoped capture holds incomplete when the sandboxed app-id read throws despite a foreign WM_CLASS", () => {
+        const manager = new FakeManager(2);
+        const app = new FakeWindow(86, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const unreadable = new FakeWindow(87, "Other", { x: 420, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        unreadable.get_sandboxed_app_id = (): string | null => {
+            throw new Error("transiently unreadable");
+        };
+        const display = new FakeDisplay(manager, [app, unreadable], app);
+        const held = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(held !== null);
+        assert.equal(held.complete, false, "throwing sandboxed read holds despite foreign WM_CLASS");
+        assert.deepEqual(held.windows.map((w) => w.win), ["86"]);
+    });
+
+    // Contract: the candidate filter runs before the app-id read,
+    // so a readable non-candidate's app-id getters are never
+    // called at all in a scoped capture.
+    it("scoped capture never reads the app id of a non-candidate window", () => {
+        const manager = new FakeManager(2);
+        const app = new FakeWindow(88, "App", { x: 0, y: 0, width: 400, height: 300 }, manager.workspaces[1] as WorkspaceLike);
+        const tip = new FakeWindow(89, null, { x: 10, y: 10, width: 40, height: 20 }, manager.workspaces[1] as WorkspaceLike);
+        tip.windowType = 11;
+        let appReads = 0;
+        tip.get_wm_class = (): string | null => {
+            appReads += 1;
+            throw new Error("must not be read");
+        };
+        tip.get_sandboxed_app_id = (): string | null => {
+            appReads += 1;
+            throw new Error("must not be read");
+        };
+        const display = new FakeDisplay(manager, [app, tip], app);
+        const scoped = captureObservation(shellHost(display), ["App"], readyConfig());
+        assert.ok(scoped !== null);
+        assert.equal(scoped.complete, true, "non-candidate must not wedge a scoped capture");
+        assert.deepEqual(scoped.windows.map((w) => w.win), ["88"]);
+        assert.equal(appReads, 0, "non-candidate app id is never read");
     });
 
     it("never seeds a sticky window", () => {
