@@ -267,9 +267,9 @@ export function applyHost(state: RuntimeState): ApplyHost {
         // the family, clears family focus and inhibits parent
         // first. The armed gate inside the visibility module
         // keeps this inert outside owned mode.
-        hideDepartingFamily: (win: WindowLike): boolean => {
+        hideDepartingFamily: (win: WindowLike, refuseFocusedFamily?: boolean): boolean => {
             try {
-                return state.visibility?.hideFamilyContaining(win) === true;
+                return state.visibility?.hideFamilyContaining(win, refuseFocusedFamily) === true;
             } catch (error) {
                 void error;
                 return false;

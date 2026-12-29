@@ -89,6 +89,89 @@ it("an unspent owned selection holds all departures, including the focused windo
     assert.equal(picked.activated, false);
 });
 
+type MoveFollowDirection = { seq: number; targetOut: string; targetWs: string; sourceOut: string; sourceWs: string; otherOut: string; otherWs: string };
+
+function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection): void {
+    // The mover is already the live foreground on its shown destination
+    // row, but its frozen arrival frame never matches, so the focus
+    // stays unspent (no feedback) forever. Departures must still hide
+    // this turn: focus sits on no departing window, so rule 5's
+    // cleared-focus precondition already holds.
+    {
+        const { win: mover, windows } = rig(dir.seq);
+        const sourceDeparture = new FakeWindow(dir.seq + 1, "App", mover.rect, mover.workspace!);
+        const otherDeparture = new FakeWindow(dir.seq + 2, "App", mover.rect, mover.workspace!);
+        windows.set(String(dir.seq + 1), sourceDeparture);
+        windows.set(String(dir.seq + 2), otherDeparture);
+        const hidden: WindowLike[] = [];
+        let foreground: WindowLike | null = mover;
+        const host = {
+            ...showingHost(windows, {
+                ownedMode: true,
+                liveMembership: (win) => win === mover
+                    ? { out: dir.targetOut, ws: "0" }
+                    : { out: dir.sourceOut, ws: "0" },
+                hideDepartingFamily: (win) => {
+                    if (win === foreground) {
+                        foreground = null;
+                    }
+                    hidden.push(win);
+                    return true;
+                },
+            }),
+            focusedWinId: () => foreground === null ? null : String(foreground.get_stable_sequence()),
+            ownedFocusAfterFrames: true,
+        };
+        const departure = {
+            frame: null, frame_auth: "untouched" as const,
+            visibility: { shown: false, rev: "1", fallback: false },
+            visibility_auth: "controlled" as const,
+        };
+        const reply = replyShell([
+            tileRow(String(dir.seq), {
+                out: dir.targetOut, ws: dir.targetWs, frame: null, frame_auth: "untouched",
+                visibility: { shown: true, rev: "1", fallback: false },
+                visibility_auth: "controlled" as const,
+            }),
+            tileRow(String(dir.seq + 1), { ...departure, out: dir.sourceOut, ws: dir.sourceWs }),
+            tileRow(String(dir.seq + 2), { ...departure, out: dir.otherOut, ws: dir.otherWs }),
+        ], {
+            workspaces: [
+                { id: dir.targetWs, out: dir.targetOut, bind: "", scope: { kind: "output", out: dir.targetOut }, order: 0, mode: "tiled", exist: true, hold: "", trailing: false },
+            ],
+            outputs: [
+                { out: "o0", view: dir.targetOut === "o0" ? dir.targetWs : dir.sourceWs, mode: "tiled", hold: "" },
+                { out: "o1", view: dir.targetOut === "o1" ? dir.targetWs : dir.sourceWs, mode: "tiled", hold: "" },
+            ],
+            focusRequest: {
+                kind: "window", id: `fx-follow-${dir.seq}`, target: String(dir.seq), rev: "1", cause: "explicit-command",
+                out: dir.targetOut, ws: dir.targetWs, cmdSeq: "1",
+                afterShown: {
+                    op: `op-follow-${dir.seq}`, obs: "1",
+                    members: [{ win: String(dir.seq), out: dir.targetOut, ws: dir.targetWs, frame: [999, 999, 1, 1] }],
+                    views: [{ out: dir.targetOut, ws: dir.targetWs }],
+                    selected: [{ out: dir.targetOut, ws: dir.targetWs }],
+                    departing: [{ out: dir.sourceOut, ws: dir.sourceWs }],
+                },
+            },
+        });
+        const outcome = applyWorldReply(host, reply, new Map([[String(dir.seq), observedFact(String(dir.seq), RECT)]]), false);
+        assert.equal(outcome.focusFeedback, null, `seq ${dir.seq}: unproven readiness stays unspent`);
+        assert.deepEqual(hidden.map((win) => String(win.get_stable_sequence())), [String(dir.seq + 1), String(dir.seq + 2)], `seq ${dir.seq}: departures hide this turn`);
+        assert.equal(foreground, mover, `seq ${dir.seq}: hiding departures keeps the mover focused`);
+    }
+}
+
+it("move-follow onto the second output: a live focused shown target does not hold departures", () => {
+    moveFollowHidesUnprovenDepartures(
+        { seq: 320, targetOut: "o1", targetWs: "ws-b", sourceOut: "o0", sourceWs: "ws-old", otherOut: "o1", otherWs: "ws-other" });
+});
+
+it("move-follow onto the first output: a live focused shown target does not hold departures", () => {
+    moveFollowHidesUnprovenDepartures(
+        { seq: 330, targetOut: "o0", targetWs: "ws-a", sourceOut: "o1", sourceWs: "ws-old", otherOut: "o0", otherWs: "ws-other" });
+});
+
 describe("guard 1: ordinary focus showability", () => {
     const ordinary = (seq: number): WorldReply => replyShell([tileRow(String(seq), { frame: null, frame_auth: "untouched" })], {
         focusRequest: { kind: "window", id: "fx-ord", target: String(seq), rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1", afterShown: null },

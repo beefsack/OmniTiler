@@ -783,6 +783,9 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             noCallReason = "focus-identity-stale";
         } else if (pre !== null && pre === targetId) {
             noCallReason = "focus-no-reason";
+            if (expired) {
+                out.focusDeadlineAlreadyFocused = true;
+            }
         } else if (focusRequest.cause === "positive-close"
             && (ctx.cutFocusIntact === false
                 || (typeof ctx.cutFocusedWin === "string"

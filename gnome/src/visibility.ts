@@ -589,7 +589,11 @@ export class GnomeVisibility {
     // cannot be hidden, the root is pinned/unreadable, a member
     // is foreign-inhibited, a read fails, focus stays on a
     // member, or a stopped rollback leaves hidden ancestors.
-    hideFamilyContaining(anchor: WindowLike): boolean {
+    // refuseIfFocusInFamily (early-departure path only): live
+    // focus inside the resolved family refuses before any clear
+    // or hide, instead of the normal clear-then-recheck, since
+    // clearing that focus would retire the retained request.
+    hideFamilyContaining(anchor: WindowLike, refuseIfFocusInFamily = false): boolean {
         if (this.disposed || !this.available || !this.isArmed()) {
             return false;
         }
@@ -604,6 +608,9 @@ export class GnomeVisibility {
             return false;
         }
         if (focus.win !== null && memberSet.has(focus.win)) {
+            if (refuseIfFocusInFamily) {
+                return false;
+            }
             try { this.host.clearFocus(); } catch (error) { void error; }
             focus = this.readFocus();
             if (!focus.ok || (focus.win !== null && memberSet.has(focus.win))) {

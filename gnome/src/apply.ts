@@ -578,8 +578,34 @@ export function applyWorldReply(
         clearStaleOwnedFocus();
         // Wait across all outputs: hiding any focused departure can clear
         // global foreground and make core retire the unspent request.
-        const waitingOnAfterShown = host.ownedFocusDeadline !== "spent"
-            && out.focusFeedback === null && reply.focusRequest?.afterShown != null;
+        // Exception (visibility rule 5): when the request target is
+        // already the live foreground on a shown destination row,
+        // we can hide departures whose live families exclude focus.
+        // The request stays unspent and retained; no focus write is
+        // made here, so core settlement is unchanged.
+        const focusRequest = reply.focusRequest;
+        let waitingOnAfterShown = host.ownedFocusDeadline !== "spent"
+            && out.focusFeedback === null && focusRequest?.afterShown != null;
+        // Set only when the exception below clears the wait: the
+        // per-family live-focus recheck in the visibility lane
+        // then refuses before any clear when focus belongs to
+        // that family (including the target itself), instead of
+        // the normal clear-then-hide.
+        let earlyFocusedDeparture = false;
+        if (waitingOnAfterShown && focusRequest?.kind === "window") {
+            const targetId = focusRequest.target;
+            const targetRow = reply.windows.find((row) => row.win === targetId);
+            if (targetRow !== undefined && targetRow.visibility?.shown === true
+                && targetRow.visibility_auth === "controlled" && targetRow.visibility_hold === ""
+                && resolveLive(targetId) !== null) {
+                try {
+                    waitingOnAfterShown = host.focusedWinId() !== targetId;
+                    earlyFocusedDeparture = !waitingOnAfterShown;
+                } catch (error) {
+                    void error;
+                }
+            }
+        }
         const hideDeparting = host.hideDepartingFamily;
         if (hideDeparting !== undefined && !waitingOnAfterShown) {
             for (const row of reply.windows) {
@@ -593,7 +619,7 @@ export function applyWorldReply(
                 }
                 let hidden = false;
                 try {
-                    hidden = hideDeparting(win) === true;
+                    hidden = hideDeparting(win, earlyFocusedDeparture) === true;
                 } catch (error) {
                     void error;
                     hidden = false;

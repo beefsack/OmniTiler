@@ -78,8 +78,12 @@ export interface ApplyHost {
     // the focus spend. The visibility module recomputes the
     // family at call time and clears any family focus first;
     // a refusal (held/unreadable/pinned/focus kept) leaves the
-    // family shown. Absent reads as never hidden.
-    readonly hideDepartingFamily?: (win: WindowLike) => boolean;
+    // family shown. Absent reads as never hidden. On the
+    // early-departure path (retained request, target already
+    // focused) refuseFocusedFamily asks the visibility module
+    // to refuse, before any clear, when live focus belongs to
+    // the resolved family.
+    readonly hideDepartingFamily?: (win: WindowLike, refuseFocusedFamily?: boolean) => boolean;
     // Tiler-owned send settlement (stage 4b-2): a native grab
     // defers every owned membership move until grab-op-end
     // re-drives a capture; absent reads as no grab.
@@ -183,6 +187,9 @@ export interface ApplyOutcome {
     stopped: boolean;
     focusFeedback: WorldFocusFeedback | null;
     focusDeadlineSpent?: true;
+    // The expired wait met an already-focused target: diagnostic
+    // only, never the failed-pick expiry count.
+    focusDeadlineAlreadyFocused?: true;
     frames: WorldFrameAttempt[];
     members: WorldMemberAttempt[];
     views: WorldViewAttempt[];

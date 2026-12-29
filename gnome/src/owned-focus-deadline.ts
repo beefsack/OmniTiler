@@ -143,6 +143,16 @@ function captureLimit(state: RuntimeState, wait: Wait): NonNullable<Wait["limit"
     return { at, elapsedMs: Math.floor((at - wait.started) / 1000), count, reasons, targetMinimised };
 }
 
+function recordAlreadyFocusedExpiry(state: RuntimeState, wait: Wait, limit: NonNullable<Wait["limit"]>): void {
+    // Diagnostic twin of recordExpiry for a target that already had
+    // focus: visible in the log with its unready reasons, but it is
+    // not a failed pick, so expiryCount and the late-readiness
+    // ledger stay untouched.
+    const { elapsedMs, count, reasons } = limit;
+    const summary = [...reasons].map(([reason, n]) => `${reason}:${n}`).join(",") || "arrival-unproven";
+    state.log.warn(`event=owned-focus-readiness-expired-already-focused ${identity(state, wait)} elapsed_ms=${elapsedMs} limit_ms=${OWNED_FOCUS_READINESS_LIMIT_MS} unready_members=${count} reasons=${summary}`);
+}
+
 function recordExpiry(state: RuntimeState, wait: Wait, limit: NonNullable<Wait["limit"]>): void {
     const { at, elapsedMs, count, reasons } = limit;
     const deadline = state.ownedFocusDeadline;
@@ -183,6 +193,7 @@ export function finishOwnedFocusApply(
     disposition: "called" | "not-called" | undefined,
     wake: () => void,
     deadlineSpent = false,
+    alreadyFocused = false,
 ): void {
     retireOwnedFocusDeadline(state, request);
     const deadline = state.ownedFocusDeadline;
@@ -196,8 +207,12 @@ export function finishOwnedFocusApply(
                 }
                 deadline.wait = null;
             } else {
-                if (deadlineSpent && !current.spent && current.limit !== null && !current.limit.targetMinimised) {
-                    recordExpiry(state, current, current.limit);
+                if (!current.spent && current.limit !== null && !current.limit.targetMinimised) {
+                    if (alreadyFocused) {
+                        recordAlreadyFocusedExpiry(state, current, current.limit);
+                    } else if (deadlineSpent) {
+                        recordExpiry(state, current, current.limit);
+                    }
                 }
                 current.spent = true;
             }

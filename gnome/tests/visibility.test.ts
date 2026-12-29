@@ -538,6 +538,71 @@ describe("visibility families", () => {
         );
     });
 
+    it("early departure: refuses a family holding live focus without clearing or hiding, unrelated hide still lands", () => {
+        const { display } = fixture();
+        const root = visWin(display);
+        const modal = visWin(display, { type: MODAL_DIALOG, parent: root });
+        const unrelated = visWin(display);
+        // The retained target sits inside this departing family.
+        display.setFocus(modal);
+        let clearCalls = 0;
+        const { vis } = makeVis(display, {
+            clearFocusImpl: (d) => { clearCalls += 1; d.unset_input_focus(42); },
+        });
+        assert.equal(vis.hideFamilyContaining(root, true), false);
+        assert.equal(clearCalls, 0, "no focus clear before refusal");
+        assert.equal(counts([root, modal]), 0, "no family member hidden");
+        assert.equal(display.focus, modal, "live focus untouched");
+        // An eligible unrelated family still hides in the same mode.
+        assert.equal(vis.hideFamilyContaining(unrelated, true), true);
+        assert.equal(unrelated.mappedInhibitCount, 1);
+        assert.equal(display.focus, modal);
+        display.runPass();
+        assertBlockInvariant(display);
+    });
+
+    it("early departure: a focus shift onto a later family during an earlier hide refuses that family, later unrelated hide still lands", () => {
+        const { display } = fixture();
+        const target = visWin(display);
+        const first = visWin(display);
+        const laterRoot = visWin(display);
+        const laterModal = visWin(display, { type: MODAL_DIALOG, parent: laterRoot });
+        const unrelated = visWin(display);
+        display.setFocus(target);
+        first.onInhibit = () => { display.setFocus(laterModal); };
+        let clearCalls = 0;
+        const { vis } = makeVis(display, {
+            clearFocusImpl: (d) => { clearCalls += 1; d.unset_input_focus(42); },
+        });
+        assert.equal(vis.hideFamilyContaining(first, true), true, "earlier unrelated hide lands");
+        assert.equal(first.mappedInhibitCount, 1);
+        assert.equal(display.focus, laterModal, "hiding the earlier family shifted focus into the later family");
+        assert.equal(vis.hideFamilyContaining(laterRoot, true), false, "re-read focus belongs to this family");
+        assert.equal(clearCalls, 0, "no focus clear before refusal");
+        assert.equal(counts([laterRoot, laterModal]), 0, "later family stays shown");
+        assert.equal(display.focus, laterModal);
+        assert.equal(vis.hideFamilyContaining(unrelated, true), true, "eligible unrelated hide still lands");
+        assert.equal(unrelated.mappedInhibitCount, 1);
+        display.runPass();
+        assertBlockInvariant(display);
+    });
+
+    it("early departure: unknown focus fails closed without clearing or hiding", () => {
+        const { display } = fixture();
+        const root = visWin(display);
+        const modal = visWin(display, { type: MODAL_DIALOG, parent: root });
+        display.setFocus(modal);
+        let clearCalls = 0;
+        const { vis } = makeVis(display, {
+            throwOnFocusRead: true,
+            clearFocusImpl: (d) => { clearCalls += 1; d.unset_input_focus(42); },
+        });
+        assert.equal(vis.hideFamilyContaining(root, true), false);
+        assert.equal(clearCalls, 0);
+        assert.equal(counts([root, modal]), 0);
+        assert.equal(display.focus, modal);
+    });
+
     it("unavailable API and disarmed host refuse without touching counts", () => {
         const { display } = fixture();
         const p = visWin(display);

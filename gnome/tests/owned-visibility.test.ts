@@ -3510,6 +3510,36 @@ describe("owned hidden-window activation (section 6)", () => {
         });
     }
 
+    it("logs an already-focused expired wait without counting it as a failed pick", async () => {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const logs: string[] = [];
+            rig.state.log = createOmnitilerLogger({ debugLogging: () => false, emit: line => logs.push(line) });
+            rig.depP.showing_on_its_workspace = () => false;
+            assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+            await awaitPendingCapture(rig);
+            const request = await answerSwitch(rig);
+            __setMonotonicMs(20500);
+            __flushGlue();
+            await awaitPendingCapture(rig);
+            // The target took focus itself before the expired spend.
+            rig.display.focus = rig.depP;
+            await answerSwitch(rig, request);
+            assert.equal(rig.depP.activated, false, "no second focus write for an already-focused target");
+            assert.deepEqual(rig.state.retained.focus.map(row => row.disposition),
+                [{ kind: "not-called", reason: "focus-no-reason" }], "core feedback is unchanged");
+            assert.equal(rig.state.ownedFocusDeadline.expiryCount, 0, "not a failed pick");
+            assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-expired ")), false);
+            const [diagnostic] = logs.filter(line => line.includes("event=owned-focus-readiness-expired-already-focused"));
+            assert.match(diagnostic!, /elapsed_ms=500 limit_ms=500 unready_members=1 reasons=hidden:1/);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
     it("reschedules an early deadline source for only the remaining time", async () => {
         const rig = await setup();
         try {
