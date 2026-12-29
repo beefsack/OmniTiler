@@ -554,7 +554,9 @@ fn static_secondary_click_focuses_remembered_without_view_write() {
     );
     assert_eq!(
         reply.focus_request.as_ref().map(|req| req.target.clone()),
-        Some(WindowId("win-b".to_owned())),
+        Some(crate::world_report::FocusTarget::Window(WindowId(
+            "win-b".to_owned()
+        ))),
         "static click focuses the remembered window without a view write"
     );
     assert!(
@@ -1047,7 +1049,10 @@ fn gn4_pending_explicit_focus_retires_on_vanish() {
         reply.focus_request
     );
     assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
 
     // Complete vanish of native-2 (win-b rehoused on native-1): the
     // pending focus scoped to the pruned pair retires with cursor
@@ -2816,7 +2821,10 @@ fn shared_roster_plan_focus_return_publishes_and_unrelated_publishes() {
     let request3 = reply3
         .focus_request
         .expect("unrelated survivor focus publishes while plan pending");
-    assert_eq!(request3.target, WindowId("win-a".to_owned()));
+    assert_eq!(
+        request3.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+    );
     assert_eq!(request3.output.0, "out-a");
     assert_eq!(request3.workspace, ring_a[0]);
     assert!(
@@ -2878,7 +2886,10 @@ fn shared_roster_plan_focus_return_publishes_and_unrelated_publishes() {
     let request4 = reply4
         .focus_request
         .expect("focus for the returned window publishes at the return");
-    assert_eq!(request4.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request4.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request4.output.0, "out-b");
     assert_eq!(request4.workspace, ring_b[0]);
 }
@@ -3706,7 +3717,10 @@ fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
     let request5 = reply5
         .focus_request
         .expect("focus for win-b publishes at the return once the stale plan is released");
-    assert_eq!(request5.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request5.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request5.output.0, "out-b");
     assert_eq!(request5.workspace, ring_b[0]);
 
@@ -3740,7 +3754,10 @@ fn shared_roster_unrelated_plan_gates_return_focus_until_settled() {
     let request6 = reply6
         .focus_request
         .expect("retained focus publishes once the epoch exits");
-    assert_eq!(request6.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request6.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request6.output.0, "out-b");
     assert_eq!(request6.workspace, ring_b[0]);
 }
@@ -5811,7 +5828,7 @@ fn shared_plan_freeze_withholds_focus_minted_after_stay_send() {
     let pending = engine
         .tx(|tx| tx.world.focus.pending_focus.clone())
         .expect("post-send focus decision stays retained, not cancelled");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(pending.window_id().expect("window target").0, "win-b");
     assert_eq!(
         pending.workspace, ring[1],
         "minted against staged ws-2 scope"
@@ -6147,7 +6164,8 @@ fn shared_migration_refill_child_reclaimed_off_source_lets_parent_finish() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.clone()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.clone()),
         Some("win-b".to_owned()),
         "setup: pending focus on mover"
     );
@@ -6227,7 +6245,8 @@ fn shared_migration_refill_child_reclaimed_off_source_lets_parent_finish() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.clone()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.clone()),
         Some("win-b".to_owned()),
         "pending focus survives the child drop"
     );
@@ -6476,7 +6495,8 @@ fn shared_migration_pair_after_source_disconnect_while_plan_blocked() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.clone()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.clone()),
         Some("win-b".to_owned()),
         "setup: pending focus on mover"
     );
@@ -6521,7 +6541,8 @@ fn shared_migration_pair_after_source_disconnect_while_plan_blocked() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.clone()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.clone()),
         Some("win-b".to_owned()),
         "pending focus survives the child drop"
     );

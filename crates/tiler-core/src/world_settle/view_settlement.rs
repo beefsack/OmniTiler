@@ -1295,7 +1295,7 @@ impl WorldTransaction<'_> {
                         .filter_map(|binding| binding.effect.as_ref())
                         .any(|effect| {
                             pending.id == effect.id
-                                && pending.target == effect.target
+                                && pending.window_id() == Some(&effect.target)
                                 && pending.issued_revision == effect.issued_revision
                         })
                         || pending
@@ -1310,7 +1310,8 @@ impl WorldTransaction<'_> {
             let warp_matches = focus_matches
                 && pending.is_some_and(|pending| {
                     self.world.focus.pending_warp.as_ref().is_some_and(|warp| {
-                        warp.target == pending.target && warp.revision == pending.issued_revision
+                        pending.window_id() == Some(&warp.target)
+                            && warp.revision == pending.issued_revision
                     })
                 });
             (focus_matches, warp_matches)

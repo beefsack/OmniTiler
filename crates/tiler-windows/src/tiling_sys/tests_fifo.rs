@@ -994,7 +994,7 @@ fn fifo_origin_repeat_left_left_reaches_b() {
             .expect("reply retained")
             .focus_request
             .as_ref()
-            .map(|request| request.target.0.clone()),
+            .and_then(|request| request.target.window_id().map(|window| window.0.clone())),
         Some("w-b".to_owned()),
         "trailing move's mover is the merged-repeat landing window B (explicit repeats would act on C, all-explicit on A)"
     );
@@ -1773,7 +1773,7 @@ fn fifo_origin_none_select_then_focus_right() {
             .expect("reply retained")
             .focus_request
             .as_ref()
-            .map(|request| request.target.0.clone()),
+            .and_then(|request| request.target.window_id().map(|window| window.0.clone())),
         Some("w-c".to_owned()),
         "trailing focus moves ws2 focus B->C via CurrentFocus: {:?}",
         fifo_log_lines(&fx)
@@ -1957,7 +1957,7 @@ fn fifo_select_then_resize_applies_to_settled_ws2_window() {
         .world
         .last_reply()
         .and_then(|reply| reply.focus_request.as_ref())
-        .map(|request| request.target.0.clone())
+        .and_then(|request| request.target.window_id().map(|window| window.0.clone()))
         .expect("select names ws2 focus");
     assert!(
         focused_ws2 == "w-b" || focused_ws2 == "w-c",

@@ -49,7 +49,7 @@ function traceFocusEval(
     }
     const record = env.state.focusCurrent;
     const cmdSeq = focusReq.cmdSeq ?? "-";
-    const key = `${env.reply.gen}\u0000${focusReq.id}\u0000${focusReq.target}\u0000${focusReq.rev}\u0000${focusReq.cause}\u0000${cmdSeq}\u0000${decision}\u0000${reason}`;
+    const key = `${env.reply.gen}\u0000${focusReq.id}\u0000${focusReq.kind === "window" ? focusReq.target : "-"}\u0000${focusReq.rev}\u0000${focusReq.cause}\u0000${cmdSeq}\u0000${decision}\u0000${reason}`;
     const prev = focusTraceLast.get(env.state);
     if (record !== null && prev !== undefined && prev.record === record && prev.key === key) {
         return;
@@ -66,7 +66,7 @@ function traceFocusEval(
     try {
         env.log(
             `omnitiler:world:trace ev=focus-eval gen=${env.reply.gen} req=${env.reply.req} rev=${env.reply.rev} obs=${env.reply.obs} ` +
-            `id=${focusReq.id} target=${focusReq.target} issuingRev=${focusReq.rev} cause=${focusReq.cause} ` +
+            `id=${focusReq.id} target=${focusReq.kind === "window" ? focusReq.target : "-"} issuingRev=${focusReq.rev} cause=${focusReq.cause} ` +
             `cmdSeq=${cmdSeq} decision=${decision} reason=${reason}`,
         );
     } catch (error) {
@@ -2908,6 +2908,35 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
         if (deferFocus()) {
             return;
         }
+        if (focusReq.kind === "clear") {
+            // clearFocus is false on this host, so core never mints a
+            // clear here; a received clear is refused terminally
+            // through the ordinary feedback lane (target:null, spent
+            // once) and never actuated. Behaviour is otherwise
+            // unchanged.
+            if (!spend()) {
+                result.stoppedMidApply = true;
+                return;
+            }
+            const fg = readFocusPre();
+            state.recordFocusFeedback({
+                id: focusReq.id,
+                target: null,
+                rev: focusReq.rev,
+                disposition: { kind: "not-called", reason: "focus-unsupported" },
+                pre: fg,
+                post: fg,
+                foregroundProven: false,
+                arrival: [],
+                attemptMs: stamp,
+            });
+            state.noteFollowup();
+            if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
+                traceFocusEval(env, focusReq, "no-call", "unsupported");
+            }
+            result.held += 1;
+            return;
+        }
         // Readiness remains independent of intent. Only a terminal
         // mechanical stop without new intent evidence spends.
         let preArrival: WorldArrivalBracket[] | null = null;
@@ -3227,7 +3256,7 @@ function applyWorldReplyPass(env: ApplyEnv): ApplyResult {
         }
         state.recordFocusFeedback({
             id: focusReq.id,
-            target: focusReq.target,
+            target: focusReq.kind === "window" ? focusReq.target : null,
             rev: focusReq.rev,
             disposition: { kind: "not-called", reason: "focus-superseded" },
             pre: fg,

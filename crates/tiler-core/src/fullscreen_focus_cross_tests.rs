@@ -772,7 +772,10 @@ fn expect_explicit_focus(
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId(target.to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId(target.to_owned()))
+    );
     assert_eq!(request.id, format!("focus-{rev}"));
     assert_eq!(request.issued_revision, rev);
     assert_eq!(

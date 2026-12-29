@@ -318,7 +318,10 @@ fn unchanged_raw_focus_preserves_command_selected_slot_without_cache() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(
         engine.tx(|tx| tx.canonical_memory(&key)),

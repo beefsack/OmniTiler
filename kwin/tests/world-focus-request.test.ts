@@ -36,7 +36,7 @@ const focusRow = (id: string, target: string, rev: string, opts?: {
     const cause = opts?.cause ?? "positive-close";
     const cmdSeq = opts?.cmdSeq !== undefined ? opts.cmdSeq : null;
     return {
-        id, target, rev, cause, out: opts?.out ?? "out", ws: opts?.ws ?? "ws1",
+        kind: "window", id, target, rev, cause, out: opts?.out ?? "out", ws: opts?.ws ?? "ws1",
         cmdSeq, afterShown: opts?.afterShown !== undefined ? opts.afterShown : null,
     };
 };
@@ -453,7 +453,7 @@ describe("world retained focus request", () => {
     it("null envelope retires; the same id then refuses as stale while a newer id adopts", () => {
         const state = setupState();
         const req = (id: string, target: string, rev: string): WorldFocusRequest => ({
-            id, target, rev, cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null,
+            kind: "window", id, target, rev, cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null,
         });
         const oldReq = req("focus-7", "win-c", "7");
         assert.equal(state.observeFocusEnvelope(oldReq, "gen-1"), "fresh");
@@ -500,8 +500,8 @@ describe("world retained focus request", () => {
 
     it("same-revision mismatch refuses as stale without spending", () => {
         const state = setupState();
-        const reqA: WorldFocusRequest = { id: "focus-a", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
-        const reqB: WorldFocusRequest = { id: "focus-b", target: "win-a", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
+        const reqA: WorldFocusRequest = { kind: "window", id: "focus-a", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
+        const reqB: WorldFocusRequest = { kind: "window", id: "focus-b", target: "win-a", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
         assert.equal(state.observeFocusEnvelope(reqA, "gen-1"), "fresh");
         assert.equal(state.observeFocusEnvelope(reqB, "gen-1"), "stale");
         // The current record is untouched and unspent.
@@ -511,7 +511,7 @@ describe("world retained focus request", () => {
 
     it("foreign-generation envelopes refuse as stale", () => {
         const state = setupState();
-        const req: WorldFocusRequest = { id: "focus-7", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
+        const req: WorldFocusRequest = { kind: "window", id: "focus-7", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
         assert.equal(state.observeFocusEnvelope(req, "gen-x"), "stale");
         assert.equal(state.observeFocusEnvelope(null, "gen-x"), "absent");
         assert.equal(state.observeFocusEnvelope(req, "gen-1"), "fresh");
@@ -519,7 +519,7 @@ describe("world retained focus request", () => {
 
     it("fresh handshake resets accounting while transport loss keeps it", () => {
         const state = setupState();
-        const req: WorldFocusRequest = { id: "focus-7", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
+        const req: WorldFocusRequest = { kind: "window", id: "focus-7", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
         assert.equal(state.observeFocusEnvelope(req, "gen-1"), "fresh");
         assert.equal(state.spendFocus("focus-7"), true);
         // Context-preserving transport loss retains the accounting: the
@@ -639,7 +639,7 @@ describe("world retained focus request", () => {
             ...(effects === undefined ? {} : { effects }),
             dragPreview: null,
         });
-        const good = { id: "focus-7", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
+        const good = { kind: "window", id: "focus-7", target: "win-c", rev: "7", cause: "positive-close", out: "out", ws: "ws1", cmdSeq: null, afterShown: null };
         assert.ok(parseWorldReply(text(good)) !== null, "well-formed request parses");
         // Old closeFocus key refuses as an unknown field.
         const oldKey = JSON.parse(text(good)) as Record<string, unknown>;

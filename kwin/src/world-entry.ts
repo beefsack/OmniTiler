@@ -953,7 +953,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         const focus = state.lastReply?.focusRequest;
         const afterShown = focus?.afterShown;
         let visibilityWindows: Set<string> | undefined;
-        if (focus != null && afterShown != null) {
+        if (focus != null && afterShown != null && focus.kind === "window") {
             visibilityWindows = new Set([focus.target]);
             for (const member of afterShown.members) visibilityWindows.add(member.win);
         }

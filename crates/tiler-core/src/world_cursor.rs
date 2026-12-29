@@ -371,7 +371,7 @@ impl WorldTransaction<'_> {
                         .focus
                         .pending_warp
                         .as_ref()
-                        .is_some_and(|warp| warp.target != pending.target)
+                        .is_some_and(|warp| pending.window_id() != Some(&warp.target))
                 });
             if superseded {
                 self.world.focus.pending_warp = None;
@@ -494,7 +494,7 @@ impl WorldTransaction<'_> {
                 .pending_focus
                 .as_ref()
                 .filter(|pending| pending.issued_revision == issuing_revision)?;
-            (focus.target.clone(), focus.issued_revision)
+            (focus.window_id()?.clone(), focus.issued_revision)
         };
         let row = windows.iter().find(|row| row.lifetime == target)?;
         if row.output == cursor_output {

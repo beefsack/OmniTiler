@@ -262,17 +262,31 @@ export interface WorldAfterShown {
 // winning focus decision plus its frozen activation scope, cause, command
 // correlation and frozen selection dependencies. Null carries no focus
 // intent. Only explicit-command carries non-null cmdSeq and may carry
-// non-null afterShown.
-export interface WorldFocusRequest {
-    id: string;
-    target: string;
-    rev: string;
-    cause: WorldFocusCause;
-    out: string;
-    ws: string;
-    cmdSeq: string | null;
-    afterShown: WorldAfterShown | null;
-}
+// non-null afterShown. The flat `kind` arm is exact: a window arm always
+// carries its target id, a clear arm never carries one (a missing window
+// id is an error, never a clear).
+export type WorldFocusRequest =
+    | {
+        kind: "window";
+        id: string;
+        target: string;
+        rev: string;
+        cause: WorldFocusCause;
+        out: string;
+        ws: string;
+        cmdSeq: string | null;
+        afterShown: WorldAfterShown | null;
+    }
+    | {
+        kind: "clear";
+        id: string;
+        rev: string;
+        cause: WorldFocusCause;
+        out: string;
+        ws: string;
+        cmdSeq: string | null;
+        afterShown: WorldAfterShown | null;
+    };
 // Terminal retained-operation verdicts incorporated by this report, at most
 // one entry per retired operation (directional maximize-clear verdicts and
 // explicit float-placement verdicts). Only `float-frame-proven` means native
@@ -507,7 +521,9 @@ export interface WorldArrivalBracket {
 export type WorldFocusFeedback =
     | {
         id: string;
-        target: string;
+        // Null only for the feedback of a clear request; a window
+        // request correlates only with its exact id.
+        target: string | null;
         rev: string;
         disposition: CalledDisposition;
         reason: FocusCalledReason;
@@ -519,7 +535,7 @@ export type WorldFocusFeedback =
     }
     | {
         id: string;
-        target: string;
+        target: string | null;
         rev: string;
         disposition: { kind: "not-called"; reason: FocusNoCallReason };
         pre: string | null;

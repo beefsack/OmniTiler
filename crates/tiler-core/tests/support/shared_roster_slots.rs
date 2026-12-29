@@ -355,7 +355,15 @@ fn reference_send(stayer: bool) {
         .focus
         .as_ref()
         .expect("send-follow carries focus authority");
-    assert_eq!(focus.target.0, "a");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "a"
+    );
     assert_eq!(focus.output, dp);
     assert_eq!(focus.workspace, destination);
     assert_eq!(issued.focus_request.as_ref(), Some(focus));

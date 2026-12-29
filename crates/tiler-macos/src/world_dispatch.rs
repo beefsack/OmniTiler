@@ -4405,7 +4405,7 @@ pub(crate) fn deferred_selection_focus_for_request(
         issued_revision: req.issued_revision,
         adapter_incarnation: adapter_incarnation.to_owned(),
         core_generation: core_generation.to_owned(),
-        window: req.target.clone(),
+        window: req.target.window_id()?.clone(),
         output: req.output.clone(),
         workspace: req.workspace.clone(),
         after_shown: after,
@@ -4758,7 +4758,11 @@ fn bind_selection_focus_from_request(
         drop_selection_focus_locked(shared, "superseded-no-after-shown");
         return (Some(FocusNoCallReason::ForegroundUnproven), false);
     };
-    let Some((fpid, _fwid)) = parse_window_id(&req.target.0) else {
+    let Some((fpid, _fwid)) = req
+        .target
+        .window_id()
+        .and_then(|window| parse_window_id(&window.0))
+    else {
         drop_selection_focus_locked(shared, "unproven-target");
         return (Some(FocusNoCallReason::IdentityStale), false);
     };
@@ -5629,7 +5633,14 @@ fn dispatch_close_focus(
         CloseEnvelope::Stale => {
             emit(shared, pid, generation, seq, "close-focus", "stale", 0);
             let (id, cause, target) = match reply.focus_request.as_ref() {
-                Some(req) => (req.id.as_str(), req.cause, req.target.0.as_str()),
+                Some(req) => (
+                    req.id.as_str(),
+                    req.cause,
+                    req.target
+                        .window_id()
+                        .map(|window| window.0.as_str())
+                        .unwrap_or("unavailable"),
+                ),
                 None => (
                     "unavailable",
                     FocusRequestCause::PositiveClose,
@@ -5668,7 +5679,14 @@ fn dispatch_close_focus(
             reevaluate_selection_release(session, retained, shared, focus_queue, reply);
             emit(shared, pid, generation, seq, "close-focus", "duplicate", 0);
             let (id, cause, target) = match reply.focus_request.as_ref() {
-                Some(req) => (req.id.as_str(), req.cause, req.target.0.as_str()),
+                Some(req) => (
+                    req.id.as_str(),
+                    req.cause,
+                    req.target
+                        .window_id()
+                        .map(|window| window.0.as_str())
+                        .unwrap_or("unavailable"),
+                ),
                 None => (
                     "unavailable",
                     FocusRequestCause::PositiveClose,
@@ -5700,7 +5718,10 @@ fn dispatch_close_focus(
         CloseEnvelope::Fresh => {}
     }
     let req = reply.focus_request.as_ref().expect("Fresh implies Some");
-    let target_str = req.target.0.clone();
+    let Some(window) = req.target.window_id().cloned() else {
+        return;
+    };
+    let target_str = window.0.clone();
     // Selection-backed explicit requests defer: bind the arrival-bound
     // intent from the frozen `afterShown` projection (the parent transfer
     // may already have settled), spend the envelope once, publish the
@@ -5734,7 +5755,7 @@ fn dispatch_close_focus(
                 {
                     let (tpid, _) = parse_window_id(&target_str).unwrap_or((0, 0));
                     let observed = retained.observed_focus.clone();
-                    let is_target = observed.as_ref() == Some(&req.target);
+                    let is_target = observed.as_ref() == req.target.feedback_target().as_ref();
                     crate::diag_cause::emit_focus_diag(
                         shared,
                         tpid,
@@ -5799,7 +5820,7 @@ fn dispatch_close_focus(
                         deferred_refusal_token(reason),
                         observed.is_some(),
                         retained.observed_focus_known,
-                        observed.as_ref() == Some(&req.target),
+                        observed.as_ref() == req.target.feedback_target().as_ref(),
                     );
                     crate::diag_cause::emit_focus_line(
                         &req.id,
@@ -5813,7 +5834,7 @@ fn dispatch_close_focus(
                 }
                 session.stage_close_feedback(FocusFeedback {
                     id: req.id.clone(),
-                    target: req.target.clone(),
+                    target: req.target.feedback_target(),
                     revision: req.issued_revision,
                     disposition: FocusDisposition::NotCalled { reason },
                     pre: retained.observed_focus.clone(),
@@ -5876,7 +5897,7 @@ fn dispatch_close_focus(
                 outcome,
                 fallback_pre.is_some(),
                 fallback_known,
-                fallback_pre.as_ref() == Some(&req.target),
+                fallback_pre == req.target.feedback_target(),
             );
             crate::diag_cause::emit_focus_line(
                 &req.id,
@@ -5889,17 +5910,17 @@ fn dispatch_close_focus(
             );
         };
     // Zero-setter satisfied: focus already names the target.
-    if fallback_pre.as_ref() == Some(&req.target) {
+    if fallback_pre == req.target.feedback_target() {
         session.sequencer().spend_close(&req.id);
         session.stage_close_feedback(FocusFeedback {
             id: req.id.clone(),
-            target: req.target.clone(),
+            target: req.target.feedback_target(),
             revision: req.issued_revision,
             disposition: FocusDisposition::NotCalled {
                 reason: FocusNoCallReason::NoReason,
             },
-            pre: Some(req.target.clone()),
-            post: Some(req.target.clone()),
+            pre: req.target.feedback_target(),
+            post: req.target.feedback_target(),
             foreground_proven: fallback_known,
             arrival: Vec::new(),
             attempt_ms: 0,
@@ -5921,7 +5942,7 @@ fn dispatch_close_focus(
         session.sequencer().spend_close(&req.id);
         session.stage_close_feedback(FocusFeedback {
             id: req.id.clone(),
-            target: req.target.clone(),
+            target: req.target.feedback_target(),
             revision: req.issued_revision,
             disposition: FocusDisposition::NotCalled { reason },
             pre: fallback_pre.clone(),
@@ -6145,7 +6166,7 @@ fn dispatch_close_focus(
     let topology_revision = lock_shared(shared).topology_revision;
     let binding = CloseFocusBinding {
         close_id: req.id.clone(),
-        target: req.target.clone(),
+        target: window.clone(),
         issued_revision: req.issued_revision,
         cause: req.cause,
         cmd_seq: req.cmd_seq,
@@ -6194,7 +6215,7 @@ fn dispatch_close_focus(
         if lock_focus(focus_queue).len() >= focus_capacity {
             session.stage_close_feedback(FocusFeedback {
                 id: req.id.clone(),
-                target: req.target.clone(),
+                target: req.target.feedback_target(),
                 revision: req.issued_revision,
                 disposition: FocusDisposition::NotCalled {
                     reason: FocusNoCallReason::Superseded,
@@ -6262,7 +6283,7 @@ fn dispatch_close_focus(
                 } else {
                     session.stage_close_feedback(FocusFeedback {
                         id: req.id.clone(),
-                        target: req.target.clone(),
+                        target: req.target.feedback_target(),
                         revision: req.issued_revision,
                         disposition: FocusDisposition::NotCalled {
                             reason: FocusNoCallReason::IdentityStale,
@@ -6281,7 +6302,7 @@ fn dispatch_close_focus(
             None => {
                 session.stage_close_feedback(FocusFeedback {
                     id: req.id.clone(),
-                    target: req.target.clone(),
+                    target: req.target.feedback_target(),
                     revision: req.issued_revision,
                     disposition: FocusDisposition::NotCalled {
                         reason: FocusNoCallReason::IdentityStale,
@@ -6304,7 +6325,7 @@ fn dispatch_close_focus(
                 drop(queue);
                 session.stage_close_feedback(FocusFeedback {
                     id: req.id.clone(),
-                    target: req.target.clone(),
+                    target: req.target.feedback_target(),
                     revision: req.issued_revision,
                     disposition: FocusDisposition::NotCalled {
                         reason: FocusNoCallReason::Superseded,
@@ -8397,7 +8418,9 @@ mod tests {
         use tiler_core::world_report::{FocusRequest, FocusRequestCause};
         let mut req = FocusRequest {
             id: "focus-9".to_owned(),
-            target: tiler_core::directional::WindowId("4242_7".to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(
+                tiler_core::directional::WindowId("4242_7".to_owned()),
+            ),
             issued_revision: 9,
             cause: FocusRequestCause::ExplicitCommand,
             output: output(),
@@ -8435,7 +8458,7 @@ mod tests {
         };
         let req = || FocusRequest {
             id: "focus-4".to_owned(),
-            target: target.clone(),
+            target: tiler_core::world_report::FocusTarget::Window(target.clone()),
             issued_revision: 104,
             cause: FocusRequestCause::ExplicitCommand,
             output: output(),
@@ -13267,7 +13290,7 @@ mod tests {
         }];
         reply.focus_request = Some(tiler_core::world_report::FocusRequest {
             id: id.to_owned(),
-            target: close_target(target_wid),
+            target: tiler_core::world_report::FocusTarget::Window(close_target(target_wid)),
             issued_revision: rev,
             cause,
             output: output(),
@@ -13586,7 +13609,9 @@ mod tests {
         // Unknown target lives outside every fence.
         let mut reply = close_reply_for(&session, "close-focus-5", 5, 9);
         reply.focus_request.as_mut().expect("req").target =
-            tiler_core::directional::WindowId("9999_1".to_owned());
+            tiler_core::world_report::FocusTarget::Window(tiler_core::directional::WindowId(
+                "9999_1".to_owned(),
+            ));
         let focus_queue = Arc::new(Mutex::new(Vec::new()));
         consume_close(
             &mut session,
@@ -13935,7 +13960,7 @@ mod tests {
         let mut session = focus_session();
         let first = tiler_core::world_report::FocusFeedback {
             id: "close-focus-7".to_owned(),
-            target: close_target(9),
+            target: Some(close_target(9)),
             revision: 7,
             disposition: tiler_core::world_report::FocusDisposition::NotCalled {
                 reason: tiler_core::world_report::FocusNoCallReason::IdentityStale,
@@ -13949,7 +13974,7 @@ mod tests {
         session.stage_close_feedback(first.clone());
         session.stage_close_feedback(tiler_core::world_report::FocusFeedback {
             id: "close-focus-6".to_owned(),
-            target: close_target(9),
+            target: Some(close_target(9)),
             revision: 6,
             disposition: tiler_core::world_report::FocusDisposition::NotCalled {
                 reason: tiler_core::world_report::FocusNoCallReason::Superseded,
@@ -14149,7 +14174,10 @@ mod tests {
             ),
         );
         let req = closed.focus_request.clone().expect("close mints");
-        assert_eq!(req.target.0, "win-c");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "win-c"
+        );
         assert_eq!(req.cause, FocusRequestCause::PositiveClose);
         // Real v4 byte-codec round-trip of the latest reply.
         let wire = tiler_protocol::world_protocol::encode_reply_v4(
@@ -14398,7 +14426,10 @@ mod tests {
             .focus_request
             .clone()
             .expect("genuine core focus mint");
-        assert_eq!(req.target.0, "4242_9");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "4242_9"
+        );
         assert_eq!(req.cause, FocusRequestCause::ExplicitCommand);
 
         // Adapter truth: the mint froze the target's live scope (both
@@ -14412,15 +14443,28 @@ mod tests {
             output: req.output.clone(),
             workspace: tiler_core::directional::WorkspaceId(req.workspace.clone()),
         };
-        retained
-            .window_domains
-            .insert(req.target.0.clone(), home.clone());
+        retained.window_domains.insert(
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            home.clone(),
+        );
         assert_eq!(
-            retained.window_domains.get(&req.target.0),
+            retained
+                .window_domains
+                .get(&req.target.window_id().expect("window focus target").0),
             Some(&home),
             "target homed in the minted scope"
         );
-        retained.window_domains.remove(req.target.0.as_str());
+        retained.window_domains.remove(
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .as_str(),
+        );
         assert!(
             retained.apps.contains_key(&CLOSE_PID),
             "only target identity is invalidated, not the app lifetime"
@@ -14746,7 +14790,10 @@ mod tests {
             ),
         );
         let req = closed.focus_request.clone().expect("close mints");
-        assert_eq!(req.target.0, "4242_9");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "4242_9"
+        );
         assert_eq!(req.cause, FocusRequestCause::PositiveClose);
         assert_eq!(req.issued_revision, closed.state_revision);
         // Skipped-issuing proof: two further unchanged baseline reports
@@ -14812,7 +14859,11 @@ mod tests {
         let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
         let mut retained = close_retained(9, Some(close_target(7)), true);
         retained.window_domains.insert(
-            req.target.0.clone(),
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             tiler_core::session::DomainKey {
                 output: req.output.clone(),
                 workspace: tiler_core::directional::WorkspaceId(req.workspace.clone()),
@@ -15011,7 +15062,10 @@ mod tests {
             other => panic!("expected accepted, got {other:?}"),
         };
         let req2 = closed2.focus_request.clone().expect("close mints");
-        assert_eq!(req2.target.0, "4242_9");
+        assert_eq!(
+            req2.target.window_id().expect("window focus target").0,
+            "4242_9"
+        );
         let wire2 = tiler_protocol::world_protocol::encode_reply_v4(
             &tiler_protocol::world_protocol::DecodedReplyV4 {
                 roster_plan: None,
@@ -15026,7 +15080,11 @@ mod tests {
         let slot2 = live_focus_app(&shared2, CLOSE_PID, CLOSE_GEN);
         let mut retained2 = close_retained(9, Some(close_target(7)), true);
         retained2.window_domains.insert(
-            req2.target.0.clone(),
+            req2.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             tiler_core::session::DomainKey {
                 output: req2.output.clone(),
                 workspace: tiler_core::directional::WorkspaceId(req2.workspace.clone()),
@@ -15616,7 +15674,10 @@ mod tests {
             ),
         );
         let req = issuing.focus_request.clone().expect("explicit mints");
-        assert_eq!(req.target.0, "4242_8");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "4242_8"
+        );
         assert_eq!(req.cause, FocusRequestCause::ExplicitCommand);
         assert_eq!(req.cmd_seq, Some(2));
         assert_eq!(req.issued_revision, issuing.state_revision);
@@ -15683,7 +15744,11 @@ mod tests {
         let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
         let mut retained = close_retained(8, Some(close_target(7)), true);
         retained.window_domains.insert(
-            req.target.0.clone(),
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             tiler_core::session::DomainKey {
                 output: req.output.clone(),
                 workspace: tiler_core::directional::WorkspaceId(req.workspace.clone()),
@@ -15980,7 +16045,10 @@ mod tests {
             ),
         );
         let req = issuing.focus_request.clone().expect("admission mints");
-        assert_eq!(req.target.0, "4242_8");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "4242_8"
+        );
         assert_eq!(req.cause, FocusRequestCause::AutomaticAdmission);
         assert_eq!(req.issued_revision, issuing.state_revision);
         // SKIP issuing plus two unchanged-baseline publications: every one
@@ -16030,7 +16098,11 @@ mod tests {
         let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
         let mut retained = close_retained(8, Some(close_target(7)), true);
         retained.window_domains.insert(
-            req.target.0.clone(),
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             tiler_core::session::DomainKey {
                 output: req.output.clone(),
                 workspace: tiler_core::directional::WorkspaceId(req.workspace.clone()),
@@ -16338,7 +16410,10 @@ mod tests {
             ),
         );
         let req = issuing.focus_request.clone().expect("hover mints");
-        assert_eq!(req.target.0, "4242_8");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "4242_8"
+        );
         assert_eq!(req.cause, FocusRequestCause::FocusFollowsCursor);
         assert_eq!(req.issued_revision, issuing.state_revision);
         // SKIP issuing plus two unchanged-baseline publications: pointer
@@ -16400,7 +16475,11 @@ mod tests {
         let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
         let mut retained = close_retained(8, Some(close_target(7)), true);
         retained.window_domains.insert(
-            req.target.0.clone(),
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             tiler_core::session::DomainKey {
                 output: req.output.clone(),
                 workspace: tiler_core::directional::WorkspaceId(req.workspace.clone()),

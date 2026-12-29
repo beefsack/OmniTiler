@@ -229,7 +229,15 @@ fn bootstrap_seed_is_quiet_then_first_newcomer_focuses_once() {
         ),
     );
     let request = third.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(request.id, format!("focus-{}", third.state_revision));
     assert_eq!(request.issued_revision, third.state_revision);
     assert_eq!(
@@ -286,7 +294,15 @@ fn reopened_window_focuses_again_after_close() {
         ),
     );
     let request = second.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", second.state_revision));
     assert_eq!(request.issued_revision, second.state_revision);
     assert_eq!(
@@ -336,7 +352,15 @@ fn reopened_window_focuses_again_after_close() {
         ),
     );
     let request = fifth.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", fifth.state_revision));
     assert_eq!(request.issued_revision, fifth.state_revision);
     assert_eq!(
@@ -855,7 +879,15 @@ fn numbered_select_return_emits_remembered_focus() {
     );
     assert_eq!(view_of(&back, "out-a"), view_a);
     let request = back.focus_request.as_ref().expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", back.state_revision));
     assert_eq!(request.issued_revision, back.state_revision);
     assert_eq!(
@@ -974,7 +1006,15 @@ fn numbered_select_empty_and_minimized_targets_stay_quiet() {
     );
     assert_eq!(view_of(&back, "out-a"), view_a);
     let request = back.focus_request.as_ref().expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", back.state_revision));
     assert_eq!(request.issued_revision, back.state_revision);
     assert_eq!(
@@ -1236,7 +1276,15 @@ fn numbered_select_occupied_return_both_directions_stale_then_desktop() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", back_a.state_revision));
     assert_eq!(request.issued_revision, back_a.state_revision);
     assert_eq!(
@@ -1351,7 +1399,15 @@ fn numbered_select_occupied_return_both_directions_stale_then_desktop() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-d");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-d"
+    );
     assert_eq!(request.id, format!("focus-{}", back_b.state_revision));
     assert_eq!(request.issued_revision, back_b.state_revision);
     assert_eq!(
@@ -1418,7 +1474,15 @@ fn stay_send_pins_exact_source_focus_or_empty_or_unknown() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1704,7 +1768,15 @@ fn select_hidden_stay_arrival_without_history_focuses_first_leaf() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", shown.state_revision));
     assert_eq!(request.issued_revision, shown.state_revision);
     assert_eq!(
@@ -2005,7 +2077,15 @@ fn select_first_layout_sticky_skips_to_later_arrival() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", shown.state_revision));
     assert_eq!(request.issued_revision, shown.state_revision);
     assert_eq!(
@@ -2225,7 +2305,15 @@ fn select_without_native_focus_returns_recorded_leaf() {
     );
     assert_eq!(view_of(&back, "out-a"), view_a);
     let request = back.focus_request.as_ref().expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", back.state_revision));
     assert_eq!(request.issued_revision, back.state_revision);
     assert_eq!(
@@ -2259,7 +2347,15 @@ fn select_without_native_focus_returns_recorded_leaf() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-d");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-d"
+    );
     assert_eq!(request.id, format!("focus-{}", back_other.state_revision));
     assert_eq!(request.issued_revision, back_other.state_revision);
     assert_eq!(
@@ -2694,7 +2790,15 @@ fn maximized_tiled_newcomer_still_takes_automatic_admission() {
         ),
     );
     let request = second.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::AutomaticAdmission
@@ -2740,7 +2844,15 @@ fn explicit_focus_stays_exempt_from_automatic_guards() {
         ),
     );
     let request = second.focus_request.as_ref().expect("explicit request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::ExplicitCommand
@@ -2788,7 +2900,15 @@ fn explicit_focus_stays_exempt_for_maximized_float_target() {
         ),
     );
     let request = second.focus_request.as_ref().expect("explicit request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::ExplicitCommand
@@ -2829,7 +2949,15 @@ fn retained_admission_retires_when_foreground_turns_floating() {
         ),
     );
     let issued = second.focus_request.as_ref().expect("issued request");
-    assert_eq!(issued.target.0, "win-b");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         issued.cause,
         crate::world_report::FocusRequestCause::AutomaticAdmission
@@ -2980,7 +3108,15 @@ fn retained_admission_retires_when_float_target_turns_maximized() {
         ),
     );
     let issued = second.focus_request.as_ref().expect("issued request");
-    assert_eq!(issued.target.0, "win-b");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         issued.cause,
         crate::world_report::FocusRequestCause::AutomaticAdmission
@@ -3308,7 +3444,15 @@ fn same_report_inactive_and_active_new_births_keep_active_focus_eligible() {
         .focus_request
         .as_ref()
         .expect("active newcomer win-e remains eligible for admission focus");
-    assert_eq!(issued.target.0, "win-e");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-e"
+    );
     assert_eq!(issued.cause, FocusRequestCause::AutomaticAdmission);
     assert!(engine.world.focus.admission_focus_spent.contains("win-d"));
     assert!(engine.world.focus.admission_focus_spent.contains("win-e"));
@@ -3471,7 +3615,10 @@ fn host_owned_focus_on_pending_stay_mover_keeps_observed_source_scope() {
     assert!(clicked.transfers.iter().any(|t| t.operation_id == "op-11"));
     let focused = accepted(&mut engine, &rig_report(4, "win-a", Some(12), focus_b()));
     let request = focused.focus_request.as_ref().expect("explicit focus");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.output, OutputId("out-a".to_owned()));
     assert_eq!(
         request.workspace, source,
@@ -3641,7 +3788,10 @@ fn host_owned_select_then_direct_focus_retains_view_scoped_focus_without_after_s
         .focus_request
         .as_ref()
         .expect("selection focus");
-    assert_eq!(selection_focus.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        selection_focus.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(selection_focus.workspace, selected);
     assert_eq!(selection_focus.cmd_seq, Some(11));
     assert!(
@@ -3666,7 +3816,10 @@ fn host_owned_select_then_direct_focus_retains_view_scoped_focus_without_after_s
     );
     pending_view(&focused, &selected);
     let request = focused.focus_request.as_ref().expect("explicit focus");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.output, OutputId("out-a".to_owned()));
     assert_eq!(request.workspace, selected);
     assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
@@ -3799,7 +3952,10 @@ fn host_owned_select_then_direct_focus_retains_view_scoped_focus_without_after_s
         .focus_request
         .as_ref()
         .expect("explicit focus");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.output, OutputId("out-b".to_owned()));
     assert_eq!(request.workspace, sel_b);
     assert_eq!(request.cmd_seq, Some(12));

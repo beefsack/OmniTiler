@@ -623,7 +623,8 @@ built-in shortcut launch with propagated startup context.
 ### Empty-workspace focus across outputs
 
 Related to [cursor-first targeting](#cursor-first-output-targeting-discriminators).
-The user is unsure of the desired behavior; gather Tier 1 outcomes before deciding.
+The selected outcome is capability-gated: see [REQ-WS-04](functional-spec.md) and the [focus decision](../decisions/focus.md#close-focus-stays-on-the-closing-display).
+GNOME devkit command-handler tests in native and tiler-owned modes found no foreground after an explicit empty selection. A later implicit shortcut had no window subject, and a later activation took focus. In native mode the result also held with a fullscreen window on the other display, which stayed shown and fullscreen. Physical input was not tested.
 
 | Variant | Minimal action sequence | Discriminator | Unsupported outcome / evidence |
 | --- | --- | --- | --- |
@@ -7118,7 +7119,7 @@ results stay TBD until KDE-tested.
 | Click A between B close and its first report; separately flip A->D->A entirely between captures | User 2026-11-10 accepts one possible override of the close-gap click under same-report attribution; between-capture flips remain invisible as today. No new input interception | Native timing/latency outcomes TBD; no stronger causal user-input guarantee is claimed |
 | Close B, skip issuing native publication, accept unrelated observations, then apply latest; repeat with a newer command/view change and with lost feedback | Approved retained id/accounting implemented. Genuine macOS-capability producer skips issuing and two retained publications, applies only the final codec-roundtripped request and counts one mocked setter. Unchanged observation plus raw accepted-but-unchanged feedback retains the identical id and queues no second setter; core supersession regressions pass | Native skipped-publication and no-replay outcomes TBD; mock execution is not native acceptance |
 | Focus ordinary float F over tiled A/C, close F; repeat with hidden/minimized, held, fullscreen/game, non-current Space and other-output controls | User 2026-11-10: established float-close-to-tiled-MRU case included; tiles unchanged; existing eligibility, shown-domain, lifetime and safety fences remain. Incomplete inventory/bare absence never triggers refocus | Exact native outcomes TBD; no surviving float/sticky/fullscreen eligibility expansion or unrelated host-loss repair approved |
-| Close sole A on shown L:WS1 while R:WS2 contains B/C; compare single-output WS2 occupied; retain native desktop/app foreground | User 2026-11-10: keep shown empty WS1 and focused output L, no focused member, no OmniTiler focus on another domain; core regressions pass. Do not force-clear host foreground. [R-CLOSE-03 evidence](reference-outcomes/close.md#r-close-03-close-the-sole-window-on-the-shown-workspace) | Native outcomes TBD; no clear-focus effect or forced native foreground normalization is selected |
+| Close sole A on shown L:WS1 while R:WS2 contains B/C; compare single-output WS2 occupied; then run an implicit shortcut before and after choosing a window | User 2026-11-10: keep shown empty WS1 and focused output L, no focused member, no OmniTiler focus on another domain; core regressions pass. User 2026-12-29: ask hosts declaring `clearFocus` to clear focus; a later user focus choice wins. [R-CLOSE-03 evidence](reference-outcomes/close.md#r-close-03-close-the-sole-window-on-the-shown-workspace) | KDE, Windows and macOS keep native fallback focus; no clear is issued. Native outcomes on those hosts TBD. |
 
 ## One retained focus request discriminators
 

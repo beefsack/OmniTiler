@@ -24,7 +24,8 @@ use crate::world_focus::{FocusVerdict, classify_focus_feedback};
 use crate::world_focus_state::DetachedCursorGuard;
 use crate::world_report::{
     AfterShown, FocusChange, FocusDisposition, FocusFeedback, FocusNoCallReason, FocusRequest,
-    FocusRequestCause, FrameSetter, OneShotEffect, ViewRef, VisibilityReason, WorldReportV4,
+    FocusRequestCause, FocusTarget, FrameSetter, OneShotEffect, ViewRef, VisibilityReason,
+    WorldReportV4,
 };
 use crate::world_selection::RetainedSelection;
 
@@ -34,7 +35,7 @@ use crate::world_selection::RetainedSelection;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingFocus {
     pub(crate) id: String,
-    pub(crate) target: WindowId,
+    pub(crate) target: FocusTarget,
     pub(crate) output: OutputId,
     pub(crate) workspace: String,
     pub(crate) issued_revision: u64,
@@ -44,15 +45,45 @@ pub(crate) struct PendingFocus {
     /// First exact-tuple correlated feedback row, if any.
     pub(crate) feedback: Option<FocusFeedback>,
     /// Exact host fallback recorded at freeze time when it authorized a
-    /// positive-close correction over a focused float/sticky window
-    /// (a provable other-display jump, or an eligible ordinary-float
-    /// same-display fallback): publish validation exempts only this
-    /// exact focused window from the float/sticky ownership fence.
+    /// positive-close correction (a provable other-display jump, or an
+    /// eligible ordinary-float same-display fallback): publish
+    /// validation exempts only this exact focused window from the
+    /// float/sticky ownership fence, and (only while it still resolves
+    /// to another output) from the focused-fullscreen-game pause.
     /// `None` for every other mint.
     pub(crate) recorded_fallback: Option<WindowId>,
+    /// Provenance of `recorded_fallback`: true only when the fallback
+    /// was recorded through the proven other-output jump at freeze
+    /// time. A same-display eligible-float recording leaves this
+    /// false forever, even if that window later moves cross-display.
+    pub(crate) recorded_fallback_via_other_output: bool,
 }
 
 impl PendingFocus {
+    /// The window this request activates, or `None` for a clear.
+    pub(crate) fn window_id(&self) -> Option<&WindowId> {
+        self.target.window_id()
+    }
+
+    pub(crate) fn is_clear(&self) -> bool {
+        self.target == FocusTarget::Clear
+    }
+
+    /// Exact-tuple feedback correlation without allocating the target:
+    /// a window row matches only its own id, a clear row only `None`.
+    pub(crate) fn feedback_row_matches(&self, row: &FocusFeedback) -> bool {
+        row.id == self.id
+            && row.revision == self.issued_revision
+            && match &self.target {
+                FocusTarget::Window(window) => row.target.as_ref() == Some(window),
+                FocusTarget::Clear => row.target.is_none(),
+            }
+    }
+
+    pub(crate) fn focus_target(&self) -> FocusTarget {
+        self.target.clone()
+    }
+
     pub(crate) fn as_request(&self) -> FocusRequest {
         FocusRequest {
             id: self.id.clone(),
@@ -89,7 +120,9 @@ fn emit_pending_focus_trace(
             report.observation_seq,
             rev,
             diag_id(&pending.id),
-            diag_id(&pending.target.0),
+            pending
+                .window_id()
+                .map_or("clear", |target| diag_id(&target.0)),
             pending.issued_revision,
             pending.cause.as_str(),
             cmd_seq,
@@ -152,7 +185,7 @@ fn terminal_focus_called_reason(reason: VisibilityReason) -> bool {
 /// after accepted dispatch stays unproven and retains, exactly like ordinary
 /// focus grants.
 fn focus_feedback_retires(pending: &PendingFocus, row: &FocusFeedback) -> bool {
-    if classify_focus_feedback(&pending.target, row) == FocusVerdict::Refused {
+    if classify_focus_feedback(&pending.focus_target(), row) == FocusVerdict::Refused {
         return true;
     }
     match row.disposition {
@@ -172,13 +205,14 @@ fn report_feedback_proves(pending: &PendingFocus, report: &WorldReportV4) -> boo
         .feedback
         .as_ref()
         .or_else(|| {
-            report.focus_feedback.iter().find(|row| {
-                row.id == pending.id
-                    && row.target == pending.target
-                    && row.revision == pending.issued_revision
-            })
+            report
+                .focus_feedback
+                .iter()
+                .find(|row| pending.feedback_row_matches(row))
         })
-        .is_some_and(|row| classify_focus_feedback(&pending.target, row) == FocusVerdict::Proven)
+        .is_some_and(|row| {
+            classify_focus_feedback(&pending.focus_target(), row) == FocusVerdict::Proven
+        })
 }
 
 enum FocusEvidenceVerdict {
@@ -416,7 +450,16 @@ impl WorldTransaction<'_> {
         // target is unavailable (where observed live bound foreground acts
         // without canceling or overriding the retained request).
         if let Some(pending) = self.world.focus.pending_focus.as_ref() {
-            let pending_unavailable = !self.available_focus_subject(&pending.target);
+            // A pending clear owns the subject outright: the unchanged
+            // old foreground must never supply an implicit shortcut
+            // while the clear is owed. Only retirement of the clear
+            // (proof, refusal, or supersession) releases this.
+            if pending.is_clear() {
+                return None;
+            }
+            let pending_unavailable = pending
+                .window_id()
+                .is_none_or(|target| !self.available_focus_subject(target));
             let newer_report = self.world.staged.revision > pending.issued_revision;
             if !(pending_unavailable && newer_report) {
                 return None;
@@ -493,15 +536,46 @@ impl WorldTransaction<'_> {
     /// Record the batch-local decision of a keyboard selection landing
     /// on an empty workspace: clear pending focus/warp and the cursor
     /// once, invalidate the staged foreground for this batch. The tail
-    /// drops earlier focus effects; the next report re-seeds normally
-    /// and no clear-focus effect is minted.
-    pub(crate) fn note_empty_selection_focus_decision(&mut self) {
+    /// drops earlier focus effects; the next report re-seeds normally.
+    /// Capable hosts additionally retain a clear request that owns the
+    /// subject until it settles (see the mint below).
+    pub(crate) fn note_empty_selection_focus_decision(
+        &mut self,
+        target: &DomainKey,
+        cmd_seq: Option<u64>,
+        issuing_revision: u64,
+    ) {
         self.world.focus.pending_focus = None;
         self.world.focus.pending_warp = None;
         self.world.focus.logical_focus_cursor = None;
         self.world.staged.batch_cursor_invalidated = true;
         self.world.staged.batch_focus_issued = false;
         self.scratch.empty_selection_focus_decision = true;
+        // Capable hosts are asked to clear the old foreground; the
+        // retained clear then owns the subject until it settles. The
+        // selection is an explicit command, so the clear carries its
+        // sequence and no `afterShown` (no window arrives to prove).
+        if self.clear_focus_capable() {
+            self.world.focus.pending_focus = Some(PendingFocus {
+                id: format!("focus-{issuing_revision}"),
+                target: FocusTarget::Clear,
+                output: target.output.clone(),
+                workspace: target.workspace.0.clone(),
+                issued_revision: issuing_revision,
+                cause: FocusRequestCause::ExplicitCommand,
+                cmd_seq,
+                after_shown: None,
+                feedback: None,
+                recorded_fallback: None,
+                recorded_fallback_via_other_output: false,
+            });
+        }
+    }
+
+    pub(crate) fn clear_focus_capable(&self) -> bool {
+        self.connection
+            .capabilities()
+            .is_some_and(|caps| caps.clear_focus)
     }
 
     /// Seed the FIFO subject after incorporation. Native foreground owns
@@ -515,9 +589,12 @@ impl WorldTransaction<'_> {
             return;
         }
         if let Some(pending) = self.world.focus.pending_focus.as_ref() {
-            self.world.focus.logical_focus_cursor = self
-                .available_focus_subject(&pending.target)
-                .then(|| pending.target.clone());
+            // A clear seeds no cursor: the old foreground is never
+            // resurrected as the logical subject while it is owed.
+            self.world.focus.logical_focus_cursor = pending
+                .window_id()
+                .filter(|target| self.available_focus_subject(target))
+                .cloned();
         } else {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
         }
@@ -593,9 +670,54 @@ impl WorldTransaction<'_> {
         let survivor = self.close_focus_survivor(&source, &cohort);
         let survivor = match survivor {
             Some(survivor) => survivor,
-            // Sole close: the shown empty workspace stays unfocused with no
-            // member request and no native call.
-            None => return,
+            // Sole close: capable hosts are asked to clear focus,
+            // including over an ordinary automatic host fallback in
+            // this same report, fullscreen or not when it is provably
+            // on another output. Only approved same-report intent
+            // evidence (cursor moved onto the fallback, or a complete
+            // interval showing it after another live window), a
+            // same-output fullscreen fallback, or an undeterminable
+            // fallback output protects a non-cohort foreground.
+            None => {
+                let current = WindowId(report.focused_global.clone());
+                let clears_over = report.focused_global.is_empty()
+                    || cohort.contains(&current)
+                    || self.sole_close_fallback_clears_over(
+                        report,
+                        &current,
+                        &source,
+                        &cohort,
+                        predecessor,
+                    );
+                if self.clear_focus_capable()
+                    && clears_over
+                    && !self
+                        .world
+                        .focus
+                        .pending_focus
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.cause == FocusRequestCause::PositiveClose && pending.is_clear()
+                        })
+                {
+                    self.world.focus.pending_warp = None;
+                    self.world.focus.pending_focus = Some(PendingFocus {
+                        id: format!("focus-{issuing_revision}"),
+                        target: FocusTarget::Clear,
+                        output: source.output.clone(),
+                        workspace: source.workspace.0.clone(),
+                        issued_revision: issuing_revision,
+                        cause: FocusRequestCause::PositiveClose,
+                        cmd_seq: None,
+                        after_shown: None,
+                        feedback: None,
+                        recorded_fallback: None,
+                        recorded_fallback_via_other_output: false,
+                    });
+                    self.world.focus.logical_focus_cursor = None;
+                }
+                return;
+            }
         };
         // Native fallback already chose the winner: satisfied, no request.
         if report.focused_global == survivor.0 {
@@ -621,9 +743,11 @@ impl WorldTransaction<'_> {
         // correction), or when it is provably on another output than
         // the close source: a host that jumps displays on close never
         // satisfies the same-display correction, which mints regardless
-        // of the fallback's kind (tiled, float, or otherwise) unless the
-        // fallback carries same-report user-intent evidence or the
-        // fullscreen fence applies. Same-output sticky/hidden/ineligible
+        // of the fallback's kind (tiled, float, fullscreen, or
+        // otherwise) unless the fallback carries same-report
+        // user-intent evidence. The mint names only the survivor: it
+        // never changes the fallback's fullscreen/shown state.
+        // Same-output sticky/hidden/ineligible
         // fallbacks still authorize nothing, and an other-output
         // fallback whose output cannot be determined keeps today's
         // veto. A stale fallback still naming the closed cohort carries
@@ -660,9 +784,9 @@ impl WorldTransaction<'_> {
         // eligible fallback or cross-display jump) records that exact
         // fallback so publish validation's float-ownership fence exempts
         // it. Cross-display fallbacks record whatever their kind,
-        // including a sticky or modal window on the other display (the
-        // recorded fallback also exempts a focused sticky fallback at
-        // validation); a same-display fallback records only when
+        // including a sticky, modal, or fullscreen window on the other
+        // display (the recorded fallback also exempts a focused sticky
+        // or fullscreen fallback at validation); a same-display fallback records only when
         // eligible, which already excludes modal dialogs above.
         let recorded_fallback =
             if via_other_output || (fallback_eligible && self.derived_for(&fallback).floating) {
@@ -675,7 +799,7 @@ impl WorldTransaction<'_> {
         // correction for the same close).
         if let Some(pending) = self.world.focus.pending_focus.as_ref()
             && pending.cause == FocusRequestCause::PositiveClose
-            && pending.target == survivor
+            && pending.window_id() == Some(&survivor)
         {
             return;
         }
@@ -692,7 +816,7 @@ impl WorldTransaction<'_> {
         }
         self.world.focus.pending_focus = Some(PendingFocus {
             id: format!("focus-{issuing_revision}"),
-            target: survivor.clone(),
+            target: FocusTarget::Window(survivor.clone()),
             output: source.output.clone(),
             workspace: source.workspace.0.clone(),
             issued_revision: issuing_revision,
@@ -701,6 +825,7 @@ impl WorldTransaction<'_> {
             after_shown: None,
             feedback: None,
             recorded_fallback,
+            recorded_fallback_via_other_output: via_other_output,
         });
         // The accepted close choice advances the execution-time cursor
         // immediately, like every other accepted focus choice.
@@ -716,9 +841,12 @@ impl WorldTransaction<'_> {
     /// report's hit was not the fallback, so a resting cursor and
     /// motion inside a window already covered never count - or a
     /// complete focus-change interval activated the fallback after a
-    /// different live non-cohort window. A fullscreen fallback keeps the
-    /// gaming fence. Later-report intent is handled downstream by the
-    /// retire pass, not here.
+    /// different live non-cohort window. A fullscreen fallback on
+    /// another output no longer fences the correction (same-output
+    /// fullscreen is excluded by the output check above, and an
+    /// undeterminable output keeps the veto); the recorded fallback
+    /// exempts that exact window at publish validation. Later-report
+    /// intent is handled downstream by the retire pass, not here.
     fn other_output_fallback_corrects(
         &self,
         report: &WorldReportV4,
@@ -741,17 +869,27 @@ impl WorldTransaction<'_> {
         if !on_other_output {
             return false;
         }
-        if fact.is_some_and(|fact| fact.fullscreen == Some(true))
-            || report_fact.is_some_and(|row| row.fullscreen == Some(true))
-        {
-            return false;
-        }
+        !self.same_report_intent_evidence(report, fallback, cohort, predecessor)
+    }
+
+    /// Approved same-report attribution (focus.md): the fallback counts
+    /// as user intent when the cursor moved onto it in that report (and
+    /// the previous hit was not the fallback), or a complete focus-change
+    /// interval shows it after a different live non-cohort window.
+    /// Ordinary automatic host fallback carries neither evidence.
+    fn same_report_intent_evidence(
+        &self,
+        report: &WorldReportV4,
+        fallback: &WindowId,
+        cohort: &std::collections::BTreeSet<WindowId>,
+        predecessor: Option<u64>,
+    ) -> bool {
         let cursor_moved_onto = report.cursor.is_some()
             && report.cursor != self.world.focus.prev_cursor
             && report.cursor_hit.as_ref() == Some(fallback)
             && self.world.focus.prev_cursor_hit.as_ref() != Some(fallback);
         if cursor_moved_onto {
-            return false;
+            return true;
         }
         if let Some(changes) = report.focus_changes.as_ref()
             && changes.after == predecessor
@@ -762,7 +900,7 @@ impl WorldTransaction<'_> {
                 match event {
                     FocusChange::Foreground { win: Some(win) } if win == fallback => {
                         if seen_other_live {
-                            return false;
+                            return true;
                         }
                     }
                     FocusChange::Foreground { win: Some(win) }
@@ -774,7 +912,42 @@ impl WorldTransaction<'_> {
                 }
             }
         }
-        true
+        false
+    }
+
+    /// Whether a same-report sole-close fallback may be cleared over:
+    /// ordinary automatic host fallback (same or other output) with no
+    /// same-report intent evidence, and no same-output fullscreen
+    /// fence (the other-output branch above now covers fullscreen
+    /// fallbacks there). An undeterminable output keeps today's veto,
+    /// exactly as the window correction does.
+    fn sole_close_fallback_clears_over(
+        &self,
+        report: &WorldReportV4,
+        fallback: &WindowId,
+        source: &DomainKey,
+        cohort: &std::collections::BTreeSet<WindowId>,
+        predecessor: Option<u64>,
+    ) -> bool {
+        if self.other_output_fallback_corrects(report, fallback, source, cohort, predecessor) {
+            return true;
+        }
+        // Same-output ordinary fallback only: determinable homing/fact
+        // output on the source display, not fullscreen, and no intent
+        // evidence.
+        let fact = self.world.staged.facts.get(fallback);
+        let report_fact = report.windows.iter().find(|row| &row.window == fallback);
+        let on_source_output = match self.core_homing(fallback) {
+            Some(home) => home.output == source.output,
+            None => fact
+                .and_then(|fact| fact.output.as_ref())
+                .or_else(|| report_fact.and_then(|row| row.output.as_ref()))
+                .is_some_and(|out| out == &source.output),
+        };
+        on_source_output
+            && !fact.is_some_and(|fact| fact.fullscreen == Some(true))
+            && !report_fact.is_some_and(|row| row.fullscreen == Some(true))
+            && !self.same_report_intent_evidence(report, fallback, cohort, predecessor)
     }
 
     /// Whether `window` may receive positive-close focus as a survivor on
@@ -939,7 +1112,10 @@ impl WorldTransaction<'_> {
         out: &OutputId,
         native: &ViewRef,
     ) -> bool {
-        if out != &pending.output || self.derived_for(&pending.target).sticky {
+        let Some(target) = pending.window_id() else {
+            return false;
+        };
+        if out != &pending.output || self.derived_for(target).sticky {
             return false;
         }
         let binding = pending.after_shown.as_ref();
@@ -967,7 +1143,7 @@ impl WorldTransaction<'_> {
         self.world
             .staged
             .facts
-            .get(&pending.target)
+            .get(target)
             .and_then(|fact| fact.detached_surface.as_ref())
             .is_some_and(|expected| {
                 &expected.output == out
@@ -984,6 +1160,48 @@ impl WorldTransaction<'_> {
         predecessor: Option<u64>,
         mut sink: Option<&mut dyn DiagnosticSink>,
     ) -> Option<FocusEvidenceVerdict> {
+        // A pending clear has no window to arrive at: any later real
+        // user focus wins, including the old window refocused or a
+        // window on another output. An unchanged snapshot foreground
+        // is the very state the clear is still owed, never intent.
+        if pending.is_clear() {
+            if let Some(changes) = &report.focus_changes {
+                let Some(events) = changes
+                    .events
+                    .as_ref()
+                    .filter(|_| changes.after == predecessor)
+                else {
+                    return Some(FocusEvidenceVerdict::Superseded("focus-evidence-gap"));
+                };
+                return events.iter().enumerate().find_map(|(index, event)| {
+                    if let FocusChange::Foreground { win: Some(win) } = event {
+                        trace_foreground_intent(
+                            reborrow_sink(&mut sink),
+                            report,
+                            pending,
+                            Some(index),
+                            Some(win.0.as_str()),
+                        );
+                        Some(FocusEvidenceVerdict::Superseded("foreground-intent"))
+                    } else {
+                        None
+                    }
+                });
+            }
+            if !report.focused_global.is_empty()
+                && report.focused_global != self.world.prior_context.prev_focused_global
+            {
+                trace_foreground_intent(
+                    reborrow_sink(&mut sink),
+                    report,
+                    pending,
+                    None,
+                    Some(&report.focused_global),
+                );
+                return Some(FocusEvidenceVerdict::Superseded("foreground-intent"));
+            }
+            return None;
+        }
         if let Some(changes) = &report.focus_changes {
             let Some(events) = changes
                 .events
@@ -996,7 +1214,9 @@ impl WorldTransaction<'_> {
                 .iter()
                 .enumerate()
                 .find_map(|(index, event)| match event {
-                    FocusChange::Foreground { win: Some(win) } if win == &pending.target => {
+                    FocusChange::Foreground { win: Some(win) }
+                        if pending.window_id() == Some(win) =>
+                    {
                         Some(FocusEvidenceVerdict::Arrival)
                     }
                     FocusChange::Foreground { win }
@@ -1023,7 +1243,9 @@ impl WorldTransaction<'_> {
         // Snapshot-only cannot attribute a changed foreground to an own
         // setter. Compare to the previous incorporated observation, not the
         // mint baseline: an already adjudicated source echo is not new.
-        if report.focused_global != pending.target.0
+        if pending
+            .window_id()
+            .is_some_and(|target| report.focused_global != target.0)
             && report.focused_global != self.world.prior_context.prev_focused_global
             && self.activation_supersedes(Some(&WindowId(report.focused_global.clone())), pending)
         {
@@ -1068,7 +1290,7 @@ impl WorldTransaction<'_> {
             .any(|binding| {
                 binding.effect.as_ref().is_some_and(|effect| {
                     effect.id == pending.id
-                        && effect.target == pending.target
+                        && pending.window_id() == Some(&effect.target)
                         && effect.issued_revision == pending.issued_revision
                 })
             })
@@ -1082,11 +1304,19 @@ impl WorldTransaction<'_> {
             return;
         };
         let mut evidence_gap = false;
-        let (decision, reason) = if self.world.staged.closes.contains(&pending.target) {
+        let (decision, reason) = if pending
+            .window_id()
+            .is_some_and(|target| self.world.staged.closes.contains(target))
+        {
             ("no-call", "target-closed")
-        } else if self.world.staged.excluded.contains(&pending.target) {
+        } else if pending
+            .window_id()
+            .is_some_and(|target| self.world.staged.excluded.contains(target))
+        {
             ("no-call", "target-excluded")
-        } else if pending.cause == FocusRequestCause::PositiveClose && !report.foreground_known {
+        } else if (pending.cause == FocusRequestCause::PositiveClose || pending.is_clear())
+            && !report.foreground_known
+        {
             ("no-call", "focus-unproven")
         } else {
             let mut diagnostics = self.diagnostics.take();
@@ -1110,12 +1340,21 @@ impl WorldTransaction<'_> {
                 // plain focus request and foreground equality retires it
                 // instead of leaving an orphaned `afterShown` slot.
                 _ if (matches!(&adjudicated, Some(FocusEvidenceVerdict::Arrival))
-                    || report.focused_global == pending.target.0)
+                    || pending
+                        .window_id()
+                        .is_some_and(|target| report.focused_global == target.0)
+                    || (pending.is_clear()
+                        && report.foreground_known
+                        && report.focused_global.is_empty()))
                     && (pending.after_shown.is_none()
                         || report_feedback_proves(&pending, report)
                         || !self.retained_selection_owns_focus(&pending)) =>
                 {
-                    ("equality", "already-target")
+                    if pending.is_clear() {
+                        ("equality", "already-clear")
+                    } else {
+                        ("equality", "already-target")
+                    }
                 }
                 _ => {
                     // First exact-tuple feedback wins across and within reports.
@@ -1123,11 +1362,7 @@ impl WorldTransaction<'_> {
                         pending.feedback = report
                             .focus_feedback
                             .iter()
-                            .find(|row| {
-                                row.id == pending.id
-                                    && row.target == pending.target
-                                    && row.revision == pending.issued_revision
-                            })
+                            .find(|row| pending.feedback_row_matches(row))
                             .cloned();
                     }
                     if let Some(row) = pending
@@ -1202,7 +1437,7 @@ impl WorldTransaction<'_> {
             .unwrap_or_else(|| binding.home.clone());
         let pending = PendingFocus {
             id: effect.id.clone(),
-            target: effect.target.clone(),
+            target: FocusTarget::Window(effect.target.clone()),
             output: home.output,
             workspace: home.workspace.0,
             issued_revision: effect.issued_revision,
@@ -1213,6 +1448,7 @@ impl WorldTransaction<'_> {
             ),
             feedback: None,
             recorded_fallback: None,
+            recorded_fallback_via_other_output: false,
         };
         matches!(
             self.adjudicate_focus_changes(report, &pending, predecessor, reborrow_sink(&mut sink)),
@@ -1237,7 +1473,7 @@ impl WorldTransaction<'_> {
             .as_ref()
             .is_some_and(|pending| {
                 pending.id == effect.id
-                    && pending.target == effect.target
+                    && pending.window_id() == Some(&effect.target)
                     && pending.issued_revision == effect.issued_revision
             });
         if !matches {
@@ -1282,7 +1518,7 @@ impl WorldTransaction<'_> {
                 .pending_focus
                 .as_ref()
                 .is_some_and(|pending| {
-                    &pending.target == target
+                    pending.window_id() == Some(target)
                         && pending.cause == cause
                         && pending.cmd_seq == cmd_seq
                 });
@@ -1315,7 +1551,7 @@ impl WorldTransaction<'_> {
         self.world.focus.detached_cursor_guards.remove(&home.output);
         self.world.focus.pending_focus = Some(PendingFocus {
             id: format!("focus-{issuing_revision}"),
-            target: target.clone(),
+            target: FocusTarget::Window(target.clone()),
             output: home.output.clone(),
             workspace: home.workspace.0.clone(),
             issued_revision: issuing_revision,
@@ -1324,6 +1560,7 @@ impl WorldTransaction<'_> {
             after_shown: None,
             feedback: None,
             recorded_fallback: None,
+            recorded_fallback_via_other_output: false,
         });
     }
 
@@ -1368,7 +1605,9 @@ impl WorldTransaction<'_> {
                 if pending.cause == FocusRequestCause::PositiveClose
                     && pending.issued_revision == issuing_revision
                 {
-                    Some((pending.cause, pending.cmd_seq, pending.target.clone()))
+                    pending
+                        .window_id()
+                        .map(|target| (pending.cause, pending.cmd_seq, target.clone()))
                 } else {
                     None
                 }
@@ -1427,7 +1666,10 @@ impl WorldTransaction<'_> {
         let Some(pending) = self.world.focus.pending_focus.clone() else {
             return;
         };
-        if pending.cause != FocusRequestCause::ExplicitCommand || pending.after_shown.is_some() {
+        if pending.cause != FocusRequestCause::ExplicitCommand
+            || pending.after_shown.is_some()
+            || pending.is_clear()
+        {
             return;
         }
         let Some(cmd_seq) = pending.cmd_seq else {
@@ -1440,7 +1682,8 @@ impl WorldTransaction<'_> {
             .values()
             .find(|binding| {
                 binding.effect.as_ref().is_some_and(|effect| {
-                    effect.command_seq == Some(cmd_seq) && effect.target == pending.target
+                    effect.command_seq == Some(cmd_seq)
+                        && pending.window_id() == Some(&effect.target)
                 })
             })
             .cloned()
@@ -1456,11 +1699,13 @@ impl WorldTransaction<'_> {
             // aggregate selected home in `binding.home` nor the staged
             // home read at mint. If no member row exists, preserve the
             // slot's prior home.
-            let target_home = binding
-                .members
-                .iter()
-                .find(|member| member.window == pending.target)
-                .map(|member| member.home.clone());
+            let target_home = pending.window_id().and_then(|target| {
+                binding
+                    .members
+                    .iter()
+                    .find(|member| member.window == *target)
+                    .map(|member| member.home.clone())
+            });
             if let Some(home) = target_home {
                 slot.output = home.output.clone();
                 slot.workspace = home.workspace.0.clone();
@@ -1510,6 +1755,41 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
+        // A clear names no window. Its scope must still be readable
+        // and unheld with no non-minimised members. Publication also
+        // requires a clear-capable host and a known foreground.
+        if pending.is_clear() {
+            let foreground_known = self.world.staged.observation.foreground_known;
+            let still_empty = self
+                .world
+                .staged
+                .domains
+                .iter()
+                .find(|domain| domain.key == source)
+                .is_some_and(|domain| {
+                    domain.readable
+                        && domain.windows.iter().all(|window| {
+                            self.world
+                                .staged
+                                .facts
+                                .get(&window.window)
+                                .is_some_and(|fact| fact.minimized == Some(true))
+                        })
+                })
+                && !self.world.hold_reasons.contains_key(&source);
+            if !self.clear_focus_capable() || !foreground_known || !still_empty {
+                self.world.focus.pending_focus = None;
+                self.world.focus.logical_focus_cursor = if foreground_known {
+                    self.observed_focus_subject()
+                } else {
+                    None
+                };
+            }
+            return;
+        }
+        let Some(target_window) = pending.window_id().cloned() else {
+            return;
+        };
         // This report's staged homing first, then retained
         // membership. Retained membership alone must not keep the
         // request when this report proves the target left its
@@ -1525,8 +1805,8 @@ impl WorldTransaction<'_> {
         // live, not dead. PositiveClose keeps its
         // frozen retained-source strictness on top of the precedence:
         // retained membership must still name the scope.
-        let core_ok = self.core_homing(&pending.target).as_ref() == Some(&source);
-        let effective = self.world.staged.homing.get(&pending.target);
+        let core_ok = self.core_homing(&target_window).as_ref() == Some(&source);
+        let effective = self.world.staged.homing.get(&target_window);
         // The flight shield only covers a member deliberately held at
         // the flight source until arrival: staged homing must be
         // unobserved, the frozen scope, or that flight's source. A
@@ -1540,14 +1820,11 @@ impl WorldTransaction<'_> {
         let flight_holds = self.world.settlement.retained.iter().any(|flight| {
             flight.target.target_output == pending.output
                 && flight.target.target_workspace == pending.workspace
-                && (flight
-                    .members
-                    .iter()
-                    .any(|member| member == &pending.target)
+                && (flight.members.iter().any(|member| member == &target_window)
                     || matches!(
                         &flight.target.kind,
                         crate::world_report::TransferKind::Window(subject)
-                            if subject == &pending.target
+                            if subject == &target_window
                     ))
                 && effective.is_none_or(|home| {
                     home == &source
@@ -1584,7 +1861,7 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
-        if self.world.staged.excluded.contains(&pending.target) {
+        if self.world.staged.excluded.contains(&target_window) {
             self.world.focus.pending_focus = None;
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
@@ -1599,7 +1876,7 @@ impl WorldTransaction<'_> {
             .world
             .staged
             .facts
-            .get(&pending.target)
+            .get(&target_window)
             .is_some_and(|fact| fact.minimized == Some(true))
         {
             self.world.focus.pending_focus = None;
@@ -1625,7 +1902,7 @@ impl WorldTransaction<'_> {
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;
         }
-        if let Some(fact) = self.world.staged.facts.get(&pending.target)
+        if let Some(fact) = self.world.staged.facts.get(&target_window)
             && (fact.minimized == Some(true)
                 || fact.host_hidden == Some(true)
                 || fact.fullscreen == Some(true))
@@ -1641,12 +1918,12 @@ impl WorldTransaction<'_> {
         // tiled target stays eligible, explicit decisions keep their
         // exemption above, and a maximised ordinary float is an eligible
         // positive-close survivor.
-        if self.derived_for(&pending.target).sticky
+        if self.derived_for(&target_window).sticky
             || self
                 .world
                 .staged
                 .facts
-                .get(&pending.target)
+                .get(&target_window)
                 .is_some_and(|fact| fact.sticky == Some(true))
         {
             self.world.focus.pending_focus = None;
@@ -1654,13 +1931,13 @@ impl WorldTransaction<'_> {
             return;
         }
         if pending.cause != FocusRequestCause::PositiveClose
-            && self.derived_for(&pending.target).floating
-            && (self.derived_for(&pending.target).overlay_maximized
+            && self.derived_for(&target_window).floating
+            && (self.derived_for(&target_window).overlay_maximized
                 || self
                     .world
                     .staged
                     .facts
-                    .get(&pending.target)
+                    .get(&target_window)
                     .is_some_and(|fact| fact.maximized == Some(true)))
         {
             self.world.focus.pending_focus = None;
@@ -1674,7 +1951,7 @@ impl WorldTransaction<'_> {
         // activation, the focused-fullscreen-game pause, and the gesture
         // barrier all fence the frozen automatic winner like any automatic
         // focus.
-        let derived = self.derived_for(&pending.target);
+        let derived = self.derived_for(&target_window);
         if derived.hidden || derived.hold || derived.excluded {
             self.world.focus.pending_focus = None;
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
@@ -1709,7 +1986,7 @@ impl WorldTransaction<'_> {
         let sibling_protected = self.world.staged.domains.iter().any(|domain| {
             domain.key == source
                 && domain.windows.iter().any(|window| {
-                    window.window != pending.target
+                    window.window != target_window
                         && (window.fullscreen
                             || (window.maximized
                                 && pending.cause != FocusRequestCause::PositiveClose))
@@ -1732,12 +2009,12 @@ impl WorldTransaction<'_> {
         // float/sticky IS the exact host fallback recorded at
         // freeze time: the freeze minted it precisely because the host
         // jumped displays to that window, or landed on an eligible
-        // ordinary float on the same display, and the gaming fence
-        // (fullscreen) was already applied there. Any other focused
+        // ordinary float on the same display, and any same-output
+        // gaming fence was already applied there. Any other focused
         // float/sticky, including one arriving in a later report,
         // keeps the fence.
         if !self.world.staged.observation.focused_global.is_empty()
-            && self.world.staged.observation.focused_global != pending.target.0
+            && self.world.staged.observation.focused_global != target_window.0
         {
             let focused = WindowId(self.world.staged.observation.focused_global.clone());
             let shape = self.derived_for(&focused);
@@ -1748,7 +2025,26 @@ impl WorldTransaction<'_> {
                 return;
             }
         }
-        if crate::world_cursor::cursor_game_paused(self) {
+        // The focused-fullscreen-game pause fences automatic focus, with
+        // one narrow exemption: a positive-close correction whose
+        // recorded host fallback IS this focused fullscreen window, was
+        // recorded through a proven other-output jump at freeze time
+        // (`recorded_fallback_via_other_output`), AND still resolves
+        // (shared output resolution) to an output other than the
+        // request's own. A same-display recorded fallback (e.g. an
+        // ordinary float recorded at freeze) keeps the fence even if
+        // it later moves cross-display or turns fullscreen, as does a
+        // cross-output fallback that has since moved to the request's
+        // display or no longer resolves. The float/sticky ownership
+        // exemption above is unchanged and still covers the
+        // same-display float case.
+        let focused_window = WindowId(self.world.staged.observation.focused_global.clone());
+        let proven_other_output_recorded_fallback = pending.recorded_fallback_via_other_output
+            && pending.recorded_fallback.as_ref() == Some(&focused_window)
+            && self
+                .focus_subject_output(&focused_window)
+                .is_some_and(|out| out != &pending.output);
+        if !proven_other_output_recorded_fallback && crate::world_cursor::cursor_game_paused(self) {
             self.world.focus.pending_focus = None;
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();
             return;

@@ -82,6 +82,7 @@ export function defaultKwinCapabilities(nativePerOutput: boolean = false): HostC
         // KDE true for the tray workspace list).
         nonOverlayPager: true,
         nativeDynamicRoster: false,
+        clearFocus: false,
         unavailableFacts: [...KWIN_UNAVAILABLE_FACTS],
     };
 }

@@ -2125,7 +2125,12 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("sole close through runCapture unfocuses the foreign fallback exactly once", async () => {
+    // Core clear through runCapture: the reply carries the core
+    // sole-close clear (positive-close, cmdSeq null); the capture
+    // epoch fence decides the spend. A broken epoch (a focus
+    // transition landed after the exact cut, same-window ABA
+    // included) stands the spend down with no unset.
+    async function soleCloseClearRig(breakEpoch: boolean): Promise<number> {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}, {}];
@@ -2161,12 +2166,32 @@ describe("extension enable/disable sequencing", () => {
             const sentReport = pendingPlannerBody("DescribeWorld").report as { closed?: string[]; focused?: string };
             assert.deepEqual(sentReport.closed, ["71"], "the sole close rides positive evidence");
             assert.equal(sentReport.focused, "72");
-            await acceptCapture();
-            assert.equal(unsetCalls, 1, "sole-close arm unfocuses the foreign fallback");
+            if (breakEpoch) {
+                // Two intervening transitions (foreign -> other ->
+                // foreign) break the capture epoch exactly as the
+                // synchronous focus signal would, before apply.
+                const extWithState = ext as unknown as { readonly _state: RuntimeState };
+                extWithState._state.focusBreakEpoch += 2;
+            }
+            await acceptCapture({
+                focusRequest: {
+                    kind: "clear", id: "focus-2", rev: "2", cause: "positive-close",
+                    out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null,
+                },
+            });
+            return unsetCalls;
         } finally {
             ext.disable();
             cleanGlobal(scope);
         }
+    }
+
+    it("core sole-close clear through runCapture unfocuses the foreign fallback exactly once", async () => {
+        assert.equal(await soleCloseClearRig(false), 1, "intact epoch spends the core clear");
+    });
+
+    it("core sole-close clear through runCapture stands down on a broken focus epoch (ABA)", async () => {
+        assert.equal(await soleCloseClearRig(true), 0, "broken epoch refuses the clear superseded, no unset");
     });
 
     it("sole close in owned mode clears the foreign fallback despite a suppressed off-view window", async () => {
@@ -2280,7 +2305,14 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(offViewRow?.visibility?.visible, false, "sent capture proves the off-view window is not shown");
             const foreignRow = sentReport.windows?.find((row) => row.win === "72");
             assert.notEqual(foreignRow?.out, offViewRow?.out, "fallback is on another display than the closing window");
-            await acceptCapture();
+            // The core mints the sole-close clear (positive-close);
+            // the owned capture epoch fence decides the spend.
+            await acceptCapture({
+                focusRequest: {
+                    kind: "clear", id: "focus-2", rev: "2", cause: "positive-close",
+                    out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null,
+                },
+            });
             assert.equal(unsetCalls, 1, "owned sole-close arm unfocuses the foreign fallback");
             assert.deepEqual(display.inhibitViolations, []);
         } finally {

@@ -52,6 +52,11 @@ pub(super) fn apply_focus_requests(
     // from no setter; `hold` names the individual hold. Static-hover retry
     // behavior is unchanged: no extra dispatch, no re-actuation.
     for request in reply.focus_request.iter() {
+        // This host declares no clearFocus capability, so a Clear row can
+        // never arrive here; skip it rather than actuate a stale window.
+        let Some(window) = request.target.window_id().cloned() else {
+            continue;
+        };
         // Bounded trace push helper: request order, honest truncation (the
         // tick reports the omitted count from the recorded total).
         macro_rules! push_focus {
@@ -59,7 +64,7 @@ pub(super) fn apply_focus_requests(
                 if stats.focus_dispatch.len() < MAX_FOCUS_DIAG {
                     stats.focus_dispatch.push(FocusDispatchDiag {
                         id: request.id.clone(),
-                        target: request.target.0.clone(),
+                        target: window.0.clone(),
                         kind: request.cause.as_str(),
                         dispatched: $dispatched,
                         setter: $setter,
@@ -114,7 +119,9 @@ pub(super) fn apply_focus_requests(
             // A reported focus row is a verdict for this tuple, called or
             // not: redeliver it without a new native decision. Only a new
             // target or authorization revision may re-decide.
-            if existing.target == request.target && existing.revision == request.issued_revision {
+            if existing.target == request.target.feedback_target()
+                && existing.revision == request.issued_revision
+            {
                 let hold = match existing.disposition {
                     FocusDisposition::Called { .. } => "already-spent",
                     FocusDisposition::NotCalled { .. } => "already-decided",
@@ -143,7 +150,7 @@ pub(super) fn apply_focus_requests(
                 let pre = ops.foreground_managed().map(WindowId);
                 let feedback = FocusFeedback {
                     id: request.id.clone(),
-                    target: request.target.clone(),
+                    target: request.target.feedback_target(),
                     revision: request.issued_revision,
                     disposition: FocusDisposition::NotCalled { reason },
                     pre: pre.clone(),
@@ -165,7 +172,7 @@ pub(super) fn apply_focus_requests(
             }
             arrival_brackets = scan.brackets;
         }
-        let Some(base) = fresh.baseline.get(&request.target.0) else {
+        let Some(base) = fresh.baseline.get(&window.0) else {
             push_focus!(false, "skipped", false, Some("unknown-baseline"));
             stats.held += 1;
             continue;
@@ -179,7 +186,7 @@ pub(super) fn apply_focus_requests(
         // way (reveal does not restore them).
         let live_reveal: Option<FreshWindow> = if base.hidden || base.iconic || base.frame.is_none()
         {
-            ops.read_window(&request.target.0)
+            ops.read_window(&window.0)
                 .filter(|live| !live.hidden && !live.iconic && live.frame.is_some())
         } else {
             None
@@ -238,7 +245,7 @@ pub(super) fn apply_focus_requests(
         // authority. `read_homing` stays truthful throughout (never
         // normalized): membership is untouched here.
         let arrival_ready_lane = request.after_shown.is_some();
-        let Some((live_out, live_ws)) = ops.read_homing(&request.target.0) else {
+        let Some((live_out, live_ws)) = ops.read_homing(&window.0) else {
             push_focus!(false, "skipped", false, Some("unknown-homing"));
             stats.held += 1;
             continue;
@@ -270,7 +277,7 @@ pub(super) fn apply_focus_requests(
             // exact target; this classifies freshness/safety only.
             let sticky_ready = shown_view.as_deref().is_some_and(|shown_ws| {
                 scope_controlled(reply, &live_out, shown_ws)
-                    && ops.read_window(&request.target.0).is_some_and(|live| {
+                    && ops.read_window(&window.0).is_some_and(|live| {
                         live.sticky
                             && live.key == base.key
                             && lifetime_ok(&live, &fresh.stored_tags)
@@ -319,7 +326,7 @@ pub(super) fn apply_focus_requests(
                 (ForegroundState::Known(a), ForegroundState::Known(b)) => a != b,
                 _ => true,
             };
-            if changed_or_unknown && !ops.is_foreground(&request.target.0) {
+            if changed_or_unknown && !ops.is_foreground(&window.0) {
                 // Event-driven own-landing excuse: the live foreground
                 // names the exact full in-flight identity (HWND plus PID
                 // plus creation) with its lifetime still proven, so this
@@ -391,7 +398,7 @@ pub(super) fn apply_focus_requests(
                     if stats.focus_dispatch.len() < MAX_FOCUS_DIAG {
                         stats.focus_dispatch.push(FocusDispatchDiag {
                             id: request.id.clone(),
-                            target: request.target.0.clone(),
+                            target: window.0.clone(),
                             kind: request.cause.as_str(),
                             dispatched: false,
                             setter: "skipped",
@@ -431,7 +438,7 @@ pub(super) fn apply_focus_requests(
                 }
             }
         }
-        if ops.is_foreground(&request.target.0) {
+        if ops.is_foreground(&window.0) {
             // Target equality satisfies the request: no setter runs. Report
             // the truthful no-call verdict (zero setters) and keep the
             // frozen arrival brackets for the arrival proof. `NoReason` is
@@ -441,7 +448,7 @@ pub(super) fn apply_focus_requests(
             let pre = ops.foreground_managed().map(WindowId);
             let feedback = FocusFeedback {
                 id: request.id.clone(),
-                target: request.target.clone(),
+                target: request.target.feedback_target(),
                 revision: request.issued_revision,
                 disposition: FocusDisposition::NotCalled {
                     reason: FocusNoCallReason::NoReason,
@@ -478,17 +485,17 @@ pub(super) fn apply_focus_requests(
         let focus_pre = ops.foreground_managed().map(WindowId);
         let selection_provenance = selection_focus_authority;
         let (setter_outcome, call_diag) =
-            ops.focus_window_traced_selected(&request.target.0, selection_provenance);
+            ops.focus_window_traced_selected(&window.0, selection_provenance);
         let setter = match &setter_outcome {
             Ok(true) => "accepted",
             Ok(false) => "refused",
             Err(()) => "threw",
         };
-        let foreground = ops.is_foreground(&request.target.0);
+        let foreground = ops.is_foreground(&window.0);
         let focus_post = ops.foreground_managed().map(WindowId);
         let feedback = FocusFeedback {
             id: request.id.clone(),
-            target: request.target.clone(),
+            target: request.target.feedback_target(),
             revision: request.issued_revision,
             disposition: FocusDisposition::Called {
                 setter: frame_setter_for(setter_outcome),
@@ -545,10 +552,10 @@ pub(super) fn apply_focus_requests(
                         creation: Some(creation),
                     });
                 }
-            } else if let Some(tag) = fresh.stored_tags.get(&request.target.0).cloned()
+            } else if let Some(tag) = fresh.stored_tags.get(&window.0).cloned()
                 && !tag.is_empty()
                 && let Some(flight) = in_flight.replace(InFlightFocus {
-                    token: request.target.0.clone(),
+                    token: window.0.clone(),
                     key: base.key.clone(),
                     tag,
                     effect: request.id.clone(),
@@ -576,7 +583,7 @@ pub(super) fn apply_focus_requests(
         if stats.focus_dispatch.len() < MAX_FOCUS_DIAG {
             stats.focus_dispatch.push(FocusDispatchDiag {
                 id: request.id.clone(),
-                target: request.target.0.clone(),
+                target: window.0.clone(),
                 kind: request.cause.as_str(),
                 dispatched: true,
                 setter,

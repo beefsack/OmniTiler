@@ -5387,6 +5387,23 @@
       }
     },
     {
+      "id": "invalid-focus-clear-unsupported",
+      "file": "messages/invalid-focus-clear-unsupported.json",
+      "family": "WorldReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "context": {
+        "handshake": "handshake-emulated"
+      },
+      "invalid": {
+        "pointer": "/focusRequest",
+        "rule": "clear-capability-false",
+        "source": "reply-focus-clear"
+      }
+    },
+    {
       "id": "invalid-state-target-count",
       "file": "messages/invalid-state-target-count.json",
       "family": "WorldReply",
@@ -6385,6 +6402,19 @@
       }
     },
     {
+      "id": "reply-focus-clear",
+      "file": "messages/reply-focus-clear.json",
+      "family": "WorldReply",
+      "direction": "core-to-adapter",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Retained focus-request lane carries a kind:clear request (target omitted).",
+      "context": {
+        "ready": "waiting-for-settings-and-complete-facts"
+      }
+    },
+    {
       "id": "invalid-close-focus-unknown-cause",
       "file": "messages/invalid-close-focus-unknown-cause.json",
       "family": "WorldReply",
@@ -6412,6 +6442,21 @@
         "pointer": "/focusRequest",
         "rule": "focus-request-missing-lane",
         "source": "reply-bootstrap"
+      }
+    },
+    {
+      "id": "invalid-close-focus-missing-target",
+      "file": "messages/invalid-close-focus-missing-target.json",
+      "family": "WorldReply",
+      "direction": "core-to-adapter",
+      "expectation": "reject-wire",
+      "json": true,
+      "canonical": true,
+      "note": "Missing required target at /focusRequest/target on a kind:window row.",
+      "invalid": {
+        "pointer": "/focusRequest/target",
+        "rule": "focus-request-missing-target",
+        "source": "reply-close-focus-pending"
       }
     },
     {

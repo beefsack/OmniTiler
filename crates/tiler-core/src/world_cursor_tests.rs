@@ -273,7 +273,15 @@ fn focus_follows_on_mints_hover_effect() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("hover request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -533,7 +541,15 @@ fn warp_off_by_default_publishes_no_point() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -569,7 +585,15 @@ fn warp_publishes_cross_output_centre() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -628,7 +652,15 @@ fn warp_skips_same_output_focus() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -761,7 +793,15 @@ fn focus_follows_overlap_uses_topmost_hit() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("hover request");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -818,7 +858,15 @@ fn focus_follows_hit_beats_rectangles() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("hover request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -978,7 +1026,15 @@ fn focus_follows_static_cursor_never_resteals() {
         ),
     );
     let coupled_request = coupled.focus_request.clone().expect("hover request");
-    assert_eq!(coupled_request.target.0, "win-b");
+    assert_eq!(
+        coupled_request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         coupled_request.id,
         format!("focus-{}", coupled.state_revision)
@@ -1036,7 +1092,15 @@ fn focus_follows_static_cursor_never_resteals() {
         .focus_request
         .clone()
         .expect("explicit focus request");
-    assert_eq!(commanded_request.target.0, "win-a");
+    assert_eq!(
+        commanded_request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(
         commanded_request.id,
         format!("focus-{}", commanded.state_revision)
@@ -1098,7 +1162,10 @@ fn focus_follows_same_window_motion_after_keyboard_focus_never_reclaims() {
             .as_ref()
             .expect("entry request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-b",
         "entering win-b couples hover focus"
     );
@@ -1179,7 +1246,10 @@ fn focus_follows_same_window_motion_after_keyboard_focus_never_reclaims() {
             .as_ref()
             .expect("re-entry request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-b",
         "leaving and re-entering re-authorises hover focus"
     );
@@ -1246,7 +1316,10 @@ fn focus_follows_entry_on_stronger_candidate_report_never_reclaims() {
             .as_ref()
             .expect("explicit request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-a",
         "the stronger explicit candidate owns the entry report"
     );
@@ -1268,7 +1341,13 @@ fn focus_follows_entry_on_stronger_candidate_report_never_reclaims() {
     assert!(
         moved_inside.focus_request.as_ref().is_none_or(|request| {
             !(request.cause == crate::world_report::FocusRequestCause::FocusFollowsCursor
-                && request.target.0 == "win-b")
+                && request
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone()
+                    == "win-b")
         }),
         "same-window motion after a stronger-candidate entry never reclaims: {moved_inside:?}"
     );
@@ -1306,7 +1385,10 @@ fn focus_follows_unaccepted_departure_and_return_is_same_window_motion() {
             .as_ref()
             .expect("entry request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-b",
         "entering win-b couples hover focus"
     );
@@ -1490,7 +1572,10 @@ fn focus_follows_seeds_after_fullscreen_missing_sample() {
             .as_ref()
             .expect("re-entry request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-b",
         "leave and re-enter after the seed is a genuine entry"
     );
@@ -1560,7 +1645,10 @@ fn focus_follows_seeds_after_unknown_sample_then_enter_another() {
             .as_ref()
             .expect("entry request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-a",
         "entering another window after the seed mints"
     );
@@ -1591,7 +1679,15 @@ fn focus_follows_yields_to_fresh_admission() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1630,7 +1726,15 @@ fn focus_follows_yields_to_explicit_command_focus() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1678,7 +1782,15 @@ fn warp_follows_single_explicit_grant_not_superseded_admission() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1862,7 +1974,15 @@ fn retained_hover_retires_when_foreground_turns_floating() {
         ),
     );
     let issued = second.focus_request.as_ref().expect("hover issued");
-    assert_eq!(issued.target.0, "win-b");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         issued.cause,
         crate::world_report::FocusRequestCause::FocusFollowsCursor

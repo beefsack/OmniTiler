@@ -57,6 +57,7 @@ export function applyWorldReply(
     observedByWin: ReadonlyMap<string, ObservedWindowFact>,
     scopeActive: boolean,
     cutFocusedWin?: string | null,
+    cutFocusIntact?: boolean,
 ): ApplyOutcome {
     const log: OmnitilerLogger = host.log ?? silentLogger;
     const out: ApplyOutcome = { deferredOverview: false, stopped: false, focusFeedback: null, frames: [], members: [], views: [], states: [], creations: [], deferredCreations: [] };
@@ -143,7 +144,7 @@ export function applyWorldReply(
         return listed ? win : null;
     };
 
-    const laneCtx: SelectionLaneContext = { host, reply, observedByWin, resolveLive, setterOf, cutFocusedWin };
+    const laneCtx: SelectionLaneContext = { host, reply, observedByWin, resolveLive, setterOf, cutFocusedWin, cutFocusIntact };
     // Section 5 step 4 stale-focus clearing (owned only): when
     // the target is empty (no focus request) or the spend was
     // refused (not-called), focus on a window this reply is

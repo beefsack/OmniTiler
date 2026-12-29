@@ -743,7 +743,9 @@ pub fn validate_report_v4_reason(report: &WorldReportV4) -> Option<&'static str>
             if !is_opaque_id(&row.id) {
                 return Some("focus-id-invalid");
             }
-            if !is_opaque_id(&row.target.0) {
+            if let Some(target) = row.target.as_ref()
+                && !is_opaque_id(&target.0)
+            {
                 return Some("focus-target-invalid");
             }
             for endpoint in [&row.pre, &row.post].into_iter().flatten() {
@@ -1989,7 +1991,10 @@ pub fn report_digest_v4(report: &WorldReportV4) -> u64 {
     for row in focus_feedback {
         feed(&mut hash, &row.id);
         sep(&mut hash);
-        feed(&mut hash, &row.target.0);
+        feed(
+            &mut hash,
+            row.target.as_ref().map_or("", |target| target.0.as_str()),
+        );
         sep(&mut hash);
         feed(&mut hash, &row.revision.to_string());
         sep(&mut hash);

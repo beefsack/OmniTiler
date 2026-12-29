@@ -823,7 +823,10 @@ mod directional_codec_tests {
             .expect("control step retains its focus request");
         assert_eq!(req.cause, FocusRequestCause::ExplicitCommand);
         assert_eq!(req.cmd_seq, Some(2));
-        assert_eq!(req.target, WindowId("4242_8".to_owned()));
+        assert_eq!(
+            req.target,
+            tiler_core::world_report::FocusTarget::Window(WindowId("4242_8".to_owned()))
+        );
         assert!(
             reply.focus_request.is_some(),
             "retained request is the only focus signal under the deleted effect lane"
@@ -866,7 +869,10 @@ mod directional_codec_tests {
             .expect("control step retains its focus request");
         assert_eq!(req.cause, FocusRequestCause::ExplicitCommand);
         assert_eq!(req.cmd_seq, Some(3));
-        assert_eq!(req.target, WindowId("4242_9".to_owned()));
+        assert_eq!(
+            req.target,
+            tiler_core::world_report::FocusTarget::Window(WindowId("4242_9".to_owned()))
+        );
         assert!(
             reply.focus_request.is_some(),
             "retained request is the only focus signal under the deleted effect lane"

@@ -632,7 +632,11 @@ impl WorldTransaction<'_> {
                     // Unchanged selection (keyboard or click) of the shown
                     // empty workspace: same batch-local decision as a
                     // changed switch.
-                    self.note_empty_selection_focus_decision();
+                    self.note_empty_selection_focus_decision(
+                        &target,
+                        Some(command_seq),
+                        self.world.state_revision + 1,
+                    );
                 }
                 CommandApplied::NoEffect
             }
@@ -1216,7 +1220,11 @@ impl WorldTransaction<'_> {
                         workspace: crate::directional::WorkspaceId(workspace.to_owned()),
                     };
                     if self.positively_readable_empty_target(&target, held_scopes) {
-                        self.note_empty_selection_focus_decision();
+                        self.note_empty_selection_focus_decision(
+                            &target,
+                            Some(command_seq),
+                            self.world.state_revision + 1,
+                        );
                     }
                 }
             }
@@ -1317,7 +1325,11 @@ impl WorldTransaction<'_> {
                 {
                     // Selection (keyboard or click) of a plain empty
                     // workspace is a batch-local focus decision with no window.
-                    self.note_empty_selection_focus_decision();
+                    self.note_empty_selection_focus_decision(
+                        &target_key,
+                        Some(command_seq),
+                        self.world.state_revision + 1,
+                    );
                 }
             }
             let rev = self.world.state_revision + 1;

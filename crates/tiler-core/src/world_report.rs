@@ -32,8 +32,8 @@ pub use commands::{
 pub(crate) use desires::OneShotEffect;
 pub use desires::{
     AfterShown, AfterShownMember, AfterShownScope, ArrivalBracket, ArrivalLocation, AttemptOutcome,
-    FocusFeedback, FocusRequest, FocusRequestCause, FrameAttempt, FramePurpose, FrameSetter,
-    FrameWitness, MAX_ARRIVAL_BRACKETS_TOTAL, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS,
+    FocusFeedback, FocusRequest, FocusRequestCause, FocusTarget, FrameAttempt, FramePurpose,
+    FrameSetter, FrameWitness, MAX_ARRIVAL_BRACKETS_TOTAL, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS,
     MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, MAX_WORLD_FOCUS_FEEDBACK, MemberAttempt,
     MemberDisposition, OutputDesire, PresentationPagerFrame, RenderTarget, RendererInput,
     ScopeStatus, StateAttempt, StateProperty, StateTarget, TransferKind, TransferTarget,

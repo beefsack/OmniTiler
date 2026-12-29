@@ -430,7 +430,9 @@ fn authoritative_windowless_resolution_flips_each_guard_term() {
                 engine.tx(|tx| {
                     tx.world.focus.pending_focus = Some(crate::world_close_focus::PendingFocus {
                         id: "focus-pending".to_owned(),
-                        target: WindowId("win-b1".to_owned()),
+                        target: crate::world_report::FocusTarget::Window(WindowId(
+                            "win-b1".to_owned(),
+                        )),
                         output: OutputId("out-b".to_owned()),
                         workspace: "workspace-b".to_owned(),
                         issued_revision: 1,
@@ -439,6 +441,7 @@ fn authoritative_windowless_resolution_flips_each_guard_term() {
                         after_shown: None,
                         feedback: None,
                         recorded_fallback: None,
+                        recorded_fallback_via_other_output: false,
                     });
                 });
             },
@@ -567,7 +570,15 @@ fn occupied_origin_route(route: FocusRoute) {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -635,7 +646,15 @@ fn empty_origin_route(route: FocusRoute) {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -734,7 +753,15 @@ fn no_focus_wide_target_prefers_edge_leaf_over_mru() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -827,7 +854,15 @@ fn no_focus_seeded_target_prefers_newer_seeded_leaf() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -911,7 +946,15 @@ fn no_focus_down_prefers_mru_among_top_edge_pair() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-c2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c2"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -950,7 +993,15 @@ fn no_focus_resolves_source_from_cursor_when_foreground_unknown() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a1"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1126,7 +1177,15 @@ fn no_focus_up_down_cross_stacked_outputs() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-c1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c1"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1661,7 +1720,13 @@ fn same_batch_windowless_crossing_feeds_the_next_directional_press() {
         .as_ref()
         .expect("crossing focus request");
     assert_eq!(
-        request.target.0, "win-c1",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c1",
         "the second press crosses from win-b1 to win-c1"
     );
 }

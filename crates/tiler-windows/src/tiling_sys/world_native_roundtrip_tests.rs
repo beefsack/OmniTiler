@@ -1929,7 +1929,7 @@ fn selection_return_core_effect_binds_exact_grant() {
         .focus_request
         .as_ref()
         .unwrap_or_else(|| panic!("return must mint the remembered-focus request"));
-    assert_eq!(fx.target.0, "w6");
+    assert_eq!(fx.target.window_id().expect("window focus target").0, "w6");
     assert_eq!(
         fx.cause,
         tiler_core::world_report::FocusRequestCause::ExplicitCommand

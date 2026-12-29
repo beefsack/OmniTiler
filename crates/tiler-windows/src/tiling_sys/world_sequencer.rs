@@ -1018,7 +1018,7 @@ impl WorldSequencer {
             && request.after_shown.as_ref().is_some_and(|after| {
                 !after.members.is_empty()
                     && after.members.iter().any(|member| {
-                        member.win == request.target
+                        request.target.window_id() == Some(&member.win)
                             && member.out == request.output
                             && member.ws == request.workspace
                     })
@@ -1580,7 +1580,7 @@ mod tests {
         };
         FocusRequest {
             id: ID.to_owned(),
-            target: WindowId(TARGET.to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(WindowId(TARGET.to_owned())),
             issued_revision: REV,
             cause: FocusRequestCause::ExplicitCommand,
             output: OutputId(OUT.to_owned()),
@@ -1687,7 +1687,8 @@ mod tests {
             FocusRequestCause::AutomaticAdmission;
         assert!(!seq.selection_focus_authority(&automatic));
         let mut foreign_target = reply.clone();
-        foreign_target.focus_request.as_mut().expect("focus").target = WindowId("w9".to_owned());
+        foreign_target.focus_request.as_mut().expect("focus").target =
+            tiler_core::world_report::FocusTarget::Window(WindowId("w9".to_owned()));
         assert!(!seq.selection_focus_authority(&foreign_target));
         let mut memberless = reply.clone();
         memberless

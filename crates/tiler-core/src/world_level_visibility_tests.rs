@@ -796,7 +796,15 @@ fn focus_on_suppression_owned_hidden_window_selects_its_workspace_first() {
         .focus_request
         .as_ref()
         .expect("focus on the hidden window is granted");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert!(effect.after_shown.is_some(), "focus awaits its show");
     let shown = row(&focused, "w2")
         .visibility
@@ -956,7 +964,7 @@ fn proven_feedback(
 ) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision,
         disposition: FocusDisposition::Called {
             setter: FrameSetter::Accepted,
@@ -1457,7 +1465,15 @@ fn focus_on_known_minimized_suppression_owned_window_refuses_until_unminimised()
         .focus_request
         .as_ref()
         .expect("unminimised focus is granted after its workspace shows");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert!(effect.after_shown.is_some(), "focus awaits its show");
     assert_eq!(
         engine.logical_view("out-a").as_deref(),
@@ -1504,7 +1520,15 @@ fn focus_on_unknown_minimized_suppression_owned_window_keeps_selection_lane() {
         .focus_request
         .as_ref()
         .expect("unknown-minimised focus is granted");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     // Today's handling, kept: route eligibility holds on the unknown
     // fact, so the grant is not awaited on the show.
     assert!(
@@ -1542,7 +1566,13 @@ fn click_route_never_names_minimised_remembered_window() {
         ),
     );
     assert!(
-        clicked.focus_request.as_ref().map(|f| f.target.0.as_str()) != Some("w1"),
+        clicked.focus_request.as_ref().map(|f| f
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str())
+            != Some("w1"),
         "click route never names a known-minimised window (D9): {clicked:?}"
     );
 }
@@ -1571,7 +1601,13 @@ fn send_follow_never_names_minimised_window() {
         ),
     );
     assert!(
-        sent.focus_request.as_ref().map(|f| f.target.0.as_str()) != Some("w2"),
+        sent.focus_request.as_ref().map(|f| f
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str())
+            != Some("w2"),
         "send-follow never names a known-minimised window (D9): {sent:?}"
     );
 }
@@ -1612,7 +1648,15 @@ fn focus_owned_suppressed_selects_first_in_shared_mode() {
         .focus_request
         .as_ref()
         .expect("shared-mode owned-suppression focus is granted");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert!(effect.after_shown.is_some(), "focus awaits its show");
     let shown = row(&focused, "w2")
         .visibility
@@ -1680,7 +1724,15 @@ fn scoped_pick_excludes_unrelated_sibling_but_switch_waits_for_it() {
         .focus_request
         .as_ref()
         .expect("scoped pick is granted");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert_eq!(
         member_names(&focused),
         vec!["w2".to_owned()],
@@ -2433,7 +2485,16 @@ fn scoped_pick_ineligible_broken_chain_publishes_no_ungated_focus() {
         .focus_request
         .as_ref()
         .expect("fresh seq 5 after recovery must focus w3");
-    assert_eq!(effect.target.0, "w3", "fresh seq 5 focuses w3");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w3",
+        "fresh seq 5 focuses w3"
+    );
     assert_eq!(
         engine.world.command_highwater,
         Some(5),
@@ -2556,7 +2617,7 @@ fn batched_newer_focus_on_other_output_keeps_cursor_over_broken_scoped_pick() {
             .focus
             .pending_focus
             .as_ref()
-            .is_none_or(|slot| slot.target.0 != "w3"),
+            .is_none_or(|slot| slot.window_id().is_none_or(|target| target.0 != "w3")),
         "no pending focus may name withheld w3; pending={:?}",
         engine.world.focus.pending_focus
     );
@@ -2565,7 +2626,16 @@ fn batched_newer_focus_on_other_output_keeps_cursor_over_broken_scoped_pick() {
         .focus_request
         .as_ref()
         .expect("seq 11 focus on out-b publishes");
-    assert_eq!(effect.target.0, "w4", "newer focus wins the reply");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w4",
+        "newer focus wins the reply"
+    );
     assert_eq!(
         engine.world.focus.logical_focus_cursor,
         Some(WindowId("w4".to_owned())),
@@ -2619,7 +2689,10 @@ fn scoped_pick_ineligible_intact_chain_keeps_ungated_focus() {
         .focus_request
         .as_ref()
         .expect("intact chain keeps the existing ungated effect");
-    assert_eq!(effect.target, WindowId("w3".to_owned()));
+    assert_eq!(
+        effect.target,
+        crate::world_report::FocusTarget::Window(WindowId("w3".to_owned()))
+    );
     assert!(
         effect.after_shown.is_none(),
         "intact control stays ungated: {effect:?}"
@@ -2723,7 +2796,10 @@ fn legacy_pick_ineligible_broken_chain_keeps_ungated_focus() {
         .focus_request
         .as_ref()
         .expect("legacy host keeps the existing ungated effect");
-    assert_eq!(effect.target, WindowId("w3".to_owned()));
+    assert_eq!(
+        effect.target,
+        crate::world_report::FocusTarget::Window(WindowId("w3".to_owned()))
+    );
     assert!(
         effect.after_shown.is_none(),
         "legacy control stays ungated: {effect:?}"
@@ -2831,7 +2907,15 @@ fn scoped_pick_minimized_family_member_preserves_focus_grant_and_proof() {
         .focus_request
         .clone()
         .expect("minimized sibling must not withhold the target grant");
-    assert_eq!(effect.target.0, "w3");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w3"
+    );
     assert_eq!(
         member_names(&focused),
         vec!["w2".to_owned(), "w3".to_owned()],
@@ -2936,7 +3020,15 @@ fn scoped_pick_minimized_parent_preserves_child_focus_grant() {
         .focus_request
         .clone()
         .expect("minimized parent must not withhold the child grant");
-    assert_eq!(effect.target.0, "w3");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w3"
+    );
     assert_eq!(
         member_names(&focused),
         vec!["w3".to_owned()],
@@ -3231,7 +3323,18 @@ fn scoped_pick_newer_pick_wins_over_older_pick() {
     // newer target gets the focus request, and the older scoped
     // binding must never prove focus for its superseded target.
     let (mut engine, first) = sibling_grant();
-    assert_eq!(first.focus_request.as_ref().unwrap().target.0, "w2");
+    assert_eq!(
+        first
+            .focus_request
+            .as_ref()
+            .unwrap()
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     let first_binding = retained_binding(&engine);
     let mut w2 = sfact("w2", "out-a", 100);
     away_hidden(&mut w2);
@@ -3250,7 +3353,15 @@ fn scoped_pick_newer_pick_wins_over_older_pick() {
         ),
     );
     let effect = second.focus_request.clone().expect("newer pick granted");
-    assert_eq!(effect.target.0, "w3");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w3"
+    );
     let rev = first.state_revision;
     let attempts: Vec<_> = first_binding
         .switch_members
@@ -3774,7 +3885,13 @@ fn modal_dialog_send_with_follow_moves_root_and_dialog() {
         .as_ref()
         .expect("follow grants a focus effect");
     assert_eq!(
-        effect.target.0, "w2",
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2",
         "follow focus stays on the commanded dialog"
     );
     let (first, second) = proven_settle(
@@ -4251,12 +4368,14 @@ fn assert_pending_survives(
         .unwrap_or_else(|| panic!("{context}: stay-send kept pending focus on {expected}"));
     assert_eq!(
         pending.target,
-        WindowId(expected.to_owned()),
+        crate::world_report::FocusTarget::Window(WindowId(expected.to_owned())),
         "{context}: pending target"
     );
     assert_eq!(
         engine.tx(|tx| tx.world.focus.pending_focus.clone().map(|p| p.target)),
-        Some(WindowId(expected.to_owned())),
+        Some(crate::world_report::FocusTarget::Window(WindowId(
+            expected.to_owned(),
+        ))),
         "{context}: retained pending"
     );
     assert_eq!(
@@ -4285,7 +4404,9 @@ fn host_owned_send_dialog_stay_keeps_pending_on_owner() {
     );
     assert_eq!(
         focused.focus_request.as_ref().map(|p| p.target.clone()),
-        Some(WindowId("w1".to_owned())),
+        Some(crate::world_report::FocusTarget::Window(WindowId(
+            "w1".to_owned()
+        ))),
         "pending on owner retained before send"
     );
     // Send the dialog itself (sole member of away) home without follow.
@@ -4331,7 +4452,9 @@ fn host_owned_send_root_stay_keeps_pending_on_dialog() {
     );
     assert_eq!(
         focused.focus_request.as_ref().map(|p| p.target.clone()),
-        Some(WindowId("w2".to_owned())),
+        Some(crate::world_report::FocusTarget::Window(WindowId(
+            "w2".to_owned()
+        ))),
         "pending on dialog retained before send"
     );
     // Send the root (sole member of home) away without follow. Core
@@ -4877,7 +5000,15 @@ fn cross_output_follow_freezes_mover_at_destination_and_spends_there() {
         sent.transfers
     );
     let request = sent.focus_request.as_ref().expect("follow focus request");
-    assert_eq!(request.target.0, "w1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1"
+    );
     assert_eq!(
         request.output.0, "out-b",
         "request slot homes to the destination"
@@ -4921,7 +5052,15 @@ fn cross_output_follow_freezes_mover_at_destination_and_spends_there() {
         .focus_request
         .as_ref()
         .expect("follow request survives flight retirement");
-    assert_eq!(pending.target.0, "w1");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1"
+    );
     assert_eq!(pending.output.0, "out-b");
     assert_eq!(pending.workspace, dest);
     // Proven foreground at the destination at the frozen frames
@@ -5050,7 +5189,13 @@ fn newest_user_focus_supersedes_cross_output_follow_request() {
         .as_ref()
         .expect("newest focus wins the slot");
     assert_eq!(
-        request.target.0, "w3",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w3",
         "follow request superseded by newer user focus"
     );
 }
@@ -5141,7 +5286,15 @@ fn cross_output_follow_refused_move_never_spends_at_destination() {
         settled.switch_settled
     );
     let dest_bound = settled.focus_request.as_ref().is_some_and(|request| {
-        request.target.0 == "w1" && request.output.0 == "out-b" && request.workspace == dest
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+            == "w1"
+            && request.output.0 == "out-b"
+            && request.workspace == dest
     });
     assert!(
         !dest_bound,
@@ -5343,7 +5496,11 @@ fn cross_follow_boot() -> (WorldEngine, String, String) {
         .pending_focus
         .clone()
         .expect("follow pick freezes at the destination");
-    assert_eq!(pending.target.0, "w1", "setup: {sent:?}");
+    assert_eq!(
+        pending.window_id().expect("window target").0,
+        "w1",
+        "setup: {sent:?}"
+    );
     assert_eq!(pending.output.0, "out-b");
     assert_eq!(pending.workspace, dest_b);
     (engine, home_a, dest_b)
@@ -5437,7 +5594,11 @@ fn level_held_migration_disconnected_source_third_place_retires_pick() {
         .pending_focus
         .clone()
         .expect("setup: explicit pick freezes at the migration target");
-    assert_eq!(pending.target.0, "w1", "setup: {frozen:?}");
+    assert_eq!(
+        pending.window_id().expect("window target").0,
+        "w1",
+        "setup: {frozen:?}"
+    );
     assert_eq!(pending.output.0, "out-b");
     assert_eq!(pending.workspace, home_a);
     let mut calm = disconnected_report(
@@ -5451,7 +5612,12 @@ fn level_held_migration_disconnected_source_third_place_retires_pick() {
     calm.screens.push(screen("out-a", 0));
     let kept = accepted(&mut engine, &calm);
     assert_eq!(
-        kept.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        kept.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("w1"),
         "setup: calm keep at the flight source"
     );
@@ -5552,12 +5718,18 @@ fn level_unheld_follow_displaced_member_keeps_pick() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.as_str()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.as_str()),
         Some("w1"),
         "displaced member keeps its pick"
     );
     assert_eq!(
-        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("w1"),
         "kept pick republishes"
     );
@@ -5634,7 +5806,16 @@ fn plain_switch_back_grants_focus_to_restored_member() {
         .focus_request
         .as_ref()
         .expect("switch back to a non-empty workspace grants focus");
-    assert_eq!(grant.target.0, "w1", "grant targets the restored member");
+    assert_eq!(
+        grant
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1",
+        "grant targets the restored member"
+    );
 }
 
 /// Guard for the switch-back grant: genuinely ineligible restored
@@ -6119,7 +6300,13 @@ fn floating_only_workspace_restores_remembered_focus_when_suppression_hidden() {
             .as_ref()
             .unwrap_or_else(|| panic!("{name} floating-only switch-back grants focus"));
         assert_eq!(
-            grant.target.0, "w1",
+            grant
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "w1",
             "{name} grant targets the floating remembered member"
         );
     }
@@ -6217,7 +6404,13 @@ fn sticky_remembered_focus_restores_when_suppression_hidden() {
             .as_ref()
             .unwrap_or_else(|| panic!("{name} sticky switch-back grants focus"));
         assert_eq!(
-            grant.target.0, "w1",
+            grant
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "w1",
             "{name} grant targets the sticky remembered member"
         );
     }
@@ -6532,7 +6725,13 @@ fn switch_back_focuses_sibling_from_slot_when_remembered_closed_or_minimized() {
             .focus_request
             .unwrap_or_else(|| panic!("{name} switch-back grants the sibling"));
         assert_eq!(
-            grant.target.0, "w2",
+            grant
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "w2",
             "{name} remembered window gone: sibling in the slot takes focus"
         );
     }
@@ -6577,7 +6776,13 @@ fn switch_back_skips_remembered_without_suppression_availability() {
     );
     let grant = back.focus_request.expect("eligible sibling grants focus");
     assert_eq!(
-        grant.target.0, "w2",
+        grant
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2",
         "window this reply cannot show never takes focus: {grant:?}"
     );
 }
@@ -6620,7 +6825,13 @@ fn switch_back_skips_remembered_with_unknown_visibility_pair() {
     );
     let grant = back.focus_request.expect("eligible sibling grants focus");
     assert_eq!(
-        grant.target.0, "w2",
+        grant
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2",
         "window this reply cannot show never takes focus: {grant:?}"
     );
 }
@@ -6668,7 +6879,15 @@ fn windows_suppressed_switch_back_grants_remembered_member() {
     let grant = back
         .focus_request
         .expect("suppressed remembered member grants focus on switch-back");
-    assert_eq!(grant.target.0, "w1");
+    assert_eq!(
+        grant
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1"
+    );
 }
 
 /// Finding 5 regression (Windows caps, through full reports): the
@@ -6729,10 +6948,13 @@ fn windows_switch_back_skips_remembered_that_reply_cannot_show() {
             // so no candidate survives: the remembered window must
             // never take the grant either way.
             assert!(
-                reply
-                    .focus_request
-                    .as_ref()
-                    .is_none_or(|grant| grant.target.0 != "w1"),
+                reply.focus_request.as_ref().is_none_or(|grant| grant
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone()
+                    != "w1"),
                 "minimized-unknown remembered window never grants: {:?}",
                 reply.focus_request
             );
@@ -6741,7 +6963,13 @@ fn windows_switch_back_skips_remembered_that_reply_cannot_show() {
                 .focus_request
                 .unwrap_or_else(|| panic!("{name} switch-back grants the eligible sibling"));
             assert_eq!(
-                grant.target.0, "w2",
+                grant
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone(),
+                "w2",
                 "{name} remembered window is not shown by this reply: {grant:?}"
             );
         }

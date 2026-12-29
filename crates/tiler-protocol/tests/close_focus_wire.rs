@@ -101,7 +101,7 @@ fn reply_focus_request_pending_object_round_trips() {
         request,
         &FocusRequest {
             id: "close-focus-42".to_owned(),
-            target: WindowId("C".to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(WindowId("C".to_owned())),
             issued_revision: 42,
             cause: FocusRequestCause::PositiveClose,
             output: OutputId("L".to_owned()),
@@ -132,7 +132,7 @@ fn reply_focus_request_all_causes_round_trip_with_correlation() {
         let mut reply = base.clone();
         reply.reply.focus_request = Some(FocusRequest {
             id: "focus-7".to_owned(),
-            target: WindowId("B".to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(WindowId("B".to_owned())),
             issued_revision: 9,
             cause,
             output: OutputId("L".to_owned()),
@@ -229,7 +229,7 @@ fn focus_request_cmdseq_and_aftershown_correlation_refuse_both_directions() {
     ) -> FocusRequest {
         FocusRequest {
             id: "focus-1".to_owned(),
-            target: WindowId("B".to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(WindowId("B".to_owned())),
             issued_revision: 3,
             cause,
             output: OutputId("L".to_owned()),
@@ -292,7 +292,7 @@ fn focus_request_cmdseq_and_aftershown_correlation_refuse_both_directions() {
             FocusRequestCause::PositiveClose => ("positive-close", serde_json::json!("4")),
         };
         value["focusRequest"] = serde_json::json!({
-            "id": "focus-1", "target": "B", "rev": "3", "cause": cause_token,
+            "id": "focus-1", "kind": "window", "target": "B", "rev": "3", "cause": cause_token,
             "out": "L", "ws": "W1", "cmdSeq": seq, "afterShown": null,
         });
         let error = decode_reply_v4(&value.to_string()).expect_err(message);
@@ -313,7 +313,7 @@ fn focus_request_cmdseq_and_aftershown_correlation_refuse_both_directions() {
         let mut value: serde_json::Value =
             serde_json::from_str(&reply_text("messages/reply-bootstrap.json")).expect("valid");
         value["focusRequest"] = serde_json::json!({
-            "id": "focus-1", "target": "B", "rev": "3", "cause": cause.as_str(),
+            "id": "focus-1", "kind": "window", "target": "B", "rev": "3", "cause": cause.as_str(),
             "out": "L", "ws": "W1", "cmdSeq": null,
             "afterShown": {"op": "op-1", "obs": "1", "members": [], "views": [], "selected": [], "departing": []},
         });
@@ -349,6 +349,7 @@ fn focus_request_aftershown_shape_uniqueness_and_bounds() {
     }
     for key in [
         "id",
+        "kind",
         "target",
         "rev",
         "cause",
@@ -546,7 +547,7 @@ fn core_digest_and_sizing_cover_new_lanes() {
     let long = "w".repeat(128);
     wide.reply.focus_request = Some(FocusRequest {
         id: long.clone(),
-        target: WindowId(long.clone()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId(long.clone())),
         issued_revision: u64::MAX,
         cause: FocusRequestCause::PositiveClose,
         output: OutputId(long.clone()),
@@ -566,7 +567,7 @@ fn core_digest_and_sizing_cover_new_lanes() {
     let mut projected = null_reply.clone();
     projected.reply.focus_request = Some(FocusRequest {
         id: "focus-1".to_owned(),
-        target: WindowId("B".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("B".to_owned())),
         issued_revision: 3,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId("L".to_owned()),
@@ -681,7 +682,7 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
     let mut at_cap = base.clone();
     at_cap.reply.focus_request = Some(FocusRequest {
         id: "focus-1".to_owned(),
-        target: WindowId("B".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("B".to_owned())),
         issued_revision: 3,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId("L".to_owned()),
@@ -719,7 +720,7 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
     let mut heavy = base.clone();
     heavy.reply.focus_request = Some(FocusRequest {
         id: "focus-1".to_owned(),
-        target: WindowId("B".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("B".to_owned())),
         issued_revision: 3,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId("L".to_owned()),

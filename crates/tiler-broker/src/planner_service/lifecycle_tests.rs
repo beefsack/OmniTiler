@@ -8,7 +8,7 @@ fn lcgn_caps(above: bool) -> String {
         "{{\"hostOwned\":true,\"equalCount\":true,\"sharedNativeRoster\":false,\"birthClear\":true,\
           \"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":true,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":{above},\
-          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}"
+          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}"
     )
 }
 
@@ -101,11 +101,7 @@ fn lcgn_envelope(
     lcgn_envelope_rows(adapter, generation, source, seq, &rows, focused)
 }
 
-fn lcgn_call(
-    proxy: &zbus::blocking::Proxy<'_>,
-    method: &str,
-    request: &str,
-) -> serde_json::Value {
+fn lcgn_call(proxy: &zbus::blocking::Proxy<'_>, method: &str, request: &str) -> serde_json::Value {
     serde_json::from_str(&call_intent(proxy, method, request)).expect("reply is JSON")
 }
 
@@ -167,10 +163,7 @@ fn lcgn_install_discovery_gate(
     (entered_rx, release_lock)
 }
 
-fn lcgn_spawn_discover(
-    conn: Connection,
-    request: String,
-) -> std::sync::mpsc::Receiver<String> {
+fn lcgn_spawn_discover(conn: Connection, request: String) -> std::sync::mpsc::Receiver<String> {
     use crate::world_service::DISCOVERY_METHOD;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -233,12 +226,13 @@ fn gnome_lifecycle_suspend_resume_proof_and_retirements() {
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let release_lock = Arc::new(async_lock::Mutex::new(()));
     let held_release = release_lock.lock_blocking();
-    *queue_gate.lock().unwrap_or_else(|poison| poison.into_inner()) =
-        Some(Arc::new(super::TestQueueAuthGate {
-            entered_tx,
-            release_lock: Arc::clone(&release_lock),
-            result_tx: Some(result_tx),
-        }));
+    *queue_gate
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(Arc::new(super::TestQueueAuthGate {
+        entered_tx,
+        release_lock: Arc::clone(&release_lock),
+        result_tx: Some(result_tx),
+    }));
     let ticket_conn = issuer.clone();
     let ticket_req = format!(
         "{{\"v\":4,\"gen\":\"{gen1}\",\"client\":\"panel-1\",\"clientCmd\":\"ticket-1\",\
@@ -317,39 +311,72 @@ fn gnome_lifecycle_suspend_resume_proof_and_retirements() {
     );
     assert_eq!(waited["kind"], "lifecycle-unavailable", "{waited}");
     let duplicate_hint = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-1", "susp-2", &gen1));
-    assert_eq!(duplicate_hint["kind"], "lifecycle-unavailable", "{duplicate_hint}");
+    assert_eq!(
+        duplicate_hint["kind"], "lifecycle-unavailable",
+        "{duplicate_hint}"
+    );
     assert_eq!(duplicate_hint["gen"], gen1.as_str(), "{duplicate_hint}");
 
     // Settings for the suspended binding refuse in phase: the grant
     // floor below must stay at rev 1, never advanced while suspended.
-    let suspended_settings =
-        lcgn_discover(&proxy, &lcgn_settings("adapter-1", &gen1, "settings-lc-x", 2));
-    assert_eq!(suspended_settings["outcome"], "rejected", "{suspended_settings}");
-    assert_eq!(suspended_settings["kind"], "lifecycle-unavailable", "{suspended_settings}");
-    assert_eq!(suspended_settings["gen"], gen1.as_str(), "{suspended_settings}");
+    let suspended_settings = lcgn_discover(
+        &proxy,
+        &lcgn_settings("adapter-1", &gen1, "settings-lc-x", 2),
+    );
+    assert_eq!(
+        suspended_settings["outcome"], "rejected",
+        "{suspended_settings}"
+    );
+    assert_eq!(
+        suspended_settings["kind"], "lifecycle-unavailable",
+        "{suspended_settings}"
+    );
+    assert_eq!(
+        suspended_settings["gen"],
+        gen1.as_str(),
+        "{suspended_settings}"
+    );
 
     // Resume refusals leave the suspended session unchanged.
-    let wrong_count = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-x", 3, false));
+    let wrong_count = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-x", 3, false),
+    );
     assert_eq!(wrong_count["kind"], "resume-unavailable", "{wrong_count}");
     assert_eq!(wrong_count["gen"], "", "{wrong_count}");
-    let wrong_caps = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-y", 2, true));
+    let wrong_caps = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-y", 2, true),
+    );
     assert_eq!(wrong_caps["kind"], "resume-unavailable", "{wrong_caps}");
 
-    let grant = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-1", 2, false));
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-1", 2, false),
+    );
     assert_eq!(grant["type"], "resume-reply", "{grant}");
     assert_eq!(grant["adapter"], "adapter-2", "{grant}");
     assert_eq!(grant["req"], "resume-1", "{grant}");
     assert_eq!(grant["ready"], false, "{grant}");
     assert_eq!(grant["sourceFloor"], "2", "{grant}");
     assert_eq!(grant["settingsRev"], "1", "{grant}");
-    assert_eq!(grant["nativeRoster"], serde_json::json!(["native-1", "native-2"]), "{grant}");
+    assert_eq!(
+        grant["nativeRoster"],
+        serde_json::json!(["native-1", "native-2"]),
+        "{grant}"
+    );
     let gen2 = grant["gen"].as_str().expect("grant gen").to_owned();
     assert_ne!(gen2, gen1);
 
     // Duplicate/lost grant: no replay, explicitly unavailable.
-    let duplicate_grant =
-        lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-1", 2, false));
-    assert_eq!(duplicate_grant["kind"], "resume-unavailable", "{duplicate_grant}");
+    let duplicate_grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-1", 2, false),
+    );
+    assert_eq!(
+        duplicate_grant["kind"], "resume-unavailable",
+        "{duplicate_grant}"
+    );
     assert_eq!(duplicate_grant["gen"], "", "{duplicate_grant}");
 
     // Queueing is closed during proof; wrong adapter fences before
@@ -363,7 +390,10 @@ fn gnome_lifecycle_suspend_resume_proof_and_retirements() {
               \"command\":{{\"op\":\"select-numbered\",\"out\":null,\"index\":1}}}}"
         ),
     );
-    assert_eq!(queued_proof["kind"], "lifecycle-unavailable", "{queued_proof}");
+    assert_eq!(
+        queued_proof["kind"], "lifecycle-unavailable",
+        "{queued_proof}"
+    );
     let wrong_adapter = lcgn_capture(
         &proxy,
         &lcgn_envelope("adapter-1", &gen2, "src-lc-4", 3, &[("win-a", "native-1")]),
@@ -373,15 +403,30 @@ fn gnome_lifecycle_suspend_resume_proof_and_retirements() {
         &proxy,
         &lcgn_envelope("adapter-2", &gen2, "src-lc-5", 3, &[("win-a", "native-1")]),
     );
-    assert_eq!(early_proof["kind"], "lifecycle-unavailable", "{early_proof}");
-    let duplicate_settings = lcgn_discover(&proxy, &lcgn_settings("adapter-2", &gen2, "settings-lc-2", 1));
-    assert_eq!(duplicate_settings["status"], "accepted", "{duplicate_settings}");
+    assert_eq!(
+        early_proof["kind"], "lifecycle-unavailable",
+        "{early_proof}"
+    );
+    let duplicate_settings = lcgn_discover(
+        &proxy,
+        &lcgn_settings("adapter-2", &gen2, "settings-lc-2", 1),
+    );
+    assert_eq!(
+        duplicate_settings["status"], "accepted",
+        "{duplicate_settings}"
+    );
     let still_early = lcgn_capture(
         &proxy,
         &lcgn_envelope("adapter-2", &gen2, "src-lc-6", 4, &[("win-a", "native-1")]),
     );
-    assert_eq!(still_early["kind"], "lifecycle-unavailable", "{still_early}");
-    let fresh_settings = lcgn_discover(&proxy, &lcgn_settings("adapter-2", &gen2, "settings-lc-3", 2));
+    assert_eq!(
+        still_early["kind"], "lifecycle-unavailable",
+        "{still_early}"
+    );
+    let fresh_settings = lcgn_discover(
+        &proxy,
+        &lcgn_settings("adapter-2", &gen2, "settings-lc-3", 2),
+    );
     assert_eq!(fresh_settings["status"], "accepted", "{fresh_settings}");
 
     // Stale source and malformed proof refuse without consuming.
@@ -392,7 +437,14 @@ fn gnome_lifecycle_suspend_resume_proof_and_retirements() {
     assert_eq!(stale["kind"], "stale-source", "{stale}");
     let malformed = lcgn_capture(
         &proxy,
-        &lcgn_envelope_rows("adapter-2", &gen2, "src-lc-8", 5, "{\"out\":\"DP-1\"}", "win-a"),
+        &lcgn_envelope_rows(
+            "adapter-2",
+            &gen2,
+            "src-lc-8",
+            5,
+            "{\"out\":\"DP-1\"}",
+            "win-a",
+        ),
     );
     assert_eq!(malformed["outcome"], "rejected", "{malformed}");
     assert_eq!(malformed["kind"], "malformed", "{malformed}");
@@ -437,7 +489,9 @@ fn gnome_lifecycle_suspend_resume_proof_and_retirements() {
     let ticket_take = lcgn_call(
         &issuer_proxy,
         TAKE_METHOD,
-        &format!("{{\"v\":4,\"gen\":\"{gen2}\",\"client\":\"panel-1\",\"clientCmd\":\"ticket-1\"}}"),
+        &format!(
+            "{{\"v\":4,\"gen\":\"{gen2}\",\"client\":\"panel-1\",\"clientCmd\":\"ticket-1\"}}"
+        ),
     );
     assert_eq!(ticket_take["outcome"], "rejected", "{ticket_take}");
     assert!(ticket_take["kind"] != "queued", "{ticket_take}");
@@ -469,7 +523,10 @@ fn gnome_lifecycle_proof_failure_seals_and_handshake_recovers() {
     assert_eq!(accepted["ready"], true, "{accepted}");
     let suspended = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-1", "susp-b1", &gen1));
     assert_eq!(suspended["type"], "lifecycle-reply", "{suspended}");
-    let grant = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-b1", 2, false));
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-b1", 2, false),
+    );
     assert_eq!(grant["type"], "resume-reply", "{grant}");
     let gen2 = grant["gen"].as_str().expect("grant gen").to_owned();
     let settings = lcgn_discover(&proxy, &lcgn_settings("adapter-2", &gen2, "settings-b1", 2));
@@ -479,7 +536,14 @@ fn gnome_lifecycle_proof_failure_seals_and_handshake_recovers() {
     // suspension seals the proof slot as resume-proof-failed.
     let malformed = lcgn_capture(
         &proxy,
-        &lcgn_envelope_rows("adapter-2", &gen2, "src-b2", 2, "{\"out\":\"DP-1\"}", "win-a"),
+        &lcgn_envelope_rows(
+            "adapter-2",
+            &gen2,
+            "src-b2",
+            2,
+            "{\"out\":\"DP-1\"}",
+            "win-a",
+        ),
     );
     assert_eq!(malformed["kind"], "malformed", "{malformed}");
     let birth = lcgn_capture(
@@ -506,9 +570,16 @@ fn gnome_lifecycle_proof_failure_seals_and_handshake_recovers() {
     // suspended-phase settings, without mutation.
     let sealed_settings =
         lcgn_discover(&proxy, &lcgn_settings("adapter-2", &gen2, "settings-b2", 3));
-    assert_eq!(sealed_settings["kind"], "lifecycle-unavailable", "{sealed_settings}");
+    assert_eq!(
+        sealed_settings["kind"], "lifecycle-unavailable",
+        "{sealed_settings}"
+    );
     assert_eq!(sealed_settings["gen"], gen2.as_str(), "{sealed_settings}");
-    let read = lcgn_call(&proxy, crate::world_service::READ_METHOD, r#"{"v":4,"req":"read-b1"}"#);
+    let read = lcgn_call(
+        &proxy,
+        crate::world_service::READ_METHOD,
+        r#"{"v":4,"req":"read-b1"}"#,
+    );
     assert_eq!(read["kind"], "lifecycle-unavailable", "{read}");
 
     // Recovery is the ordinary fresh handshake.
@@ -545,7 +616,10 @@ fn gnome_lifecycle_binding_refusals_and_late_hints() {
     assert_eq!(accepted["ready"], true, "{accepted}");
 
     // Missed hint: resume without a prior suspend is unavailable.
-    let missed = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-c0", 2, false));
+    let missed = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-c0", 2, false),
+    );
     assert_eq!(missed["kind"], "resume-unavailable", "{missed}");
     assert_eq!(missed["gen"], "", "{missed}");
 
@@ -564,7 +638,10 @@ fn gnome_lifecycle_binding_refusals_and_late_hints() {
 
     let suspended = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-1", "susp-c3", &gen1));
     assert_eq!(suspended["type"], "lifecycle-reply", "{suspended}");
-    let grant = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-c1", 2, false));
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-c1", 2, false),
+    );
     assert_eq!(grant["type"], "resume-reply", "{grant}");
     let gen2 = grant["gen"].as_str().expect("grant gen").to_owned();
 
@@ -585,7 +662,10 @@ fn gnome_lifecycle_binding_refusals_and_late_hints() {
     // Late hints for the retired binding fence on generation and
     // never disturb the rebound session.
     let late_suspend = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-1", "susp-c4", &gen1));
-    assert_eq!(late_suspend["kind"], "generation-mismatch", "{late_suspend}");
+    assert_eq!(
+        late_suspend["kind"], "generation-mismatch",
+        "{late_suspend}"
+    );
     let late_reset = lcgn_discover(&proxy, &lcgn_reset_hint("adapter-1", "reset-c1", &gen1));
     assert_eq!(late_reset["kind"], "generation-mismatch", "{late_reset}");
     let accepted = lcgn_capture(
@@ -637,7 +717,10 @@ fn gnome_lifecycle_owner_loss_mid_suspend_drops_session() {
         .request_name(gnome_trusted_name())
         .expect("successor claims GNOME Shell name");
     let proxy_b = intent_proxy(&owner_b);
-    let resume = lcgn_discover(&proxy_b, &lcgn_resume_request("adapter-2", "resume-d1", 2, false));
+    let resume = lcgn_discover(
+        &proxy_b,
+        &lcgn_resume_request("adapter-2", "resume-d1", 2, false),
+    );
     assert_eq!(resume["kind"], "resume-unavailable", "{resume}");
     let gen2 = lcgn_boot(&proxy_b, "adapter-2", "hs-lc-d2");
     let accepted = lcgn_capture(
@@ -670,14 +753,22 @@ fn kde_lifecycle_arms_refused() {
     );
     assert_eq!(accepted["ready"], true, "{accepted}");
 
-    let suspended =
-        lcgn_discover(&proxy, &lcgn_suspend_hint("kde-lc-adapter", "susp-k1", &generation));
+    let suspended = lcgn_discover(
+        &proxy,
+        &lcgn_suspend_hint("kde-lc-adapter", "susp-k1", &generation),
+    );
     assert_eq!(suspended["outcome"], "rejected", "{suspended}");
     assert_eq!(suspended["kind"], "lifecycle-unavailable", "{suspended}");
     assert_eq!(suspended["gen"], generation.as_str(), "{suspended}");
-    let resumed = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-k1", 2, false));
+    let resumed = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-k1", 2, false),
+    );
     assert_eq!(resumed["kind"], "lifecycle-unavailable", "{resumed}");
-    let reset = lcgn_discover(&proxy, &lcgn_reset_hint("kde-lc-adapter", "reset-k1", &generation));
+    let reset = lcgn_discover(
+        &proxy,
+        &lcgn_reset_hint("kde-lc-adapter", "reset-k1", &generation),
+    );
     assert_eq!(reset["kind"], "lifecycle-unavailable", "{reset}");
 
     // The KDE session is untouched by the refused arms.
@@ -719,7 +810,10 @@ fn gnome_lifecycle_pause_lease_survives_suspend_and_reset() {
     assert_eq!(suspended["type"], "lifecycle-reply", "{suspended}");
     capture_pause_renew(&proxy, 7, 10_000).expect("lease survives suspend");
 
-    let grant = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-f1", 2, false));
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-f1", 2, false),
+    );
     assert_eq!(grant["type"], "resume-reply", "{grant}");
     let gen2 = grant["gen"].as_str().expect("grant gen").to_owned();
     let settings = lcgn_discover(&proxy, &lcgn_settings("adapter-2", &gen2, "settings-f1", 2));
@@ -823,7 +917,10 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("delayed handshake reached commit barrier");
 
-    let grant = lcgn_discover(&proxy, &lcgn_resume_request("adapter-2", "resume-o1", 2, false));
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-2", "resume-o1", 2, false),
+    );
     assert_eq!(grant["type"], "resume-reply", "{grant}");
     let gen2 = grant["gen"].as_str().expect("grant gen").to_owned();
     let settings = lcgn_discover(&proxy, &lcgn_settings("adapter-2", &gen2, "settings-o1", 2));
@@ -870,8 +967,7 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
     // handshake is still parked before its commit.
     let wrong_gen = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-2", "susp-o4", "gen-9"));
     assert_eq!(wrong_gen["kind"], "generation-mismatch", "{wrong_gen}");
-    let wrong_adapter =
-        lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-x", "susp-o5", &gen2));
+    let wrong_adapter = lcgn_discover(&proxy, &lcgn_suspend_hint("adapter-x", "susp-o5", &gen2));
     assert_eq!(wrong_adapter["kind"], "unknown-adapter", "{wrong_adapter}");
     drop(held_release);
     let delayed: serde_json::Value = serde_json::from_str(
@@ -881,7 +977,10 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
     )
     .expect("delayed reply is JSON");
     assert_eq!(delayed["type"], "handshake-reply", "{delayed}");
-    let gen9 = delayed["gen"].as_str().expect("old handshake gen").to_owned();
+    let gen9 = delayed["gen"]
+        .as_str()
+        .expect("old handshake gen")
+        .to_owned();
     assert_ne!(gen9, gen2);
 
     // The older broad handshake cannot reset a newer grant either:
@@ -902,7 +1001,10 @@ fn gnome_lifecycle_delayed_discovery_receipts_fenced_by_position() {
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("pre-grant handshake reached commit barrier");
-    let grant = lcgn_discover(&proxy, &lcgn_resume_request("adapter-4", "resume-o4", 2, false));
+    let grant = lcgn_discover(
+        &proxy,
+        &lcgn_resume_request("adapter-4", "resume-o4", 2, false),
+    );
     assert_eq!(grant["type"], "resume-reply", "{grant}");
     drop(held_release);
     let delayed: serde_json::Value = serde_json::from_str(
@@ -933,7 +1035,13 @@ fn gnome_lifecycle_refused_newer_resume_does_not_supersede_older_suspend() {
     let gen1 = lcgn_boot(&proxy, "adapter-1", "hs-refused-1");
     let accepted = lcgn_capture(
         &proxy,
-        &lcgn_envelope("adapter-1", &gen1, "src-refused-1", 1, &[("win-a", "native-1")]),
+        &lcgn_envelope(
+            "adapter-1",
+            &gen1,
+            "src-refused-1",
+            1,
+            &[("win-a", "native-1")],
+        ),
     );
     assert_eq!(accepted["ready"], true, "{accepted}");
 
@@ -985,7 +1093,13 @@ fn gnome_lifecycle_refused_newer_resume_does_not_supersede_older_suspend() {
     assert_eq!(settings["status"], "accepted", "{settings}");
     let proof = lcgn_capture(
         &proxy,
-        &lcgn_envelope("adapter-2", &gen2, "src-refused-2", 2, &[("win-a", "native-1")]),
+        &lcgn_envelope(
+            "adapter-2",
+            &gen2,
+            "src-refused-2",
+            2,
+            &[("win-a", "native-1")],
+        ),
     );
     assert_eq!(proof["ready"], true, "{proof}");
 
@@ -1079,7 +1193,10 @@ fn gnome_lifecycle_oversize_replies_leave_session_unchanged() {
         3,
         &[("win-a", "native-1")],
     ));
-    assert_eq!(still_suspended["kind"], "lifecycle-unavailable", "{still_suspended}");
+    assert_eq!(
+        still_suspended["kind"], "lifecycle-unavailable",
+        "{still_suspended}"
+    );
     let grant = armed_discover(&lcgn_resume_request("adapter-2", "resume-p2", 2, false));
     let grant: serde_json::Value = serde_json::from_str(&grant.body).expect("JSON");
     assert_eq!(grant["type"], "resume-reply", "{grant}");

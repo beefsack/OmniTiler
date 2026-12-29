@@ -34,7 +34,7 @@ const focusRow = (id: string, target: string, rev: string, opts?: {
     cause?: string; out?: string; ws?: string; cmdSeq?: string | null;
     afterShown?: Record<string, unknown> | null;
 }): Record<string, unknown> => ({
-    id,
+    kind: "window", id,
     target,
     rev,
     cause: opts?.cause ?? "positive-close",

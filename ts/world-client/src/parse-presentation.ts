@@ -191,11 +191,15 @@ function parseAfterShown(value: unknown): WorldAfterShown | null {
     };
 }
 
-// Retained focus request row: exactly
-// {id,target,rev,cause,out,ws,cmdSeq,afterShown} with opaque
-// identity/target/domain, a canonical issuing revision, the closed
-// four-cause vocabulary and cross-field cmdSeq/afterShown rules. Null
-// carries no focus intent. Anything else refuses the whole reply.
+// Retained focus request row: flat kind arm, exactly
+// {id,kind,target,rev,cause,out,ws,cmdSeq,afterShown} for a window or
+// {id,kind,rev,cause,out,ws,cmdSeq,afterShown} for a clear (target
+// omitted), with opaque identity/target/domain, a canonical issuing
+// revision, the closed four-cause vocabulary and cross-field
+// cmdSeq/afterShown rules. A window row without a target refuses here,
+// never reads as a clear; a clear row carrying target refuses on exact
+// keys. Null carries no focus intent. Anything else refuses the whole
+// reply.
 function parseFocusRequestRow(value: unknown): WorldFocusRequest | null {
     if (value === null) {
         return null;
@@ -204,11 +208,22 @@ function parseFocusRequestRow(value: unknown): WorldFocusRequest | null {
         throw new Error("focus-request");
     }
     const o = value as Record<string, unknown>;
-    if (!hasExactKeys(o, ["id", "target", "rev", "cause", "out", "ws", "cmdSeq", "afterShown"])) {
+    const kind = o["kind"];
+    if (kind !== "window" && kind !== "clear") {
+        throw new Error("focus-request-kind");
+    }
+    if (kind === "window") {
+        if (!hasExactKeys(o, ["id", "kind", "target", "rev", "cause", "out", "ws", "cmdSeq", "afterShown"])) {
+            throw new Error("focus-request-keys");
+        }
+        if (!isOpaqueId(o["target"])) {
+            throw new Error("focus-request-shape");
+        }
+    } else if (!hasExactKeys(o, ["id", "kind", "rev", "cause", "out", "ws", "cmdSeq", "afterShown"])) {
         throw new Error("focus-request-keys");
     }
     if (
-        !isOpaqueId(o["id"]) || !isOpaqueId(o["target"]) ||
+        !isOpaqueId(o["id"]) ||
         typeof o["rev"] !== "string" || !isCanonicalU64(o["rev"] as string) ||
         typeof o["cause"] !== "string" || !FOCUS_CAUSES.has(o["cause"] as string) ||
         !isOpaqueId(o["out"]) || !isOpaqueId(o["ws"])
@@ -224,12 +239,15 @@ function parseFocusRequestRow(value: unknown): WorldFocusRequest | null {
     if (afterShown !== null && !explicit) {
         throw new Error("focus-request-aftershown-non-explicit");
     }
-    return {
-        id: o["id"] as string, target: o["target"] as string, rev: o["rev"] as string,
+    const base = {
+        id: o["id"] as string, rev: o["rev"] as string,
         cause: o["cause"] as WorldFocusRequest["cause"],
         out: o["out"] as string, ws: o["ws"] as string,
         cmdSeq, afterShown,
     };
+    return kind === "window"
+        ? { kind, target: o["target"] as string, ...base }
+        : { kind, ...base };
 }
 
 const UNDERLAY_HIDE_REASONS = new Set([

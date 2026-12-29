@@ -494,7 +494,15 @@ fn fresh_admission_focus_is_at_most_once() {
         ),
     );
     let request = second.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", second.state_revision));
     assert_eq!(request.issued_revision, second.state_revision);
     assert_eq!(
@@ -566,7 +574,15 @@ fn send_follow_and_stay_commit_window_transfers() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -2139,7 +2155,15 @@ fn directional_focus_crosses_outputs_with_explicit_effect() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -2404,7 +2428,15 @@ fn numbered_send_trailing_path_creates_and_commits_immediately() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -2993,7 +3025,15 @@ fn numbered_send_trailing_create_stages_fresh_target_and_commits() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -3114,7 +3154,15 @@ fn numbered_follow_selects_target_view_and_stay_keeps_source() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -3172,7 +3220,15 @@ fn numbered_follow_selects_target_view_and_stay_keeps_source() {
     );
     assert_eq!(request.cmd_seq, Some(12));
     assert_eq!(request.after_shown, None);
-    assert_ne!(request.target.0, "win-b");
+    assert_ne!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let member = window_row(&stayed, "win-b");
     assert_eq!(
         (member.output.0.as_str(), member.workspace.as_str()),
@@ -3298,7 +3354,15 @@ fn numbered_follow_fans_out_views_in_shared_mode() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -5183,7 +5247,15 @@ fn cross_output_follow_ineligible_moves_view_without_binding() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", followed.state_revision));
     assert_eq!(request.issued_revision, followed.state_revision);
     assert_eq!(

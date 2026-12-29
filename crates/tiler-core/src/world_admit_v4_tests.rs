@@ -1392,7 +1392,7 @@ fn over_cap_shown(
 fn over_cap_request(shown: AfterShown) -> FocusRequest {
     FocusRequest {
         id: "focus-1".to_owned(),
-        target: WindowId("win-a".to_owned()),
+        target: crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned())),
         issued_revision: 1,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId("out-a".to_owned()),
@@ -1410,7 +1410,7 @@ fn after_shown_cap_helper_pins_each_lane() {
     assert_eq!(
         validate_focus_request_reason(&Some(FocusRequest {
             id: "focus-1".to_owned(),
-            target: WindowId("win-a".to_owned()),
+            target: crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned())),
             issued_revision: 1,
             cause: FocusRequestCause::ExplicitCommand,
             output: OutputId("out-a".to_owned()),
@@ -3372,7 +3372,7 @@ fn after_shown_selected_departing_must_be_disjoint() {
     };
     let request = |selected: Vec<AfterShownScope>, departing: Vec<AfterShownScope>| FocusRequest {
         id: "focus-1".to_owned(),
-        target: WindowId("win-a".to_owned()),
+        target: crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned())),
         issued_revision: 1,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId("out-a".to_owned()),
@@ -3879,7 +3879,9 @@ fn f4_pre_inspection_not_admitted_distinguishes_preflight_invalid_batch_and_repl
     let reply = accepted_reply(2, res_good.outcome);
     assert_eq!(
         reply.focus_request.as_ref().map(|f| &f.target),
-        Some(&WindowId("win-b".to_owned()))
+        Some(&crate::world_report::FocusTarget::Window(WindowId(
+            "win-b".to_owned()
+        )))
     );
     let win_b = reply
         .windows

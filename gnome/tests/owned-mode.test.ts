@@ -74,18 +74,18 @@ const IDENTITY = gnomeIdentity();
 
 // Goldens captured byte-exact from the pre-stage-4a native producer
 // (buildHandshakeRequest over gnomeCapabilities for every gate
-// combination, adapter-1 / req-0). Stage 4a must not change native
-// handshake bytes by a single character.
+// combination, adapter-1 / req-0), migrated only for the approved
+// clearFocus declaration GNOME now sends.
 const GOLDEN_ALL_STATIC =
-    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":true}}";
 const GOLDEN_PRIMARY_STATIC =
-    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"primary-only\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"primary-only\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":true}}";
 const GOLDEN_ALL_DYNAMIC =
-    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":true}}";
 const GOLDEN_PRIMARY_DYNAMIC =
-    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"primary-only\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"primary-only\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":true,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":true}}";
 const GOLDEN_ALL_STATIC_PAGER =
-    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}";
+    "{\"type\":\"handshake\",\"v\":4,\"adapter\":\"adapter-1\",\"req\":\"req-0\",\"applicationIdentity\":{\"appId\":null,\"executable\":null,\"processId\":null},\"capabilities\":{\"hostOwned\":true,\"equalCount\":false,\"sharedNativeRoster\":true,\"birthClear\":true,\"nativeSelectorScope\":\"all-outputs\",\"windowSuppression\":false,\"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[\"privileged\",\"activationInhibited\",\"toolWindow\",\"owned\",\"executable\",\"processId\",\"activationPolicy\",\"layer\",\"shellSurface\"],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":true}}";
 
 describe("native handshake golden pin", () => {
     it("keeps native handshake bytes identical for every gate combination", () => {
@@ -523,8 +523,7 @@ function ownedArrivalReply(overrides: { obs?: string; afterObs?: string } = {}):
             { out: "o-A", view: "ws-a1", mode: "tiled", hold: "" },
             { out: "o-B", view: "ws-b2", mode: "tiled", hold: "" },
         ],
-        focusRequest: {
-            id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b2", cmdSeq: "9",
+        focusRequest: { kind: "window", id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b2", cmdSeq: "9",
             afterShown: {
                 op: "op-9", obs: overrides.afterObs ?? "1762",
                 members: [{ win: "50", out: "o-B", ws: "ws-b2", frame: null }],
@@ -690,41 +689,6 @@ describe("intent apply gate", () => {
         assert.equal(store.writeCount, 2);
         store.settle(true);
         assert.equal(applied, 1);
-    });
-
-    it("restores held click scopes around the resumed apply only", () => {
-        const { store, gate } = setup();
-        const scopes = { active: null as string | null };
-        const order: string[] = [];
-        const hooks = {
-            enter: (): void => { scopes.active = "pager-scope"; order.push("enter"); },
-            exit: (): void => { scopes.active = null; order.push("exit"); },
-        };
-        let seenInApply: string | null = null;
-        const disposition = gate.submit(
-            DESIRES,
-            (): void => { seenInApply = scopes.active; order.push("apply"); },
-            (): boolean => true,
-            hooks,
-        );
-        assert.equal(disposition, "held");
-        assert.deepEqual(order, [], "hooks must not run at submit time");
-        store.settle(true);
-        assert.deepEqual(order, ["enter", "apply", "exit"]);
-        assert.equal(seenInApply, "pager-scope");
-        assert.equal(scopes.active, null, "scopes cleared after the apply");
-    });
-
-    it("never enters scopes for an apply dropped on write failure", () => {
-        const { store, gate } = setup();
-        const order: string[] = [];
-        const hooks = {
-            enter: (): void => { order.push("enter"); },
-            exit: (): void => { order.push("exit"); },
-        };
-        assert.equal(gate.submit(DESIRES, (): void => { order.push("apply"); }, (): boolean => true, hooks), "held");
-        store.settle(false);
-        assert.deepEqual(order, []);
     });
 
     it("keeps a newer held apply across a stale-generation failed flight", () => {

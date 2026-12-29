@@ -160,6 +160,7 @@ fn fixture_caps() -> HostCapabilities {
         detached_fullscreen_view: false,
         non_overlay_pager: false,
         native_dynamic_roster: false,
+        clear_focus: false,
     }
 }
 
@@ -577,6 +578,7 @@ fn setting_name_utf8_bounds_and_unknown_name_diagnostics_round_trip() {
         detached_fullscreen_view: false,
         non_overlay_pager: false,
         native_dynamic_roster: false,
+        clear_focus: false,
     };
     let reply = SettingsState::default().process(&request, &capabilities);
     assert_eq!(reply.diagnostics.len(), 21);
@@ -756,6 +758,7 @@ fn primary_only_selector_round_trips_typed_and_unknown_tokens_refuse() {
             non_overlay_pager: true,
             native_dynamic_roster: false,
             unavailable_facts: vec![FactName::Executable],
+            clear_focus: false,
         },
     };
     let wire = fixture_text("handshake-primary-only");
@@ -963,7 +966,8 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
             "above": false,
             "warp": false,
             "tiledFloatTransfer": false,
-            "unavailableFacts": []
+            "unavailableFacts": [],
+            "clearFocus": false
         }
     });
     let hs_reply: serde_json::Value = serde_json::from_str(

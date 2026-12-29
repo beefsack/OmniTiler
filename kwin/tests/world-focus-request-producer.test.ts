@@ -397,7 +397,7 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     assert.deepEqual(closes[3], closes[0], "third re-emission is identical");
     const issued = firstReq;
     assert.equal(issued.cause, opts.cause, "typed core cause, never inferred");
-    assert.equal(issued.target, opts.target, "frozen target exact");
+    assert.equal((issued.kind === "window" ? issued.target : ""), opts.target, "frozen target exact");
     assert.equal(issued.cmdSeq ?? null, opts.cmdSeq, "command correlation exact");
     if (opts.expectArrival) {
         assert.ok(issued.afterShown !== null && issued.afterShown !== undefined, "selection-backed request carries frozen arrival deps");
@@ -588,17 +588,17 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     const viewWritesBefore = h.viewWrites.length;
     const first = countingApply(latest);
     assert.equal(first.effects, 1, "latest publication dispatches exactly once");
-    assert.deepEqual(focusCalls, [issued.target], "one native setter names the frozen target");
+    assert.deepEqual(focusCalls, [(issued.kind === "window" ? issued.target : "")], "one native setter names the frozen target");
     assert.deepEqual(appliedRevs, [revs[3]], "only the latest publication reached apply");
     const rows = state.focusFeedbacksForReport();
     assert.equal(rows.length, 1, "one raw feedback row");
     assert.equal(rows[0]?.id, issued.id, "feedback id preserved");
-    assert.equal(rows[0]?.target, issued.target, "feedback target preserved");
+    assert.equal(rows[0]?.target, (issued.kind === "window" ? issued.target : ""), "feedback target preserved");
     assert.equal(rows[0]?.rev, issued.rev, "feedback carries the immutable issuing rev, not the publication rev");
     assert.deepEqual(rows[0]?.disposition, { kind: "called", setter: "accepted" }, "truthful raw disposition");
     assert.equal(rows[0] && "reason" in rows[0] ? rows[0].reason : undefined, "", "ordinary call carries no reason");
     assert.equal(rows[0]?.pre, report.focused, "truthful raw pre from the genuine report");
-    assert.equal(rows[0]?.post, issued.target, "truthful raw post");
+    assert.equal(rows[0]?.post, (issued.kind === "window" ? issued.target : ""), "truthful raw post");
     assert.equal(rows[0]?.foregroundProven, true, "fresh post proves the target");
     assert.equal(rows[0]?.attemptMs, latest.clock, "write stamp is the latest broker clock");
     if (opts.expectArrival) {
@@ -626,7 +626,7 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     assert.equal(second.effects, 0, "first redelivery is duplicate-spent");
     const third = countingApply(latest);
     assert.equal(third.effects, 0, "second redelivery is duplicate-spent");
-    assert.deepEqual(focusCalls, [issued.target], "still exactly one native setter overall");
+    assert.deepEqual(focusCalls, [(issued.kind === "window" ? issued.target : "")], "still exactly one native setter overall");
     assert.equal(state.focusFeedbacksForReport().length, 1, "still one feedback row");
     assert.equal(h.viewWrites.length, viewWritesBefore + Number(opts.expectArrival), "redeliveries never rewrite the selector");
     // Null envelope retires through the actual accounting path. The
@@ -639,12 +639,12 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     // Sync the genuine fake foreground to the mock focus result. The roster
     // selector already changed the live surface inside the same apply.
     try {
-        (h.workspace as { activeWindow: unknown }).activeWindow = winById(h, issued.target);
+        (h.workspace as { activeWindow: unknown }).activeWindow = winById(h, (issued.kind === "window" ? issued.target : ""));
     } catch (error) {
         void error;
-        h.activeRef = winById(h, issued.target);
+        h.activeRef = winById(h, (issued.kind === "window" ? issued.target : ""));
     }
-    assert.equal(h.activeRef?.internalId, issued.target, "fake native foreground names the spent target");
+    assert.equal(h.activeRef?.internalId, (issued.kind === "window" ? issued.target : ""), "fake native foreground names the spent target");
     // Same-consumer settle: a fresh report built via the genuine
     // production capture and encoder carries the actual feedback rows and
     // the truthful target observation to the core, which retires the
@@ -681,7 +681,7 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
         isFloating: () => false,
     });
     assert.ok(settleObs !== null, "genuine settlement capture reads");
-    assert.equal(settleObs.focusedGlobal, issued.target, "truthful target observation reaches the core");
+    assert.equal(settleObs.focusedGlobal, (issued.kind === "window" ? issued.target : ""), "truthful target observation reaches the core");
     assert.equal(settleObs.foregroundKnown, true, "settlement proves the foreground");
     const inner = buildWorldReportV4InnerJson({
         focusChanges: null,
@@ -698,7 +698,7 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     assert.ok(inner !== null, "genuine production encoder spells the settlement report");
     const innerValue = JSON.parse(inner) as Record<string, unknown>;
     assert.deepEqual(innerValue["rosterFeedback"], roster.feedback, "settlement carries the actual roster feedback");
-    assert.equal(innerValue["focused"], issued.target, "settlement bytes carry the truthful target");
+    assert.equal(innerValue["focused"], (issued.kind === "window" ? issued.target : ""), "settlement bytes carry the truthful target");
     assert.equal(
         innerValue["cursorHit"] ?? null,
         innerValue["cursorWindow"] ?? null,
@@ -707,7 +707,7 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     const sentFeedback = innerValue["focusFeedback"] as Array<Record<string, unknown>>;
     assert.equal(sentFeedback.length, 1, "settlement bytes carry the actual feedback row");
     assert.equal(sentFeedback[0]?.["id"], issued.id, "settled feedback id exact");
-    assert.equal(sentFeedback[0]?.["target"], issued.target, "settled feedback target exact");
+    assert.equal(sentFeedback[0]?.["target"], (issued.kind === "window" ? issued.target : ""), "settled feedback target exact");
     assert.equal(sentFeedback[0]?.["rev"], issued.rev, "settled feedback rev is the issuing rev");
     assert.deepEqual(sentFeedback[0]?.["disposition"], { kind: "called", setter: "accepted" }, "settled feedback disposition truthful");
     const settleEnvelope = JSON.parse(minted.requests[3] as string) as Record<string, unknown>;
@@ -741,7 +741,7 @@ async function proveLatestOnly(h: Harness, dispatch: number, minted: Minted, opt
     );
     assert.ok(!h.answered.has(dispatch), "production entry never received the issuing reply");
     assert.equal(h.replies.get(dispatch), undefined, "no issuing bytes were delivered");
-    assert.deepEqual(focusCalls, [issued.target], "still exactly one native setter overall");
+    assert.deepEqual(focusCalls, [(issued.kind === "window" ? issued.target : "")], "still exactly one native setter overall");
 }
 
 async function settleSinglePopulatedDesktop(h: Harness): Promise<string> {

@@ -321,7 +321,7 @@ describe("world adapter lifetime state", () => {
     it("spends retained focus requests once with float tokens and dispatch records", () => {
         const state = bound();
         assert.equal(state.observeFocusEnvelope({
-            id: "focus-1", target: "win-a", rev: "1", cause: "positive-close",
+            kind: "window", id: "focus-1", target: "win-a", rev: "1", cause: "positive-close",
             out: "out", ws: "ws1", cmdSeq: null, afterShown: null,
         }, "gen-1"), "fresh");
         assert.equal(state.spendFocus("focus-1"), true);

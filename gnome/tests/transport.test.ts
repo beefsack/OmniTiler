@@ -313,6 +313,7 @@ function capabilities(): HostCapabilities {
         detachedFullscreenView: false,
         nonOverlayPager: false,
         nativeDynamicRoster: false,
+        clearFocus: true,
         // Catalogue-ordered union of every fact GNOME cannot
         // produce (encoder emits null; broker holds undeclared
         // null facts unreadable). See conformance suite note.

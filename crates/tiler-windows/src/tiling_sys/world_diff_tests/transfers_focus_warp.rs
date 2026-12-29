@@ -469,7 +469,7 @@ fn warp_request(reply: &WorldReplyV4, point: (i32, i32)) -> tiler_core::world_re
         target: reply
             .focus_request
             .as_ref()
-            .map(|request| request.target.clone())
+            .and_then(|request| request.target.window_id().cloned())
             .unwrap_or_else(|| WindowId("w1".to_owned())),
         revision: reply.state_revision,
         output: OutputId("o1".to_owned()),

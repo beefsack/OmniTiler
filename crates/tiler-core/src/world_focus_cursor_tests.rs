@@ -270,19 +270,33 @@ fn earlier_destination_intent_then_own_target_uses_observed_target_for_toggle_fl
         &[],
     );
     let request = issued.focus_request.as_ref().expect("retained focus");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let mut capture = observe(3, roster(), "win-b");
     capture.focus_changes = Some(interval(Some(issued.state_revision), &["win-d"]));
     capture.focus_feedback.push(FocusFeedback {
         id: request.id.clone(),
-        target: request.target.clone(),
+        target: request.target.feedback_target(),
         revision: request.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
             reason: VisibilityReason::Empty,
         },
         pre: Some(WindowId("win-a".to_owned())),
-        post: Some(request.target.clone()),
+        post: Some(
+            request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .clone(),
+        ),
         foreground_proven: true,
         attempt_ms: 0,
         arrival: Vec::new(),
@@ -385,7 +399,18 @@ fn directional_then_toggle_float_uses_new_fifo_target_without_native_activation(
     );
     assert_not_rejected(&settled[0].disposition, "directional focus");
     assert_not_rejected(&settled[1].disposition, "implicit float");
-    assert_eq!(reply.focus_request.as_ref().unwrap().target.0, "win-b");
+    assert_eq!(
+        reply
+            .focus_request
+            .as_ref()
+            .unwrap()
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert!(
         reply
             .windows
@@ -544,7 +569,15 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
     // Focus never publishes as one-shot effects on the v4 wire: the
     // retained request is the authority.
     let pending = setup.focus_request.clone().expect("focus B retained");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(pending.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(
         engine.tx(|tx| tx.execution_subject()),
@@ -555,7 +588,15 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
     // retained target survives with the identical id.
     let (held, _) = run_batched(&mut engine, &observe(3, windows(), "win-a"), &[]);
     let again = held.focus_request.clone().expect("pending B survives");
-    assert_eq!(again.target.0, "win-b");
+    assert_eq!(
+        again
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(again.id, pending.id, "re-emission never changes the id");
     assert_eq!(
         engine.tx(|tx| tx.execution_subject()),
@@ -574,7 +615,13 @@ fn cursor_focus_then_nonfocus_survives_and_implicit_acts_on_cursor() {
     assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
     let superseded = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(
-        superseded.target.0, "win-a",
+        superseded
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a",
         "implicit subject must be cursor B, not stale native A"
     );
     assert_ne!(superseded.id, pending.id);
@@ -613,7 +660,15 @@ fn cursor_refused_nonfocus_never_cancels_pending() {
         .focus_request
         .clone()
         .expect("pending B survives refusal");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         engine.tx(|tx| tx.execution_subject()),
         Some(WindowId("win-b".to_owned())),
@@ -637,7 +692,15 @@ fn cursor_refused_nonfocus_never_cancels_pending() {
         .focus_request
         .clone()
         .expect("pending B survives op refusal");
-    assert_eq!(still.target.0, "win-b");
+    assert_eq!(
+        still
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(still.id, pending.id);
 }
 
@@ -771,7 +834,15 @@ fn batched_focus_then_refused_send_stay_keeps_pending_focus() {
         .focus_request
         .clone()
         .expect("refused send cancels nothing");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         engine.tx(|tx| tx.execution_subject()),
         Some(WindowId("win-b".to_owned())),
@@ -798,7 +869,15 @@ fn batched_focus_then_send_follow_keeps_pending_focus() {
         .focus_request
         .clone()
         .expect("send with follow keeps pending focus on B");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
 }
 
 fn toggle_max_current() -> WorldCommand {
@@ -891,10 +970,12 @@ fn stay_send_unavailable_pending_sole_then_implicit_refuses() {
         &[],
     );
     assert_eq!(
-        minted
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        minted.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-x"),
         "setup: explicit focus on win-x retains a pending request: {:?}",
         minted.focus_request
@@ -985,10 +1066,12 @@ fn stay_send_unavailable_pending_survivor_then_implicit_acts_on_survivor() {
         &[],
     );
     assert_eq!(
-        minted
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        minted.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-x"),
         "setup: pending on win-x retained: {:?}",
         minted.focus_request
@@ -1179,7 +1262,7 @@ fn batched_focus_send_stay_does_not_resurrect_prior_pending() {
     let prior = engine
         .tx(|tx| tx.world.focus.pending_focus.clone())
         .expect("prior pending on C");
-    assert_eq!(prior.target.0, "win-c");
+    assert_eq!(prior.window_id().expect("window target").0, "win-c");
     let (reply, settlements) = run_batched(
         &mut engine,
         &report(6, abc(), "win-a", Some(30), Some(focus_cmd("win-b"))),
@@ -1348,7 +1431,13 @@ fn batched_focus_send_stay_hover_not_trailing_dependent() {
         }
         let (reply, settlements) = run_batched(&mut engine, &batch_report, &queued);
         assert_not_rejected(disposition_of(&settlements, 21), "stay-send B");
-        reply.focus_request.map(|req| req.target.0)
+        reply.focus_request.map(|req| {
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+        })
     }
     let without_trailing = batch(false);
     let with_trailing = batch(true);
@@ -1378,12 +1467,20 @@ fn cursor_refused_pending_resets_to_observed_not_abandoned() {
         &[],
     );
     let pending = setup.focus_request.clone().expect("focus B retained");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     // Correlated refusal for the exact pending tuple retires it.
     let mut refused = observe(3, windows(), "win-a");
     refused.focus_feedback = vec![FocusFeedback {
         id: pending.id.clone(),
-        target: WindowId("win-b".to_owned()),
+        target: Some(WindowId("win-b".to_owned())),
         revision: pending.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Refused,
@@ -1426,7 +1523,12 @@ fn cursor_refused_pending_resets_to_observed_not_abandoned() {
     assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
     let next = moved.focus_request.clone().expect("new decision retained");
     assert_eq!(
-        next.target.0, "win-b",
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b",
         "implicit subject after refusal must be observed A, not abandoned B"
     );
 }
@@ -1849,7 +1951,15 @@ fn pending_live_empty_cursor_guards_implicit_subject() {
         .focus_request
         .clone()
         .expect("held-scope explicit focus is retained");
-    assert_eq!(pending.target.0, "win-n");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(
         pending_engine.world.focus.logical_focus_cursor, None,
         "fail-closed canonical record leaves the cursor slot empty",
@@ -1883,7 +1993,15 @@ fn pending_live_empty_cursor_guards_implicit_subject() {
     let still = pending_engine
         .tx(|tx| tx.pending_focus_request())
         .expect("retained request stays live across the refusal");
-    assert_eq!(still.target.0, "win-n");
+    assert_eq!(
+        still
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(still.id, pending.id);
 }
 
@@ -1901,7 +2019,15 @@ fn logical_cursor_wins_over_divergent_observed() {
         &[],
     );
     let pending = setup.focus_request.clone().expect("focus B retained");
-    assert_eq!(pending.target.0, "win-b");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let (held, _) = run_batched(&mut engine, &observe(3, windows(), "win-a"), &[]);
     assert!(held.focus_request.is_some(), "pending B survives");
     assert_eq!(
@@ -1919,7 +2045,14 @@ fn logical_cursor_wins_over_divergent_observed() {
     assert_eq!(moved_settlements.len(), 1);
     assert_not_rejected(&moved_settlements[0].disposition, "implicit directional");
     let next = moved.focus_request.clone().expect("new decision retained");
-    assert_eq!(next.target.0, "win-a");
+    assert_eq!(
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_ne!(next.id, pending.id, "cursor path supersedes with a new id");
 }
 
@@ -2017,7 +2150,15 @@ fn gap_held_incomplete_then_focus_acts_on_recovered_foreground() {
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "gap focus probe");
     let next = moved.focus_request.clone().expect("new decision retained");
-    assert_eq!(next.target.0, "win-a", "observed rightward probe from B");
+    assert_eq!(
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a",
+        "observed rightward probe from B"
+    );
     assert_eq!(next.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(next.cmd_seq, Some(7));
     assert_eq!(next.id, "focus-5");
@@ -2050,7 +2191,12 @@ fn gap_held_incomplete_then_move_acts_on_recovered_foreground() {
     );
     assert!(
         reply.focus_request.as_ref().is_some_and(|row| {
-            row.target.0 == "win-b"
+            row.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+                == "win-b"
                 && row.cause == FocusRequestCause::ExplicitCommand
                 && row.cmd_seq == Some(7)
                 && row.id == "focus-5"
@@ -2121,7 +2267,15 @@ fn send_follow_satisfies_at_next_observation_and_changed_focus_runs_new_baseline
         &[],
     );
     let pending = sent.focus_request.clone().expect("send-follow retains");
-    assert_eq!(pending.target.0, "win-a");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(pending.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(pending.cmd_seq, Some(11));
     assert_eq!(pending.id, "focus-2");
@@ -2143,7 +2297,15 @@ fn send_follow_satisfies_at_next_observation_and_changed_focus_runs_new_baseline
     assert_eq!(settlements.len(), 1);
     assert_not_rejected(&settlements[0].disposition, "implicit after change");
     let next = moved.focus_request.clone().expect("new decision retained");
-    assert_eq!(next.target.0, "win-b", "observed rightward probe from S");
+    assert_eq!(
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b",
+        "observed rightward probe from S"
+    );
 }
 
 /// Held domain with a live bound baseline: B/C live, native moves B -> C
@@ -2199,7 +2361,15 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     held_mint.screens[0].complete = false;
     let (minted, _) = run_batched(&mut engine, &held_mint, &[]);
     let pending = minted.focus_request.clone().expect("held explicit retains");
-    assert_eq!(pending.target.0, "win-n");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(pending.cause, FocusRequestCause::ExplicitCommand);
     // The same held baseline with no command keeps N and restores the
     // cursor to N even while held: the preserve slot has no hold gate.
@@ -2208,7 +2378,10 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     let (kept, _) = run_batched(&mut engine, &held_same, &[]);
     assert_eq!(
         kept.focus_request.clone().map(|row| (row.target, row.id)),
-        Some((WindowId("win-n".to_owned()), pending.id.clone())),
+        Some((
+            crate::world_report::FocusTarget::Window(WindowId("win-n".to_owned())),
+            pending.id.clone(),
+        )),
         "held repeat keeps the identical row; got {:?}",
         kept.focus_request
     );
@@ -2240,7 +2413,10 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
             .focus_request
             .clone()
             .map(|row| (row.target, row.id)),
-        Some((WindowId("win-n".to_owned()), pending.id.clone())),
+        Some((
+            crate::world_report::FocusTarget::Window(WindowId("win-n".to_owned())),
+            pending.id.clone(),
+        )),
         "held refusal retains the identical row; got {:?}",
         after_move.focus_request
     );
@@ -2271,7 +2447,15 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
         "repeated same-target held focus must keep matching cursor N"
     );
     let repeated = after_repeat.focus_request.expect("new explicit decision");
-    assert_eq!(repeated.target.0, "win-n");
+    assert_eq!(
+        repeated
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(repeated.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(repeated.cmd_seq, Some(3));
     assert_eq!(repeated.issued_revision, 6);
@@ -2286,7 +2470,15 @@ fn held_live_baseline_newcomer_restores_cursor_and_probes_act_from_it() {
     assert_eq!(focus_settlements.len(), 1);
     assert_not_rejected(&focus_settlements[0].disposition, "cleared focus probe");
     let next = after_focus.focus_request.clone().expect("new decision");
-    assert_eq!(next.target.0, "win-c", "observed leftward probe from N");
+    assert_eq!(
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c",
+        "observed leftward probe from N"
+    );
     assert_eq!(next.cause, FocusRequestCause::ExplicitCommand);
     assert_ne!(next.id, pending.id, "focus probe supersedes with a new id");
     let toggle = WorldCommand::ToggleMaximize {
@@ -2343,7 +2535,15 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     held_mint.screens[0].complete = false;
     let (minted, _) = run_batched(&mut engine, &held_mint, &[]);
     let pending = minted.focus_request.clone().expect("held explicit retains");
-    assert_eq!(pending.target.0, "win-n");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     let held_n = || HeldWindowRow {
         window: WindowId("win-n".to_owned()),
         ordinal: 0,
@@ -2442,7 +2642,15 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     // admission row for the same target, and the subject restores to N.
     let (recovered, _) = run_batched(&mut engine, &observe(7, live.clone(), "win-c"), &[]);
     let readmitted = recovered.focus_request.clone().expect("recovery retains N");
-    assert_eq!(readmitted.target.0, "win-n");
+    assert_eq!(
+        readmitted
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(readmitted.cause, FocusRequestCause::AutomaticAdmission);
     assert_eq!(readmitted.id, "focus-7");
     assert_eq!(
@@ -2459,7 +2667,15 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
     assert_eq!(act_settlements.len(), 1);
     assert_not_rejected(&act_settlements[0].disposition, "recovery probe");
     let next = acted.focus_request.clone().expect("new decision");
-    assert_eq!(next.target.0, "win-c", "observed leftward probe from N");
+    assert_eq!(
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c",
+        "observed leftward probe from N"
+    );
     // Target equality retires the superseding row.
     let retired = run_batched(&mut engine, &observe(9, live.clone(), "win-c"), &[]).0;
     assert_eq!(
@@ -2474,7 +2690,15 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
         &[],
     );
     let pending2 = reminted.focus_request.clone().expect("re-mint retains N");
-    assert_eq!(pending2.target.0, "win-n");
+    assert_eq!(
+        pending2
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     let mut close_n = report(
         11,
         vec![fact("win-b", "out-a", 100), fact("win-c", "out-a", 200)],
@@ -2497,7 +2721,15 @@ fn held_absent_target_retains_row_with_empty_cursor_until_live_recovery() {
         &[],
     );
     assert_eq!(
-        reminted2.focus_request.clone().expect("re-mint").target.0,
+        reminted2
+            .focus_request
+            .clone()
+            .expect("re-mint")
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-n"
     );
     let changed_user = run_batched(&mut engine, &observe(13, live.clone(), "win-b"), &[]).0;
@@ -2592,7 +2824,15 @@ fn unavailable_pending_same_batch_refuses_then_newer_report_acts_on_observed_and
         .focus_request
         .clone()
         .expect("held explicit focus retains");
-    assert_eq!(pending.target.0, "win-n");
+    assert_eq!(
+        pending
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(pending.issued_revision, 2);
     assert_eq!(pending.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(pending.cmd_seq, Some(1));
@@ -2882,7 +3122,12 @@ fn same_batch_focus_decision_blocks_fallback_even_with_older_unavailable_pending
     r2.held_windows = vec![held_row("win-h", 0)];
     let (minted_x, _) = run_batched(&mut engine, &r2, &[]);
     assert_eq!(
-        minted_x.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        minted_x.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-x")
     );
 
@@ -2927,7 +3172,12 @@ fn same_batch_focus_decision_blocks_fallback_even_with_older_unavailable_pending
         trailing.disposition
     );
     assert_eq!(
-        minted_n.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        minted_n.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-n")
     );
     assert_eq!(engine.world.focus.logical_focus_cursor, None);
@@ -3136,10 +3386,12 @@ fn send_follow_effect_preserves_command_focus_cursor() {
         reply_follow.windows
     );
     assert_eq!(
-        reply_follow
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        reply_follow.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a"),
         "post-batch drain_focus_candidates retains SendRelative's explicit focus winner"
     );
@@ -3220,10 +3472,12 @@ fn send_stay_effect_preserves_command_focus_cursor() {
         reply_stay.windows
     );
     assert_eq!(
-        reply_stay
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        reply_stay.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-c"),
         "post-batch drain_focus_candidates retains SendRelative's source-survivor winner"
     );
@@ -3300,10 +3554,12 @@ fn move_directional_effect_preserves_command_focus_cursor() {
         reply_move.windows
     );
     assert_eq!(
-        reply_move
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        reply_move.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a"),
         "post-batch drain_focus_candidates retains MoveDirectional's mover focus winner"
     );
@@ -3377,10 +3633,12 @@ fn failed_record_command_focus_clears_prior_cursor() {
         settlements[2].disposition
     );
     assert_eq!(
-        reply
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        reply.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-n")
     );
     assert_eq!(engine.world.focus.logical_focus_cursor, None);
@@ -3484,10 +3742,12 @@ fn perpendicular_descent_both_histories_abc_vs_bac() {
     );
     assert_not_rejected(&settlements[0].disposition, "focus left abc");
     assert_eq!(
-        reply_abc
-            .focus_request
-            .as_ref()
-            .map(|r| r.target.0.as_str()),
+        reply_abc.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "H[V[A,B],C*] with A,B,C history must descend left to B"
     );
@@ -3515,10 +3775,12 @@ fn perpendicular_descent_both_histories_abc_vs_bac() {
     );
     assert_not_rejected(&settlements[0].disposition, "focus left bac");
     assert_eq!(
-        reply_bac
-            .focus_request
-            .as_ref()
-            .map(|r| r.target.0.as_str()),
+        reply_bac.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a"),
         "H[V[A,B],C*] with B,A,C history must descend left to A"
     );
@@ -3598,7 +3860,12 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
     );
     assert_not_rejected(&settlements[0].disposition, "nested focus left");
     assert_eq!(
-        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-d"),
         "perpendicular V picks H2 (MRU win-a), parallel H2 Left stays on bordering edge win-d"
     );
@@ -3624,7 +3891,12 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
     );
     assert_not_rejected(&settlements_b[0].disposition, "nested focus left flip");
     assert_eq!(
-        reply_b.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        reply_b.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "flipping MRU in V to win-b must descend left to win-b"
     );
@@ -3669,10 +3941,12 @@ fn perpendicular_descent_no_history_fallback_and_nested() {
         "nested perp-into-perp down",
     );
     assert_eq!(
-        reply_perp
-            .focus_request
-            .as_ref()
-            .map(|r| r.target.0.as_str()),
+        reply_perp.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-e"),
         "perpendicular-into-perpendicular Down from win-d into H3[win-b, win-e] must pick MRU win-e"
     );
@@ -3728,7 +4002,12 @@ fn perpendicular_descent_explicit_focus_command_and_rejected_observation() {
         "focus left after explicit Focus",
     );
     assert_eq!(
-        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a"),
         "explicit Focus(win-a) must update perpendicular descent history"
     );
@@ -3767,7 +4046,15 @@ fn perpendicular_descent_accepted_hover_focus_updates_history() {
     hover_report.cursor_hit = Some(WindowId("win-a".to_owned()));
     let (hover_reply, _) = run_batched(&mut eng, &hover_report, &[]);
     let hover_req = hover_reply.focus_request.expect("hover focus request");
-    assert_eq!(hover_req.target.0, "win-a");
+    assert_eq!(
+        hover_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(hover_req.cause, FocusRequestCause::FocusFollowsCursor);
     assert_eq!(
         eng.world.focus.logical_focus_cursor,
@@ -3800,10 +4087,12 @@ fn perpendicular_descent_accepted_hover_focus_updates_history() {
         "focus left after accepted hover before host confirmation",
     );
     assert_eq!(
-        pre_confirm_reply
-            .focus_request
-            .as_ref()
-            .map(|r| r.target.0.as_str()),
+        pre_confirm_reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a"),
         "accepted hover focus must update perpendicular descent history BEFORE host confirms hover"
     );
@@ -3847,7 +4136,15 @@ fn perpendicular_descent_accepted_hover_not_overwritten_by_lagging_foreground() 
     hover_report.cursor_hit = Some(WindowId("win-d".to_owned()));
     let (hover_reply, _) = run_batched(&mut eng, &hover_report, &[]);
     let hover_req = hover_reply.focus_request.expect("hover focus request");
-    assert_eq!(hover_req.target.0, "win-d");
+    assert_eq!(
+        hover_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-d"
+    );
     assert_eq!(hover_req.cause, FocusRequestCause::FocusFollowsCursor);
 
     // Next report STILL carries lagging native focused_global = "win-c" (hover
@@ -3876,7 +4173,12 @@ fn perpendicular_descent_accepted_hover_not_overwritten_by_lagging_foreground() 
         "focus right after unconfirmed hover",
     );
     assert_eq!(
-        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-d"),
         "lagging native foreground must not overwrite accepted hover in perpendicular descent history"
     );
@@ -4066,10 +4368,12 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
         "focus left after float MRU",
     );
     assert_eq!(
-        float_reply
-            .focus_request
-            .as_ref()
-            .map(|r| r.target.0.as_str()),
+        float_reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "floated MRU win-d must be pruned so Left falls through to next MRU win-b"
     );
@@ -4147,10 +4451,12 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
         "focus left after moved MRU",
     );
     assert_eq!(
-        move_reply
-            .focus_request
-            .as_ref()
-            .map(|r| r.target.0.as_str()),
+        move_reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a"),
         "moved MRU win-b must be pruned so Left falls through to remaining MRU win-a"
     );
@@ -4649,7 +4955,7 @@ fn implicit_command_refuses_when_focus_genuinely_unknown() {
     );
 }
 
-fn batch_empty_engine(focus_follows: bool, warp: bool) -> WorldEngine {
+fn batch_empty_engine(focus_follows: bool, warp: bool, clear_focus: bool) -> WorldEngine {
     WorldEngine::new_test_bound_with_initial_settings(
         "gen-1",
         "adapter-1",
@@ -4660,6 +4966,7 @@ fn batch_empty_engine(focus_follows: bool, warp: bool) -> WorldEngine {
             above: true,
             window_suppression: true,
             warp,
+            clear_focus,
             ..HostCapabilities::default()
         },
         vec![
@@ -4690,8 +4997,12 @@ fn two_screen_report(
 
 /// Boot win-a on out-a and win-b on out-b with the cursor resting on
 /// win-a, returning the engine plus out-a's ring and shown workspace.
-fn batch_empty_boot(focus_follows: bool, warp: bool) -> (WorldEngine, Vec<String>, String) {
-    let mut engine = batch_empty_engine(focus_follows, warp);
+fn batch_empty_boot(
+    focus_follows: bool,
+    warp: bool,
+    clear_focus: bool,
+) -> (WorldEngine, Vec<String>, String) {
+    let mut engine = batch_empty_engine(focus_follows, warp, clear_focus);
     let mut boot = two_screen_report(1, "win-a", None, None);
     boot.cursor = Some((10, 10));
     boot.cursor_hit = Some(WindowId("win-a".to_owned()));
@@ -4750,7 +5061,7 @@ fn refused_send_unknown() -> WorldCommand {
 /// is invented), and a trailing implicit window command refuses
 /// focus-unknown instead of acting on the superseded target.
 fn batch_empty_selection_supersedes_pending_warp_impl(click: bool) {
-    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true, false);
     let empty_a = ring_a
         .iter()
         .find(|id| **id != shown_a)
@@ -4764,10 +5075,12 @@ fn batch_empty_selection_supersedes_pending_warp_impl(click: bool) {
     focus_report.pointer_activity = Some(4);
     let (minted, _) = run_batched(&mut engine, &focus_report, &[]);
     assert_eq!(
-        minted
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        minted.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "setup: pending focus on win-b"
     );
@@ -4857,7 +5170,7 @@ fn batch_empty_click_selection_changed_supersedes_pending_warp_and_refuses_trail
 /// B: an explicit focus earlier in the same batch is superseded by a
 /// later keyboard switch or click to an empty workspace in that batch.
 fn batch_empty_selection_supersedes_same_batch_focus_impl(click: bool) {
-    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false);
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, false);
     let empty_a = ring_a
         .iter()
         .find(|id| **id != shown_a)
@@ -4914,7 +5227,7 @@ fn batch_empty_click_selection_supersedes_same_batch_focus() {
 /// hover focus on win-b.
 fn batch_empty_selection_blocks_refused_hover_pass_impl(click: bool) {
     fn run_arm(empty_first: bool, click: bool) -> (Option<String>, Vec<BatchDisposition>) {
-        let (mut engine, ring_a, shown_a) = batch_empty_boot(true, false);
+        let (mut engine, ring_a, shown_a) = batch_empty_boot(true, false, false);
         let empty_a = ring_a
             .iter()
             .find(|id| **id != shown_a)
@@ -4940,7 +5253,16 @@ fn batch_empty_selection_blocks_refused_hover_pass_impl(click: bool) {
             queued.push(BatchedCommand::new(22, toggle_max_current()));
         }
         let (reply, settlements) = run_batched(&mut engine, &batch, &queued);
-        (reply.focus_request.map(|req| req.target.0), settlements)
+        (
+            reply.focus_request.map(|req| {
+                req.target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone()
+            }),
+            settlements,
+        )
     }
     let (control, control_settlements) = run_arm(false, click);
     assert!(
@@ -4995,7 +5317,7 @@ fn batch_empty_click_selection_blocks_refused_hover_pass() {
 /// on its named window while the cursor is empty, and a later explicit
 /// focus by ID re-owns the subject for trailing implicit commands.
 fn batch_empty_selection_later_explicit_focus_and_by_id_win_impl(click: bool) {
-    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false);
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, false);
     let empty_a = ring_a
         .iter()
         .find(|id| **id != shown_a)
@@ -5037,10 +5359,12 @@ fn batch_empty_selection_later_explicit_focus_and_by_id_win_impl(click: bool) {
         "implicit after later explicit focus acts on the explicit target",
     );
     assert_eq!(
-        reply
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        reply.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "later explicit focus wins the retained request"
     );
@@ -5069,7 +5393,7 @@ fn batch_empty_click_selection_later_explicit_focus_and_by_id_win() {
 /// the superseded pending target nor a persisting empty block.
 #[test]
 fn batch_empty_keyboard_selection_boundary_allows_next_report_foreground_click() {
-    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true, false);
     let empty_a = ring_a
         .iter()
         .find(|id| **id != shown_a)
@@ -5120,7 +5444,7 @@ fn batch_empty_keyboard_selection_boundary_allows_next_report_foreground_click()
 /// not positively empty, so selecting it (keyboard or click) keeps the
 /// focusless latch behaviour but must not supersede a live pending focus.
 fn batch_empty_selection_unreadable_occupied_target_keeps_pending_impl(click: bool) {
-    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true, false);
     let empty_a = ring_a
         .iter()
         .find(|id| **id != shown_a)
@@ -5193,10 +5517,12 @@ fn batch_empty_selection_unreadable_occupied_target_keeps_pending_impl(click: bo
     assert_not_rejected(disposition_of(&settlements, 20), "focus B");
     assert_not_rejected(disposition_of(&settlements, 21), "select unreadable spare");
     assert_eq!(
-        reply
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        reply.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "unreadable occupied target keeps the live pending focus"
     );
@@ -5240,7 +5566,16 @@ fn click_select(output: &str, workspace: &str) -> WorldCommand {
 /// pending/warp in the same batch (no view change is involved).
 #[test]
 fn batch_empty_click_selection_already_shown_supersedes_pending_warp() {
-    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true);
+    batch_empty_click_selection_already_shown_impl(false);
+}
+
+#[test]
+fn batch_empty_click_selection_already_shown_capable_emits_clear() {
+    batch_empty_click_selection_already_shown_impl(true);
+}
+
+fn batch_empty_click_selection_already_shown_impl(clear_capable: bool) {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, true, clear_capable);
     let empty_a = ring_a
         .iter()
         .find(|id| **id != shown_a)
@@ -5266,10 +5601,12 @@ fn batch_empty_click_selection_already_shown_supersedes_pending_warp() {
     focus_report.pointer_activity = Some(4);
     let (minted, _) = run_batched(&mut engine, &focus_report, &[]);
     assert_eq!(
-        minted
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        minted.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b"),
         "setup: pending focus on win-b"
     );
@@ -5290,11 +5627,36 @@ fn batch_empty_click_selection_already_shown_supersedes_pending_warp() {
         disposition_of(&settlements, 20),
         "already-shown empty click",
     );
-    assert!(
-        reply.focus_request.is_none(),
-        "already-shown empty click supersedes earlier pending focus; got {:?}",
-        reply.focus_request
-    );
+    if clear_capable {
+        let request = reply
+            .focus_request
+            .as_ref()
+            .expect("capable host retains the explicit clear");
+        assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+        assert_eq!(
+            request.cause,
+            crate::world_report::FocusRequestCause::ExplicitCommand
+        );
+        assert_eq!(request.cmd_seq, Some(20));
+        assert_eq!(request.after_shown, None);
+        assert_eq!(request.output.0, "out-a");
+        assert_eq!(request.workspace, empty_a);
+        assert!(
+            reply
+                .transfers
+                .iter()
+                .all(|t| t.kind != crate::world_report::TransferKind::View
+                    || t.command_seq != Some(20)),
+            "already-shown empty click writes no view for its own command; got {:?}",
+            reply.transfers
+        );
+    } else {
+        assert!(
+            reply.focus_request.is_none(),
+            "already-shown empty click supersedes earlier pending focus; got {:?}",
+            reply.focus_request
+        );
+    }
     assert!(
         reply.warp_request.is_none(),
         "already-shown empty click supersedes earlier warp; got {:?}",
@@ -5308,10 +5670,22 @@ fn batch_empty_click_selection_already_shown_supersedes_pending_warp() {
         "trailing implicit after already-shown empty click must refuse focus-unknown; got {:?}",
         disposition_of(&settlements, 21)
     );
-    assert!(
-        engine.world.focus.pending_focus.is_none(),
-        "pending slot superseded"
-    );
+    if clear_capable {
+        assert!(
+            engine
+                .world
+                .focus
+                .pending_focus
+                .as_ref()
+                .is_some_and(|pending| pending.target == crate::world_report::FocusTarget::Clear),
+            "pending slot holds the retained clear, superseding the window focus"
+        );
+    } else {
+        assert!(
+            engine.world.focus.pending_focus.is_none(),
+            "pending slot superseded"
+        );
+    }
     assert!(
         engine.world.focus.pending_warp.is_none(),
         "warp slot superseded"
@@ -5332,12 +5706,402 @@ fn batch_empty_click_selection_already_shown_supersedes_pending_warp() {
     );
 }
 
+fn clear_feedback_row(
+    id: &str,
+    target: Option<&str>,
+    revision: u64,
+    setter: crate::world_report::FrameSetter,
+    pre: Option<&str>,
+    post: Option<&str>,
+    proven: bool,
+) -> crate::world_report::FocusFeedback {
+    crate::world_report::FocusFeedback {
+        id: id.to_owned(),
+        target: target.map(|win| WindowId(win.to_owned())),
+        revision,
+        disposition: crate::world_report::FocusDisposition::Called {
+            setter,
+            reason: VisibilityReason::Empty,
+        },
+        pre: pre.map(|win| WindowId(win.to_owned())),
+        post: post.map(|win| WindowId(win.to_owned())),
+        foreground_proven: proven,
+        arrival: Vec::new(),
+        attempt_ms: 7,
+    }
+}
+
+/// Mint the retained clear by selecting out-a's empty spare on a
+/// capable host; returns the ring, the spare, and the clear request.
+fn mint_empty_selection_clear(
+    engine: &mut WorldEngine,
+    ring_a: &[String],
+    shown_a: &str,
+    empty_a: &str,
+) -> crate::world_report::FocusRequest {
+    let mut batch = two_screen_report(
+        2,
+        "win-a",
+        Some(20),
+        Some(relative_select("out-a", ring_a, shown_a, empty_a)),
+    );
+    batch.cursor = Some((10, 10));
+    batch.cursor_hit = Some(WindowId("win-a".to_owned()));
+    batch.pointer_activity = Some(4);
+    let (reply, settlements) = run_batched(
+        engine,
+        &batch,
+        &[BatchedCommand::new(21, toggle_max_current())],
+    );
+    assert_not_rejected(disposition_of(&settlements, 20), "empty select");
+    assert!(
+        matches!(
+            disposition_of(&settlements, 21),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "trailing implicit during the minting batch must refuse focus-unknown; got {:?}",
+        disposition_of(&settlements, 21)
+    );
+    let request = reply.focus_request.clone().expect("capable clear");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    assert_eq!(
+        request.cause,
+        crate::world_report::FocusRequestCause::ExplicitCommand
+    );
+    assert_eq!(request.cmd_seq, Some(20));
+    assert_eq!(request.after_shown, None);
+    assert_eq!(request.output.0, "out-a");
+    assert_eq!(request.workspace, empty_a);
+    request
+}
+
+#[test]
+fn clear_selection_suppresses_old_foreground_then_windowless_settles() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    // Later report, unchanged old foreground: the clear still owns the
+    // subject, so an implicit command refuses instead of acting on win-a.
+    let mut later = two_screen_report(3, "win-a", Some(30), Some(toggle_max_current()));
+    later.cursor = Some((10, 10));
+    later.cursor_hit = Some(WindowId("win-a".to_owned()));
+    let (reply, settlements) = run_batched(&mut engine, &later, &[]);
+    assert!(
+        matches!(
+            disposition_of(&settlements, 30),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "unchanged old foreground must not supply an implicit shortcut while clear is pending; got {:?}",
+        disposition_of(&settlements, 30)
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "clear retained for the unchanged foreground"
+    );
+    // Known windowless foreground settles the clear with no feedback.
+    let mut windowless = two_screen_report(4, "", None, None);
+    windowless.foreground_known = true;
+    let (reply, _) = run_batched(&mut engine, &windowless, &[]);
+    assert_eq!(reply.focus_request, None, "settled clear is not re-emitted");
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "known windowless foreground settles the clear without feedback"
+    );
+}
+
+#[test]
+fn clear_selection_directional_current_focus_refuses_while_pending() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let _request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    // While the clear owns the subject and the old foreground is
+    // unchanged, directional CurrentFocus neither acts on the old
+    // window nor takes the authoritative NoFocus route.
+    let mut later = two_screen_report(
+        3,
+        "win-a",
+        Some(30),
+        Some(WorldCommand::FocusDirectional {
+            window: crate::world_report::FocusDirectionalSubject::CurrentFocus,
+            direction: crate::directional::Direction::Right,
+        }),
+    );
+    later.cursor = Some((10, 10));
+    later.cursor_hit = Some(WindowId("win-a".to_owned()));
+    let (reply, settlements) = run_batched(&mut engine, &later, &[]);
+    assert!(
+        matches!(
+            disposition_of(&settlements, 30),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "directional CurrentFocus must refuse while the clear is pending; got {:?}",
+        disposition_of(&settlements, 30)
+    );
+    assert!(
+        reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|req| req.target == crate::world_report::FocusTarget::Clear),
+        "clear still pending after the refused directional"
+    );
+    assert!(
+        !engine.tx(|tx| tx.authoritative_windowless_directional_focus()),
+        "unchanged old foreground is never authoritative windowless"
+    );
+}
+
+#[test]
+fn clear_selection_refusal_releases_suppression() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    let mut refused = two_screen_report(3, "win-a", Some(30), Some(toggle_max_current()));
+    refused.cursor = Some((10, 10));
+    refused.cursor_hit = Some(WindowId("win-a".to_owned()));
+    refused.focus_feedback = vec![clear_feedback_row(
+        &request.id,
+        None,
+        request.issued_revision,
+        crate::world_report::FrameSetter::Refused,
+        Some("win-a"),
+        Some("win-a"),
+        true,
+    )];
+    let (reply, settlements) = run_batched(&mut engine, &refused, &[]);
+    assert_eq!(reply.focus_request, None, "refused clear retires");
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "refusal releases the pending clear"
+    );
+    assert_not_rejected(
+        disposition_of(&settlements, 30),
+        "implicit after refusal acts on the observed foreground again",
+    );
+}
+
+#[test]
+fn clear_selection_proven_feedback_settles_and_refocus_wins() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    let mut proven = two_screen_report(3, "", None, None);
+    proven.foreground_known = true;
+    proven.focus_feedback = vec![clear_feedback_row(
+        &request.id,
+        None,
+        request.issued_revision,
+        crate::world_report::FrameSetter::Accepted,
+        Some("win-a"),
+        None,
+        true,
+    )];
+    let (reply, _) = run_batched(&mut engine, &proven, &[]);
+    assert_eq!(reply.focus_request, None);
+    assert!(engine.world.focus.pending_focus.is_none());
+    // The user refocuses the old window after the clear: it wins and
+    // supplies the implicit subject again.
+    let mut refocused = two_screen_report(4, "win-a", Some(40), Some(toggle_max_current()));
+    refocused.cursor = Some((10, 10));
+    refocused.cursor_hit = Some(WindowId("win-a".to_owned()));
+    let (_, settlements) = run_batched(&mut engine, &refocused, &[]);
+    assert_not_rejected(
+        disposition_of(&settlements, 40),
+        "implicit after user refocus of the old window",
+    );
+}
+
+#[test]
+fn clear_selection_mismatched_feedback_is_inert() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    let mut mismatched = two_screen_report(3, "win-a", Some(30), Some(toggle_max_current()));
+    mismatched.cursor = Some((10, 10));
+    mismatched.cursor_hit = Some(WindowId("win-a".to_owned()));
+    mismatched.focus_feedback = vec![
+        clear_feedback_row(
+            &request.id,
+            Some("win-a"),
+            request.issued_revision,
+            crate::world_report::FrameSetter::Refused,
+            Some("win-a"),
+            Some("win-a"),
+            true,
+        ),
+        clear_feedback_row(
+            &request.id,
+            None,
+            request.issued_revision + 1,
+            crate::world_report::FrameSetter::Refused,
+            Some("win-a"),
+            Some("win-a"),
+            true,
+        ),
+    ];
+    let (reply, settlements) = run_batched(&mut engine, &mismatched, &[]);
+    assert!(
+        matches!(
+            disposition_of(&settlements, 30),
+            CommandDisposition::Refused(CommandRejectKind::FocusUnknown)
+        ),
+        "mismatched feedback must not release suppression; got {:?}",
+        disposition_of(&settlements, 30)
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "mismatched feedback leaves the clear pending"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear())
+    );
+}
+
+#[test]
+fn clear_selection_later_other_output_focus_supersedes() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let _request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    let later = two_screen_report(3, "win-b", None, None);
+    let (reply, _) = run_batched(&mut engine, &later, &[]);
+    assert_eq!(reply.focus_request, None, "user focus on out-b supersedes");
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn clear_selection_unknown_foreground_retires() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let _request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    // Lock/unknown foreground: the helper already reports
+    // `foreground_known == false` for an empty focus read.
+    let locked = two_screen_report(3, "", None, None);
+    assert!(!locked.foreground_known);
+    let (reply, _) = run_batched(&mut engine, &locked, &[]);
+    assert_eq!(
+        reply.focus_request, None,
+        "no clear publishes into unknown foreground"
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "unknown foreground retires the clear unproven, never as proven"
+    );
+}
+
+#[test]
+fn clear_selection_quick_away_and_back_withdraws() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let _request = mint_empty_selection_clear(&mut engine, &ring_a, &shown_a, &empty_a);
+    let mut back = two_screen_report(
+        3,
+        "win-a",
+        Some(30),
+        Some(numbered_select("out-a", &ring_a, &shown_a)),
+    );
+    back.cursor = Some((10, 10));
+    back.cursor_hit = Some(WindowId("win-a".to_owned()));
+    let (reply, _) = run_batched(&mut engine, &back, &[]);
+    assert!(
+        !matches!(
+            reply.focus_request.as_ref().map(|req| &req.target),
+            Some(crate::world_report::FocusTarget::Clear)
+        ),
+        "quick return withdraws the clear; got {:?}",
+        reply.focus_request
+    );
+    assert!(
+        !engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear()),
+        "no clear remains owed after the return"
+    );
+}
+
+#[test]
+fn clear_selection_unfocuses_fullscreen_on_other_display() {
+    let (mut engine, ring_a, shown_a) = batch_empty_boot(false, false, true);
+    let empty_a = ring_a
+        .iter()
+        .find(|id| **id != shown_a)
+        .expect("empty spare on out-a")
+        .clone();
+    let mut batch = two_screen_report(
+        2,
+        "win-b",
+        Some(20),
+        Some(relative_select("out-a", &ring_a, &shown_a, &empty_a)),
+    );
+    batch.windows[1].fullscreen = Some(true);
+    batch.cursor = Some((810, 10));
+    batch.cursor_hit = Some(WindowId("win-b".to_owned()));
+    let (reply, _) = run_batched(&mut engine, &batch, &[]);
+    assert!(
+        matches!(
+            reply.focus_request.as_ref().map(|req| &req.target),
+            Some(crate::world_report::FocusTarget::Clear)
+        ),
+        "explicit empty selection can clear focus from a fullscreen window; got {:?}",
+        reply.focus_request
+    );
+}
+
 /// Click parity, static-secondary leg: under a proved primary-only
 /// selector, clicking the empty shown workspace of the static
 /// secondary (the one click exception, with no native view write)
 /// supersedes a retained pending focus in the same batch.
 #[test]
 fn batch_empty_click_selection_static_secondary_shown_empty_supersedes_pending() {
+    batch_empty_click_selection_static_secondary_impl(false);
+}
+
+#[test]
+fn batch_empty_click_selection_static_secondary_capable_emits_clear() {
+    batch_empty_click_selection_static_secondary_impl(true);
+}
+
+fn batch_empty_click_selection_static_secondary_impl(clear_capable: bool) {
     use crate::connection::NativeSelectorScope;
     fn host_fact(window: &str, output: &str, native: &str, x: i32) -> WindowFact {
         let mut row = fact(window, output, x);
@@ -5402,6 +6166,7 @@ fn batch_empty_click_selection_static_secondary_shown_empty_supersedes_pending()
             maximize: true,
             fullscreen: true,
             warp: true,
+            clear_focus: clear_capable,
             ..HostCapabilities::default()
         },
         vec![
@@ -5432,10 +6197,12 @@ fn batch_empty_click_selection_static_secondary_shown_empty_supersedes_pending()
     focus_report.cursor_hit = Some(WindowId("win-a".to_owned()));
     let (minted, _) = run_batched(&mut engine, &focus_report, &[]);
     assert_eq!(
-        minted
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        minted.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-c"),
         "setup: pending focus on win-c"
     );
@@ -5455,11 +6222,35 @@ fn batch_empty_click_selection_static_secondary_shown_empty_supersedes_pending()
         disposition_of(&settlements, 20),
         "static secondary shown-empty click",
     );
-    assert!(
-        reply.focus_request.is_none(),
-        "static secondary empty click supersedes earlier pending focus; got {:?}",
-        reply.focus_request
-    );
+    if clear_capable {
+        let request = reply
+            .focus_request
+            .as_ref()
+            .expect("capable host retains the explicit clear");
+        assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+        assert_eq!(
+            request.cause,
+            crate::world_report::FocusRequestCause::ExplicitCommand
+        );
+        assert_eq!(request.cmd_seq, Some(20));
+        assert_eq!(request.after_shown, None);
+        assert_eq!(request.output.0, "out-b");
+        assert_eq!(request.workspace, shown_b);
+        assert!(
+            reply
+                .transfers
+                .iter()
+                .all(|t| t.kind != crate::world_report::TransferKind::View),
+            "static secondary empty click writes no view; got {:?}",
+            reply.transfers
+        );
+    } else {
+        assert!(
+            reply.focus_request.is_none(),
+            "static secondary empty click supersedes earlier pending focus; got {:?}",
+            reply.focus_request
+        );
+    }
     assert!(
         matches!(
             disposition_of(&settlements, 21),
@@ -5468,10 +6259,22 @@ fn batch_empty_click_selection_static_secondary_shown_empty_supersedes_pending()
         "trailing implicit after static empty click must refuse focus-unknown; got {:?}",
         disposition_of(&settlements, 21)
     );
-    assert!(
-        engine.world.focus.pending_focus.is_none(),
-        "pending slot superseded, not merely unpublished"
-    );
+    if clear_capable {
+        assert!(
+            engine
+                .world
+                .focus
+                .pending_focus
+                .as_ref()
+                .is_some_and(|pending| pending.target == crate::world_report::FocusTarget::Clear),
+            "pending slot holds the retained clear, not merely unpublished"
+        );
+    } else {
+        assert!(
+            engine.world.focus.pending_focus.is_none(),
+            "pending slot superseded, not merely unpublished"
+        );
+    }
     assert!(
         engine.world.focus.logical_focus_cursor.is_none(),
         "logical cursor names nothing after the static empty click"

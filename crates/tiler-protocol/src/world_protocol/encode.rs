@@ -365,7 +365,7 @@ pub(crate) fn encode_focus_feedback(row: &FocusFeedback) -> Result<String> {
     out.push_str("{\"id\":");
     push_json_string(&mut out, &row.id);
     out.push_str(",\"target\":");
-    push_json_string(&mut out, &row.target.0);
+    push_opt_window(&mut out, &row.target);
     out.push_str(",\"rev\":\"");
     out.push_str(&row.revision.to_string());
     out.push_str("\",\"disposition\":");

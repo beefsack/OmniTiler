@@ -165,7 +165,7 @@ export function encodeV4FocusFeedback(f: WorldFocusFeedback): string | null {
         return null;
     }
     const o = f as Record<string, unknown>;
-    if (!isOpaqueId(f.id) || !isOpaqueId(f.target)) {
+    if (!isOpaqueId(f.id) || (f.target !== null && !isOpaqueId(f.target))) {
         return null;
     }
     if (typeof f.rev !== "string" || !isCanonicalU64(f.rev)) {
@@ -226,7 +226,8 @@ export function encodeV4FocusFeedback(f: WorldFocusFeedback): string | null {
     if (typeof f.attemptMs !== "string" || !isCanonicalU64(f.attemptMs)) {
         return null;
     }
-    return `{"id":${encodeV4String(f.id)},"target":${encodeV4String(f.target)},` +
+    const target = f.target === null ? "null" : encodeV4String(f.target);
+    return `{"id":${encodeV4String(f.id)},"target":${target},` +
         `"rev":${encodeV4String(f.rev)},${dispFragment},"pre":${pre},"post":${post},` +
         `"foregroundProven":${encodeV4Bool(f.foregroundProven)},` +
         `"arrival":[${brackets.join(",")}],"attemptMs":${encodeV4String(f.attemptMs)}}`;

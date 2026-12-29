@@ -326,7 +326,7 @@ describe("extension enable/disable sequencing", () => {
             __flushGlue();
             await drainPlannerToBroker(transport, replies);
 
-            const sendFocus = captures().map((reply) => reply.focusRequest).find((focus) => focus?.target === "301");
+            const sendFocus = captures().map((reply) => reply.focusRequest).find((focus) => focus?.kind === "window" && focus.target === "301");
             assert.ok(sendFocus?.afterShown, "send did not issue frozen focus");
             const op = sendFocus.afterShown.op;
             assert.ok(

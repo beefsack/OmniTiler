@@ -468,7 +468,7 @@ fn v4_estimate_delta_matches_encoded_focus_feedback() {
     };
     let row_out = FocusFeedback {
         id: "fb-1".to_owned(),
-        target: WindowId("win-a".to_owned()),
+        target: Some(WindowId("win-a".to_owned())),
         revision: 7,
         disposition: tiler_core::world_report::FocusDisposition::Called {
             setter: tiler_core::world_report::FrameSetter::Accepted,
@@ -531,7 +531,7 @@ fn v4_estimate_delta_matches_encoded_focus_feedback() {
     bracket_native_null.location = ArrivalLocation::Native { home: None };
     let row_native = FocusFeedback {
         id: "fb-2".to_owned(),
-        target: WindowId("win-b".to_owned()),
+        target: Some(WindowId("win-b".to_owned())),
         revision: 12345,
         disposition: tiler_core::world_report::FocusDisposition::NotCalled {
             reason: tiler_core::world_report::FocusNoCallReason::Unreadable,

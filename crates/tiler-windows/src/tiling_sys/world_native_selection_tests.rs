@@ -74,7 +74,7 @@ fn selection_return_past_desktop_foreground_dispatches_setter() {
     let mut reply = reply_shell(7, 1, &[(out.as_str(), ws.as_str())]);
     reply.focus_request = Some(tiler_core::world_report::FocusRequest {
         id: "fx-7".to_owned(),
-        target: WindowId("w6".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("w6".to_owned())),
         issued_revision: 1,
         cause: tiler_core::world_report::FocusRequestCause::ExplicitCommand,
         output: CoreOutputId(out.clone()),

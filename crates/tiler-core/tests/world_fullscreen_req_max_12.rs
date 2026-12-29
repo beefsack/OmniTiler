@@ -376,7 +376,15 @@ fn host_owned_workspace_switch_and_return_preserves_fullscreen_and_focuses_cover
         .focus_request
         .as_ref()
         .expect("return must issue explicit focus request for fullscreen cover");
-    assert_eq!(focus_req.target.0, "w1");
+    assert_eq!(
+        focus_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1"
+    );
     assert!(
         focus_req.after_shown.is_some(),
         "host-owned return to fullscreen cover must use awaitShown route: {focus_req:?}"
@@ -742,7 +750,15 @@ fn native_free_workspace_return_to_fullscreen_preserves_safety_gates() {
         .focus_request
         .as_ref()
         .expect("legacy direct focus request emitted");
-    assert_eq!(focus_req.target.0, "w1");
+    assert_eq!(
+        focus_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1"
+    );
     assert_eq!(
         focus_req.after_shown, None,
         "native-free safety gate must not grant awaitShown for fullscreen: {focus_req:?}"

@@ -88,7 +88,7 @@ pub(crate) fn decode_focus_feedback(value: &serde_json::Value) -> Result<FocusFe
     }
     Ok(FocusFeedback {
         id: req_id(map, "id")?,
-        target: WindowId(req_id(map, "target")?),
+        target: opt_window_or_null(map, "target")?,
         revision: req_u64_str(map, "rev")?,
         disposition,
         pre: opt_window_or_null(map, "pre")?,

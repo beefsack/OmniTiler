@@ -169,7 +169,7 @@ fn focus_targets(reply: &WorldReplyV4) -> Vec<WindowId> {
                     assert_eq!(r.cmd_seq, None, "automatic focus carries no cmd_seq: {r:?}");
                 }
             }
-            r.target.clone()
+            r.target.window_id().expect("window focus target").clone()
         })
         .collect()
 }
@@ -1885,7 +1885,10 @@ fn sticky_shown_away_from_home_returns_sticky() {
         .focus_request
         .as_ref()
         .expect("explicit sticky focus request");
-    assert_eq!(request.target, WindowId("win-s".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-s".to_owned()))
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::ExplicitCommand
@@ -1999,7 +2002,10 @@ fn later_tile_outranks_stale_home_sticky_on_return() {
         .focus_request
         .as_ref()
         .expect("explicit sticky focus request");
-    assert_eq!(request.target, WindowId("win-s".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-s".to_owned()))
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::ExplicitCommand
@@ -3846,7 +3852,15 @@ fn workspace_click_repeat_select_keeps_live_pending_request() {
     )
     .focus_request
     .expect("return mints the remembered-focus request");
-    assert_eq!(issued.target.0, "win-b2");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(issued.cmd_seq, Some(12));
     let repeat = accepted(
         &mut engine,
@@ -3894,7 +3908,15 @@ fn workspace_click_repeat_in_same_batch_keeps_first_request() {
         "both selects settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("first select request");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(
         request.cmd_seq,
         Some(20),
@@ -3923,7 +3945,15 @@ fn workspace_click_pending_for_other_display_does_not_block() {
     )
     .focus_request
     .expect("focus win-a mints a pending request");
-    assert_eq!(pending_a.target.0, "win-a");
+    assert_eq!(
+        pending_a
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     let reply = accepted(
         &mut engine,
         &report(
@@ -3938,7 +3968,15 @@ fn workspace_click_pending_for_other_display_does_not_block() {
     let request = reply
         .focus_request
         .expect("out-b select mints its own request");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.cmd_seq, Some(12));
     assert_ne!(request.id, pending_a.id);
 }
@@ -3973,7 +4011,15 @@ fn batched_focus_to_other_display_then_click_this_display_takes_effect() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("later select request");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.cmd_seq, Some(21));
 }
 
@@ -3996,7 +4042,15 @@ fn workspace_click_after_refused_pending_mints_new_request() {
     )
     .focus_request
     .expect("first select request");
-    assert_eq!(issued.target.0, "win-b2");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     let mut refused = report(
         5,
         two_screens(),
@@ -4007,7 +4061,7 @@ fn workspace_click_after_refused_pending_mints_new_request() {
     );
     refused.focus_feedback = vec![crate::world_report::FocusFeedback {
         id: issued.id.clone(),
-        target: issued.target.clone(),
+        target: issued.target.feedback_target(),
         revision: issued.issued_revision,
         disposition: crate::world_report::FocusDisposition::NotCalled {
             reason: crate::world_report::FocusNoCallReason::ScopeHeld,
@@ -4022,7 +4076,15 @@ fn workspace_click_after_refused_pending_mints_new_request() {
     let request = reply
         .focus_request
         .expect("select after refusal mints anew");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.cmd_seq, Some(12));
     assert_ne!(request.id, issued.id);
 }
@@ -4047,7 +4109,15 @@ fn workspace_click_after_pending_target_minimised_focuses_fallback() {
     )
     .focus_request
     .expect("first select request");
-    assert_eq!(issued.target.0, "win-b2");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     let mut windows = click_windows();
     for row in &mut windows {
         if row.window.0 == "win-b2" {
@@ -4068,7 +4138,15 @@ fn workspace_click_after_pending_target_minimised_focuses_fallback() {
     let request = reply
         .focus_request
         .expect("first click after minimising mints the fallback");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.cmd_seq, Some(12));
     assert_ne!(request.id, issued.id);
 }
@@ -4102,7 +4180,15 @@ fn workspace_click_after_native_move_away_from_clicked_display_takes_effect() {
         ),
     );
     let request = reply.focus_request.expect("click takes effect");
-    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a2"
+    );
     assert_eq!(request.cmd_seq, Some(20));
 }
 
@@ -4125,7 +4211,13 @@ fn workspace_click_after_native_move_onto_clicked_display_is_noop() {
     );
     assert!(
         reply.focus_request.as_ref().is_none_or(|request| {
-            request.target.0 != "win-b2"
+            request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+                != "win-b2"
                 && request.cause != crate::world_report::FocusRequestCause::ExplicitCommand
         }),
         "click mints no explicit focus to the remembered window: {:?}",
@@ -4173,7 +4265,15 @@ fn workspace_click_remembered_window_natively_moved_onto_target_is_eligible() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("moved-in window is eligible");
-    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a2"
+    );
     assert_eq!(request.cmd_seq, Some(21));
 }
 
@@ -4291,7 +4391,7 @@ fn pending_target_native_move_same_display_retires_and_click_takes_effect() {
         .pending_focus
         .clone()
         .expect("click mints the win-b2 pending");
-    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.window_id().expect("window target").0, "win-b2");
     assert_eq!(pending.output.0, "out-b");
     assert_eq!(pending.workspace, current_b);
 
@@ -4310,7 +4410,15 @@ fn pending_target_native_move_same_display_retires_and_click_takes_effect() {
     let request = reply
         .focus_request
         .expect("click takes effect on the same report");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.cmd_seq, Some(21));
 }
 
@@ -4356,11 +4464,16 @@ fn in_flight_migration_member_held_at_source_keeps_pending() {
         .pending_focus
         .clone()
         .expect("focus freezes at the committed migration target");
-    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.window_id().expect("window target").0, "win-b2");
     assert_eq!(pending.output.0, "out-a");
     assert_eq!(pending.workspace, current_b);
     assert_eq!(
-        frozen.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        frozen.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2")
     );
     // Calm report: win-b2's fact still sits on out-b, so logical
@@ -4373,15 +4486,17 @@ fn in_flight_migration_member_held_at_source_keeps_pending() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|pending| pending.target.0.as_str()),
+            .map(|pending| pending.window_id().expect("window target").0.as_str()),
         Some("win-b2"),
         "in-flight migration member held at source keeps its pending request"
     );
     assert_eq!(
-        reply
-            .focus_request
-            .as_ref()
-            .map(|request| request.target.0.as_str()),
+        reply.focus_request.as_ref().map(|request| request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "the live request is re-emitted"
     );
@@ -4497,17 +4612,27 @@ fn migration_flight_prelude() -> (WorldEngine, String) {
         .pending_focus
         .clone()
         .expect("focus freezes at the committed migration target");
-    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.window_id().expect("window target").0, "win-b2");
     assert_eq!(pending.output.0, "out-a");
     assert_eq!(pending.workspace, current_b);
     assert_eq!(
-        frozen.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        frozen.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "setup: the freeze publishes the live request"
     );
     let calm = accepted(&mut engine, &host_report(6, "win-a", None, None));
     assert_eq!(
-        calm.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        calm.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "setup: the live in-flight request is kept at the source"
     );
@@ -4554,17 +4679,27 @@ fn send_follow_prelude() -> (WorldEngine, String) {
         .pending_focus
         .clone()
         .expect("send-follow freezes the mover pending");
-    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.window_id().expect("window target").0, "win-b2");
     assert_eq!(pending.output.0, "out-b");
     assert_eq!(pending.workspace, dest_b);
     assert_eq!(
-        sent.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        sent.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "setup: send-follow freezes the mover pending"
     );
     let calm = accepted(&mut engine, &host3_report(5, "win-b2", None, None));
     assert_eq!(
-        calm.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        calm.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "setup: the live in-flight request is kept at the source"
     );
@@ -4948,12 +5083,18 @@ fn legacy_disconnected_source_unheld_member_third_place_keeps_pending() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.as_str()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.as_str()),
         Some("win-b2"),
         "legacy host: the displacement shield keeps the unheld-flight request"
     );
     assert_eq!(
-        reply.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        reply.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "legacy host: the kept request is published"
     );
@@ -5002,11 +5143,16 @@ fn legacy_disconnected_source_held_send_follow_third_place_retires_pending() {
         .pending_focus
         .clone()
         .expect("cross-output send-follow freezes the mover pending");
-    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.window_id().expect("window target").0, "win-b2");
     assert_eq!(pending.output.0, "out-a");
     assert_eq!(pending.workspace, dest_a);
     assert_eq!(
-        sent.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        sent.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "setup: send-follow publishes the mover request"
     );
@@ -5017,12 +5163,18 @@ fn legacy_disconnected_source_held_send_follow_third_place_retires_pending() {
             .focus
             .pending_focus
             .as_ref()
-            .map(|p| p.target.0.as_str()),
+            .and_then(|p| p.window_id())
+            .map(|window| window.0.as_str()),
         Some("win-b2"),
         "setup: the live in-flight request is kept at the source"
     );
     assert_eq!(
-        calm.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        calm.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "setup: the live in-flight request is kept at the source"
     );
@@ -5213,7 +5365,15 @@ fn workspace_click_after_pending_superseded_mints_new_request() {
     )
     .focus_request
     .expect("first select request");
-    assert_eq!(issued.target.0, "win-b2");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     let superseded = accepted(
         &mut engine,
         &report(5, two_screens(), click_windows(), "win-b1", None, None),
@@ -5234,7 +5394,15 @@ fn workspace_click_after_pending_superseded_mints_new_request() {
         ),
     );
     let request = reply.focus_request.expect("later select mints anew");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.cmd_seq, Some(12));
     assert_ne!(request.id, issued.id);
 }
@@ -5327,7 +5495,15 @@ fn workspace_click_pending_on_same_display_other_window_keeps_request() {
     )
     .focus_request
     .expect("focus win-b3 mints its pending request");
-    assert_eq!(issued.target.0, "win-b3");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b3"
+    );
     assert_eq!(issued.cmd_seq, Some(20));
     let reply = accepted(
         &mut engine,
@@ -5380,7 +5556,15 @@ fn batched_focus_on_same_display_other_window_then_click_keeps_it() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("batched focus request");
-    assert_eq!(request.target.0, "win-b3");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b3"
+    );
     assert_eq!(request.cmd_seq, Some(20));
 }
 
@@ -5409,7 +5593,15 @@ fn workspace_click_pending_float_on_same_display_keeps_request() {
     )
     .focus_request
     .expect("focus float mints its pending request");
-    assert_eq!(issued.target.0, "win-f3");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-f3"
+    );
     assert_eq!(issued.cmd_seq, Some(20));
     let reply = accepted(
         &mut engine,
@@ -5506,7 +5698,15 @@ fn batched_send_follow_then_click_source_display_takes_effect() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("click mints after follow-send");
-    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a2"
+    );
     assert_eq!(request.cmd_seq, Some(21));
 }
 
@@ -5539,7 +5739,15 @@ fn batched_send_follow_then_click_target_display_keeps_focus() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("follow-send request kept");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cmd_seq, Some(20));
 }
 
@@ -5572,7 +5780,15 @@ fn batched_send_stay_then_click_source_display_keeps_survivor() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("survivor request kept");
-    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a2"
+    );
     assert_eq!(request.cmd_seq, Some(20));
 }
 
@@ -5605,7 +5821,15 @@ fn batched_send_stay_then_click_target_display_mints_remembered() {
         "both commands settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("click mints win-b2");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.cmd_seq, Some(21));
 }
 
@@ -5679,7 +5903,15 @@ fn batched_same_display_send_out_then_select_source_focuses_leftover() {
         "settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("switch focuses leftover");
-    assert_eq!(request.target.0, "win-a2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a2"
+    );
     assert_eq!(request.cmd_seq, Some(21));
     assert_eq!(request.output.0, "out-a");
 }
@@ -5784,7 +6016,15 @@ fn batched_stay_send_out_then_global_unique_swap_focuses_survivor() {
         "swap sends out-a's workspace to out-b"
     );
     let request = reply.focus_request.expect("swap focuses survivor");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.cmd_seq, Some(21));
     assert_eq!(
         request.cause,
@@ -5826,7 +6066,15 @@ fn batched_send_in_then_reselect_target_focuses_slot() {
         "settle: {settlements:?}"
     );
     let request = reply.focus_request.expect("reselect focuses slot");
-    assert_eq!(request.target.0, "win-b2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2"
+    );
     assert_eq!(request.cmd_seq, Some(23));
 }
 
@@ -6229,7 +6477,12 @@ fn publication_shape(reply: &WorldReplyV4) -> String {
         None => shape.push_str("focus:none\n"),
         Some(focus) => shape.push_str(&format!(
             "focus:{}|{}->{}|cmd={:?}|cause={:?}|after_op={:?}|after_views={:?}\n",
-            focus.target.0,
+            focus
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             focus.output.0,
             focus.workspace,
             focus.cmd_seq,

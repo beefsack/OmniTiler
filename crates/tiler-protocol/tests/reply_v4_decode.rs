@@ -106,7 +106,7 @@ fn handshake_capabilities(file: &str) -> serde_json::Value {
 #[test]
 fn v4_reply_census_matches_contract() {
     let fixtures = world_fixtures();
-    assert_eq!(fixtures.len(), 97, "WorldReply fixture count");
+    assert_eq!(fixtures.len(), 100, "WorldReply fixture count");
     let valid: Vec<_> = fixtures
         .iter()
         .filter(|fixture| fixture.expectation == "valid-wire")
@@ -115,8 +115,8 @@ fn v4_reply_census_matches_contract() {
         .iter()
         .filter(|fixture| fixture.expectation == "reject-wire")
         .collect();
-    assert_eq!(valid.len(), 74, "valid-wire count");
-    assert_eq!(reject.len(), 23, "reject-wire count");
+    assert_eq!(valid.len(), 75, "valid-wire count");
+    assert_eq!(reject.len(), 25, "reject-wire count");
     assert!(
         valid.iter().all(|fixture| fixture.canonical),
         "every valid-wire reply is canonical"
@@ -129,8 +129,8 @@ fn v4_reply_census_matches_contract() {
         .iter()
         .filter(|fixture| !fixture.context.is_null())
         .count();
-    assert_eq!(context_free, 19, "context-free reject count");
-    assert_eq!(contextual, 4, "handshake-context reject count");
+    assert_eq!(context_free, 20, "context-free reject count");
+    assert_eq!(contextual, 5, "handshake-context reject count");
     for fixture in &reject {
         if fixture.context.is_null() {
             continue;
@@ -157,7 +157,7 @@ fn v4_reply_valid_wire_accepts() {
         assert_eq!(first, second, "decode stable under re-parse {}", fixture.id);
         count += 1;
     }
-    assert_eq!(count, 74, "every valid-wire reply decodes");
+    assert_eq!(count, 75, "every valid-wire reply decodes");
 }
 
 #[test]
@@ -331,6 +331,12 @@ fn expected_reject(id: &str) -> (&'static str, &'static str, &'static str, &'sta
             "messages/reply-bootstrap.json",
             "/focusRequest",
         ),
+        "invalid-close-focus-missing-target" => (
+            "malformed",
+            "request is malformed",
+            "messages/reply-close-focus-pending.json",
+            "/focusRequest/target",
+        ),
         "invalid-pager-detached-empty" => (
             "snapshot-invalid",
             "pager-detached-empty",
@@ -426,7 +432,7 @@ fn v4_reply_reject_wire_refuses_then_repairs() {
         decode_reply_v4(&repaired).expect("repaired decodes");
         count += 1;
     }
-    assert_eq!(count, 19, "every context-free reject refuses then repairs");
+    assert_eq!(count, 20, "every context-free reject refuses then repairs");
 }
 
 #[test]
@@ -539,6 +545,70 @@ fn v4_reply_capability_context_gates() {
         .expect_err("wrapper keeps structural refusal");
     assert_eq!(error.kind, "unknown-value");
     assert_eq!(error.message, "request contains an unknown value");
+}
+
+#[test]
+fn v4_reply_focus_request_kind_target_strictness() {
+    // In-memory mutations of the pending-focus witness: every focus row
+    // carries a flat `kind`; `window` requires `target`, `clear` omits it,
+    // and a clear row refuses without the clearFocus capability.
+    let pending = fixture_text("messages/reply-close-focus-pending.json");
+    let base: serde_json::Value = serde_json::from_str(&pending).expect("parses");
+    let mut missing_target = base.clone();
+    missing_target["focusRequest"]
+        .as_object_mut()
+        .expect("object")
+        .remove("target");
+    let error = decode_reply_v4(&missing_target.to_string()).expect_err("window target required");
+    assert_eq!(error.kind, "malformed");
+    let mut missing_kind = base.clone();
+    missing_kind["focusRequest"]
+        .as_object_mut()
+        .expect("object")
+        .remove("kind");
+    let error = decode_reply_v4(&missing_kind.to_string()).expect_err("kind required");
+    assert_eq!(error.kind, "malformed");
+    let mut clear_with_target = base.clone();
+    clear_with_target["focusRequest"]["kind"] = serde_json::json!("clear");
+    let error = decode_reply_v4(&clear_with_target.to_string()).expect_err("clear omits target");
+    assert_eq!(error.kind, "unknown-field");
+    // A bare clear decodes context-free, encodes with no target key, and
+    // round-trips; the host gate refuses it without clearFocus.
+    let mut clear = base.clone();
+    clear["focusRequest"]["kind"] = serde_json::json!("clear");
+    clear["focusRequest"]
+        .as_object_mut()
+        .expect("object")
+        .remove("target");
+    let clear_text = clear.to_string();
+    let decoded = decode_reply_v4(&clear_text).expect("clear decodes context-free");
+    assert_eq!(
+        decoded.reply.focus_request.as_ref().map(|r| &r.target),
+        Some(&tiler_core::world_report::FocusTarget::Clear)
+    );
+    let encoded = encode_reply_v4(&decoded).expect("clear encodes");
+    let focus_row = encoded
+        .split("\"focusRequest\":")
+        .nth(1)
+        .expect("focus row present");
+    assert!(
+        focus_row.contains("\"kind\":\"clear\""),
+        "clear kind emitted"
+    );
+    assert!(!focus_row.contains("\"target\":"), "clear omits target");
+    assert_eq!(
+        decode_reply_v4(&encoded).expect("clear re-decodes"),
+        decoded
+    );
+    let error = decode_reply_v4_for_host(&clear_text, &native_host())
+        .expect_err("clearFocus-false host refuses clear");
+    assert_eq!(error.kind, "snapshot-invalid");
+    assert_eq!(error.message, "clear-capability-false");
+    let clear_host = HostCapabilities {
+        clear_focus: true,
+        ..native_host()
+    };
+    decode_reply_v4_for_host(&clear_text, &clear_host).expect("clearFocus host accepts clear");
 }
 
 #[test]
@@ -1103,7 +1173,7 @@ fn v4_reply_writer_round_trips_all_valid_wire() {
         assert_eq!(back, decoded, "re-decode equals {}", fixture.id);
         count += 1;
     }
-    assert_eq!(count, 74, "every valid-wire reply round-trips");
+    assert_eq!(count, 75, "every valid-wire reply round-trips");
 }
 
 fn warp_request(
@@ -1415,7 +1485,7 @@ fn roster_plan_round_trips_and_rejects_invalid_authority() {
         "views": [{"step":"view-1","out":"out-a","before":"d1",
             "target":{"kind":"existing","native":"d2"},"deps":["member-1"]}],
         "removals": [{"step":"remove-1","native":"d3","deps":["view-1"]}],
-        "focus": {"id":"focus-a","target":"win-a","rev":"1","cause":"explicit-command",
+        "focus": {"id":"focus-a","kind":"window","target":"win-a","rev":"1","cause":"explicit-command",
             "out":"out-a","ws":"ws-c","cmdSeq":"1","afterShown":null}
     });
     let decoded = decode_reply_v4(&value.to_string()).expect("slot reply decodes");
@@ -2097,7 +2167,7 @@ fn v4_reply_writer_after_shown_duplicate_and_later_error_precedence() {
     let mut dup_only = decode_ok("messages/reply-observe.json");
     dup_only.reply.focus_request = Some(FocusRequest {
         id: "focus-1".to_owned(),
-        target: WindowId("win-a".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("win-a".to_owned())),
         issued_revision: 1,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId("out-a".to_owned()),

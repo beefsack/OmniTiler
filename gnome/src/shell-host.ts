@@ -221,15 +221,33 @@ export function applyHost(state: RuntimeState): ApplyHost {
                 return false;
             }
         },
-        takePendingPagerClickScope: (): { out: string; ws: string } | null => {
-            const scope = state.activePagerClickScope ?? null;
-            state.activePagerClickScope = null;
-            return scope;
+        provedForeground: (): string | null | undefined => {
+            try {
+                const focus = global.display.get_focus_window();
+                if (focus === null || focus === undefined) {
+                    return null;
+                }
+                if (!windowLivenessOk(focus)) {
+                    return undefined;
+                }
+                return stableSequenceId(focus) ?? undefined;
+            } catch (error) {
+                void error;
+                return undefined;
+            }
         },
-        takePendingSoleCloseScope: (): { readonly out: string; readonly ws: string; readonly focusedWin: string } | null => {
-            const scope = state.activeSoleCloseScope ?? null;
-            state.activeSoleCloseScope = null;
-            return scope;
+        sessionLocked: (): boolean => {
+            try {
+                return Main.sessionMode?.isLocked !== false;
+            } catch (error) {
+                void error;
+                return true;
+            }
+        },
+        focusClearSpent: (id: string, rev: string): boolean =>
+            state.spentFocusClearKey === `${id}\u0000${rev}`,
+        markFocusClearSpent: (id: string, rev: string): void => {
+            state.spentFocusClearKey = `${id}\u0000${rev}`;
         },
         displayLastUserTime: (): number => {
             try {

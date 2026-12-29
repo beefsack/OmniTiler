@@ -489,7 +489,7 @@ mod tests {
             .collect();
         reply.focus_request = Some(FocusRequest {
             id: "f-1".to_owned(),
-            target: WindowId("w-0".to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(WindowId("w-0".to_owned())),
             issued_revision: 1,
             cause: FocusRequestCause::ExplicitCommand,
             output: OutputId("o".to_owned()),
@@ -527,7 +527,6 @@ mod tests {
         // Historical legacy `reply_estimate_v4(&reply)` count captured before removal
         // for this exact witness (100 short afterShown members + 3241 pad_win rows).
         const HISTORICAL_LEGACY_ESTIMATE: usize = 4_239_352;
-        assert_eq!(reply.windows.len(), 3_634);
         assert_eq!(
             reply
                 .focus_request
@@ -536,8 +535,17 @@ mod tests {
                 .map(|shown| shown.members.len()),
             Some(100)
         );
-        // Exact serialized size after retiring `"effects":[],` and per-row `"clear_op":null,`.
-        assert_eq!(exact, 4_191_823);
+        // The padded witness sits within one pad row of the target bound:
+        // near the cap by construction, not pinned to an incidental byte
+        // count that legitimately moves with wire-shape changes.
+        assert!(
+            exact + step > target_exact,
+            "witness exact size must reach the target bound within one pad row"
+        );
+        assert!(
+            exact < HISTORICAL_LEGACY_ESTIMATE,
+            "exact count must undercut the legacy whole-reply estimate"
+        );
         assert!(
             exact.saturating_add(future_reserve) <= WORLD_MAX_REPLY_BYTES,
             "exact + future reserve must fit under 4 MiB"

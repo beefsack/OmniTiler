@@ -204,6 +204,7 @@ function capabilities(overrides: Partial<HostCapabilities> = {}): HostCapabiliti
         detachedFullscreenView: false,
         nonOverlayPager: false,
         nativeDynamicRoster: true,
+        clearFocus: true,
         // Every fact the shared encoder emits null for must be
         // declared unavailable here: the broker holds a workspace
         // unreadable when a null window fact is neither produced
@@ -1177,7 +1178,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             assert.equal(enabled.value.diagnostics.some(({ key }) => key === "focusFollowsCursor"), false);
             await capture(20, "win-a");
             const hover = await capture(840, "win-b");
-            assert.equal(hover?.target, "win-b");
+            assert.equal(hover?.kind === "window" ? hover.target : undefined, "win-b");
             assert.equal(hover?.cause, "focus-follows-cursor");
         } finally {
             await transport.close();
@@ -1371,7 +1372,14 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 viewTransfer.ws,
                 "outputs.view still names the retained target while hidden",
             );
-            assert.equal(hidden.reply.focusRequest, null);
+            // The empty-display select rides the core clear lane: the
+            // hidden reply carries the explicit-command clear (the
+            // local empty-display tail stays dormant while a core
+            // focusRequest is present).
+            assert.deepEqual(hidden.reply.focusRequest, {
+                kind: "clear", id: "focus-2", rev: "2", cause: "explicit-command",
+                out: "out-a", ws: "ws-2", cmdSeq: "1", afterShown: null,
+            });
             const republished = await capture("redesignated", viewReport("out-a", []));
             const again = republished.reply.transfers.find((t) => t.op === viewTransfer.op);
             assert.ok(again !== undefined, "redesignation republishes the same op");
@@ -1903,7 +1911,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             // home with the transfer op frozen in afterShown.
             const focus = dispatch.focusRequest;
             assert.ok(focus !== null, "logical follow keeps its focus request");
-            assert.equal(focus.target, "win-a");
+            assert.equal(focus.kind === "window" ? focus.target : undefined, "win-a");
             assert.equal(focus.cause, "explicit-command");
             assert.equal(focus.out, "out-b");
             assert.equal(focus.ws, secondaryWs);
@@ -2002,7 +2010,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             const retainedFocus = landedReply.focusRequest;
             assert.ok(retainedFocus !== null, "landing alone leaves the follow focus request awaiting");
             assert.equal(retainedFocus.id, focus.id);
-            assert.equal(retainedFocus.target, "win-a");
+            assert.equal(retainedFocus.kind === "window" ? retainedFocus.target : undefined, "win-a");
             assert.equal(retainedFocus.rev, focus.rev);
             assert.equal(retainedFocus.out, "out-b");
             assert.equal(retainedFocus.ws, secondaryWs);

@@ -60,7 +60,7 @@ fn native_bracket(window: &str, obs: u64, home: Option<WorkspaceRef>) -> Arrival
 fn row(id: &str, target: &str, arrival: Vec<ArrivalBracket>) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision: 7,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -167,7 +167,7 @@ fn structural_violations_refuse_with_fixed_tokens() {
         Some("focus-id-invalid"),
     );
     let mut bad_target = good.clone();
-    bad_target.target = WindowId("has space".to_owned());
+    bad_target.target = Some(WindowId("has space".to_owned()));
     assert_eq!(
         validate_report_v4_reason(&with_feedback(base(1), vec![bad_target])),
         Some("focus-target-invalid"),

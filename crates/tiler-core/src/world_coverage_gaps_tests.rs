@@ -242,7 +242,15 @@ fn burst_batch_pins_last_eligible_newcomer_once() {
         ),
     );
     let request = arrival.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "w3");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w3"
+    );
     assert_eq!(request.id, format!("focus-{}", arrival.state_revision));
     assert_eq!(request.issued_revision, arrival.state_revision);
     assert_eq!(
@@ -457,7 +465,15 @@ fn normalized_ordinary_float_newcomer_focuses_once() {
         ),
     );
     let request = arrival.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "w2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert_eq!(request.id, format!("focus-{}", arrival.state_revision));
     assert_eq!(request.issued_revision, arrival.state_revision);
     assert_eq!(
@@ -644,7 +660,15 @@ fn fixed_tile_override_newcomer_still_mints_once() {
         ),
     );
     let request = arrival.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "wt");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wt"
+    );
     assert_eq!(request.id, format!("focus-{}", arrival.state_revision));
     assert_eq!(request.issued_revision, arrival.state_revision);
     assert_eq!(
@@ -845,7 +869,15 @@ fn closed_automatic_lifetime_reused_as_ordinary_mints_again() {
         ),
     );
     let request = readmit.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "wf");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wf"
+    );
     assert_eq!(request.id, format!("focus-{}", readmit.state_revision));
     assert_eq!(request.issued_revision, readmit.state_revision);
     assert_eq!(
@@ -889,7 +921,15 @@ fn mixed_batch_fixed_last_matches_sequential_ordinary_focus() {
         .focus_request
         .as_ref()
         .expect("admission request");
-    assert_eq!(request.target.0, "wa");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wa"
+    );
     assert_eq!(request.id, format!("focus-{}", seq_ordinary.state_revision));
     assert_eq!(request.issued_revision, seq_ordinary.state_revision);
     assert_eq!(
@@ -1045,7 +1085,15 @@ fn mixed_batch_fixed_first_mints_ordinary() {
         ),
     );
     let request = arrival.focus_request.as_ref().expect("admission request");
-    assert_eq!(request.target.0, "wo");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wo"
+    );
     assert_eq!(request.id, format!("focus-{}", arrival.state_revision));
     assert_eq!(request.issued_revision, arrival.state_revision);
     assert_eq!(
@@ -1201,7 +1249,15 @@ fn windows_profile_automatic_fixed_withholds_while_ordinary_mints() {
             );
         } else {
             let request = arrival.focus_request.as_ref().expect("admission request");
-            assert_eq!(request.target.0, "wn");
+            assert_eq!(
+                request
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone(),
+                "wn"
+            );
             assert_eq!(request.id, format!("focus-{}", arrival.state_revision));
             assert_eq!(request.issued_revision, arrival.state_revision);
             assert_eq!(
@@ -1270,7 +1326,15 @@ fn explicit_focus_command_after_withhold_succeeds_without_admission_token() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "wf");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wf"
+    );
     assert_eq!(request.id, format!("focus-{}", commanded.state_revision));
     assert_eq!(request.issued_revision, commanded.state_revision);
     assert_eq!(
@@ -1546,7 +1610,15 @@ fn directional_sends_both_directions_name_exact_focus_without_replay() {
     );
     assert!(!stay.transfers[0].follow, "stay carries follow=false");
     let request = stay.focus_request.as_ref().expect("explicit focus request");
-    assert_eq!(request.target.0, "w2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert_eq!(request.id, format!("focus-{}", stay.state_revision));
     assert_eq!(request.issued_revision, stay.state_revision);
     assert_eq!(
@@ -1605,7 +1677,15 @@ fn directional_sends_both_directions_name_exact_focus_without_replay() {
     );
     assert!(back.transfers[0].follow, "follow carries follow=true");
     let request = back.focus_request.as_ref().expect("explicit focus request");
-    assert_eq!(request.target.0, "w0");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w0"
+    );
     assert_eq!(request.id, format!("focus-{}", back.state_revision));
     assert_eq!(request.issued_revision, back.state_revision);
     assert_eq!(
@@ -1697,7 +1777,15 @@ fn directional_sends_both_directions_name_exact_focus_without_replay() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "wb2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wb2"
+    );
     assert_eq!(request.id, format!("focus-{}", stay_left.state_revision));
     assert_eq!(request.issued_revision, stay_left.state_revision);
     assert_eq!(
@@ -1761,7 +1849,15 @@ fn directional_sends_both_directions_name_exact_focus_without_replay() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "wb");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wb"
+    );
     assert_eq!(request.id, format!("focus-{}", ahead.state_revision));
     assert_eq!(request.issued_revision, ahead.state_revision);
     assert_eq!(
@@ -2868,7 +2964,15 @@ fn float_send_into_empty_and_occupied_trailings_stays_controlled() {
             .focus_request
             .as_ref()
             .expect("explicit focus request");
-        assert_eq!(request.target.0, "w0");
+        assert_eq!(
+            request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "w0"
+        );
         assert_eq!(request.id, format!("focus-{}", reply.state_revision));
         assert_eq!(request.issued_revision, reply.state_revision);
         assert_eq!(

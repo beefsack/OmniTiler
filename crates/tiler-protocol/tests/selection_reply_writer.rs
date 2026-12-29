@@ -201,7 +201,15 @@ fn selection_reply_spells_through_v4_writer() {
         .focus_request
         .as_ref()
         .expect("selection retains one request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         tiler_core::world_report::FocusRequestCause::ExplicitCommand
@@ -313,7 +321,15 @@ fn selection_reply_carries_switch_terminal_through_v4_writer() {
         .focus_request
         .clone()
         .expect("selection retains one request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert!(
         request.after_shown.is_some(),
         "selection focus carries arrival dependencies"
@@ -336,17 +352,27 @@ fn selection_reply_carries_switch_terminal_through_v4_writer() {
     };
     let feedback = FocusFeedback {
         id: request.id.clone(),
-        target: request.target.clone(),
+        target: request.target.feedback_target(),
         revision: request.issued_revision,
         disposition: tiler_core::world_report::FocusDisposition::Called {
             setter: tiler_core::world_report::FrameSetter::Accepted,
             reason: VisibilityReason::Empty,
         },
         pre: None,
-        post: Some(request.target.clone()),
+        post: Some(
+            request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .clone(),
+        ),
         foreground_proven: true,
         arrival: vec![ArrivalBracket {
-            window: request.target.clone(),
+            window: request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .clone(),
             obs: 4,
             before: sample(4),
             location: ArrivalLocation::Output {

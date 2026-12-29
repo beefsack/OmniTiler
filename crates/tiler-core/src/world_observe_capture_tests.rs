@@ -200,7 +200,7 @@ fn state_row(window: &str, property: StateProperty) -> StateAttempt {
 fn feedback_row(id: &str, target: &str) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision: 1,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -2495,7 +2495,7 @@ fn settle_state_gates_latch_first_evidence_then_recovers() {
 fn focus_row(id: &str, revision: u64) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId("win-a".to_owned()),
+        target: Some(WindowId("win-a".to_owned())),
         revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -2759,7 +2759,7 @@ fn settle_frames_burst_quiet_gap_rearms_from_captured_clock() {
 fn sel_feedback(id: &str, revision: u64, arrival: Vec<ArrivalBracket>) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId("win-a".to_owned()),
+        target: Some(WindowId("win-a".to_owned())),
         revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -2915,8 +2915,10 @@ fn assert_selection(
     assert_eq!(binding.view_raw.len(), views, "{what} views");
     assert_eq!(binding.feedback, feedback, "{what} feedback");
     let classified = binding.feedback.as_ref().is_some_and(|row| {
-        crate::world_focus::classify_focus_feedback(&WindowId("win-a".to_owned()), row)
-            == crate::world_focus::FocusVerdict::Proven
+        crate::world_focus::classify_focus_feedback(
+            &crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned())),
+            row,
+        ) == crate::world_focus::FocusVerdict::Proven
     });
     assert_eq!(
         (classified, binding.arrival_ready),
@@ -2957,7 +2959,7 @@ fn settle_selection_feedback_first_exact_tuples_latch_from_staged_capture() {
         focus_row("fx-9", 1),
         focus_row("fx-3", 2),
         FocusFeedback {
-            target: WindowId("win-b".to_owned()),
+            target: Some(WindowId("win-b".to_owned())),
             ..focus_row("fx-3", 1)
         },
     ];
@@ -4257,7 +4259,7 @@ fn warp_newer_pending_focus_other_lifetime_clears_without_effects() {
     // no new decision: a request for another lifetime supersedes the warp.
     engine.world.focus.pending_focus = Some(crate::world_close_focus::PendingFocus {
         id: "focus-9".to_owned(),
-        target: WindowId("win-c".to_owned()),
+        target: crate::world_report::FocusTarget::Window(WindowId("win-c".to_owned())),
         output: OutputId("out-b".to_owned()),
         workspace: "ws-2".to_owned(),
         issued_revision: 9,
@@ -4266,6 +4268,7 @@ fn warp_newer_pending_focus_other_lifetime_clears_without_effects() {
         after_shown: None,
         feedback: None,
         recorded_fallback: None,
+        recorded_fallback_via_other_output: false,
     });
     assert_eq!(
         engine.tx(|tx| tx.warp_for_publish(&rows, &BTreeSet::new(), 10)),

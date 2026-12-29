@@ -2523,7 +2523,15 @@ fn focus_directional_no_focus_decodes_and_crosses_end_to_end() {
         .focus_request
         .as_ref()
         .expect("crossing mints one retained request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         tiler_core::world_report::FocusRequestCause::ExplicitCommand
@@ -2600,7 +2608,15 @@ fn explicit_focus_effect_wire_carries_cause_metadata() {
         other => panic!("expected accepted, got {other:?}"),
     };
     let focus_request = reply.focus_request.as_ref().expect("one retained request");
-    assert_eq!(focus_request.target.0, "win-b");
+    assert_eq!(
+        focus_request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         focus_request.cause,
         tiler_core::world_report::FocusRequestCause::ExplicitCommand,
@@ -4859,7 +4875,15 @@ fn admission_focus_effect_carries_causal_metadata() {
         other => panic!("expected accepted, got {other:?}"),
     };
     let request = reply.focus_request.as_ref().expect("one admission request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         tiler_core::world_report::FocusRequestCause::AutomaticAdmission
@@ -4925,7 +4949,15 @@ fn consumed_command_replays_no_explicit_effect_with_metadata() {
         .focus_request
         .clone()
         .expect("first execution mints the retained explicit request");
-    assert_eq!(first_request.target.0, "win-a");
+    assert_eq!(
+        first_request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(
         first_request.cause,
         tiler_core::world_report::FocusRequestCause::ExplicitCommand

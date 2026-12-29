@@ -589,7 +589,9 @@ impl WorldTransaction<'_> {
                 .is_some_and(|pending| {
                     pending.cause == crate::world_report::FocusRequestCause::PositiveClose
                         && pending.issued_revision == issuing_revision
-                        && pending.target.0 != *observed
+                        && pending
+                            .window_id()
+                            .is_none_or(|target| target.0 != *observed)
                 });
             let observed_id = WindowId(observed.clone());
             if correcting_close {

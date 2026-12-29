@@ -975,8 +975,10 @@ fn apply_world_reply_inner(
         // The nonactivating lane only for a pure view matching the retained
         // focus request's proven live homing. Everything else stays pumped.
         let na = reply.focus_request.as_ref().is_some_and(|request| {
-            ops.read_homing(&request.target.0)
-                .is_some_and(|(o, w)| o == out && w == ws)
+            request.target.window_id().is_some_and(|window| {
+                ops.read_homing(&window.0)
+                    .is_some_and(|(o, w)| o == out && w == ws)
+            })
         });
         // Arm the view phase immediately before dispatch; late proofs
         // cannot rearm it, so a possibly-executed switch never repeats.

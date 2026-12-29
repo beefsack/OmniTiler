@@ -199,7 +199,7 @@ function winRow(winId: string, ws: string, rect: [number, number, number, number
 // the request on the retained lane. Admission keeps no
 // unknown-foreground verdict, so these legs run under benign live safety.
 function focusReqRow(id: string, target: string): Record<string, unknown> {
-    return { id, target, rev: "1", cause: "automatic-admission", out: "out-1", ws: "ws-1", cmdSeq: null, afterShown: null };
+    return { kind: "window", id, target, rev: "1", cause: "automatic-admission", out: "out-1", ws: "ws-1", cmdSeq: null, afterShown: null };
 }
 
 // Stable core window-transfer identity the membership legs ride under (v4

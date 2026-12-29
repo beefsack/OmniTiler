@@ -1436,7 +1436,7 @@ describe("world actuation identity and proof", () => {
         const rev = { n: 0 };
         h.handle?.requestWorkspaceRelative(1);
         dispatchAndReply(h, rev, {
-            focusRequest: { id: "focus-11", target: "win-b", rev: "2", cause: "explicit-command", out: "out", ws: "ws2", cmdSeq: "1", afterShown: null },
+            focusRequest: { kind: "window", id: "focus-11", target: "win-b", rev: "2", cause: "explicit-command", out: "out", ws: "ws2", cmdSeq: "1", afterShown: null },
         });
         assert.deepEqual(h.world.focused, ["win-b"], "retained request actuates once with proof");
         h.runTimers();
@@ -1793,8 +1793,7 @@ describe("world admission focus on settled floats", () => {
             nativeInvalid: dispatchObs,
             clock: "1",
             gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null,
-            focusRequest: {
-                id: requestId, target: "win-b", rev: "1", cause,
+            focusRequest: { kind: "window", id: requestId, target: "win-b", rev: "1", cause,
                 out: "out", ws: "ws1",
                 cmdSeq: cause === "explicit-command" ? "1" : null,
                 afterShown: null,

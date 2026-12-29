@@ -52,12 +52,12 @@ fn active_reply_witnesses_match_typed_recorder() {
         .into_iter()
         .filter(|fixture| fixture.family == "WorldReply")
         .collect();
-    assert_eq!(fixtures.len(), 97);
+    assert_eq!(fixtures.len(), 100);
 
     let valid = valid_cases::valid_reply_cases();
     let contextual = valid_cases::contextual_reject_cases();
-    assert_eq!(valid.len(), 74);
-    assert_eq!(contextual.len(), 4);
+    assert_eq!(valid.len(), 75);
+    assert_eq!(contextual.len(), 5);
     let mut produced = BTreeMap::new();
     for (cases, expectation, require_context) in [
         (valid, "valid-wire", false),
@@ -83,7 +83,7 @@ fn active_reply_witnesses_match_typed_recorder() {
         .iter()
         .filter(|f| f.expectation == "reject-wire" && f.context.is_none())
         .collect();
-    assert_eq!(negatives.len(), 19);
+    assert_eq!(negatives.len(), 20);
     for fixture in negatives {
         let invalid = fixture.invalid.as_ref().expect("negative metadata");
         let source_id = invalid.source.as_deref().expect("negative source");

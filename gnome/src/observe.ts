@@ -242,6 +242,12 @@ export interface ObserveSnapshot {
     readonly native: ReadonlyArray<NativeWorkspaceFact>;
     readonly focusedGlobal: string;
     readonly foregroundKnown: boolean;
+    // Focus-break epoch at capture (capture-loop stamps -1 when a
+    // transition landed during the capture or the stamp did not
+    // name this foreground): the apply fence compares it against
+    // the live epoch so same-window ABA back to the cut's focus
+    // still reads as superseded. Absent on non-capture snapshots.
+    readonly focusEpoch?: number;
     readonly complete: boolean;
     readonly workspaceCount: number;
     readonly primaryOnly: boolean;

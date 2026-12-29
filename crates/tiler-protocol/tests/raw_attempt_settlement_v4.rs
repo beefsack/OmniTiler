@@ -1402,7 +1402,12 @@ impl VisibilityHostDriver {
                 feedback.push(Self::focus_feedback(
                     (
                         request.id.as_str(),
-                        request.target.0.as_str(),
+                        request
+                            .target
+                            .window_id()
+                            .expect("window focus target")
+                            .0
+                            .as_str(),
                         request.issued_revision,
                     ),
                     ("not-called", "show-blocked"),
@@ -1412,7 +1417,12 @@ impl VisibilityHostDriver {
                 ));
             }
         } else if let Some(request) = live_focus {
-            let target_win = request.target.0.clone();
+            let target_win = request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone();
             assert!(
                 self.windows.contains_key(&target_win),
                 "{sid} unknown focus target {target_win}"

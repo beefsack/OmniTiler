@@ -17,15 +17,6 @@ import type { WorldIntentDesire, WorldIntentStore } from "../../ts/world-client/
 
 export type IntentApplyDisposition = "applied" | "held" | "dropped";
 
-// Reply-local licences (pager-click / sole-close scopes) captured
-// at submit time: entered around this reply's apply only -
-// including a later resumed apply - and exited in a finally, so
-// an unrelated apply never sees them.
-export interface IntentApplyHooks {
-    readonly enter?: () => void;
-    readonly exit?: () => void;
-}
-
 export interface IntentApplyGateDeps {
     readonly store: WorldIntentStore;
     readonly generation: () => string | null;
@@ -46,7 +37,6 @@ interface HeldApply {
     // captured cut. Supplied by the capture loop per submit.
     readonly isCurrent: () => boolean;
     readonly gen: string | null;
-    readonly hooks: IntentApplyHooks | undefined;
 }
 
 export class IntentApplyGate {
@@ -74,14 +64,13 @@ export class IntentApplyGate {
         desires: ReadonlyArray<WorldIntentDesire>,
         apply: () => void,
         isCurrent: () => boolean,
-        hooks?: IntentApplyHooks,
     ): IntentApplyDisposition {
         if (this.disposed) {
             return "dropped";
         }
         const gen = this.deps.generation();
         this.deps.store.setDesired(desires, gen);
-        const held: HeldApply = { apply, isCurrent, gen, hooks };
+        const held: HeldApply = { apply, isCurrent, gen };
         if (this.flightActive) {
             // One flight at a time; the newest accepted reply
             // replaces any older held apply (its targets are
@@ -202,21 +191,10 @@ export class IntentApplyGate {
 
     private runHeld(held: HeldApply): void {
         try {
-            held.hooks?.enter?.();
-        } catch (error) {
-            void error;
-        }
-        try {
             held.apply();
         } catch (error) {
             void error;
             this.deps.log("event=intent-apply-failed");
-        } finally {
-            try {
-                held.hooks?.exit?.();
-            } catch (error) {
-                void error;
-            }
         }
     }
 }

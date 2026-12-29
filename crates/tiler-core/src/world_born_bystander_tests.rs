@@ -204,10 +204,13 @@ fn assert_bystander_untouched(reply: &WorldReplyV4, expected_output: &str) {
         reply.transfers
     );
     assert!(
-        reply
-            .focus_request
-            .as_ref()
-            .is_none_or(|request| request.target.0 != "win-fs"),
+        reply.focus_request.as_ref().is_none_or(|request| request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+            != "win-fs"),
         "no focus request targets the bystander: {:?}",
         reply.focus_request
     );
@@ -841,7 +844,13 @@ fn born_bystander_maximized_fullscreen_holder_focus_crosses_output() {
         .as_ref()
         .unwrap_or_else(|| panic!("cross focus mints a request: {reply:?}"));
     assert_eq!(
-        request.target.0, "win-t",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-t",
         "focus crosses to out-b: {request:?}"
     );
     assert_eq!(

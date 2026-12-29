@@ -136,7 +136,10 @@ pub(super) fn selection_terminal(
         None => SwitchFocus::Unproven,
         Some(effect) => {
             if let Some(feedback) = binding.feedback.as_ref() {
-                match classify_focus_feedback(&effect.target, feedback) {
+                match classify_focus_feedback(
+                    &crate::world_report::FocusTarget::Window(effect.target.clone()),
+                    feedback,
+                ) {
                     FocusVerdict::Proven if binding.arrival_ready => SwitchFocus::Proven,
                     FocusVerdict::Proven => SwitchFocus::Unproven,
                     FocusVerdict::Refused => SwitchFocus::Refused,

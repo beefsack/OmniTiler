@@ -14,8 +14,8 @@ use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     AfterShown, AfterShownMember, BatchDisposition, BatchedCommand, CommandDisposition,
     FocusFeedback, FocusRequestCause, HeldWindowRow, OneShotEffect, PresentationIngressV4,
-    PresentationRowV4, RowDiagnosticKind, ScreenReport, TilingMode, VisibilityReason,
-    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    PresentationRowV4, RowDiagnosticKind, ScreenReport, StateProperty, TilingMode,
+    VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_selection::{FrozenArrivalMember, RetainedSelection};
@@ -251,7 +251,15 @@ fn close_cohort_freezes_mru_despite_host_fallback() {
     );
     let request = closed.focus_request.as_ref().expect("retained request");
     assert_eq!(request.id, "focus-4");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(request.issued_revision, 4);
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     assert_eq!(request.output.0, "out-a");
@@ -318,7 +326,15 @@ fn close_without_observed_focus_mints_known_request() {
     );
     let request = closed.focus_request.as_ref().expect("retained request");
     assert_eq!(request.id, "focus-3");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.issued_revision, 3);
     assert_eq!(request.workspace, view_a);
     assert_eq!(
@@ -376,7 +392,15 @@ fn burst_reemits_stable_id_until_target_equality() {
     );
     let issued = closed.focus_request.clone().expect("retained request");
     assert_eq!(issued.id, "focus-3");
-    assert_eq!(issued.target.0, "win-a");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     // Unchanged known foreground across the burst: the identical row is
     // re-emitted, never reminted, with no publication dependency.
     let burst = accepted(
@@ -429,7 +453,7 @@ struct FeedbackRow<'a> {
 fn feedback_row(args: FeedbackRow<'_>) -> FocusFeedback {
     FocusFeedback {
         id: args.id.to_owned(),
-        target: WindowId(args.target.to_owned()),
+        target: Some(WindowId(args.target.to_owned())),
         revision: args.revision,
         disposition: match args.setter {
             Some(setter) => crate::world_report::FocusDisposition::Called {
@@ -571,7 +595,15 @@ fn close_on_second_output_ignores_first_output_local_focus() {
     );
     let request = closed.focus_request.as_ref().expect("retained request");
     assert_eq!(request.id, "focus-5");
-    assert_eq!(request.target.0, "win-n");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n"
+    );
     assert_eq!(request.output.0, "out-b");
 }
 
@@ -590,7 +622,15 @@ fn later_focus_change_supersedes_without_resurrection() {
         &report(3, survivors.clone(), vec!["win-b"], "", true, None, None),
     );
     let issued = minted.focus_request.clone().expect("retained request");
-    assert_eq!(issued.target.0, "win-a");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     // The first publication is skipped adapter-side; the identical row still
     // re-emits on the next unchanged ingress report.
     let skipped = accepted(
@@ -685,7 +725,15 @@ fn inline_command_supersedes_pending_request() {
     );
     let request = superseded.focus_request.as_ref().expect("new request");
     assert_eq!(request.id, "focus-4");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(request.cmd_seq, Some(4));
 }
@@ -1044,7 +1092,15 @@ fn focused_ordinary_float_close_selects_recency_survivor() {
     // still yields the recency survivor: win-a was focused before the
     // float, and win-c never was.
     let request = closed.focus_request.as_ref().expect("retained request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.output.0, "out-a");
     for win in ["win-a", "win-c"] {
         assert_eq!(
@@ -1080,7 +1136,15 @@ fn same_domain_float_fallback_corrects_to_recency_survivor() {
         ),
     );
     let request = closed.focus_request.expect("recency survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -1111,7 +1175,15 @@ fn only_float_survivors_close_focuses_mru_float() {
         ),
     );
     let request = closed.focus_request.expect("float survivor request");
-    assert_eq!(request.target.0, "win-f2");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-f2"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     assert_eq!(request.output.0, "out-a");
 }
@@ -1140,7 +1212,15 @@ fn mixed_close_focuses_mru_float_over_older_tile() {
         ),
     );
     let request = closed.focus_request.expect("mru float request");
-    assert_eq!(request.target.0, "win-f");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-f"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -1197,7 +1277,15 @@ fn dialog_close_focuses_parent_when_parent_is_mru() {
         ),
     );
     let request = closed.focus_request.expect("parent survivor request");
-    assert_eq!(request.target.0, "win-p");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-p"
+    );
 }
 
 #[test]
@@ -1234,7 +1322,15 @@ fn close_cohort_and_sequential_closes_walk_recency() {
         ),
     );
     let request = closed.focus_request.expect("cohort survivor request");
-    assert_eq!(request.target.0, "win-f1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-f1"
+    );
     // The host applies it, then that float closes in the next report:
     // recency walks on to the tile.
     accepted(
@@ -1254,7 +1350,15 @@ fn close_cohort_and_sequential_closes_walk_recency() {
         ),
     );
     let request = closed.focus_request.expect("sequential survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
 }
 
 #[test]
@@ -1311,7 +1415,15 @@ fn close_survivor_skips_minimised_and_sticky() {
         ),
     );
     let request = closed.focus_request.expect("eligible survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
 }
 
 #[test]
@@ -1341,7 +1453,15 @@ fn close_after_restart_without_recency_uses_tiled_return_order() {
         ),
     );
     let request = closed.focus_request.expect("restart fallback request");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
 }
 
 #[test]
@@ -1370,7 +1490,14 @@ fn unminimised_then_focused_window_wins_next_close() {
         ),
     );
     assert_eq!(
-        closed.focus_request.expect("survivor request").target.0,
+        closed
+            .focus_request
+            .expect("survivor request")
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-a"
     );
     // win-m returns unminimised and is focused, then win-a again; when
@@ -1390,7 +1517,14 @@ fn unminimised_then_focused_window_wins_next_close() {
         ),
     );
     assert_eq!(
-        closed.focus_request.expect("survivor request").target.0,
+        closed
+            .focus_request
+            .expect("survivor request")
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-m"
     );
 }
@@ -1419,7 +1553,15 @@ fn recency_survivor_stays_on_closing_display_after_interleaved_focus() {
         ),
     );
     let request = closed.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a1"
+    );
     assert_eq!(request.output.0, "out-a");
 }
 
@@ -1447,7 +1589,15 @@ fn other_output_cross_display_fallback_mints_same_display_survivor() {
         ),
     );
     let request = closed.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     assert_eq!(request.output.0, "out-a");
 }
@@ -1476,7 +1626,15 @@ fn other_output_fallback_reverse_direction_mints() {
         ),
     );
     let request = closed.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-y");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-y"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     assert_eq!(request.output.0, "out-b");
 }
@@ -1509,7 +1667,15 @@ fn other_output_fallback_picks_mru_of_several_survivors() {
         ),
     );
     let request = closed.focus_request.expect("MRU survivor request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
 }
 
 #[test]
@@ -1533,7 +1699,15 @@ fn other_output_float_fallback_still_mints() {
         ),
     );
     let request = closed.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -1613,7 +1787,15 @@ fn other_output_resting_cursor_over_fallback_still_mints() {
     closed.cursor_hit = Some(WindowId("win-x".to_owned()));
     let reply = accepted(&mut engine, &closed);
     let request = reply.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -1651,7 +1833,15 @@ fn other_output_same_window_motion_over_fallback_still_mints() {
     closed.cursor_hit = Some(WindowId("win-x".to_owned()));
     let reply = accepted(&mut engine, &closed);
     let request = reply.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -1690,7 +1880,15 @@ fn other_output_seed_after_missing_sample_still_mints() {
     closed.cursor_hit = Some(WindowId("win-x".to_owned()));
     let reply = accepted(&mut engine, &closed);
     let request = reply.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -1745,22 +1943,60 @@ fn other_output_focus_events_yield_to_user() {
     );
 }
 
+fn fullscreen_fact(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut row = fact(window, output, x);
+    row.fullscreen = Some(true);
+    row
+}
+
+/// The published row for a fullscreen fallback keeps its output and
+/// carries no fullscreen-off state target: routing focus elsewhere
+/// never changes the fallback's fullscreen/shown state.
+fn assert_fullscreen_published_unchanged(
+    reply: &crate::world_report::WorldReplyV4,
+    window: &str,
+    output: &str,
+) {
+    let row = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .unwrap_or_else(|| panic!("published row for {window}"));
+    assert_eq!(row.output.0, output, "{window} stays on its own output");
+    assert!(
+        row.state
+            .iter()
+            .all(|target| { !(target.property == StateProperty::Fullscreen && !target.value) }),
+        "{window} carries no fullscreen-off target: {:?}",
+        row.state
+    );
+}
+
 #[test]
-fn other_output_fullscreen_fallback_keeps_fence() {
+fn other_output_fullscreen_fallback_mints_survivor_any_host() {
+    // Incapable (default) host with an eligible same-display survivor:
+    // the desktop's jump to a fullscreen window on another display is
+    // corrected to the survivor on every host. The fallback's
+    // fullscreen state is published unchanged, the request re-emits
+    // while the fallback is unchanged, and a later user focus wins.
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let windows = vec![
         fact("win-a", "out-a", 0),
         fact("win-c", "out-a", 200),
         fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
     ];
     focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
-    let mut fullscreen = fact("win-x", "out-b", 800);
-    fullscreen.fullscreen = Some(true);
+    let survivors = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
     let closed = accepted(
         &mut engine,
         &report(
             3,
-            vec![fact("win-a", "out-a", 0), fullscreen],
+            survivors.clone(),
             vec!["win-c"],
             "win-x",
             true,
@@ -1768,7 +2004,512 @@ fn other_output_fullscreen_fallback_keeps_fence() {
             None,
         ),
     );
-    assert_eq!(closed.focus_request, None, "fullscreen fence holds");
+    let request = closed
+        .focus_request
+        .clone()
+        .expect("same-display survivor over other-output fullscreen fallback");
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+    );
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    assert_eq!(request.output.0, "out-a");
+    assert_fullscreen_published_unchanged(&closed, "win-x", "out-b");
+    // Unchanged fullscreen foreground: the identical request re-emits.
+    let retained = accepted(
+        &mut engine,
+        &report(4, survivors.clone(), vec![], "win-x", true, None, None),
+    );
+    assert_eq!(
+        retained.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "survivor request retained while fullscreen fallback is unchanged"
+    );
+    // A later user focus change supersedes the mint.
+    let clicked = accepted(
+        &mut engine,
+        &report(5, survivors, vec![], "win-y", true, None, None),
+    );
+    assert_eq!(clicked.focus_request, None, "later user choice wins");
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-y".to_owned()))
+    );
+}
+
+#[test]
+fn other_output_fullscreen_survivor_refused_feedback_retires_to_observed() {
+    // Cross-display survivor request over a stable bound fullscreen
+    // fallback (win-x on out-b). A correlated Called/Refused/Empty
+    // row with the fullscreen foreground unchanged at pre and post
+    // retires the request; the next implicit shortcut then resolves
+    // to the observed fullscreen window, not the survivor.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let survivors = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            survivors.clone(),
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .clone()
+        .expect("survivor over other-output fullscreen fallback");
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+    );
+    let refused = accepted(
+        &mut engine,
+        &with_feedback(
+            report(4, survivors.clone(), vec![], "win-x", true, None, None),
+            vec![feedback_row(FeedbackRow {
+                id: &request.id,
+                target: "win-a",
+                revision: request.issued_revision,
+                setter: Some(crate::world_report::FrameSetter::Refused),
+                reason: VisibilityReason::Empty,
+                pre: Some("win-x"),
+                post: Some("win-x"),
+                proven: true,
+            })],
+        ),
+    );
+    assert_eq!(
+        refused.focus_request, None,
+        "refused survivor request retires"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    assert_fullscreen_published_unchanged(&refused, "win-x", "out-b");
+    assert_eq!(
+        engine.tx(|tx| tx.execution_subject()),
+        Some(WindowId("win-x".to_owned())),
+        "observed fullscreen owns the subject after retirement, not the survivor"
+    );
+    // Meaningful command: an implicit rightward focus shortcut
+    // resolves its CurrentFocus subject to the observed fullscreen
+    // win-x (asserted above) and is refused on that subject — a
+    // fullscreen window is never a directional tiling subject, and
+    // no cmd_seq-9 explicit decision is minted from it.
+    let (after_probe, settlements) = run_batched(
+        &mut engine,
+        &report(5, survivors, vec![], "win-x", true, None, None),
+        &[BatchedCommand::new(9, implicit_focus_dir("right"))],
+    );
+    assert_eq!(settlements.len(), 1);
+    assert!(
+        matches!(settlements[0].disposition, CommandDisposition::Refused(_)),
+        "implicit shortcut resolved to observed fullscreen win-x and refused there; got {:?}",
+        settlements[0].disposition
+    );
+    assert!(
+        after_probe
+            .focus_request
+            .as_ref()
+            .is_none_or(|req| req.cmd_seq != Some(9)),
+        "no explicit decision executed from the survivor; got {:?}",
+        after_probe.focus_request
+    );
+}
+
+#[test]
+fn other_output_fullscreen_later_interval_return_to_fallback_supersedes() {
+    // Later user choice returning to the ORIGINAL fullscreen
+    // fallback (win-x) via a complete focus interval — not a click
+    // on a third window — supersedes the retained survivor request.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let survivors = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            survivors.clone(),
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert!(
+        closed.focus_request.is_some(),
+        "setup: survivor minted over win-x"
+    );
+    let mut returned = report(4, survivors, vec![], "win-x", true, None, None);
+    returned.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-y".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-x".to_owned())),
+            },
+        ]),
+    });
+    let reply = accepted(&mut engine, &returned);
+    assert_eq!(
+        reply.focus_request, None,
+        "interval return to the original fullscreen fallback wins"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-x".to_owned()))
+    );
+    assert_fullscreen_published_unchanged(&reply, "win-x", "out-b");
+}
+
+#[test]
+fn other_output_fullscreen_fallback_mints_survivor_on_clear_capable_host() {
+    // Clear-capable host with an eligible survivor: the survivor
+    // window wins, never a clear, over an other-output fullscreen
+    // fallback. Published fullscreen state is unchanged.
+    let mut engine = clear_capable_engine();
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                fact("win-a", "out-a", 0),
+                fullscreen_fact("win-x", "out-b", 800),
+            ],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .clone()
+        .expect("survivor over other-output fullscreen fallback");
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+    );
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    assert_fullscreen_published_unchanged(&closed, "win-x", "out-b");
+}
+
+#[test]
+fn other_output_fullscreen_cursor_evidence_yields_survivor() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((850, 10));
+    accepted(&mut engine, &first);
+    let mut second = report(2, windows.clone(), vec![], "win-c", true, None, None);
+    second.cursor = Some((850, 10));
+    accepted(&mut engine, &second);
+    // Cursor moved onto the fullscreen fallback in the close report:
+    // same-capture user choice, so no survivor correction mints.
+    let mut closed = report(
+        3,
+        vec![
+            fact("win-a", "out-a", 0),
+            fullscreen_fact("win-x", "out-b", 800),
+        ],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((900, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    assert!(
+        reply
+            .focus_request
+            .as_ref()
+            .is_none_or(|req| req.cause != FocusRequestCause::PositiveClose),
+        "moved cursor yields: {reply:?}"
+    );
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-x".to_owned()))
+    );
+    assert_fullscreen_published_unchanged(&reply, "win-x", "out-b");
+}
+
+#[test]
+fn other_output_fullscreen_interval_evidence_yields_survivor() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    // A complete interval activated the fullscreen fallback after a
+    // different live window in this same report: user choice wins.
+    let mut closed = report(
+        3,
+        vec![
+            fact("win-a", "out-a", 0),
+            fullscreen_fact("win-x", "out-b", 800),
+        ],
+        vec!["win-c"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-a".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-x".to_owned())),
+            },
+        ]),
+    });
+    let reply = accepted(&mut engine, &closed);
+    assert!(
+        reply
+            .focus_request
+            .as_ref()
+            .is_none_or(|req| req.cause != FocusRequestCause::PositiveClose),
+        "interval-evidenced click yields: {reply:?}"
+    );
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-x".to_owned()))
+    );
+    assert_fullscreen_published_unchanged(&reply, "win-x", "out-b");
+}
+
+#[test]
+fn same_display_recorded_float_fallback_turning_fullscreen_retires() {
+    // Discriminator for the game-pause exemption scope: the recorded
+    // fallback here is a SAME-display ordinary float (recorded via
+    // same-display eligibility, not an other-output jump). When that
+    // exact window turns fullscreen while the survivor request is
+    // retained, the exemption must not apply and the request retires.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut admitted = vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)];
+    admitted.push(float_fact("win-f", "out-a", 300));
+    focus_sequence(&mut engine, 1, &admitted, &["win-a", "win-c"]);
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), float_fact("win-f", "out-a", 300)],
+            vec!["win-c"],
+            "win-f",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .expect("recency survivor over same-display float fallback");
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .and_then(|pending| pending.recorded_fallback.as_ref()),
+        Some(&WindowId("win-f".to_owned())),
+        "setup: the same-display float is the recorded fallback"
+    );
+    // The recorded float turns fullscreen in place, still focused.
+    let mut turned = float_fact("win-f", "out-a", 300);
+    turned.fullscreen = Some(true);
+    let retired = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![fact("win-a", "out-a", 0), turned],
+            vec![],
+            "win-f",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        retired.focus_request, None,
+        "same-display recorded fallback turning fullscreen retires the survivor"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn same_display_recorded_float_moving_cross_display_then_fullscreen_retires() {
+    // Provenance discriminator: the recorded fallback originates as a
+    // SAME-display ordinary float. It then moves to the other display
+    // (out-b) and turns fullscreen while still focused. The
+    // game-pause exemption requires a cross-output ORIGIN, so the
+    // retained survivor request must retire here even though the
+    // fallback now resolves cross-display; the fallback keeps focus.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut admitted = vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)];
+    admitted.push(float_fact("win-f", "out-a", 300));
+    focus_sequence(&mut engine, 1, &admitted, &["win-a", "win-c"]);
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), float_fact("win-f", "out-a", 300)],
+            vec!["win-c"],
+            "win-f",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .expect("recency survivor over same-display float fallback");
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+    );
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .and_then(|pending| pending.recorded_fallback.as_ref()),
+        Some(&WindowId("win-f".to_owned())),
+        "setup: the same-display float is the recorded fallback"
+    );
+    // The recorded float moves cross-display and turns fullscreen in
+    // place, still the focused foreground.
+    let mut moved = float_fact("win-f", "out-b", 800);
+    moved.fullscreen = Some(true);
+    let retired = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![fact("win-a", "out-a", 0), moved],
+            vec![],
+            "win-f",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        retired.focus_request, None,
+        "same-display-origin recorded fallback now fullscreen cross-display retires the survivor"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    assert_eq!(
+        engine.world.staged.observation.focused_global, "win-f",
+        "the fallback keeps focus"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.execution_subject()),
+        Some(WindowId("win-f".to_owned())),
+        "the observed fallback owns the subject after retirement"
+    );
+    assert_fullscreen_published_unchanged(&retired, "win-f", "out-b");
+}
+
+#[test]
+fn same_output_fullscreen_fallback_keeps_veto_survivor() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-a", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                fact("win-a", "out-a", 0),
+                fullscreen_fact("win-x", "out-a", 800),
+            ],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        closed.focus_request, None,
+        "same-output fullscreen fallback keeps the fence"
+    );
+}
+
+#[test]
+fn unknown_output_fullscreen_fallback_keeps_veto_survivor() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-c", "out-a", 200)];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    // No retained home and no fact output: the fullscreen fallback's
+    // output cannot be determined, so the veto stands.
+    let mut unplaced = fullscreen_fact("win-z", "out-b", 800);
+    unplaced.output = None;
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), unplaced],
+            vec!["win-c"],
+            "win-z",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(closed.focus_request, None);
 }
 
 #[test]
@@ -1799,7 +2540,15 @@ fn other_output_later_click_supersedes_minted_request() {
         ),
     );
     let request = minted.focus_request.expect("same-display survivor request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     // A real user focus change in a later report supersedes the mint.
     let clicked = accepted(
         &mut engine,
@@ -1958,7 +2707,15 @@ fn host_owned_cross_output_mint() -> WorldEngine {
         &host_owned_report(4, survivors, vec!["win-c"], "win-x", "n0", "m0"),
     );
     let request = minted.focus_request.expect("cross-output mint");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     engine
 }
@@ -2044,7 +2801,15 @@ fn same_output_mint_never_exempts_later_float_click() {
         &host_owned_report(4, survivors, vec!["win-c"], "win-a", "n0", "m0"),
     );
     let request = minted.focus_request.expect("same-output mint");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     let clicked = accepted(
         &mut engine,
@@ -2130,6 +2895,654 @@ fn multi_output_sole_close_preserves_output() {
         "no out-a member rows survive the sole close"
     );
     assert_eq!(committed_focus(&engine, "out-a", &view_a), None);
+}
+
+fn clear_capable_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            clear_focus: true,
+            native_sticky: true,
+            maximize: true,
+            ..crate::connection::HostCapabilities::default()
+        },
+    )
+    .expect("generation")
+}
+
+fn clear_feedback(id: &str, revision: u64, refused: bool, pre: &str) -> FocusFeedback {
+    FocusFeedback {
+        id: id.to_owned(),
+        target: None,
+        revision,
+        disposition: crate::world_report::FocusDisposition::Called {
+            setter: if refused {
+                crate::world_report::FrameSetter::Refused
+            } else {
+                crate::world_report::FrameSetter::Accepted
+            },
+            reason: VisibilityReason::Empty,
+        },
+        pre: Some(WindowId(pre.to_owned())),
+        post: if refused {
+            Some(WindowId(pre.to_owned()))
+        } else {
+            None
+        },
+        foreground_proven: true,
+        arrival: Vec::new(),
+        attempt_ms: 7,
+    }
+}
+
+#[test]
+fn sole_close_capable_mints_clear_then_windowless_settles() {
+    let mut engine = clear_capable_engine();
+    let view_a = view_of(
+        &accepted(
+            &mut engine,
+            &report(
+                1,
+                vec![fact("win-a", "out-a", 0)],
+                vec![],
+                "win-a",
+                true,
+                None,
+                None,
+            ),
+        ),
+        "out-a",
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(2, Vec::new(), vec!["win-a"], "", true, None, None),
+    );
+    let request = closed.focus_request.clone().expect("sole close clear");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    assert_eq!(request.cmd_seq, None);
+    assert_eq!(request.after_shown, None);
+    assert_eq!(request.output.0, "out-a");
+    assert_eq!(request.workspace, view_a);
+    // Known windowless next report settles it without any feedback.
+    let settled = accepted(
+        &mut engine,
+        &report(3, Vec::new(), vec![], "", true, None, None),
+    );
+    assert_eq!(settled.focus_request, None);
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn sole_close_capable_refusal_releases_clear() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    // Host still names the closed window in the close report (stale
+    // read), so the clear is owed against that unchanged foreground.
+    let closed = accepted(
+        &mut engine,
+        &report(2, Vec::new(), vec!["win-a"], "win-a", true, None, None),
+    );
+    let request = closed.focus_request.clone().expect("sole close clear");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear()),
+        "setup: clear pending"
+    );
+    let refused = accepted(
+        &mut engine,
+        &with_feedback(
+            report(3, Vec::new(), vec![], "win-a", true, None, None),
+            vec![clear_feedback(
+                &request.id,
+                request.issued_revision,
+                true,
+                "win-a",
+            )],
+        ),
+    );
+    assert_eq!(refused.focus_request, None, "refused clear retires");
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "refusal releases suppression"
+    );
+}
+
+#[test]
+fn sole_close_capable_mismatched_feedback_is_inert() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(2, Vec::new(), vec!["win-a"], "win-a", true, None, None),
+    );
+    let request = closed.focus_request.clone().expect("sole close clear");
+    let mut wrong_window = clear_feedback(&request.id, request.issued_revision, true, "win-a");
+    wrong_window.target = Some(WindowId("win-a".to_owned()));
+    let reply = accepted(
+        &mut engine,
+        &with_feedback(
+            report(3, Vec::new(), vec![], "win-a", true, None, None),
+            vec![wrong_window],
+        ),
+    );
+    assert_eq!(
+        reply.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "a window-target row can never settle a clear"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear())
+    );
+}
+
+#[test]
+fn sole_close_capable_clears_ordinary_other_output_fallback() {
+    // Ordinary automatic host fallback (the host jumps displays on
+    // close) carries no intent evidence: the approved sole-close clear
+    // applies over it, and the fallback supplies no implicit subject
+    // while the clear is owed.
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fact("win-x", "out-b", 800)],
+            vec!["win-a"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .clone()
+        .expect("clear over ordinary host fallback");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    // Later report, fallback unchanged: still no implicit subject.
+    let later = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-x", "out-b", 800)],
+            vec![],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        later.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "clear retained while the fallback is unchanged"
+    );
+    assert_eq!(
+        engine.tx(|tx| tx.execution_subject()),
+        None,
+        "ordinary fallback must not supply an implicit shortcut while clear owns the subject"
+    );
+}
+
+#[test]
+fn sole_close_capable_cursor_evidence_protects_fallback() {
+    let mut engine = clear_capable_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((850, 10));
+    accepted(&mut engine, &first);
+    // The cursor moved onto the fallback in the close report itself:
+    // same-capture user choice, so no clear.
+    let mut closed = report(
+        2,
+        vec![fact("win-x", "out-b", 800)],
+        vec!["win-a"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((900, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    assert_eq!(
+        reply.focus_request, None,
+        "cursor-evidenced fallback is genuine user intent: no request at all"
+    );
+    assert!(
+        !engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear())
+    );
+}
+
+#[test]
+fn sole_close_capable_interval_evidence_protects_fallback() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-y", "out-b", 800),
+                fact("win-x", "out-b", 900),
+            ],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    // A complete interval activated win-x after another live window in
+    // this same report: genuine user choice, so no clear.
+    let mut closed = report(
+        2,
+        vec![fact("win-y", "out-b", 800), fact("win-x", "out-b", 900)],
+        vec!["win-a"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-y".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-x".to_owned())),
+            },
+        ]),
+    });
+    let reply = accepted(&mut engine, &closed);
+    assert_eq!(
+        reply.focus_request, None,
+        "interval-evidenced fallback is genuine user intent: no request at all"
+    );
+}
+
+#[test]
+fn sole_close_capable_fullscreen_other_output_fallback_clears() {
+    // Sole close on a clear-capable host: the desktop's jump to a
+    // fullscreen window on another display is cleared over, the
+    // fallback's published fullscreen state is unchanged, the clear
+    // re-emits while the fallback is unchanged, and a later user
+    // focus choice supersedes it.
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-x", "out-b", 800),
+                fact("win-y", "out-b", 900),
+            ],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let survivors = vec![
+        fullscreen_fact("win-x", "out-b", 800),
+        fact("win-y", "out-b", 900),
+    ];
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            survivors.clone(),
+            vec!["win-a"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .clone()
+        .expect("clear over other-output fullscreen fallback");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    assert_eq!(request.output.0, "out-a");
+    assert_fullscreen_published_unchanged(&closed, "win-x", "out-b");
+    let retained = accepted(
+        &mut engine,
+        &report(3, survivors.clone(), vec![], "win-x", true, None, None),
+    );
+    assert_eq!(
+        retained.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "clear retained while fullscreen fallback is unchanged"
+    );
+    let clicked = accepted(
+        &mut engine,
+        &report(4, survivors, vec![], "win-y", true, None, None),
+    );
+    assert_eq!(clicked.focus_request, None, "later user choice wins");
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn sole_close_capable_fullscreen_cursor_evidence_protects_fallback() {
+    let mut engine = clear_capable_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)];
+    let mut first = report(1, windows.clone(), vec![], "win-a", true, None, None);
+    first.cursor = Some((850, 10));
+    accepted(&mut engine, &first);
+    // The cursor moved onto the fullscreen fallback in the close
+    // report itself: same-capture user choice, so no clear.
+    let mut closed = report(
+        2,
+        vec![fullscreen_fact("win-x", "out-b", 800)],
+        vec!["win-a"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.cursor = Some((900, 10));
+    closed.cursor_hit = Some(WindowId("win-x".to_owned()));
+    let reply = accepted(&mut engine, &closed);
+    assert_eq!(
+        reply.focus_request, None,
+        "cursor-evidenced fullscreen fallback is user intent: no request at all"
+    );
+    assert!(
+        !engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear())
+    );
+    assert_fullscreen_published_unchanged(&reply, "win-x", "out-b");
+}
+
+#[test]
+fn sole_close_capable_fullscreen_interval_evidence_protects_fallback() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-y", "out-b", 800),
+                fact("win-x", "out-b", 900),
+            ],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    // A complete interval activated the fullscreen fallback after
+    // another live window in this same report: user choice, no clear.
+    let mut closed = report(
+        2,
+        vec![
+            fact("win-y", "out-b", 800),
+            fullscreen_fact("win-x", "out-b", 900),
+        ],
+        vec!["win-a"],
+        "win-x",
+        true,
+        None,
+        None,
+    );
+    closed.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(engine.state_revision()),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-y".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-x".to_owned())),
+            },
+        ]),
+    });
+    let reply = accepted(&mut engine, &closed);
+    assert_eq!(
+        reply.focus_request, None,
+        "interval-evidenced fullscreen fallback is user intent: no request at all"
+    );
+    assert!(
+        !engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear())
+    );
+    assert_fullscreen_published_unchanged(&reply, "win-x", "out-b");
+}
+
+#[test]
+fn sole_close_capable_same_output_fullscreen_fallback_protected() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0), fact("win-x", "out-a", 800)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fullscreen_fact("win-x", "out-a", 800)],
+            vec!["win-a"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        closed.focus_request, None,
+        "same-output fullscreen fallback keeps the fence; no clear"
+    );
+}
+
+#[test]
+fn sole_close_capable_unknown_output_fullscreen_fallback_protected() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    // Undeterminable output: no retained home and no fact output.
+    let mut unplaced = fullscreen_fact("win-z", "out-b", 800);
+    unplaced.output = None;
+    let closed = accepted(
+        &mut engine,
+        &report(2, vec![unplaced], vec!["win-a"], "win-z", true, None, None),
+    );
+    assert_eq!(closed.focus_request, None, "unknown output keeps the veto");
+}
+
+#[test]
+fn sole_close_incapable_fullscreen_other_output_mints_nothing() {
+    // Incapable host + sole close: no clear is promised over an
+    // other-output fullscreen fallback (the eligible-survivor case
+    // mints on every host; see the survivor tests above).
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fullscreen_fact("win-x", "out-b", 800)],
+            vec!["win-a"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(closed.focus_request, None);
+    assert_fullscreen_published_unchanged(&closed, "win-x", "out-b");
+}
+
+#[test]
+fn sole_close_capable_unknown_foreground_mints_no_clear() {
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(2, Vec::new(), vec!["win-a"], "", false, None, None),
+    );
+    assert_eq!(closed.focus_request, None);
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn sole_close_capable_minimized_only_mints_clear() {
+    let mut engine = clear_capable_engine();
+    let mut minimized = fact("win-m", "out-a", 100);
+    minimized.minimized = Some(true);
+    minimized.rect = None;
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0), minimized.clone()],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(2, vec![minimized], vec!["win-a"], "", true, None, None),
+    );
+    let request = closed
+        .focus_request
+        .expect("minimized-only sole close clear");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+}
+
+#[test]
+fn sole_close_capable_sticky_only_mints_no_clear() {
+    let mut engine = clear_capable_engine();
+    let mut sticky = fact("win-s", "out-a", 100);
+    sticky.sticky = Some(true);
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0), sticky.clone()],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(2, vec![sticky], vec!["win-a"], "", true, None, None),
+    );
+    assert_eq!(
+        closed.focus_request, None,
+        "sticky-only scope keeps existing eligibility: no clear"
+    );
 }
 
 #[test]
@@ -2327,7 +3740,16 @@ fn same_report_admission_beats_close() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("admission winner");
-    assert_eq!(request.target.0, "win-n", "newcomer beats close: {reply:?}");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-n",
+        "newcomer beats close: {reply:?}"
+    );
     assert_eq!(request.cause, FocusRequestCause::AutomaticAdmission);
     assert_eq!(request.id, "focus-4");
 }
@@ -2364,7 +3786,16 @@ fn same_report_explicit_beats_admission_and_close() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("explicit winner");
-    assert_eq!(request.target.0, "win-a", "explicit beats all: {reply:?}");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a",
+        "explicit beats all: {reply:?}"
+    );
     assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(request.cmd_seq, Some(4));
 }
@@ -2508,7 +3939,15 @@ fn hover_movement_over_pending_keeps_id() {
         &hover_report(2, windows.clone(), "win-a", Some((110, 10)), Some("win-b")),
     );
     let issued = first.focus_request.clone().expect("hover request");
-    assert_eq!(issued.target.0, "win-b");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(issued.cause, FocusRequestCause::FocusFollowsCursor);
     // Cursor moves again but stays over pending win-b: no new id, no retry.
     let second = accepted(
@@ -2553,27 +3992,50 @@ fn hover_leave_and_return_mints_new_id() {
         &hover_report(2, windows.clone(), "win-a", Some((110, 10)), Some("win-b")),
     );
     let old = first.focus_request.clone().expect("hover win-b");
-    assert_eq!(old.target.0, "win-b");
+    assert_eq!(
+        old.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let middle = accepted(
         &mut engine,
         &hover_report(3, windows.clone(), "win-a", Some((210, 10)), Some("win-c")),
     );
     let between = middle.focus_request.clone().expect("hover win-c");
-    assert_eq!(between.target.0, "win-c");
+    assert_eq!(
+        between
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_ne!(between.id, old.id, "leave mints a new id");
     let back = accepted(
         &mut engine,
         &hover_report(4, windows.clone(), "win-a", Some((110, 10)), Some("win-b")),
     );
     let fresh = back.focus_request.clone().expect("hover win-b again");
-    assert_eq!(fresh.target.0, "win-b");
+    assert_eq!(
+        fresh
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_ne!(fresh.id, old.id, "reentry mints a new id");
     assert_ne!(fresh.id, between.id);
     // Stale exact-tuple feedback for the first entry cannot latch the
     // fresh grant: the opaque id differs.
     let stale = FocusFeedback {
         id: old.id.clone(),
-        target: WindowId("win-b".to_owned()),
+        target: Some(WindowId("win-b".to_owned())),
         revision: old.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -2616,7 +4078,14 @@ fn hover_leave_to_empty_and_return_mints_new_id() {
         &hover_report(2, windows.clone(), "win-a", Some((110, 10)), Some("win-b")),
     );
     let old = first.focus_request.clone().expect("hover win-b");
-    assert_eq!(old.target.0, "win-b");
+    assert_eq!(
+        old.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     // Pointer leaves to empty: no candidate, no new request, pending
     // survives unchanged.
     let away = accepted(
@@ -2634,7 +4103,15 @@ fn hover_leave_to_empty_and_return_mints_new_id() {
         &hover_report(4, windows.clone(), "win-a", Some((110, 10)), Some("win-b")),
     );
     let fresh = back.focus_request.clone().expect("hover win-b again");
-    assert_eq!(fresh.target.0, "win-b");
+    assert_eq!(
+        fresh
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(fresh.cause, FocusRequestCause::FocusFollowsCursor);
     assert_ne!(fresh.id, old.id, "empty departure plus return remints");
     assert_ne!(fresh.issued_revision, old.issued_revision);
@@ -2705,7 +4182,16 @@ fn same_report_close_beats_hover_cursor_follows_winner() {
     close.cursor_hit = Some(WindowId("win-d".to_owned()));
     let closed = accepted(&mut engine, &close);
     let request = closed.focus_request.clone().expect("close winner retained");
-    assert_eq!(request.target.0, "win-c", "close survivor wins: {closed:?}");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c",
+        "close survivor wins: {closed:?}"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
     assert_eq!(request.id, "focus-5");
     assert_eq!(
@@ -2735,7 +4221,15 @@ fn same_report_close_beats_hover_cursor_follows_winner() {
         settlements[0].disposition
     );
     let still = reply.focus_request.clone().expect("pending C survives");
-    assert_eq!(still.target.0, "win-c");
+    assert_eq!(
+        still
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(still.id, request.id, "re-emission never changes the id");
     assert_eq!(
         engine.tx(|tx| tx.execution_subject()),
@@ -2863,7 +4357,15 @@ fn mint_close_a(engine: &mut WorldEngine) -> crate::world_report::FocusRequest {
 fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let issued = mint_close_a(&mut engine);
-    assert_eq!(issued.target.0, "win-a");
+    assert_eq!(
+        issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(issued.cause, FocusRequestCause::PositiveClose);
     assert_eq!(issued.id, "focus-3");
     assert_eq!(
@@ -2887,7 +4389,7 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     assert_eq!(kept.focus_request, Some(issued.clone()));
     let inert = FocusFeedback {
         id: issued.id.clone(),
-        target: WindowId("win-a".to_owned()),
+        target: Some(WindowId("win-a".to_owned())),
         revision: issued.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -2929,7 +4431,15 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
         focus_settlements[0].disposition
     );
     let next = after_focus.focus_request.clone().expect("new decision");
-    assert_eq!(next.target.0, "win-d", "left of A among C/A/D is D");
+    assert_eq!(
+        next.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-d",
+        "left of A among C/A/D is D"
+    );
     assert_eq!(next.cause, FocusRequestCause::ExplicitCommand);
     assert_eq!(next.cmd_seq, Some(9));
     assert_eq!(next.id, "focus-6");
@@ -2938,7 +4448,15 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
     // keeps the subject on the mover A.
     let mut moved_engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
     let moved_issued = mint_close_a(&mut moved_engine);
-    assert_eq!(moved_issued.target.0, "win-a");
+    assert_eq!(
+        moved_issued
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     let (after_move, move_settlements) = run_batched(
         &mut moved_engine,
         &report(4, survivors.clone(), vec![], "win-c", true, None, None),
@@ -2960,10 +4478,12 @@ fn close_live_non_target_baseline_freezes_a_and_probes_act_from_a() {
         .collect();
     assert_ne!(before, after, "move must change the tiling allocation");
     assert_eq!(
-        after_move
-            .focus_request
-            .as_ref()
-            .map(|row| row.target.0.clone()),
+        after_move.focus_request.as_ref().map(|row| row
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()),
         Some("win-a".to_owned()),
         "move keeps the subject on A; got {:?}",
         after_move.focus_request
@@ -3086,7 +4606,14 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
     );
     let req = admitted.focus_request.expect("admission focus request");
     assert_eq!(req.cause, FocusRequestCause::AutomaticAdmission);
-    assert_eq!(req.target.0, "win-b");
+    assert_eq!(
+        req.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
 
     let mut sink = crate::world_diagnostics::VecSink::new(true);
     let satisfied = accepted_with_sink(
@@ -3152,7 +4679,7 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
     let mut with_feedback = report(4, survivors.clone(), vec![], "win-c", true, None, None);
     with_feedback.focus_feedback.push(FocusFeedback {
         id: close_req.id.clone(),
-        target: close_req.target.clone(),
+        target: close_req.target.feedback_target(),
         revision: close_req.issued_revision,
         disposition: crate::world_report::FocusDisposition::NotCalled {
             reason: crate::world_report::FocusNoCallReason::IdentityStale,
@@ -3186,7 +4713,7 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
     let mut with_feedback = report(4, survivors.clone(), vec![], "win-c", true, None, None);
     with_feedback.focus_feedback.push(FocusFeedback {
         id: refused_req.id.clone(),
-        target: refused_req.target.clone(),
+        target: refused_req.target.feedback_target(),
         revision: refused_req.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Refused,
@@ -3217,7 +4744,7 @@ fn trace_emits_retained_equality_and_terminal_retirements_for_admission_and_clos
     let mut with_feedback = report(4, survivors.clone(), vec![], "win-c", true, None, None);
     with_feedback.focus_feedback.push(FocusFeedback {
         id: threw_req.id.clone(),
-        target: threw_req.target.clone(),
+        target: threw_req.target.feedback_target(),
         revision: threw_req.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Threw,
@@ -3408,7 +4935,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
     );
     engine.world.focus.pending_focus = Some(PendingFocus {
         id: effect.id,
-        target: target.clone(),
+        target: crate::world_report::FocusTarget::Window(target.clone()),
         output: output.clone(),
         workspace: "ws-2".to_owned(),
         issued_revision: 3,
@@ -3429,6 +4956,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
         }),
         feedback: None,
         recorded_fallback: None,
+        recorded_fallback_via_other_output: false,
     });
     let mut row = fact("win-a", "out-a", 8);
     row.rect = Some(frame);
@@ -3529,7 +5057,15 @@ fn close_with_workspace_tiling_off_focuses_mru_survivor() {
     let request = closed
         .focus_request
         .expect("close focus minted with tiling off");
-    assert_eq!(request.target.0, "win-c");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-c"
+    );
     assert_eq!(request.output.0, "out-a");
     assert_eq!(request.workspace, ws);
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
@@ -3595,10 +5131,12 @@ fn workspace_return_after_tiling_off_focus_is_unchanged() {
         ),
     );
     assert_eq!(
-        focused_off
-            .focus_request
-            .as_ref()
-            .map(|request| request.target.0.as_str()),
+        focused_off.focus_request.as_ref().map(|request| request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-c"),
         "tiling-off focus still publishes its own request"
     );
@@ -3655,7 +5193,13 @@ fn workspace_return_after_tiling_off_focus_is_unchanged() {
         .focus_request
         .expect("workspace return remembers a window");
     assert_eq!(
-        request.target.0, "win-b",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b",
         "return remembers the tiled-era slot, not the tiling-off focus"
     );
     assert_eq!(request.workspace, ws);
@@ -3689,7 +5233,15 @@ fn modal_dialog_is_recency_survivor() {
     let request = closed
         .focus_request
         .expect("close focus minted for modal survivor");
-    assert_eq!(request.target.0, "win-m");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-m"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -3743,7 +5295,13 @@ fn held_window_recency_survives_complete_inventory_prune() {
         .focus_request
         .expect("close focus minted after held episode");
     assert_eq!(
-        request.target.0, "win-h",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-h",
         "held window kept its recency through the complete-inventory prune"
     );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
@@ -3786,7 +5344,15 @@ fn rejected_host_fallback_is_not_recorded_as_used() {
         ),
     );
     let first_req = first.focus_request.expect("correction mints B");
-    assert_eq!(first_req.target.0, "win-b");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(first_req.cause, FocusRequestCause::PositiveClose);
     // The minted B is really focused (host applies it), then B closes
     // with the host again landing on X.
@@ -3808,7 +5374,13 @@ fn rejected_host_fallback_is_not_recorded_as_used() {
     );
     let second_req = second.focus_request.expect("next survivor minted");
     assert_eq!(
-        second_req.target.0, "win-a",
+        second_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a",
         "rejected fallback X never became second-newest recency"
     );
     assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
@@ -3865,7 +5437,15 @@ fn tiling_off_close_without_recency_falls_back_to_identity_member() {
     let request = closed
         .focus_request
         .expect("identity fallback mints a survivor");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -3901,7 +5481,15 @@ fn pending_survivor_closing_does_not_refreeze() {
         ),
     );
     let first_req = first.focus_request.expect("first close mints B");
-    assert_eq!(first_req.target.0, "win-b");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let second = accepted(
         &mut engine,
         &report(
@@ -3952,7 +5540,15 @@ fn pending_survivor_close_after_user_click_mints_nothing() {
         ),
     );
     let first_req = first.focus_request.expect("first close mints B");
-    assert_eq!(first_req.target.0, "win-b");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     // B closes and the user is on E in the same report: no mint.
     let second = accepted(
         &mut engine,
@@ -3999,7 +5595,15 @@ fn inert_pending_survivor_closing_later_mints_nothing() {
         &report(4, with_b.clone(), vec!["win-c"], "win-d", true, None, None),
     );
     let first_req = first.focus_request.expect("first close mints B");
-    assert_eq!(first_req.target.0, "win-b");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let quiet = accepted(
         &mut engine,
         &report(5, with_b, vec![], "win-d", true, None, None),
@@ -4072,7 +5676,15 @@ fn focused_close_on_other_display_keeps_its_own_origin() {
         ),
     );
     let first_req = first.focus_request.expect("first close mints B");
-    assert_eq!(first_req.target.0, "win-b");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     let second = accepted(
         &mut engine,
         &report(
@@ -4093,7 +5705,13 @@ fn focused_close_on_other_display_keeps_its_own_origin() {
         .focus_request
         .expect("D's own close mints its out-b survivor");
     assert_eq!(
-        second_req.target.0, "win-f",
+        second_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-f",
         "survivor comes from the focused close's display, not the pending frozen one"
     );
     assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
@@ -4137,7 +5755,15 @@ fn user_return_to_rejected_fallback_records_it() {
         ),
     );
     let first_req = first.focus_request.expect("correction mints S");
-    assert_eq!(first_req.target.0, "win-s");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-s"
+    );
     // S really focused, then the user clicked back to X: the interval
     // proves real intent for X, and the pending request settles.
     let mut back = report(6, survivors.clone(), vec![], "win-x", true, None, None);
@@ -4173,7 +5799,13 @@ fn user_return_to_rejected_fallback_records_it() {
     );
     let second_req = second.focus_request.expect("next survivor minted");
     assert_eq!(
-        second_req.target.0, "win-x",
+        second_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-x",
         "the user's real return to X entered recency"
     );
     assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
@@ -4219,7 +5851,15 @@ fn vetoed_close_correction_fallback_records_once_retired() {
         ),
     );
     let first_req = first.focus_request.expect("correction mints S");
-    assert_eq!(first_req.target.0, "win-s");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-s"
+    );
     // Still pending, still on X: no recording yet (slow-adapter guard).
     let pending_reply = accepted(
         &mut engine,
@@ -4271,7 +5911,13 @@ fn vetoed_close_correction_fallback_records_once_retired() {
     );
     let second_req = second.focus_request.expect("next survivor minted");
     assert_eq!(
-        second_req.target.0, "win-x",
+        second_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-x",
         "the vetoed correction's fallback entered recency once retired"
     );
     assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
@@ -4351,7 +5997,13 @@ fn publish_vetoed_close_correction_records_fallback() {
     );
     let second_req = second.focus_request.expect("next survivor minted");
     assert_eq!(
-        second_req.target.0, "win-x",
+        second_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-x",
         "X stood focused when the correction was vetoed, so it beats A"
     );
     assert_eq!(second_req.cause, FocusRequestCause::PositiveClose);
@@ -4394,7 +6046,15 @@ fn closed_skipped_fallback_is_pruned() {
         ),
     );
     let first_req = first.focus_request.expect("correction mints S");
-    assert_eq!(first_req.target.0, "win-s");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-s"
+    );
     assert_eq!(
         engine.world.focus.skipped_close_fallback,
         Some(WindowId("win-x".to_owned())),
@@ -4457,7 +6117,15 @@ fn evidence_gap_retirement_does_not_record_skipped_fallback() {
         ),
     );
     let first_req = first.focus_request.expect("correction mints S");
-    assert_eq!(first_req.target.0, "win-s");
+    assert_eq!(
+        first_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-s"
+    );
     let mut gapped = report(6, survivors.clone(), vec![], "win-x", true, None, None);
     gapped.focus_changes = Some(crate::world_report::FocusChanges {
         after: Some(engine.state_revision()),
@@ -4518,7 +6186,15 @@ fn maximised_float_is_eligible_close_survivor() {
         ),
     );
     let request = closed.focus_request.expect("maximised float survivor");
-    assert_eq!(request.target.0, "win-m");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-m"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -4551,7 +6227,15 @@ fn maximised_sibling_does_not_cancel_close_correction() {
     let request = closed
         .focus_request
         .expect("correction survives maximised sibling");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -4582,7 +6266,15 @@ fn mru_dialog_is_close_survivor() {
         ),
     );
     let request = closed.focus_request.expect("dialog survivor minted");
-    assert_eq!(request.target.0, "win-d");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-d"
+    );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
 
@@ -4643,7 +6335,15 @@ fn hover_loser_is_not_recorded_as_used() {
     close_report.closed = vec![WindowId("win-c".to_owned())];
     let closed = accepted(&mut engine, &close_report);
     let close_req = closed.focus_request.expect("close beats hover");
-    assert_eq!(close_req.target.0, "win-d");
+    assert_eq!(
+        close_req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-d"
+    );
     assert_eq!(close_req.cause, FocusRequestCause::PositiveClose);
     // The minted win-d is really focused, then win-d closes.
     accepted(
@@ -4664,7 +6364,13 @@ fn hover_loser_is_not_recorded_as_used() {
     );
     let request = next.focus_request.expect("close survivor minted");
     assert_eq!(
-        request.target.0, "win-a",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a",
         "losing hover target never entered recency"
     );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);

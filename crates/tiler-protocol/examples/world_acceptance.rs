@@ -976,7 +976,8 @@ fn check(case: &CaseFile, pairs: &[(WorldReportV4, WorldReplyV4)]) -> Result<Vec
                 if req.issued_revision > reply.state_revision {
                     return Err(fail(at, "effect issued_revision != reply revision"));
                 }
-                if let Some(expected) = step.expect.effects.iter().find(|e| e.kind == "focus") {
+                let expected_focus = step.expect.effects.iter().find(|e| e.kind == "focus");
+                if let Some(expected) = expected_focus {
                     if req.issued_revision != reply.state_revision {
                         return Err(fail(at, "effect issued_revision != reply revision"));
                     }
@@ -999,9 +1000,13 @@ fn check(case: &CaseFile, pairs: &[(WorldReportV4, WorldReplyV4)]) -> Result<Vec
                     if req.cause != expected_cause {
                         return Err(fail(at, "focus_request cause != expected"));
                     }
-                    got.push((req.id.clone(), "focus".to_owned(), req.target.0.clone()));
-                } else if req.issued_revision == reply.state_revision {
-                    got.push((req.id.clone(), "focus".to_owned(), req.target.0.clone()));
+                }
+                if expected_focus.is_some() || req.issued_revision == reply.state_revision {
+                    let (kind, target) = match req.target.window_id() {
+                        Some(window) => ("focus", window.0.clone()),
+                        None => ("clear-focus", String::new()),
+                    };
+                    got.push((req.id.clone(), kind.to_owned(), target));
                 }
             }
             if got != want {

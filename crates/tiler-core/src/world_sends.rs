@@ -86,8 +86,10 @@ impl WorldTransaction<'_> {
     /// [`WorldEngine::record_command_focus`] stays for same-report memory
     /// before publication.
     pub(crate) fn record_published_focus(&mut self, held_scopes: &BTreeSet<DomainKey>) {
-        if let Some(pending) = self.world.focus.pending_focus.clone() {
-            let _ = self.record_canonical(&pending.target, held_scopes, false);
+        if let Some(pending) = self.world.focus.pending_focus.clone()
+            && let Some(target) = pending.window_id().cloned()
+        {
+            let _ = self.record_canonical(&target, held_scopes, false);
         }
     }
 
@@ -486,7 +488,11 @@ impl WorldTransaction<'_> {
                         .focus
                         .pending_focus
                         .as_ref()
-                        .is_some_and(|pending| cancelled.contains(&pending.target))
+                        .is_some_and(|pending| {
+                            pending
+                                .window_id()
+                                .is_some_and(|target| cancelled.contains(target))
+                        })
                     {
                         self.world.focus.pending_focus = None;
                     }

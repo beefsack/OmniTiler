@@ -455,6 +455,7 @@ pub(crate) fn decode_host_capabilities(
         "nativeDynamicRoster",
         "stateNeutralSuppression",
         "levelTriggeredVisibility",
+        "clearFocus",
     ];
     exact(v, &ck)?;
     let cm = object(v)?;
@@ -501,6 +502,7 @@ pub(crate) fn decode_host_capabilities(
         native_dynamic_roster: boolean(&cm["nativeDynamicRoster"])?,
         state_neutral_suppression: boolean(&cm["stateNeutralSuppression"])?,
         level_triggered_visibility: boolean(&cm["levelTriggeredVisibility"])?,
+        clear_focus: boolean(&cm["clearFocus"])?,
         unavailable_facts: unavailable,
     };
     if !capabilities.detached_fullscreen_view_valid()
@@ -887,7 +889,7 @@ pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{},\"stateNeutralSuppression\":{},\"levelTriggeredVisibility\":{}}}",
+        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{},\"stateNeutralSuppression\":{},\"levelTriggeredVisibility\":{},\"clearFocus\":{}}}",
         c.host_owned,
         c.equal_count,
         c.shared_native_roster,
@@ -905,7 +907,8 @@ pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
         c.non_overlay_pager,
         c.native_dynamic_roster,
         c.state_neutral_suppression,
-        c.level_triggered_visibility
+        c.level_triggered_visibility,
+        c.clear_focus
     )
 }
 

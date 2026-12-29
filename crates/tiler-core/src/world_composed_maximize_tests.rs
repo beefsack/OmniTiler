@@ -3095,7 +3095,15 @@ fn focus_effect_targets(reply: &crate::world_report::WorldReplyV4) -> Vec<Window
     reply
         .focus_request
         .as_ref()
-        .map(|request| vec![request.target.clone()])
+        .map(|request| {
+            vec![
+                request
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .clone(),
+            ]
+        })
         .unwrap_or_default()
 }
 
@@ -3104,7 +3112,10 @@ fn expect_explicit_focus(reply: &crate::world_report::WorldReplyV4, target: &str
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId(target.to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId(target.to_owned()))
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(

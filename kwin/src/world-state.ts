@@ -36,7 +36,8 @@ import {
 // resets both; transport loss keeping context retains them.
 export interface FocusRequestRecord {
     id: string;
-    target: string;
+    kind: "window" | "clear";
+    target: string | null;
     rev: string;
     cause: WorldFocusCause;
     out: string;
@@ -354,7 +355,7 @@ export class WorldAdapterState {
         const frozen = JSON.stringify(req.afterShown ?? null);
         const current = this.focusCurrent;
         if (current !== null && current.id === req.id && current.gen === gen) {
-            const same = current.target === req.target && current.rev === req.rev &&
+            const same = current.kind === req.kind && current.target === (req.kind === "window" ? req.target : null) && current.rev === req.rev &&
                 current.cause === req.cause && current.out === req.out && current.ws === req.ws &&
                 current.cmdSeq === (req.cmdSeq ?? null) &&
                 JSON.stringify(current.afterShown ?? null) === frozen;
@@ -375,7 +376,7 @@ export class WorldAdapterState {
             }
         }
         this.focusCurrent = {
-            id: req.id, target: req.target, rev: req.rev,
+            id: req.id, kind: req.kind, target: req.kind === "window" ? req.target : null, rev: req.rev,
             cause: req.cause, out: req.out, ws: req.ws,
             cmdSeq: req.cmdSeq ?? null, afterShown: req.afterShown ?? null,
             gen, spent: false,
@@ -409,7 +410,7 @@ export class WorldAdapterState {
     isCurrentFocusRequest(req: WorldFocusRequest, gen: string): boolean {
         const current = this.focusCurrent;
         return current !== null &&
-            current.id === req.id && current.target === req.target && current.rev === req.rev &&
+            current.id === req.id && current.kind === req.kind && current.target === (req.kind === "window" ? req.target : null) && current.rev === req.rev &&
             current.cause === req.cause && current.out === req.out && current.ws === req.ws &&
             current.cmdSeq === (req.cmdSeq ?? null) &&
             JSON.stringify(current.afterShown ?? null) === JSON.stringify(req.afterShown ?? null) &&

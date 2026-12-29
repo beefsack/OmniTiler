@@ -3868,7 +3868,7 @@ pub(crate) fn process_job(
                 );
                 session.stage_close_feedback(tiler_core::world_report::FocusFeedback {
                     id: close_id,
-                    target,
+                    target: Some(target),
                     revision: issued_rev,
                     disposition,
                     pre,
@@ -5715,7 +5715,9 @@ mod trailing_join_tests {
         session.sequencer().observe_close_envelope(
             Some(&tiler_core::world_report::FocusRequest {
                 id: id.to_owned(),
-                target: WindowId(format!("4242_{wid}")),
+                target: tiler_core::world_report::FocusTarget::Window(WindowId(format!(
+                    "4242_{wid}"
+                ))),
                 issued_revision: rev,
                 cause: tiler_core::world_report::FocusRequestCause::PositiveClose,
                 output: tiler_core::directional::OutputId("macos-display-1".to_owned()),
@@ -6026,7 +6028,11 @@ mod trailing_join_tests {
             .last_reply()
             .and_then(|reply| reply.focus_request.clone())
             .expect("accepted focus mints a request");
-        assert_eq!(req.target.0, "4242_8", "Left steps onto the neighbor");
+        assert_eq!(
+            req.target.window_id().expect("window focus target").0,
+            "4242_8",
+            "Left steps onto the neighbor"
+        );
         assert_ne!(
             req.workspace,
             crate::topology::workspace_key(1),
@@ -6035,7 +6041,8 @@ mod trailing_join_tests {
         if let Some(staged) = session.peek_close_feedback() {
             panic!(
                 "bind-time no-call staged disposition={:?} target={}",
-                staged.disposition, staged.target.0
+                staged.disposition,
+                staged.target.as_ref().map_or("<none>", |w| w.0.as_str())
             );
         }
         assert_eq!(
@@ -6464,7 +6471,8 @@ mod trailing_join_tests {
                 .and_then(|reply| reply.focus_request.clone())
                 .expect("accepted focus mints a request");
             assert_eq!(
-                req.target, target,
+                req.target,
+                tiler_core::world_report::FocusTarget::Window(target.clone()),
                 "round {round}: focus steps onto the other window"
             );
             // Record-only per round: a bind-time no-call (outbox full)
@@ -6517,7 +6525,8 @@ mod trailing_join_tests {
                 "round {round}: every actuated feedback reports Accepted"
             );
             assert_eq!(
-                staged.target, target,
+                staged.target,
+                Some(target.clone()),
                 "round {round}: feedback names target"
             );
             // Genuine target observation: promotes observed focus, drains
@@ -7749,7 +7758,10 @@ mod trailing_join_tests {
             .expect("numeric seq");
         assert_eq!(pending.command_seq, seq);
         assert_eq!(req.cmd_seq, Some(seq));
-        assert_eq!(req.target, pending.window);
+        assert_eq!(
+            req.target,
+            tiler_core::world_report::FocusTarget::Window(pending.window.clone())
+        );
         assert_eq!(pending.focus_id, req.id);
         assert_eq!(pending.issued_revision, req.issued_revision);
         assert_eq!(pending.output, req.output);
@@ -8173,7 +8185,10 @@ mod trailing_join_tests {
             .as_ref()
             .expect("reply carries the retained focus request");
         assert_eq!(req.id, pending.focus_id);
-        assert_eq!(req.target, pending.window);
+        assert_eq!(
+            req.target,
+            tiler_core::world_report::FocusTarget::Window(pending.window.clone())
+        );
         assert_eq!(
             req.id, issuing_req.id,
             "latest delivers the identical core-issued focus id"
@@ -8561,7 +8576,7 @@ mod trailing_join_tests {
                 .peek_close_feedback()
                 .expect("accepted stages")
                 .clone();
-            assert_eq!(staged.target, pending.window);
+            assert_eq!(staged.target, Some(pending.window.clone()));
             assert_eq!(staged.revision, pending.issued_revision);
             assert_eq!(staged.post, Some(pending.window.clone()));
             assert!(staged.foreground_proven);
@@ -8981,7 +8996,10 @@ mod trailing_join_tests {
             "settled latest delivers the identical core-issued request"
         );
         assert_eq!(req.id, pending.focus_id);
-        assert_eq!(req.target, pending.window);
+        assert_eq!(
+            req.target,
+            tiler_core::world_report::FocusTarget::Window(pending.window.clone())
+        );
         assert!(
             session.engine_mut().retained_transfers().is_empty(),
             "first latest retains no parent View transfer"
@@ -9374,7 +9392,7 @@ mod trailing_join_tests {
                 .peek_close_feedback()
                 .expect("accepted stages")
                 .clone();
-            assert_eq!(staged.target, pending.window);
+            assert_eq!(staged.target, Some(pending.window.clone()));
             assert_eq!(staged.revision, pending.issued_revision);
             assert_eq!(staged.post, Some(pending.window.clone()));
             assert!(staged.foreground_proven);
@@ -9922,7 +9940,12 @@ mod trailing_join_tests {
                 "withheld birth mints nothing: the old request id survives"
             );
             assert_eq!(
-                focus_after.as_ref().map(|req| req.target.0.clone()),
+                focus_after.as_ref().map(|req| req
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone()),
                 Some("4243_9".to_owned()),
                 "old target undisturbed by the fixed newcomer"
             );
@@ -10194,7 +10217,7 @@ mod trailing_join_tests {
                 .peek_close_feedback()
                 .expect("accepted stages")
                 .clone();
-            assert_eq!(staged.target, pending.window);
+            assert_eq!(staged.target, Some(pending.window.clone()));
             assert_eq!(staged.revision, pending.issued_revision);
             assert_eq!(staged.post, Some(pending.window.clone()));
             assert!(staged.foreground_proven);
@@ -10536,7 +10559,11 @@ mod trailing_join_tests {
             tiler_core::world_report::FocusRequestCause::ExplicitCommand
         );
         assert_eq!(late_req.cmd_seq, Some(1));
-        assert_eq!(late_req.target.0, "4243_9", "{late_req:?}");
+        assert_eq!(
+            late_req.target.window_id().expect("window focus target").0,
+            "4243_9",
+            "{late_req:?}"
+        );
         assert_eq!(
             late_req.after_shown.as_ref().map(|shown| shown.op.as_str()),
             Some("op-1")
@@ -10600,7 +10627,10 @@ mod trailing_join_tests {
             .focus_request
             .expect("unproven focus keeps the retained request");
         assert_eq!(still.id, "focus-2");
-        assert_eq!(still.target.0, "4243_9");
+        assert_eq!(
+            still.target.window_id().expect("window focus target").0,
+            "4243_9"
+        );
         assert_eq!(
             lock_shared(&shared)
                 .close_focus_current
@@ -14015,7 +14045,7 @@ mod trailing_join_tests {
                 .clone()
                 .unwrap_or_else(|| panic!("{label}: core mints the cross-output focus"));
             assert_eq!(
-                req.target.0,
+                req.target.window_id().expect("window focus target").0,
                 crate::runtime::window_id(4243, 9),
                 "{label}: the request targets the vertical neighbor"
             );

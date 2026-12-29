@@ -1639,7 +1639,10 @@ fn handle_report_echoes_envelope_request_and_command_sequence() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.cmd_seq, Some(7));
     assert_eq!(request.cause, FocusRequestCause::ExplicitCommand);
     let mut observation_only = report_v4_simple(3, vec![screen("out-a", 0)]);

@@ -727,7 +727,15 @@ pub(crate) mod tests {
             .focus_request
             .as_ref()
             .expect("explicit focus request");
-        assert_eq!(request.target.0, "win-target");
+        assert_eq!(
+            request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "win-target"
+        );
         assert_eq!(request.id, format!("focus-{}", reply.state_revision));
         assert_eq!(request.issued_revision, reply.state_revision);
         assert_eq!(
@@ -1129,7 +1137,10 @@ pub(crate) mod tests {
             .focus_request
             .as_ref()
             .expect("explicit focus request");
-        assert_eq!(request.target, WindowId("win-new".to_owned()));
+        assert_eq!(
+            request.target,
+            crate::world_report::FocusTarget::Window(WindowId("win-new".to_owned()))
+        );
         assert_eq!(request.id, format!("focus-{}", reply.state_revision));
         assert_eq!(request.issued_revision, reply.state_revision);
         assert_eq!(
@@ -1191,7 +1202,10 @@ pub(crate) mod tests {
             .focus_request
             .as_ref()
             .expect("explicit focus request");
-        assert_eq!(request.target, WindowId("win-a".to_owned()));
+        assert_eq!(
+            request.target,
+            crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+        );
         assert_eq!(request.id, format!("focus-{}", reply.state_revision));
         assert_eq!(request.issued_revision, reply.state_revision);
         assert_eq!(

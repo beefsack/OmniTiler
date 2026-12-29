@@ -13,7 +13,7 @@ use crate::world_transaction::WorldTransaction;
 use std::collections::BTreeSet;
 
 use crate::directional::WindowId;
-use crate::world_report::{FocusDisposition, FocusFeedback, FrameSetter};
+use crate::world_report::{FocusDisposition, FocusFeedback, FocusTarget, FrameSetter};
 
 /// Verdict for one first-correlated feedback row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,10 +32,17 @@ pub(crate) enum FocusVerdict {
 
 /// Classify one first-correlated feedback row against its granted target.
 /// Arrival brackets, mechanical reasons, and the current report foreground
-/// never decide the verdict.
+/// never decide the verdict. A clear proves only on a proven foreground
+/// with no post window: `post: None` without `foreground_proven` is
+/// unknown, never a proven clear. A refused clear is a refused setter
+/// whose unchanged pre/post still name a foreground.
 #[must_use]
-pub(crate) fn classify_focus_feedback(target: &WindowId, row: &FocusFeedback) -> FocusVerdict {
-    if row.foreground_proven && row.post.as_ref() == Some(target) {
+pub(crate) fn classify_focus_feedback(target: &FocusTarget, row: &FocusFeedback) -> FocusVerdict {
+    let proven = match target {
+        FocusTarget::Window(window) => row.post.as_ref() == Some(window),
+        FocusTarget::Clear => row.post.is_none(),
+    };
+    if row.foreground_proven && proven {
         return FocusVerdict::Proven;
     }
     if matches!(
@@ -46,7 +53,10 @@ pub(crate) fn classify_focus_feedback(target: &WindowId, row: &FocusFeedback) ->
         }
     ) && let (Some(pre), Some(post)) = (&row.pre, &row.post)
         && pre == post
-        && pre != target
+        && match target {
+            FocusTarget::Window(window) => pre != window,
+            FocusTarget::Clear => true,
+        }
     {
         return FocusVerdict::Refused;
     }

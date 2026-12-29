@@ -385,7 +385,7 @@ function staleReply(gen: string, dispatched: Record<string, unknown>, rev: strin
             state: [],
         }],
         transfers: [{ op: "op-9", kind: "view", win: "", out: "out", ws: "wl-1", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-        focusRequest: { id: "focus-9", target: "win-a", rev, cause: "automatic-admission", out: "out", ws: "wl-1", cmdSeq: null, afterShown: null },
+        focusRequest: { kind: "window", id: "focus-9", target: "win-a", rev, cause: "automatic-admission", out: "out", ws: "wl-1", cmdSeq: null, afterShown: null },
         ...overrides,
         ...(inlineResults === undefined ? {} : { inlineResults }),
     });

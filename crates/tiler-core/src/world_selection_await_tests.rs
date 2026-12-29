@@ -32,8 +32,13 @@ use crate::world_v4_support_tests::{accepted_with_scratch, empty_ingress};
 
 fn feedback_proves(binding: &crate::world_selection::RetainedSelection) -> bool {
     binding.feedback.as_ref().is_some_and(|row| {
-        crate::world_focus::classify_focus_feedback(&row.target, row)
-            == crate::world_focus::FocusVerdict::Proven
+        crate::world_focus::classify_focus_feedback(
+            &row.target.clone().map_or(
+                crate::world_report::FocusTarget::Clear,
+                crate::world_report::FocusTarget::Window,
+            ),
+            row,
+        ) == crate::world_focus::FocusVerdict::Proven
     })
 }
 
@@ -383,7 +388,7 @@ fn feedback_row(
 ) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -405,7 +410,15 @@ fn selection_grants_await_shown_with_show_and_hide_targets() {
         .focus_request
         .as_ref()
         .expect("retained focus request");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert!(
         effect.after_shown.is_some(),
         "selection focus awaits arrival"
@@ -450,7 +463,12 @@ fn selection_grants_await_shown_with_show_and_hide_targets() {
         .as_ref()
         .expect("selection freezes its internal grant");
     assert_eq!(
-        frozen.target, effect.target,
+        frozen.target,
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .clone(),
         "frozen grant names the requested target"
     );
     assert_eq!(
@@ -1320,7 +1338,15 @@ fn selection_multimember_snapshot_needs_every_member() {
         .clone()
         .expect("retained focus request");
     assert!(
-        ["w2", "w3"].contains(&effect.target.0.as_str()),
+        ["w2", "w3"].contains(
+            &effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+                .as_str()
+        ),
         "focus resolves a selected member: {effect:?}"
     );
     let binding = engine
@@ -1344,15 +1370,39 @@ fn selection_multimember_snapshot_needs_every_member() {
     // One member's bracket never proves the full snapshot.
     let partial = feedback_row(
         &effect.id,
-        effect.target.0.as_str(),
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+            .as_str(),
         effect.issued_revision,
         true,
-        Some(effect.target.0.as_str()),
+        Some(
+            effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+                .as_str(),
+        ),
         vec![bracket(
-            &effect.target.0,
+            &effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             "out-a",
             5,
-            frames[&effect.target.0],
+            frames[&effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()],
         )],
     );
     let _ = accepted(
@@ -1406,10 +1456,24 @@ fn selection_multimember_snapshot_needs_every_member() {
         .collect();
     let full = feedback_row(
         &effect.id,
-        effect.target.0.as_str(),
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+            .as_str(),
         effect.issued_revision,
         true,
-        Some(effect.target.0.as_str()),
+        Some(
+            effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+                .as_str(),
+        ),
         vec![
             bracket("w2", "out-a", 5, frames["w2"]),
             bracket("w3", "out-a", 5, frames["w3"]),
@@ -1592,7 +1656,10 @@ fn selection_without_suppression_caps_binds_focusless_with_direct_effect() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -1864,7 +1931,10 @@ fn cross_report_select_then_select_empty_leaves_no_stale_focus_request() {
             .as_ref()
             .expect("selecting away mints focus")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2",
         "precondition: the first selection really publishes Focus(w2)"
     );
@@ -1982,7 +2052,10 @@ fn cross_report_select_then_previous_to_focused_home_leaves_no_stale_focus_reque
             .as_ref()
             .expect("selecting away mints focus")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w1",
         "precondition: the first selection really publishes Focus(w1)"
     );
@@ -2116,7 +2189,10 @@ fn selection_two_outputs_retain_independent_bindings() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -2151,7 +2227,10 @@ fn selection_two_outputs_retain_independent_bindings() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w4"
     );
     assert!(
@@ -2327,7 +2406,10 @@ fn selection_follow_send_home_invalidates_stale_hide() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -3061,7 +3143,10 @@ fn follow_cross_output_binds_current_destination_and_settles_window_first() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w1"
     );
     assert!(
@@ -3701,7 +3786,10 @@ fn host_owned_follow_binds_native_obligation_and_settles_window_first() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w0"
     );
     assert!(
@@ -4624,7 +4712,12 @@ fn selection_held_screen_preserves_grant_and_recovery_rehomes_with_fresh_target(
         .clone();
     let held_frozen = held_binding.effect.as_ref().expect("held grant survives");
     assert_eq!(
-        held_frozen.target, grant_effect.target,
+        held_frozen.target,
+        grant_effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .clone(),
         "held grant is the out-b award"
     );
     assert_eq!(
@@ -4747,7 +4840,12 @@ fn selection_held_screen_preserves_grant_and_recovery_rehomes_with_fresh_target(
         .expect("grant survives recovery");
     let kept_frozen = binding.effect.as_ref().expect("grant survives recovery");
     assert_eq!(
-        kept_frozen.target, grant_effect.target,
+        kept_frozen.target,
+        grant_effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .clone(),
         "same finite grant, no renewal"
     );
     assert_eq!(
@@ -4839,7 +4937,10 @@ fn selection_composed_sticky_members_join_frozen_arrival_with_precedence() {
                 .as_ref()
                 .expect("retained focus request")
                 .target
-                .0,
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
             "w2"
         );
         assert!(
@@ -5154,7 +5255,7 @@ fn with_visibility(mut report: WorldReportV4, attempts: Vec<VisibilityAttempt>) 
 fn refused_feedback(id: &str, target: &str, revision: u64) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Refused,
@@ -5171,7 +5272,7 @@ fn refused_feedback(id: &str, target: &str, revision: u64) -> FocusFeedback {
 fn notcalled_feedback(id: &str, target: &str, revision: u64) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision,
         disposition: crate::world_report::FocusDisposition::NotCalled {
             reason: crate::world_report::FocusNoCallReason::ScopeHeld,
@@ -5936,7 +6037,15 @@ fn switch_shared_fanout_freezes_all_outputs_and_retires_flight() {
     let frame_a = granted
         .windows
         .iter()
-        .find(|r| r.lifetime.0 == effect.target.0)
+        .find(|r| {
+            r.lifetime.0
+                == effect
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone()
+        })
         .and_then(|r| r.effective_frame);
     let mut facts = Vec::new();
     let mut vis = Vec::new();
@@ -5951,11 +6060,33 @@ fn switch_shared_fanout_freezes_all_outputs_and_retires_flight() {
     }
     let feedback = feedback_row(
         &effect.id,
-        &effect.target.0,
+        &effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         effect.issued_revision,
         true,
-        Some(&effect.target.0),
-        vec![bracket(&effect.target.0, "out-a", 4, frame_a)],
+        Some(
+            &effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+        ),
+        vec![bracket(
+            &effect
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "out-a",
+            4,
+            frame_a,
+        )],
     );
     let reply = accepted(
         &mut engine,
@@ -6403,7 +6534,10 @@ fn switch_two_output_bindings_settle_two_events_in_one_report() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     let rev_a = first.state_revision;
@@ -6429,7 +6563,10 @@ fn switch_two_output_bindings_settle_two_events_in_one_report() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w4"
     );
     let rev_b = second.state_revision;
@@ -6845,7 +6982,16 @@ fn switch_partial_hide_failure_with_proven_arrival_and_focus() {
         .focus_request
         .clone()
         .expect("retained focus request");
-    assert_eq!(effect.target.0, "w2", "focus resolves the selected member");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2",
+        "focus resolves the selected member"
+    );
     let rev = granted.state_revision;
     let frame = row(&granted, "w2").effective_frame;
     // Three frozen members: show w2 plus hides w1 and w3.
@@ -7385,7 +7531,7 @@ fn minimized_member_never_freezes_into_arrival_snapshot() {
         .expect("select back names a focus target");
     assert_ne!(
         effect.target,
-        WindowId("w1".to_owned()),
+        crate::world_report::FocusTarget::Window(WindowId("w1".to_owned())),
         "minimised remembered window is never the target: {effect:?}"
     );
     let after = effect.after_shown.expect("focus carries afterShown");
@@ -7397,10 +7543,9 @@ fn minimized_member_never_freezes_into_arrival_snapshot() {
         "minimised window never freezes as a required shown member: {after:?}"
     );
     assert!(
-        after
-            .members
-            .iter()
-            .any(|member| member.win == effect.target),
+        after.members.iter().any(|member| {
+            member.win == *effect.target.window_id().expect("window focus target")
+        }),
         "successor target freezes: {after:?}"
     );
 }
@@ -7563,7 +7708,15 @@ fn host_owned_focus_bearing_grants_await_shown_with_native_obligations() {
         .focus_request
         .as_ref()
         .expect("retained focus request");
-    assert_eq!(effect.target.0, "w2");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w2"
+    );
     assert!(
         effect.after_shown.is_some(),
         "host-owned focus awaits arrival"
@@ -7594,7 +7747,12 @@ fn host_owned_focus_bearing_grants_await_shown_with_native_obligations() {
         .as_ref()
         .expect("selection freezes its internal grant");
     assert_eq!(
-        frozen.target, effect.target,
+        frozen.target,
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .clone(),
         "frozen grant names the requested target"
     );
     assert_eq!(
@@ -7674,7 +7832,10 @@ fn host_focus_grant() -> (WorldEngine, String, crate::world_report::WorldReplyV4
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     (engine, away, reply)
@@ -8467,7 +8628,15 @@ fn host_owned_focus_bearing_shared_needs_every_output_proof() {
         .focus_request
         .as_ref()
         .expect("retained focus request");
-    assert_eq!(effect.target.0, "wA");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wA"
+    );
     assert!(
         effect.after_shown.is_some(),
         "host-owned focus awaits arrival"
@@ -8698,7 +8867,15 @@ fn host_owned_focus_bearing_shared_nonfocus_external_move_drops_binding() {
     selecting.foreground_known = true;
     let reply = accepted(&mut engine, &selecting);
     let effect = reply.focus_request.clone().expect("retained focus request");
-    assert_eq!(effect.target.0, "wA");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wA"
+    );
     assert!(effect.after_shown.is_some(), "shared focus awaits arrival");
     assert_eq!(
         engine
@@ -8881,7 +9058,15 @@ fn host_owned_focus_bearing_shared_partial_then_external_move_drops_binding() {
     selecting.foreground_known = true;
     let reply = accepted(&mut engine, &selecting);
     let effect = reply.focus_request.clone().expect("retained focus request");
-    assert_eq!(effect.target.0, "wA");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wA"
+    );
     let frame = host_member_frames(&reply)[&WindowId("wA".to_owned())];
     // Partial proof first: out-a lands on the target while out-b still
     // echoes its preimage, with no feedback yet. The covering binding
@@ -9571,7 +9756,15 @@ fn host_owned_focus_bearing_shared_nonfocus_own_refusal_pends_then_fails() {
     selecting.foreground_known = true;
     let reply = accepted(&mut engine, &selecting);
     let effect = reply.focus_request.clone().expect("retained focus request");
-    assert_eq!(effect.target.0, "wA");
+    assert_eq!(
+        effect
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wA"
+    );
     let out_b_home = engine
         .world
         .settlement
@@ -11206,7 +11399,10 @@ fn host_owned_focus_bearing_fullscreen_focus_freezes_frameless_and_proves() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -11288,7 +11484,10 @@ fn host_owned_focus_bearing_float_focus_freezes_frameless_and_proves() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -11387,7 +11586,10 @@ fn host_owned_focus_bearing_freezes_sticky_focus_at_actual_home() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "ws",
         "remembered sticky focus resolves: {reply:?}"
     );
@@ -11535,7 +11737,10 @@ fn host_focus_grant_fullscreen_nonfocus() -> (WorldEngine, String, crate::world_
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -11961,7 +12166,10 @@ fn migration_focused_producer_binds_both_outputs_and_settles_terminal() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "w2"
     );
     assert!(
@@ -14984,7 +15192,10 @@ fn disconnect_control_genuine_newcomer_still_mints_admission_focus() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "win-e"
     );
     assert_eq!(
@@ -16340,7 +16551,10 @@ fn shared_per_output_partial_settlement_reselect_validates() {
             .as_ref()
             .expect("retained focus request")
             .target
-            .0,
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
         "wA"
     );
     // In one report, out-a refuses op-3, out-b settles on the target,
@@ -16399,7 +16613,15 @@ fn shared_per_output_partial_settlement_reselect_validates() {
         .focus_request
         .as_ref()
         .expect("focus-eligible window freezes a focus request");
-    assert_eq!(focus.target.0, "wA");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "wA"
+    );
     let shown = focus
         .after_shown
         .as_ref()
@@ -16802,9 +17024,13 @@ fn focused_survivor_keeps_view_and_focus_across_return() {
     assert_eq!(row(&back, "w-b").output.0, "out-b", "returned: {back:?}");
     assert_win_never_hidden(&back, "w-c");
     assert!(
-        back.focus_request
-            .as_ref()
-            .is_none_or(|focus| focus.target.0 == "w-c"),
+        back.focus_request.as_ref().is_none_or(|focus| focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+            == "w-c"),
         "focus never stolen from the survivor window: {back:?}"
     );
 }

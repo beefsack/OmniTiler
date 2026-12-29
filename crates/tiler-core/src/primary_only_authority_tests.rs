@@ -1306,7 +1306,7 @@ fn static_follow_landed(
     });
     report.focus_feedback.push(FocusFeedback {
         id: focus.id.clone(),
-        target: mover.window.clone(),
+        target: Some(mover.window.clone()),
         revision: focus.issued_revision,
         disposition: FocusDisposition::Called {
             setter: FrameSetter::Accepted,

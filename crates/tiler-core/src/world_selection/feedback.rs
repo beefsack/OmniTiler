@@ -86,7 +86,7 @@ impl WorldTransaction<'_> {
             }
             for row in &self.world.staged.observation.focus_feedback {
                 if row.id == effect.id
-                    && row.target == effect.target
+                    && row.target.as_ref() == Some(&effect.target)
                     && row.revision == effect.issued_revision
                 {
                     binding.arrival_ready = prove_selection_arrival(

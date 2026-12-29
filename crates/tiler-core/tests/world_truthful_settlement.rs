@@ -1137,7 +1137,7 @@ fn retained_settlements_grant_no_extra_writes_or_spend_pending_obligations() {
     s1_settle_report.focused_global = "w2".to_owned();
     s1_settle_report.focus_feedback = vec![FocusFeedback {
         id: s1_eff.id.clone(),
-        target: WindowId("w2".to_owned()),
+        target: Some(WindowId("w2".to_owned())),
         revision: s1_eff.issued_revision,
         disposition: tiler_core::world_report::FocusDisposition::Called {
             setter: tiler_core::world_report::FrameSetter::Accepted,

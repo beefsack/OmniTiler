@@ -1584,7 +1584,7 @@ fn fx_reply(out: &str, ws: &str, id: &str, target: &str) -> tiler_core::world_re
     let mut reply = reply_shell(7, 1, &[(out, ws)]);
     reply.focus_request = Some(tiler_core::world_report::FocusRequest {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId(target.to_owned())),
         issued_revision: 1,
         cause: tiler_core::world_report::FocusRequestCause::ExplicitCommand,
         output: OutputId(out.to_owned()),

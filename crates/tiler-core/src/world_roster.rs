@@ -417,7 +417,7 @@ impl WorldTransaction<'_> {
         if plan
             .members
             .iter()
-            .any(|member| member.window == focus.target)
+            .any(|member| Some(&member.window) == focus.target.window_id())
         {
             return true;
         }

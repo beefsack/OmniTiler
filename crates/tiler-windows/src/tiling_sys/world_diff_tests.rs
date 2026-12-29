@@ -454,7 +454,7 @@ fn view_return_reply(rig: &Rig) -> WorldReplyV4 {
 fn focus_request(id: &str, target: &str) -> FocusRequest {
     FocusRequest {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId(target.to_owned())),
         issued_revision: 1,
         cause: FocusRequestCause::ExplicitCommand,
         output: OutputId(String::new()),

@@ -265,6 +265,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `unavailableFacts` | FactName[] | no | Fixed unsupported classification inputs, unique and in FactName catalog order, <=22 entries. |
 | | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
 | | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS, KDE (for the tray workspace list) and GNOME (when the top-bar pager is mounted) declare true; Windows declares false. |
+| | `clearFocus` | bool | no | Can explicitly clear native keyboard focus without activating another window. Required; no missing-key default. GNOME declares true in native and tiler-owned modes; KDE, Windows and macOS declare false. User 2026-12-29. |
 
 - `maximize` selects native actuation, not command availability: true uses the
   existing native overlay; false permits core-composed maximize through available
@@ -1843,7 +1844,10 @@ v2 presentation relay are unchanged.
 
 | Record | Key | Type | Null/absence | Meaning |
 | --- | --- | --- | --- | --- |
-| `FocusRequest` | `id,target,rev` | Id, WindowId, Counter | no | Opaque request identity, frozen target lifetime and immutable issuing revision. |
+| `FocusRequest` | `id` | Id | no | Opaque request identity. |
+| | `kind` | `window/clear` | no | Required explicit focus target arm. |
+| | `target` | WindowId | omit for `clear` | Frozen window lifetime; required for `window`. |
+| | `rev` | Counter | no | Immutable issuing revision. |
 | | `cause` | `explicit-command/automatic-admission/focus-follows-cursor/positive-close` | no | Closed focus-request vocabulary. |
 | | `out,ws` | OutputId, WorkspaceId | no | Frozen activation scope; close retains its frozen source domain. |
 | | `cmdSeq` | Counter | yes | Originating explicit command only; null for every other cause. |
@@ -1855,8 +1859,8 @@ v2 presentation relay are unchanged.
 | `members[]` | `win,out,ws,frame` | WindowId lifetime, OutputId, WorkspaceId, required nullable Rect. |
 | `views[]`, `selected[]`, `departing[]` | `out,ws` | OutputId, WorkspaceId; non-null. |
 
-- All keys are required and objects are closed; reject duplicate keys, duplicate
-  member lifetimes, duplicate scope pairs and duplicate native-view outputs.
+- All keys are required unless explicitly omitted, and objects are closed.
+  Reject duplicate keys, member lifetimes, scope pairs and native-view outputs.
   View targets must occur in `selected`; the view target output is its own `out`.
   Arrays may be empty. Existing Id, quoted-decimal Counter and Rect grammars apply.
   Only `afterShown` itself and member `frame` may be null; null frame waives frame
@@ -1869,6 +1873,16 @@ v2 presentation relay are unchanged.
   mutation; never truncate. Parent transfer presence and later window-row presence
   are not validity requirements. Operation-id prefixes grant no authority.
 
+- `kind:"window"` without a valid window ID is an error and can never clear
+  focus. `kind:"clear"` has no `target` and is valid only when the host
+  declares `clearFocus`. `focusRequest:null` means leave focus alone.
+  An empty-workspace selection can issue an `explicit-command` clear for its
+  chosen scope, with its command sequence and no window arrival dependency.
+  A sole close uses `positive-close` and the frozen source scope. Apply
+  only while the intended view is shown and native foreground is readable;
+  a newer independent focus choice, lock or unknown foreground prevents
+  spending the request. A pending clear owns the implicit shortcut subject
+  until settled or superseded; it does not fall back to the old foreground.
 - Zero or one global request for every cause. This lane is approved
   2026-11-11 ([design and implementation status](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/retained-focus-requests.md)).
   Core and protocol implement this shape; coordinated adapter adoption and
@@ -2023,12 +2037,15 @@ v2 presentation relay are unchanged.
   Proven refusal or informative safety
   no-call retires; accepted dispatch without target equality is unproven and
   retains an inert request, never authorizing another call. Current observed
-  equality satisfies independently of setter evidence. Feedback for a retired
+  equality satisfies independently of setter evidence. For a clear, the
+  correlation target is `null`, and known windowless foreground satisfies
+  independently of feedback. Proven clear feedback has `foregroundProven:true`
+  and `post:null`; unknown foreground is not proof. Feedback for a retired
   request grants nothing. No adapter verdict ingress is added. Freeze the issuing
   report's truthful foreground baseline for later comparison; the issuing
   baseline itself is never a newer focus event.
 - Sole close keeps the source output's shown empty workspace and no focused
-  member, with `focusRequest:null`; no other-domain activation or native clear.
+  member, with no other-domain activation. After a sole close, core sends a focus request of kind `clear` when the host declares `clearFocus`, otherwise `focusRequest:null`.
   Observed native desktop/app foreground remains truthful. Same-report
   attribution can override a click before the first close report once; entirely
   between-capture A->B->A changes remain invisible. No causal input guard or new
@@ -2469,11 +2486,11 @@ v2 presentation relay are unchanged.
 | | `out` | OutputId | null; omit in native arm | Observed native output affinity BETWEEN before/after, never copied from desired home. |
 | | `frame` | Rect | yes | Native frame read BETWEEN before/after; null cannot prove readiness. |
 | | `after` | VisibilitySample | no | Final lifetime/visibility read with no intervening invalidation. |
-| `FocusFeedback` | `id,target,rev` | Id, WindowId, Counter | no | Exact retained-request correlation by opaque id, target and issuing revision. |
+| `FocusFeedback` | `id,target,rev` | Id, WindowId or null, Counter | `target` only | Exact retained-request correlation by opaque id, window lifetime (or null for clear) and issuing revision. |
 | | `disposition` | called or focus not-called disposition | no | At-most-once call or bounded focus no-call reason. |
 | | `reason` | focus called reason | required on called (may be empty); omitted on not-called | Bounded mechanical fact about the call. |
-| | `pre,post` | WindowId | yes | Live foreground before/after; null means unknown. |
-| | `foregroundProven` | bool | no | Actual foreground equality proof, never setter success. |
+| | `pre,post` | WindowId | yes | Live foreground before/after. Null is not by itself evidence of cleared focus. |
+| | `foregroundProven` | bool | no | Actual foreground equality proof, never setter success; for a clear, true means `post:null` is known windowless. |
 | | `arrival` | ArrivalBracket[] | no | Readiness brackets; blocked subjects use their visibility attempt no-call evidence, not a different array arm. |
 | | `attemptMs` | Counter | no | Original dispatch/no-call stamp. |
 | `SwitchEvent` | `out,op` | OutputId, Id | no | Retained owner key and existing parent transfer/view operation. |

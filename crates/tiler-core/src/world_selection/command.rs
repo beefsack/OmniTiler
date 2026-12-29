@@ -116,7 +116,8 @@ impl WorldTransaction<'_> {
                 && pending.after_shown.is_some()
         }) {
             if focus.pending_warp.as_ref().is_some_and(|warp| {
-                warp.target == pending.target && warp.revision == pending.issued_revision
+                pending.window_id() == Some(&warp.target)
+                    && warp.revision == pending.issued_revision
             }) {
                 focus.pending_warp = None;
             }

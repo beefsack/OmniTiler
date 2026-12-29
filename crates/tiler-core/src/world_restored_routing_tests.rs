@@ -696,7 +696,7 @@ fn exhausted_move_retains_identity_pinned_transfer_and_settles_on_arrival() {
         .expect("explicit focus request");
     assert_eq!(
         request.target,
-        crate::directional::WindowId("win-a".to_owned())
+        crate::world_report::FocusTarget::Window(crate::directional::WindowId("win-a".to_owned()))
     );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
@@ -1243,7 +1243,15 @@ fn operation_send_retains_and_foreign_routes_refuse() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -2544,7 +2552,16 @@ fn operation_routes_preserve_configured_outer_across_outputs() {
                 );
                 assert_eq!(request.cmd_seq, Some(11));
                 assert_eq!(request.after_shown, None);
-                assert_ne!(request.target.0, "win-a", "focus crosses the output");
+                assert_ne!(
+                    request
+                        .target
+                        .window_id()
+                        .expect("window focus target")
+                        .0
+                        .clone(),
+                    "win-a",
+                    "focus crosses the output"
+                );
             }
             4 => {
                 // Ineligible same-output follow (no suppression support in
@@ -2572,7 +2589,15 @@ fn operation_routes_preserve_configured_outer_across_outputs() {
                     .focus_request
                     .as_ref()
                     .expect("explicit focus request");
-                assert_eq!(request.target.0, "win-a");
+                assert_eq!(
+                    request
+                        .target
+                        .window_id()
+                        .expect("window focus target")
+                        .0
+                        .clone(),
+                    "win-a"
+                );
                 assert_eq!(request.id, format!("focus-{}", reply.state_revision));
                 assert_eq!(request.issued_revision, reply.state_revision);
                 assert_eq!(

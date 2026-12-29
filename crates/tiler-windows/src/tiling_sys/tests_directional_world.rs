@@ -2035,7 +2035,16 @@ fn no_focus_dispatch_crosses_occupied_source_to_existing_selection() {
     let reply = &outcome.reply;
     assert!(outcome.result.is_none(), "success rides the focus request");
     let focus = reply.focus_request.as_ref().expect("one focus request");
-    assert_eq!(focus.target.0, "w-n1", "existing destination selection");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str(),
+        "w-n1",
+        "existing destination selection"
+    );
     assert!(
         focus.id.starts_with("focus-"),
         "one-shot focus id: {}",
@@ -2057,7 +2066,15 @@ fn no_focus_dispatch_empty_source_crosses() {
         .focus_request
         .as_ref()
         .expect("empty source still crosses");
-    assert_eq!(focus.target.0, "w-n1");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str(),
+        "w-n1"
+    );
     super::clear_pending_seams();
     let _ = std::fs::remove_dir_all(&fx.dir);
 }

@@ -23,7 +23,7 @@ function setup(grow = false) {
         members: [{ step: "move", win: "mover", before: { out: "out-a", native: "n-a" }, out: "out-a", target, deps: grow ? ["append-c"] : [] }],
         views: [{ step: "view", out: "out-a", before: "n-a", target, deps: grow ? ["append-c", "move"] : ["move"] }],
         removals: grow ? [] : [{ step: "remove", native: "n-c", deps: ["move", "view"] }],
-        focus: { id: "focus", target: "mover", rev: "4", cause: "explicit-command", out: "out-a", ws: grow ? "c" : "b", cmdSeq: "1", afterShown: null },
+        focus: { kind: "window", id: "focus", target: "mover", rev: "4", cause: "explicit-command", out: "out-a", ws: grow ? "c" : "b", cmdSeq: "1", afterShown: null },
     };
     const currents = new Map(plan.currents.map((entry) => [entry.out, entry.native]));
     const homes = new Map<string, WorldRosterHome>([

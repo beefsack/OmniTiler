@@ -12,7 +12,6 @@ import GLib from "gi://GLib";
 import { cancelOwnedFocusDeadline, finishOwnedFocusApply, noteOwnedFocusLateReadiness, ownedFocusDeadlineDisposition, ownedFocusMemberWaiting, retireOwnedFocusDeadline } from "./owned-focus-deadline";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
-import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, compareU64, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
 import { resolveSettingsAppInfo } from "../settings-launcher.js";
 import type { AppMenuHostState } from "./app-menu";
@@ -36,19 +35,18 @@ import {
     type OwnedCarryRecord,
     gnomeIdentity,
     ownedIntentReady,
+    readLiveFocusStamp,
     readGnomeSettingsSnapshot,
     readWorkspaceDefaultTiled,
     readWorkspaceGates,
     updateFullscreenSuspension,
     type GnomeSettingsSnapshot,
-    type QueuedInlineCommand,
     type RuntimeState,
 } from "./runtime-state";
 import {
     classifyCommandOutcome,
     dropCommandCut,
     isImplicitSubjectCommand,
-    isSelectionSwitchCommand,
     markDrainCommitted,
     markDrainOwed,
     prepareCommandRound,
@@ -329,209 +327,23 @@ export function submitInlineCommand(
     command: WorldInlineCommandEntry,
     token: string,
     stamp?: { readonly focusId: string | null; readonly known: boolean; readonly epoch: number } | null,
-    pagerScope?: { readonly out: string; readonly ws: string } | null,
 ): boolean {
     if (inlineAdmission(state) !== "admitted") {
         state.log.warn(`event=shortcut-submission-refused token=${token}`);
         return false;
-    }
-    // A newer pager click, or any selection switch (keyboard
-    // select-*, follow send), supersedes every still-queued pager
-    // click: their scopes clear here, in-flight entries included
-    // (they leave the queue only at commit), so no later reply can
-    // spend a click whose switch never carried out.
-    if ((pagerScope !== null && pagerScope !== undefined) || isSelectionSwitchCommand(command)) {
-        for (const entry of state.commandQueue) {
-            entry.pagerScope = null;
-        }
     }
     state.commandQueue.push({
         command,
         stamp: stamp ?? null,
         implicit: isImplicitSubjectCommand(command),
         token,
-        pagerScope: pagerScope ?? null,
     });
     scheduleCaptureWake(state);
     return true;
 }
 
-// The pager-click scope this committed reply may spend, judged
-// from the exact cut that was sent beside it: the last pager
-// entry in the cut, still tagged (not superseded by a later
-// click, keyboard switch, or follow send queued behind it -
-// submission clearing handles those, and the later-entry scan
-// covers a batch queued before this cut was selected), with a
-// positional `ready` outcome that is not a rejection. Failed,
-// not-run, rejected, held-at-apply, stale (never armed), dropped,
-// or retried-without-commit outcomes yield null: the click's
-// unfocus licence exists only on its own carried-out reply.
-export function pagerClickScopeForReply(
-    send: readonly QueuedInlineCommand[],
-    reply: WorldReply,
-): { readonly out: string; readonly ws: string } | null {
-    const results = reply.inlineResults;
-    if (results === undefined) {
-        return null;
-    }
-    let clickIndex = -1;
-    for (let index = 0; index < send.length; index += 1) {
-        if (send[index]?.pagerScope !== null && send[index]?.pagerScope !== undefined) {
-            clickIndex = index;
-        }
-    }
-    if (clickIndex < 0) {
-        return null;
-    }
-    for (let index = clickIndex + 1; index < send.length; index += 1) {
-        const entry = send[index];
-        if (entry !== undefined && isSelectionSwitchCommand(entry.command)) {
-            return null;
-        }
-    }
-    const result = results[clickIndex];
-    if (result === undefined || result.outcome !== "ready" || result.result?.op === "rejected") {
-        return null;
-    }
-    return send[clickIndex]?.pagerScope ?? null;
-}
 
-export interface SoleCloseCutFacts {
-    readonly windows: ReadonlyArray<ObservedWindowFact>;
-    readonly focusedGlobal: string;
-    readonly foregroundKnown: boolean;
-    readonly complete: boolean;
-}
 
-// Only a proved-unlocked session may arm the sole-close clear:
-// locked, unknown, and unreadable reads all fail closed.
-export function soleArmLocked(isLocked: unknown): boolean {
-    return isLocked !== false;
-}
-
-// The sole-close clear scope this committed reply may spend, judged
-// from the exact cut that was sent beside it: the window focused in
-// the last accepted publication closed positively in this cut, no
-// other non-minimized window survives on its monitor's current
-// workspace (floats and stickies count as survivors), and the host
-// fallback landed on a non-fullscreen window of another monitor
-// with a known foreground while unlocked. In owned mode a window
-// the cut proves ledger-suppressed by us is off-view, not a
-// survivor on the shown view (selection-lane visibility parity);
-// unproved suppression still counts as a survivor. A same-capture
-// click is indistinguishable here, so the arm errs toward clearing;
-// the apply fence rechecks that live focus is still the cut's
-// fallback.
-export function soleCloseScopeForReply(args: {
-    readonly priorFocused: RuntimeState["lastAcceptedFocus"];
-    readonly cut: SoleCloseCutFacts;
-    readonly closed: readonly string[];
-    readonly reply: WorldReply;
-    readonly locked: boolean;
-    readonly ownedMode?: boolean;
-    readonly priorCursor?: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
-    readonly cutCursor?: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
-}): { readonly out: string; readonly ws: string; readonly focusedWin: string } | null {
-    const { priorFocused, cut, closed, reply, locked, ownedMode, priorCursor, cutCursor } = args;
-    if (priorFocused === null || priorFocused.win === "" || priorFocused.out === null || priorFocused.ws === null) {
-        return null;
-    }
-    if (locked || !cut.foregroundKnown || !cut.complete) {
-        return null;
-    }
-    if (reply.focusRequest !== null && reply.focusRequest !== undefined) {
-        return null;
-    }
-    if (!closed.includes(priorFocused.win)) {
-        return null;
-    }
-    const focusedWin = cut.focusedGlobal;
-    if (focusedWin === "" || focusedWin === priorFocused.win) {
-        return null;
-    }
-    const focusedRow = cut.windows.find((w) => w.win === focusedWin);
-    if (focusedRow === undefined || focusedRow.out === priorFocused.out || focusedRow.fullScreen === true) {
-        return null;
-    }
-    // A window whose workspace or stickiness could not be read could
-    // still be sitting on the source monitor's current workspace:
-    // count it as a survivor, never as empty evidence.
-    const survivor = cut.windows.some((w) => w.win !== priorFocused.win
-        && w.minimized !== true
-        && !(ownedMode === true && w.suppressedByUs === true)
-        && w.out === priorFocused.out
-        && (w.nativeWs === priorFocused.ws || w.nativeWs === null
-            || w.alwaysOnAllWorkspaces === true || w.alwaysOnAllWorkspaces === null));
-    if (survivor) {
-        return null;
-    }
-    // Cursor evidence mirrors the core fence: when both cuts carry
-    // cursor facts and the cursor entered the fallback window itself
-    // in this capture - it moved and the prior accepted cut's hit was
-    // not the fallback - the user clicked there. A resting cursor and
-    // motion inside a window already covered never count.
-    if (priorCursor !== null && priorCursor !== undefined
-        && cutCursor !== null && cutCursor !== undefined
-        && priorCursor.cursor !== null && cutCursor.cursor !== null
-        && (priorCursor.cursor.x !== cutCursor.cursor.x || priorCursor.cursor.y !== cutCursor.cursor.y)
-        && cutCursor.hit === focusedWin
-        && priorCursor.hit !== focusedWin) {
-        return null;
-    }
-    return { out: priorFocused.out, ws: priorFocused.ws, focusedWin };
-}
-
-// After an apply, refresh the retained focused window to the live
-// focused window when the retained one is still live: our own focus
-// moves (a spent request landing elsewhere) must not leave the
-// retention pointing at a window that merely looks closed next round.
-// A retained window that is already gone is never overwritten: its
-// close evidence belongs to the next cut's sole-close judgement.
-export function refreshAcceptedFocusAfterApply(state: RuntimeState, host: ApplyHost = applyHost(state)): void {
-    const retained = state.lastAcceptedFocus;
-    if (retained === null || retained.win === "") {
-        return;
-    }
-    const retainedWin = state.liveIndex.get(retained.win) ?? null;
-    if (retainedWin === null || !windowLivenessOk(retainedWin)) {
-        return;
-    }
-    let listed = false;
-    try {
-        listed = host.isStillListed(retainedWin);
-    } catch (error) {
-        void error;
-        return;
-    }
-    if (!listed) {
-        return;
-    }
-    let liveId: string | null = null;
-    try {
-        liveId = host.focusedWinId();
-    } catch (error) {
-        void error;
-        return;
-    }
-    if (liveId === null || liveId === "" || liveId === retained.win) {
-        return;
-    }
-    const liveWin = state.liveIndex.get(liveId) ?? null;
-    if (liveWin === null) {
-        return;
-    }
-    let home: { out: string; ws: string } | null = null;
-    try {
-        home = host.readLiveMembership(liveWin);
-    } catch (error) {
-        void error;
-        return;
-    }
-    if (home === null) {
-        return;
-    }
-    state.lastAcceptedFocus = { win: liveId, out: home.out, ws: home.ws };
-}
 
 // Effective binder pause: broker-proved lease pause OR the
 // current settings generation not yet accepted. Recomputed on
@@ -828,12 +640,7 @@ export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerW
             && !isProvedStaticSecondaryRow(state, entry.out, entry.ws, liveStaticProof(state))) {
             return false;
         }
-        // The host-local click scope rides the queued entry itself
-        // (see pagerClickScopeForReply): a focusless reply to this
-        // click (static secondary: no view write, no focus
-        // request) leaves nothing focused on the clicked display,
-        // and only that reply may spend it.
-        return submitInlineCommand(state, entry, "pager", null, { out: entry.out, ws: entry.ws });
+        return submitInlineCommand(state, entry, "pager", null);
     } catch (error) {
         void error;
         return false;
@@ -2142,10 +1949,29 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 break;
             }
             const presentationFence = state.presentation?.beginFence() ?? null;
-            const snapshot = captureSettledObservation(state, releaseShowSettleCapture, windows);
-            if (snapshot === null) {
+            const focusStampBefore = readLiveFocusStamp(state);
+            const captured = captureSettledObservation(state, releaseShowSettleCapture, windows);
+            if (captured === null) {
                 break;
             }
+            // Focus-epoch provenance for this exact cut: the epoch
+            // stamps only when no focus transition landed during
+            // the capture itself and the pre-capture stamp names
+            // the snapshot's own foreground. Any later transition
+            // (including same-window ABA back to the cut's focus)
+            // breaks the epoch before apply, so the apply fence
+            // can refuse superseded instead of trusting a late
+            // equality read alone.
+            const focusStampAfter = readLiveFocusStamp(state);
+            const snapshot: ObserveSnapshot = {
+                ...captured,
+                focusEpoch: focusStampBefore.known
+                    && focusStampAfter.epoch === focusStampBefore.epoch
+                    && (focusStampBefore.focusId ?? "") === captured.focusedGlobal
+                    && captured.foregroundKnown
+                    ? focusStampBefore.epoch
+                    : -1,
+            };
             // An observed size change retires the entry even on a no-write capture.
             if (state.pendingWaylandResizes.size > 0) {
                 for (const { win, rect } of snapshot.windows) {
@@ -2446,43 +2272,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                         }
                     }
                 }
-                // Arm the click scope only for this synchronous
-                // apply, and only when this committed reply is the
-                // click's own (exact cut + positional outcomes).
-                state.activePagerClickScope = pagerClickScopeForReply(job.send, value.reply);
-                // Arm the sole-close clear scope from the same exact
-                // cut, judged against the prior accepted publication's
-                // focused window; then advance that retention to this
-                // cut for the next round.
-                // Fail closed: only a proved-unlocked session arms.
-                let sessionLocked = true;
-                try {
-                    sessionLocked = soleArmLocked(Main.sessionMode?.isLocked);
-                } catch (error) {
-                    void error;
-                    sessionLocked = true;
-                }
-                state.activeSoleCloseScope = soleCloseScopeForReply({
-                    priorFocused: state.lastAcceptedFocus,
-                    cut: snapshot,
-                    closed,
-                    reply: value.reply,
-                    locked: sessionLocked,
-                    ownedMode: state.ownedMode === true,
-                    priorCursor: state.lastAcceptedCursor,
-                    cutCursor: gestureExtras === undefined
-                        ? null
-                        : { cursor: gestureExtras.cursor ?? null, hit: gestureExtras.cursorHit ?? null },
-                });
-                const acceptedFocusRow = snapshot.windows.find((w) => w.win === snapshot.focusedGlobal);
-                state.lastAcceptedFocus = {
-                    win: snapshot.focusedGlobal,
-                    out: acceptedFocusRow?.out ?? null,
-                    ws: acceptedFocusRow?.nativeWs ?? null,
-                };
-                state.lastAcceptedCursor = gestureExtras === undefined
-                    ? { cursor: null, hit: null }
-                    : { cursor: gestureExtras.cursor ?? null, hit: gestureExtras.cursorHit ?? null };
+                // No host-local sole-close clear arm: a null
+                // focusRequest means leave focus alone. The core
+                // mints (or withholds) the sole-close clear itself,
+                // behind its fullscreen and intent fences.
                 // Every reply-dependent native write funnels
                 // through this one apply (tiling/state/born-clear
                 // targets, the selection-lane focus spend, view
@@ -2496,12 +2289,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // with a recapture).
                 const runApply = (): "apply" | "member-only" | "phased" | "stale" | null => {
                     let result: "apply" | "member-only" | "phased" | "stale" | null = null;
-                    try {
-                        result = applyOutcome(state, value.reply, snapshot);
-                    } finally {
-                        state.activePagerClickScope = null;
-                        state.activeSoleCloseScope = null;
-                    }
+                    result = applyOutcome(state, value.reply, snapshot);
                     if (result === "phased" || result === "stale") {
                         // Owned phase 1 only uninhibited arrivals:
                         // presentation accepts once, after phase 2
@@ -2512,7 +2300,6 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                         // the dead reply.
                         return result;
                     }
-                    refreshAcceptedFocusAfterApply(state);
                     armWaylandWake(state);
                     state.presentation?.acceptReply(value.reply);
                     return result;
@@ -2522,8 +2309,6 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     // Defence in depth (the binder/capture guards
                     // already fail closed before any capture):
                     // owned mode never applies ungated.
-                    state.activePagerClickScope = null;
-                    state.activeSoleCloseScope = null;
                     return "break";
                 }
                 if (state.ownedMode === true && state.intentGate !== null) {
@@ -2536,12 +2321,6 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     // capture already running). The synchronous
                     // path keeps the in-loop continuation below.
                     let submitReturned = false;
-                    // The click/sole-close scopes licence THIS
-                    // reply's apply, whenever the gate resumes it:
-                    // capture them now, restore around that apply
-                    // only (cleared in the gate's finally).
-                    const pagerClickScope = state.activePagerClickScope;
-                    const soleCloseScope = state.activeSoleCloseScope;
                     const disposition = state.intentGate.submit(
                         value.reply.intentDesired,
                         (): void => {
@@ -2557,27 +2336,12 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                         (): boolean => !state.disposed
                             && state.settingsGeneration === generation
                             && compareU64(state.client?.nativeInvalidFloor ?? floorAtSubmit, floorAtSubmit) <= 0,
-                        {
-                            enter: (): void => {
-                                state.activePagerClickScope = pagerClickScope;
-                                state.activeSoleCloseScope = soleCloseScope;
-                            },
-                            exit: (): void => {
-                                state.activePagerClickScope = null;
-                                state.activeSoleCloseScope = null;
-                            },
-                        },
                     );
                     submitReturned = true;
                     if (disposition !== "applied") {
-                        // Held or dropped: the click/sole-close
-                        // scopes licence THIS synchronous apply
-                        // only, so they stand down now rather than
-                        // arming a later unrelated apply. The round
-                        // ends here; the gate resumes or the next
-                        // accepted reply re-enters.
-                        state.activePagerClickScope = null;
-                        state.activeSoleCloseScope = null;
+                        // Held or dropped: the round ends here; the
+                        // gate resumes or the next accepted reply
+                        // re-enters.
                         return "break";
                     }
                     followup = syncFollowup;
@@ -2687,12 +2451,14 @@ function runSyncApplyOutcomeDetailed(
         // Automatic-admission, focus-follows-cursor, and
         // positive-close requests arm nothing, so their
         // landings break the epoch like external transitions.
-        state.ownFocusExpectation = reply.focusRequest?.cause === "explicit-command"
+        state.ownFocusExpectation = reply.focusRequest?.kind === "window" && reply.focusRequest.cause === "explicit-command"
             ? reply.focusRequest.target
             : null;
         const request = reply.focusRequest ?? null;
         const deadline = host.ownedMode === true && request !== null ? ownedFocusDeadlineDisposition(state, request.id) : undefined;
-        const outcome = applyWorldReply(deadline === undefined ? host : { ...host, ownedFocusDeadline: deadline }, reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal);
+        const cutFocusIntact = snapshot.focusEpoch === undefined
+            || snapshot.focusEpoch === readLiveFocusStamp(state).epoch;
+        const outcome = applyWorldReply(deadline === undefined ? host : { ...host, ownedFocusDeadline: deadline }, reply, observedByWin, state.scope.length > 0, snapshot.focusedGlobal, cutFocusIntact);
         state.ownFocusExpectation = null;
         if (outcome.deferredOverview) {
             // Nothing actuated: no continuation is licensed.
@@ -3718,10 +3484,7 @@ function dispatchOwnedPhase1(
     // capture after phase 2 so core observes the shows. A
     // show that released nothing adds no wake of its own.
     const phase1Progress = arrivingWins.some((entry) => entry.wasSuppressed && !suppressedByUs(entry.win));
-    // The click/sole-close scopes licence this reply's apply;
-    // phase 2 runs after the gate's exit cleared them, so they
-    // ride the scheduled closure and are restored there.
-    scheduleOwnedPhase2(state, reply, snapshot, state.activePagerClickScope, state.activeSoleCloseScope, phase1Progress);
+    scheduleOwnedPhase2(state, reply, snapshot, phase1Progress);
     return "phased";
 }
 
@@ -3729,8 +3492,6 @@ function scheduleOwnedPhase2(
     state: RuntimeState,
     reply: WorldReply,
     snapshot: ObserveSnapshot,
-    pagerClickScope: RuntimeState["activePagerClickScope"],
-    soleCloseScope: RuntimeState["activeSoleCloseScope"],
     phase1Progress: boolean,
 ): void {
     cancelOwnedPhase2(state);
@@ -3747,7 +3508,7 @@ function scheduleOwnedPhase2(
         if (state.ownedPhase2Cancel === cancel) {
             state.ownedPhase2Cancel = null;
         }
-        runOwnedPhase2(state, reply, snapshot, epoch, generation, floorAtPhase1, pagerClickScope, soleCloseScope, phase1Progress);
+        runOwnedPhase2(state, reply, snapshot, epoch, generation, floorAtPhase1, phase1Progress);
         return false;
     };
     try {
@@ -3873,8 +3634,6 @@ function runOwnedPhase2(
     epoch: number,
     generation: number,
     floorAtPhase1: string,
-    pagerClickScope: RuntimeState["activePagerClickScope"],
-    soleCloseScope: RuntimeState["activeSoleCloseScope"],
     phase1Progress: boolean,
 ): void {
     // Freshness recheck at resume: disable, a generation fence
@@ -3904,34 +3663,20 @@ function runOwnedPhase2(
     // of these must not recapture by itself.
     const suppressedBefore = snapshotSuppressedByUs(state, reply);
     const frameAttemptsBefore = state.frameAttemptCounter;
-    state.activePagerClickScope = pagerClickScope;
-    state.activeSoleCloseScope = soleCloseScope;
     let detailed: { result: "apply" | "member-only" | null; outcome: ApplyOutcome | null; threw: boolean } = { result: null, outcome: null, threw: false };
     const carryCtx = buildCarryContext(state, snapshot, reply);
     const shown = carryOwnedFamilies(state, carryCtx, "shown");
     if (shown.stale) {
-        state.activePagerClickScope = null;
-        state.activeSoleCloseScope = null;
         scheduleCaptureWake(state);
         return;
     }
-    try {
-        detailed = runSyncApplyOutcomeDetailed(state, reply, snapshot, host);
-    } finally {
-        state.activePagerClickScope = null;
-        state.activeSoleCloseScope = null;
-    }
+    detailed = runSyncApplyOutcomeDetailed(state, reply, snapshot, host);
     const post = carryOwnedFamilies(state, carryCtx, "post");
     if (post.stale) {
         scheduleCaptureWake(state);
         return;
     }
     const phase2Progress = ownedVisibilityProgress(state, suppressedBefore, frameAttemptsBefore, detailed, phase1Progress) || shown.movedAny || post.movedAny;
-    try {
-        refreshAcceptedFocusAfterApply(state);
-    } catch (error) {
-        void error;
-    }
     try {
         armWaylandWake(state);
     } catch (error) {

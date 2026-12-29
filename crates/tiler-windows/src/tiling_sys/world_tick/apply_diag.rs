@@ -653,7 +653,7 @@ pub(super) fn apply_diag_value(
                 };
                 serde_json::json!({
                     "id": feedback.id,
-                    "target": feedback.target.0,
+                    "target": feedback.target.as_ref().map(|w| w.0.as_str()),
                     "rev": feedback.revision,
                     "foreground_proven": feedback.foreground_proven,
                     "window": row.window.0,
@@ -713,7 +713,7 @@ pub(super) fn apply_diag_value(
             serde_json::json!({
                 "id": request.id.clone(),
                 "kind": request.cause.as_str(),
-                "target": request.target.0.clone(),
+                "target": request.target.feedback_target().map(|w| w.0).unwrap_or_default(),
                 "out": request.output.0.clone(),
                 "ws": request.workspace.clone(),
             })
@@ -922,7 +922,7 @@ pub(super) fn apply_diag_value(
             serde_json::Value::Null,
             |request| serde_json::json!({
                 "id": request.id.clone(),
-                "target": request.target.0.clone(),
+                "target": request.target.feedback_target().map(|w| w.0).unwrap_or_default(),
                 "rev": request.revision,
                 "out": request.output.0.clone(),
                 "ws": request.workspace.0.clone(),

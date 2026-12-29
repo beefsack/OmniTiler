@@ -199,7 +199,7 @@ describe("v4 renderer proof conformance (shared broker lanes)", () => {
                 assertEntryOutcome(inlineResults[index]!, entry, `inline[${index}]`);
             }
             assert.ok(inlineReply.focusRequest !== null, "inline reply retains the accepted focus request");
-            assert.equal(inlineReply.focusRequest.target, FIXTURE.inlineExpect.focusTarget, "inline focusRequest target");
+            assert.equal(inlineReply.focusRequest?.kind === "window" ? inlineReply.focusRequest.target : undefined, FIXTURE.inlineExpect.focusTarget, "inline focusRequest target");
             assert.equal(inlineReply.focusRequest.cause, "explicit-command", "inline focusRequest cause");
 
             // Queued lane: file all three entries (the stale proof parks
@@ -219,7 +219,7 @@ describe("v4 renderer proof conformance (shared broker lanes)", () => {
             }
             const drain = await capture("3");
             assert.ok(drain.focusRequest !== null, "drain reply retains the accepted focus request");
-            assert.equal(drain.focusRequest.target, FIXTURE.queuedExpect.focusTarget, "drain focusRequest target");
+            assert.equal(drain.focusRequest?.kind === "window" ? drain.focusRequest.target : undefined, FIXTURE.queuedExpect.focusTarget, "drain focusRequest target");
             assert.equal(drain.focusRequest.cause, "explicit-command", "drain focusRequest cause");
             for (const entry of FIXTURE.queued) {
                 const taken = parseWorldReply(
@@ -232,7 +232,7 @@ describe("v4 renderer proof conformance (shared broker lanes)", () => {
                 assertEntryOutcome(taken, entry, `queued ${entry.clientCmd}`);
             }
             assert.equal(
-                drain.focusRequest?.target,
+                drain.focusRequest?.kind === "window" ? drain.focusRequest.target : undefined,
                 FIXTURE.queuedExpect.focusTarget,
                 "queued focusRequest: valid focus applied, stale focus never landed",
             );

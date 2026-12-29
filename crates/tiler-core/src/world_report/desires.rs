@@ -89,6 +89,34 @@ pub struct AfterShown {
     pub departing: Vec<AfterShownScope>,
 }
 
+/// Frozen focus intent of one retained request: activate this window, or
+/// clear the foreground without naming a window. The two arms are the
+/// only shapes; a window arm always carries its id and a clear arm never
+/// does, so a missing window id can never be read as a clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusTarget {
+    Window(WindowId),
+    Clear,
+}
+
+impl FocusTarget {
+    /// The window id of a window arm; `None` exactly for [`Self::Clear`].
+    #[must_use]
+    pub fn window_id(&self) -> Option<&WindowId> {
+        match self {
+            FocusTarget::Window(window) => Some(window),
+            FocusTarget::Clear => None,
+        }
+    }
+
+    /// The correlated feedback target: the window id for a window arm,
+    /// `None` exactly for [`Self::Clear`].
+    #[must_use]
+    pub fn feedback_target(&self) -> Option<WindowId> {
+        self.window_id().cloned()
+    }
+}
+
 /// One retained focus request (outbound only): the frozen target of the
 /// winning focus decision plus its frozen activation scope, cause, command
 /// correlation and frozen selection dependencies. `None` on the row
@@ -96,7 +124,7 @@ pub struct AfterShown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusRequest {
     pub id: String,
-    pub target: WindowId,
+    pub target: FocusTarget,
     /// Publication revision that minted the request (quoted on the wire).
     pub issued_revision: u64,
     pub cause: FocusRequestCause,
@@ -704,7 +732,9 @@ pub struct ArrivalBracket {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusFeedback {
     pub id: String,
-    pub target: WindowId,
+    /// `None` only for the feedback of a [`FocusTarget::Clear`] request;
+    /// a window request correlates only with `Some` of its exact id.
+    pub target: Option<WindowId>,
     pub revision: u64,
     pub disposition: FocusDisposition,
     pub pre: Option<WindowId>,

@@ -111,7 +111,16 @@ fn check_focus(reply: &WorldReplyV4, req: &str, target: Option<&str>, after_show
     match (&reply.focus_request, target) {
         (None, None) => {}
         (Some(focus), Some(expected)) => {
-            assert_eq!(focus.target.0, expected, "{req} focus target");
+            assert_eq!(
+                focus
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .clone(),
+                expected,
+                "{req} focus target"
+            );
             assert_eq!(
                 focus.cause,
                 FocusRequestCause::ExplicitCommand,
@@ -293,8 +302,14 @@ pub fn produce_order_failure() -> Vec<(String, String)> {
         id: focus.id,
         revision: focus.issued_revision,
         pre: Some(WindowId("win-old".to_owned())),
-        post: Some(focus.target.clone()),
-        target: focus.target,
+        post: Some(
+            focus
+                .target
+                .window_id()
+                .expect("window focus target")
+                .clone(),
+        ),
+        target: focus.target.feedback_target(),
         disposition: FocusDisposition::Called {
             setter: FrameSetter::Accepted,
             reason: VisibilityReason::Empty,

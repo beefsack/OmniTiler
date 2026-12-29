@@ -755,7 +755,7 @@ pub(super) fn stage_visibility_hides(
                 Some(request) => focus_records
                     .get(&request.id)
                     .filter(|record| {
-                        record.target == request.target
+                        record.target == request.target.feedback_target()
                             && record.revision == request.issued_revision
                     })
                     .and_then(|record| match record.disposition {
@@ -763,7 +763,11 @@ pub(super) fn stage_visibility_hides(
                             setter: FrameSetter::Accepted,
                             ..
                         } => {
-                            if ops.is_foreground(&request.target.0) {
+                            if request
+                                .target
+                                .window_id()
+                                .is_some_and(|window| ops.is_foreground(&window.0))
+                            {
                                 Some(true)
                             } else if record.foreground_proven {
                                 // Proven at dispatch but the live foreground
@@ -777,7 +781,12 @@ pub(super) fn stage_visibility_hides(
                         }
                         FocusDisposition::NotCalled {
                             reason: FocusNoCallReason::NoReason,
-                        } if record.foreground_proven => Some(ops.is_foreground(&request.target.0)),
+                        } if record.foreground_proven => Some(
+                            request
+                                .target
+                                .window_id()
+                                .is_some_and(|window| ops.is_foreground(&window.0)),
+                        ),
                         // NotCalled, refused, or threw: the focus verdict is
                         // terminal for this tuple.
                         _ => Some(false),

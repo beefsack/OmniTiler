@@ -225,7 +225,7 @@ function crossReply(rig: Rig, op: string, extra: Partial<WorldReply> = {}): Part
 function sameFollowRequest(rig: Rig, op: string): NonNullable<WorldReply["focusRequest"]> {
     const obs = String(rig.obsSeq);
     return {
-        id: "focus-send", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.outA, ws: WS_A2, cmdSeq: "7",
+        kind: "window", id: "focus-send", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.outA, ws: WS_A2, cmdSeq: "7",
         afterShown: {
             op, obs,
             members: [{ win: "71", out: rig.outA, ws: WS_A2, frame: liveFrame(rig.winP) }],
@@ -844,7 +844,7 @@ describe("owned send settlement", () => {
             // defers the spend while the mover is in flight: the
             // bracket samples the pre-move live output.
             const crossFollow = (): NonNullable<WorldReply["focusRequest"]> => ({
-                id: "focus-send", target: "71", rev: String(rig.obsSeq), cause: "explicit-command" as const,
+                kind: "window", id: "focus-send", target: "71", rev: String(rig.obsSeq), cause: "explicit-command" as const,
                 out: rig.outB, ws: WS_B, cmdSeq: "7",
                 afterShown: {
                     op: "op-send-10", obs: String(rig.obsSeq),

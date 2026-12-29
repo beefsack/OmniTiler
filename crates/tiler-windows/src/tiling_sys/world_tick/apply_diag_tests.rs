@@ -1659,7 +1659,7 @@ fn diag_held_focus_dispatch_carries_hold_reason() {
     let mut reply = reply_shell();
     reply.focus_request = Some(tiler_core::world_report::FocusRequest {
         id: "ffc-w1".to_owned(),
-        target: WindowId("w1".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("w1".to_owned())),
         issued_revision: 1,
         cause: tiler_core::world_report::FocusRequestCause::ExplicitCommand,
         output: OutputId("o1".to_owned()),
@@ -2132,7 +2132,7 @@ fn diag_focus_oracle_bounds_rows_and_omits_honestly() {
     let mut reply = reply_shell();
     reply.focus_request = Some(tiler_core::world_report::FocusRequest {
         id: "ffc-w0".to_owned(),
-        target: WindowId("w0".to_owned()),
+        target: tiler_core::world_report::FocusTarget::Window(WindowId("w0".to_owned())),
         issued_revision: 1,
         cause: tiler_core::world_report::FocusRequestCause::ExplicitCommand,
         output: OutputId("o1".to_owned()),
@@ -3109,7 +3109,7 @@ fn diag_arrival_brackets_keep_exact_samples_and_bound_only_paired_reports() {
     let mut report = report_shell(vec![]);
     report.focus_feedback.push(FocusFeedback {
         id: "focus-42".to_owned(),
-        target: bracket.window.clone(),
+        target: Some(bracket.window.clone()),
         revision: 42,
         disposition: FocusDisposition::NotCalled {
             reason: FocusNoCallReason::NoReason,

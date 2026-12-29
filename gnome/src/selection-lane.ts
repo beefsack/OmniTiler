@@ -31,6 +31,13 @@ export interface SelectionLaneContext {
     // known no-client). Undefined or null when unavailable: the
     // positive-close spend guard then stays out of the way.
     readonly cutFocusedWin?: string | null | undefined;
+    // False when a focus transition landed between this reply's
+    // exact cut and this apply (the capture-loop epoch fence):
+    // a live foreground equal to the cut's may still be a newer
+    // user pick (same-window ABA), so clear spends and the local
+    // focusless tail stand down. Undefined keeps the fence out
+    // (direct lane calls without capture provenance).
+    readonly cutFocusIntact?: boolean | undefined;
 }
 
 
@@ -131,43 +138,6 @@ function viewRefFor(
     return { kind: "native", out: selector === false ? targetOut : view.out, ws: view.ws };
 }
 
-// Whether one unbound click scope is a proved static secondary:
-// selector positively true, a proved primary different from the
-// clicked output, and exactly one live row on that output in this
-// reply. Anything less fails closed (no fence target).
-function staticUnboundClickMatches(
-    host: ApplyHost,
-    click: { readonly out: string; readonly ws: string },
-    reply: WorldReply,
-): boolean {
-    let selector: boolean | null = null;
-    let primary: string | null = null;
-    try {
-        selector = host.workspacesOnlyOnPrimary();
-    } catch (error) {
-        void error;
-        selector = null;
-    }
-    try {
-        primary = host.primaryOutputId();
-    } catch (error) {
-        void error;
-        primary = null;
-    }
-    if (selector !== true || primary === null || primary === "" || click.out === primary) {
-        return false;
-    }
-    let rows = 0;
-    for (const row of reply.workspaces) {
-        if (row.out === click.out && row.exist) {
-            rows += 1;
-            if (rows > 1) {
-                return false;
-            }
-        }
-    }
-    return rows === 1;
-}
 
 // Shared live-view proof for one (output, native workspace) pair,
 // used by the afterShown scope/bracket checks and the follow lane.
@@ -482,6 +452,203 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
     return { checkSelectionReady };
 }
 
+// Whether the clear request's frozen scope is the live shown scope:
+// owned mode reads the reply's own output view; native mode reads
+// the live view through liveScopeShows. An unreadable or unbound
+// native scope never proves here (callers only ask when a view
+// write is actually pending for the scope).
+function clearScopeShows(ctx: SelectionLaneContext, out: string, ws: string): boolean {
+    const { host, reply } = ctx;
+    if (host.ownedMode === true) {
+        const outRow = reply.outputs.find((o) => o.out === out);
+        return outRow !== undefined && outRow.view === ws;
+    }
+    const row = reply.workspaces.find((w) => w.id === ws && w.out === out);
+    if (row === undefined || row.bind === "") {
+        return false;
+    }
+    return liveScopeShows(host, out, row.bind);
+}
+
+// Foreground reads bracketing one correlated native activation:
+// `from` sampled immediately before the activate call and `to`
+// immediately after it. Mutter's activate_with_focus with no focus
+// window focuses the destination's default (MRU) window inline,
+// before returning (verified in the tagged GNOME 48.0 and 51.2
+// meta_workspace_activate_with_focus: the default-window focus is
+// called in-line, not deferred), so a transition observed strictly
+// inside this bracket was caused by that call itself. An undefined
+// side is an unproved read and qualifies nothing.
+interface ClearBracket {
+    readonly from: string | null | undefined;
+    readonly to: string | null | undefined;
+}
+
+// The clear arm (kind:"clear"): unset the foreground without naming
+// a window, or refuse through the ordinary feedback lane with
+// target:null. Waits (unspent, no feedback) while a correlated view
+// for the frozen scope is still pending in this reply or a frozen
+// afterShown scope is not yet showing. Refuses terminally - spent
+// once, latch first - on a locked or unproved session, an unproved
+// foreground read, a broken capture focus epoch, or a live
+// foreground that moved after this reply's cut (a newer independent
+// focus always wins; different-window ABA is caught by equality,
+// same-window ABA by the epoch fence). A proved windowless
+// foreground settles as the equality no-call (foregroundProven
+// with post:null), mirroring the window arm's already-at-target
+// verdict. The spend-once latch marks before the native call, so
+// a retained re-emission after missing feedback never re-spends
+// the same (id, rev).
+// `bracket` (same-turn retry after a correlated activation whose
+// view read back proved) licenses exactly one supersession: the
+// live foreground still equals the bracket's post-activation read,
+// the bracket's pre-activation read was the cut's own foreground,
+// the only transition landed strictly inside the activate call,
+// and the capture epoch was intact when this apply began. Live
+// focus before the bracket differing from the cut, live focus
+// after the bracket differing from its post read, a broken epoch
+// (ABA before this apply), or any unproved bracket read keeps the
+// ordinary superseded refusal, so a newer user choice always wins.
+// Lock and unproved-foreground vetoes are unchanged either way.
+function spendClearFocusRequest(
+    ctx: SelectionLaneContext,
+    out: ApplyOutcome,
+    request: Extract<WorldReply["focusRequest"], { kind: "clear" }>,
+    bracket?: ClearBracket,
+): void {
+    const { host, reply } = ctx;
+    let alreadySpent = false;
+    try {
+        alreadySpent = host.focusClearSpent(request.id, request.rev) === true;
+    } catch (error) {
+        void error;
+    }
+    if (alreadySpent) {
+        return;
+    }
+    // Readiness: a pending correlated view, or an unshown frozen
+    // afterShown scope, defers unspent (no row, no latch) for a
+    // later capture of the same retained id.
+    if (request.afterShown !== null) {
+        for (const scope of [...request.afterShown.views, ...request.afterShown.selected]) {
+            if (!clearScopeShows(ctx, scope.out, scope.ws)) {
+                return;
+            }
+        }
+    } else if (reply.transfers.some((t) => t.kind === "view" && t.out === request.out && t.ws === request.ws)) {
+        if (!clearScopeShows(ctx, request.out, request.ws)) {
+            return;
+        }
+    }
+    const readProved = (): string | null | undefined => {
+        try {
+            return host.provedForeground();
+        } catch (error) {
+            void error;
+            return undefined;
+        }
+    };
+    const markSpent = (): void => {
+        try {
+            host.markFocusClearSpent(request.id, request.rev);
+        } catch (error) {
+            void error;
+        }
+    };
+    const refuse = (reason: FocusNoCallReason, pre: string | null, proven: boolean): void => {
+        markSpent();
+        out.focusFeedback = {
+            id: request.id,
+            target: null,
+            rev: request.rev,
+            disposition: { kind: "not-called", reason },
+            pre,
+            post: pre,
+            foregroundProven: proven,
+            arrival: [],
+            attemptMs: host.nowMs(),
+        };
+    };
+    let locked = true;
+    try {
+        locked = host.sessionLocked() !== false;
+    } catch (error) {
+        void error;
+        locked = true;
+    }
+    if (locked) {
+        const fg = readProved();
+        refuse("focus-scope-held", typeof fg === "string" ? fg : null, false);
+        return;
+    }
+    if (host.unsetInputFocus === undefined) {
+        const fg = readProved();
+        refuse("focus-unsupported", typeof fg === "string" ? fg : null, false);
+        return;
+    }
+    const proved = readProved();
+    if (proved === undefined) {
+        refuse("focus-foreground-unproven", null, false);
+        return;
+    }
+    if (proved === null) {
+        refuse("focus-no-reason", null, true);
+        return;
+    }
+    const cutForeground: string | null | undefined = typeof ctx.cutFocusedWin === "string"
+        ? (ctx.cutFocusedWin === "" ? null : ctx.cutFocusedWin)
+        : undefined;
+    const ownTransition = bracket !== undefined
+        && bracket.from !== undefined && bracket.to !== undefined
+        && bracket.from !== bracket.to
+        && cutForeground !== undefined && bracket.from === cutForeground
+        && ctx.cutFocusIntact !== false
+        && proved === bracket.to;
+    if (bracket !== undefined && bracket.to !== undefined && proved !== bracket.to) {
+        // Focus moved again after the bracketed activation (or the
+        // bracketed transition is not what is live now): newer user
+        // focus wins, including a return to the cut window (ABA
+        // after the bracket), which the equality checks below
+        // would otherwise mistake for the cut's own foreground.
+        refuse("focus-superseded", proved, false);
+        return;
+    }
+    if (!ownTransition) {
+        if (ctx.cutFocusIntact === false) {
+            refuse("focus-superseded", proved, false);
+            return;
+        }
+        if (typeof ctx.cutFocusedWin === "string" && proved !== ctx.cutFocusedWin) {
+            refuse("focus-superseded", proved, false);
+            return;
+        }
+    }
+    markSpent();
+    let ok = false;
+    let threw = false;
+    try {
+        ok = host.unsetInputFocus() === true;
+    } catch (error) {
+        void error;
+        threw = true;
+    }
+    const postProved = readProved();
+    const post: string | null = typeof postProved === "string" ? postProved : null;
+    const setter: FrameSetter = threw ? "threw" : ok ? "accepted" : "refused";
+    out.focusFeedback = {
+        id: request.id,
+        target: null,
+        rev: request.rev,
+        disposition: { kind: "called", setter },
+        reason: setter === "refused" ? "native-refused" : "",
+        pre: proved,
+        post,
+        foregroundProven: postProved === null,
+        arrival: [],
+        attemptMs: host.nowMs(),
+    };
+}
+
 export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome): void {
     const { host, reply, observedByWin } = ctx;
     const lane = makeSelectionLane(ctx);
@@ -489,6 +656,10 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
     let provenArrival: WorldArrivalBracket[] = [];
     let focusDeferred = false;
     if (host.ownedFocusDeadline === "spent") {
+        return;
+    }
+    if (focusRequest?.kind === "clear") {
+        spendClearFocusRequest(ctx, out, focusRequest);
         return;
     }
     const expired = host.ownedFocusDeadline === "expired" && focusRequest?.afterShown != null;
@@ -613,9 +784,10 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
         } else if (pre !== null && pre === targetId) {
             noCallReason = "focus-no-reason";
         } else if (focusRequest.cause === "positive-close"
-            && typeof ctx.cutFocusedWin === "string"
-            && ((pre !== null && pre !== ctx.cutFocusedWin)
-                || (pre === null && ctx.cutFocusedWin !== ""))) {
+            && (ctx.cutFocusIntact === false
+                || (typeof ctx.cutFocusedWin === "string"
+                    && ((pre !== null && pre !== ctx.cutFocusedWin)
+                        || (pre === null && ctx.cutFocusedWin !== ""))))) {
             // Live focus moved after this cut was sent (it is neither
             // the target, handled above, nor the cut's own fallback):
             // the user acted meanwhile, on any display, so never steal
@@ -755,13 +927,17 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
 
 export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: ApplyOutcome): void {
     const { host, reply } = ctx;
-    // Accepted user selection-switch activations this pass, for
-    // the focusless-arrival fence at the end: a standalone view
-    // transfer carrying an explicit command correlation and no
-    // migration parent. Follow and post-retirement dispatches are
-    // not selection switches and never enter this list, so an
-    // unrelated follow/policy/refill apply can never defocus.
-    const selectionViews: Array<{ out: string; ws: string }> = [];
+    // Bracket of the latest correlated clear activation this pass
+    // whose view read back proved (see spendClearFocusRequest).
+    let clearBracket: ClearBracket | undefined;
+    const readProvedForeground = (): string | null | undefined => {
+        try {
+            return host.provedForeground();
+        } catch (error) {
+            void error;
+            return undefined;
+        }
+    };
 
     // Late-arrival proof, before every write guard below: a
     // dispatched view whose readback did not show the target may
@@ -880,7 +1056,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         // it (afterShown op) or scoped to its destination while the
         // view is still pending (afterShown-less deferred spend).
         // Either may ride; anything else stays plain.
-        if (req.selectionSwitch && focusReq !== null && focusReq !== undefined
+        if (req.selectionSwitch && focusReq !== null && focusReq !== undefined && focusReq.kind === "window"
             && (focusReq.afterShown?.op === req.op
                 || (focusReq.afterShown == null && focusReq.out === req.out && focusReq.ws === req.ws))) {
             try {
@@ -919,6 +1095,17 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
                 focusWin = null;
             }
         }
+        // A retained clear correlated with this activation (its
+        // frozen scope names this dispatch) brackets the call:
+        // native mode only, plain activation only (a focus ride
+        // names its own window and never belongs to a clear).
+        const clearReq = reply.focusRequest?.kind === "clear" ? reply.focusRequest : null;
+        const clearCorrelated = clearReq !== null && host.ownedMode !== true && focusWin === null
+            && (clearReq.afterShown !== null
+                ? [...clearReq.afterShown.views, ...clearReq.afterShown.selected]
+                    .some((s) => s.out === req.out && s.ws === req.ws)
+                : clearReq.out === req.out && clearReq.ws === req.ws);
+        const bracketFrom = clearCorrelated ? readProvedForeground() : undefined;
         let ok = false;
         let threw = false;
         try {
@@ -929,9 +1116,7 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
             void error;
             threw = true;
         }
-        if (ok && !threw && req.selectionSwitch) {
-            selectionViews.push({ out: req.out, ws: req.targetNative });
-        }
+        const bracketTo = clearCorrelated ? readProvedForeground() : undefined;
         let postRef: { kind: "native"; out: string; ws: string } | null = null;
         try {
             const after = host.readLiveView();
@@ -943,6 +1128,13 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         // Proven application ends the op's unproven retention; the
         // applied target then retains the fence until superseded.
         if (postRef !== null && postRef.out === req.out && postRef.ws === req.targetNative) {
+            // Only a read-back-proved activation may license the
+            // same-turn clear retry below; a refused or unproved
+            // activation leaves the retained clear to its ordinary
+            // later adjudication.
+            if (clearCorrelated && ok && !threw) {
+                clearBracket = { from: bracketFrom, to: bracketTo };
+            }
             try {
                 host.noteViewApplied?.(req.op, req.out);
             } catch (error) {
@@ -1087,91 +1279,20 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
         dispatchView({ op: transfer.op, out: transfer.out, ws: transfer.ws, targetNative, selectionSwitch });
     }
 
-    // Focusless arrival leaves nothing focused. Core named no focus
-    // target this reply (no focus request), and this pass either
-    // carried out a user's own selection switch or consumed its
-    // pager click on this very reply (a static-secondary click
-    // carries no view write): if the focused window lives outside
-    // every switched/clicked scope, it is Mutter's default pick
-    // after the switch, so clear it - an explicit user switch to
-    // an empty display unfocuses even a fullscreen window
-    // elsewhere. A window that opened or gained focus inside a
-    // target scope meanwhile is spared, as is every reply where
-    // core did name a focus target, and every unrelated
-    // follow/standalone apply. A click whose view arrives held
-    // was not carried out: its scope is dropped here.
-    let pendingClick: { out: string; ws: string } | null = null;
-    try {
-        pendingClick = host.takePendingPagerClickScope?.() ?? null;
-    } catch (error) {
-        void error;
-        pendingClick = null;
-    }
-    const clickScope = pendingClick;
-    if (clickScope !== null
-        && reply.transfers.some((t) => t.kind === "view" && t.held === true
-            && t.out === clickScope.out && t.ws === clickScope.ws)) {
-        pendingClick = null;
-    }
-    // Sole-close arm (see soleCloseScopeForReply): this reply answers
-    // a cut whose previously focused window closed leaving no
-    // survivor on its monitor's current workspace, with the host
-    // fallback on another monitor. The source scope joins the target
-    // scopes, and the clear additionally requires live focus to still
-    // be that cut's fallback, so a later click wins.
-    let soleClose: { readonly out: string; readonly ws: string; readonly focusedWin: string } | null = null;
-    try {
-        soleClose = host.takePendingSoleCloseScope?.() ?? null;
-    } catch (error) {
-        void error;
-        soleClose = null;
-    }
-    if ((reply.focusRequest === null || reply.focusRequest === undefined)
-        && (selectionViews.length > 0 || pendingClick !== null || soleClose !== null)) {
-        const targets = [...selectionViews];
-        if (pendingClick !== null) {
-            const row = reply.workspaces.find((w) => w.id === pendingClick.ws && w.out === pendingClick.out);
-            const native = row?.bind ?? "";
-            if (native !== "") {
-                targets.push({ out: pendingClick.out, ws: native });
-            } else if (row !== undefined && staticUnboundClickMatches(host, pendingClick, reply)) {
-                // An empty static secondary is born unbound, so it has
-                // no native cell to match a focused window against.
-                // Its scope is the output itself: a focused window
-                // homed anywhere else is outside the clicked scope.
-                targets.push({ out: pendingClick.out, ws: "" });
-            }
-        }
-        if (soleClose !== null) {
-            targets.push({ out: soleClose.out, ws: soleClose.ws });
-        }
-        if (targets.length > 0) {
-            let focusedId: string | null = null;
-            try {
-                focusedId = host.focusedWinId();
-            } catch (error) {
-                void error;
-                focusedId = null;
-            }
-            const focusedWin = focusedId === null ? null : ctx.resolveLive(focusedId);
-            if (focusedWin !== null) {
-                let home: { out: string; ws: string } | null = null;
-                try {
-                    home = host.readLiveMembership(focusedWin);
-                } catch (error) {
-                    void error;
-                    home = null;
-                }
-                if (home !== null
-                    && !targets.some((t) => t.out === home.out && t.ws === home.ws)
-                    && (soleClose === null || focusedId === soleClose.focusedWin)) {
-                    try {
-                        host.unsetInputFocus?.();
-                    } catch (error) {
-                        void error;
-                    }
-                }
-            }
-        }
+    // Same-turn retained-clear retry: the spend before the views
+    // deferred while this correlated scope was not yet showing.
+    // Now that the activation landed and read back proved in this
+    // same synchronous pass, re-judge the clear once under the
+    // bracket license: only the bracketed in-turn fallback may be
+    // spent over; live focus differing before or after the bracket,
+    // a broken epoch, or an uncertain read keeps the ordinary
+    // refusal (or the ordinary spend when focus never moved). Lock
+    // and unproved-foreground vetoes inside the spend are unchanged.
+    // Retrying here, before any later capture snapshots the
+    // fallback as a newer user foreground, is what restores the
+    // pre-clear empty-selection coverage in this turn.
+    if (clearBracket !== undefined && host.ownedMode !== true
+        && reply.focusRequest?.kind === "clear") {
+        spendClearFocusRequest(ctx, out, reply.focusRequest, clearBracket);
     }
 }

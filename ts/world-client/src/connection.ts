@@ -95,6 +95,10 @@ export interface HostCapabilities {
     readonly detachedFullscreenView?: boolean;
     readonly nonOverlayPager: boolean;
     readonly nativeDynamicRoster: boolean;
+    // Required: a host must be able to spend a clear focus request
+    // (unset the foreground without naming a window) or refuse it
+    // through the ordinary feedback lane; renders last, mirroring Rust.
+    readonly clearFocus: boolean;
     readonly unavailableFacts: ReadonlyArray<string>;
 }
 
@@ -318,7 +322,8 @@ function handshakeDeclarations(
         (capabilities.detachedFullscreenView !== undefined &&
             typeof capabilities.detachedFullscreenView !== "boolean") ||
         typeof capabilities.nonOverlayPager !== "boolean" ||
-        typeof capabilities.nativeDynamicRoster !== "boolean"
+        typeof capabilities.nativeDynamicRoster !== "boolean" ||
+        typeof capabilities.clearFocus !== "boolean"
     ) {
         return null;
     }
@@ -353,7 +358,7 @@ function handshakeDeclarations(
         `"fullscreen":${capabilities.fullscreen},"nativeSticky":${capabilities.nativeSticky},` +
         `"above":${capabilities.above},"warp":${capabilities.warp},` +
         `"tiledFloatTransfer":${capabilities.tiledFloatTransfer},"unavailableFacts":[${facts}],` +
-        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster},"stateNeutralSuppression":${capabilities.stateNeutralSuppression},"levelTriggeredVisibility":${capabilities.levelTriggeredVisibility}}`
+        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster},"stateNeutralSuppression":${capabilities.stateNeutralSuppression},"levelTriggeredVisibility":${capabilities.levelTriggeredVisibility},"clearFocus":${capabilities.clearFocus}}`
     );
 }
 
@@ -1049,6 +1054,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
             "windowSuppression", "maximize", "fullscreen", "nativeSticky", "above", "warp",
             "tiledFloatTransfer", "unavailableFacts", "detachedFullscreenView", "nonOverlayPager",
             "nativeDynamicRoster", "stateNeutralSuppression", "levelTriggeredVisibility",
+            "clearFocus",
         ])
     ) {
         return null;
@@ -1057,7 +1063,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "windowSuppression",
         "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer",
         "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
-        "stateNeutralSuppression", "levelTriggeredVisibility",
+        "stateNeutralSuppression", "levelTriggeredVisibility", "clearFocus",
     ] as const;
     for (const key of booleanKeys) {
         if (typeof cm[key] !== "boolean") {
@@ -1121,6 +1127,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         nativeDynamicRoster,
         stateNeutralSuppression,
         levelTriggeredVisibility,
+        clearFocus: cm["clearFocus"] as boolean,
         unavailableFacts: cm["unavailableFacts"] as ReadonlyArray<string>,
     };
     const workspaceCount = r["workspaceCount"];

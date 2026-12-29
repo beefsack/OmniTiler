@@ -976,7 +976,7 @@ mod tests {
         reply
             .focus_request
             .as_ref()
-            .is_none_or(|request| request.target.0 != id)
+            .is_none_or(|request| request.target.window_id().is_none_or(|w| w.0 != id))
     }
 
     #[test]
@@ -1176,7 +1176,7 @@ mod tests {
         );
         let row = FocusFeedback {
             id: "close-focus-3".to_owned(),
-            target: WindowId("1001_2".to_owned()),
+            target: Some(WindowId("1001_2".to_owned())),
             revision: 3,
             disposition: FocusDisposition::Called {
                 setter: FrameSetter::Accepted,

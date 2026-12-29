@@ -402,7 +402,11 @@ fn note_effects_v4(sim: &mut SimV4, reply: &WorldReplyV4, at: &str) -> Result<()
                 "focus request re-emission changed the retained row",
             ));
         }
-        sim.focus.clone_from(&request.target.0);
+        if let Some(window) = request.target.window_id() {
+            sim.focus.clone_from(&window.0);
+        } else {
+            sim.focus.clear();
+        }
         sim.prev_request = Some(request);
     } else {
         sim.prev_request = None;
@@ -955,7 +959,7 @@ fn submit_command_v4(
                 format!("{op} minted no retained focus request", op = action.op),
             )
         })?;
-        if request.target.0 != want_target
+        if request.target.window_id().map(|window| window.0.as_str()) != Some(want_target.as_str())
             || request.cause != tiler_core::world_report::FocusRequestCause::ExplicitCommand
             || request.cmd_seq != Some(seq)
             || request.issued_revision != reply.state_revision
@@ -966,7 +970,7 @@ fn submit_command_v4(
                 format!(
                     "{op} request ({:?},{:?},{:?},{:?}) != expected retained target {want_target:?}",
                     request.id,
-                    request.target.0,
+                    request.target,
                     request.cause,
                     request.cmd_seq,
                     op = action.op

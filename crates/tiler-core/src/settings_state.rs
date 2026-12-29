@@ -528,6 +528,7 @@ mod tests {
             detached_fullscreen_view: false,
             native_dynamic_roster: false,
             non_overlay_pager: false,
+            clear_focus: false,
         }
     }
     fn req(revision: u64, values: Vec<(&str, RawSettingValue)>) -> SettingsRequest {

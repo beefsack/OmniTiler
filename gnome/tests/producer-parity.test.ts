@@ -863,6 +863,10 @@ describe("primary-only producer (M2)", () => {
         const calls: string[] = [];
         const win = new FakeWindow(641, 0, manager.workspaces[1] as WorkspaceLike);
         const host: ApplyHost = {
+            provedForeground: (): undefined => undefined,
+            sessionLocked: (): boolean => true,
+            focusClearSpent: (): boolean => false,
+            markFocusClearSpent: (): void => {},
             displayLastUserTime: (): number => 42,
             isStillListed: (w: WindowLike): boolean => w === win,
             overviewVisible: (): boolean => false,

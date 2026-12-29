@@ -18,16 +18,16 @@ use tiler_core::world_presentation::{
 };
 use tiler_core::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, AuthorityScope, CommandRejectKind,
-    DetachedDestination, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause, HoldReason,
-    IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS,
-    MAX_INTENT_DESIRED, MAX_NATIVE_PER_OUTPUT, MAX_REPLY_DIAGNOSTICS, MAX_REPLY_NATIVE_CREATIONS,
-    MAX_REPLY_OPERATIONS, MAX_REPLY_OUTPUTS, MAX_REPLY_SCOPES, MAX_REPLY_SWITCH_EVENTS,
-    MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS, MAX_REPLY_WORKSPACES, MAX_STATE_TARGETS_PER_WINDOW,
-    NativeCreationDesire, OperationEvent, OperationKind, OperationOutcome, OutputDesire,
-    RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScopeStatus,
-    StateProperty, StateTarget, SwitchEvent, SwitchFocus, SwitchOutcome, TilingMode, TransferKind,
-    TransferTargetV4, VisibilityTarget, WarpRequest, WindowDesire, WorkspaceDesire,
-    WorldPresentationV4, WorldReplyV4,
+    DetachedDestination, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause, FocusTarget,
+    HoldReason, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED,
+    MAX_FOCUS_VIEWS, MAX_INTENT_DESIRED, MAX_NATIVE_PER_OUTPUT, MAX_REPLY_DIAGNOSTICS,
+    MAX_REPLY_NATIVE_CREATIONS, MAX_REPLY_OPERATIONS, MAX_REPLY_OUTPUTS, MAX_REPLY_SCOPES,
+    MAX_REPLY_SWITCH_EVENTS, MAX_REPLY_TRANSFERS, MAX_REPLY_WINDOWS, MAX_REPLY_WORKSPACES,
+    MAX_STATE_TARGETS_PER_WINDOW, NativeCreationDesire, OperationEvent, OperationKind,
+    OperationOutcome, OutputDesire, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
+    ScopeAuthority, ScopeStatus, StateProperty, StateTarget, SwitchEvent, SwitchFocus,
+    SwitchOutcome, TilingMode, TransferKind, TransferTargetV4, VisibilityTarget, WarpRequest,
+    WindowDesire, WorkspaceDesire, WorldPresentationV4, WorldReplyV4,
 };
 use tiler_core::world_roster::SharedRosterPlan;
 
@@ -517,19 +517,45 @@ pub(crate) fn decode_focus_request(value: &serde_json::Value) -> Result<Option<F
     match value {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Object(map) => {
-            check_keys(
-                map,
-                &[
-                    "id",
-                    "target",
-                    "rev",
-                    "cause",
-                    "out",
-                    "ws",
-                    "cmdSeq",
-                    "afterShown",
-                ],
-            )?;
+            // Flat kind arm: `window` requires `target`, `clear` omits it.
+            // A window row without a target is malformed here, never a
+            // clear; a clear row carrying `target` refuses on exact keys.
+            let target = match req_str(map, "kind")? {
+                "window" => {
+                    check_keys(
+                        map,
+                        &[
+                            "id",
+                            "kind",
+                            "target",
+                            "rev",
+                            "cause",
+                            "out",
+                            "ws",
+                            "cmdSeq",
+                            "afterShown",
+                        ],
+                    )?;
+                    FocusTarget::Window(WindowId(req_id(map, "target")?))
+                }
+                "clear" => {
+                    check_keys(
+                        map,
+                        &[
+                            "id",
+                            "kind",
+                            "rev",
+                            "cause",
+                            "out",
+                            "ws",
+                            "cmdSeq",
+                            "afterShown",
+                        ],
+                    )?;
+                    FocusTarget::Clear
+                }
+                _ => return Err(unknown_value()),
+            };
             let cause =
                 FocusRequestCause::parse(req_str(map, "cause")?).ok_or_else(unknown_value)?;
             let explicit = cause == FocusRequestCause::ExplicitCommand;
@@ -543,7 +569,7 @@ pub(crate) fn decode_focus_request(value: &serde_json::Value) -> Result<Option<F
             }
             Ok(Some(FocusRequest {
                 id: req_id(map, "id")?,
-                target: WindowId(req_id(map, "target")?),
+                target,
                 issued_revision: req_u64_str(map, "rev")?,
                 cause,
                 output: OutputId(req_id(map, "out")?),
@@ -1400,6 +1426,18 @@ pub fn decode_reply_v4_for_host(
     }
     if !host.warp && decoded.reply.warp_request.is_some() {
         return Err(reply_snapshot("warp-capability-false"));
+    }
+    if !host.clear_focus
+        && matches!(
+            decoded
+                .reply
+                .focus_request
+                .as_ref()
+                .map(|request| &request.target),
+            Some(FocusTarget::Clear)
+        )
+    {
+        return Err(reply_snapshot("clear-capability-false"));
     }
     if !host.native_sticky
         && decoded

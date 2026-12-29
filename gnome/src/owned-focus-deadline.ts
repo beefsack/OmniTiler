@@ -213,7 +213,7 @@ export function finishOwnedFocusApply(
         }
         return;
     }
-    if (request?.afterShown == null) {
+    if (request?.afterShown == null || request.kind !== "window") {
         return;
     }
     const wait: Wait = {

@@ -419,7 +419,15 @@ fn static_secondary_click_focuses_and_numbered_refuses_without_view_write() {
         .focus_request
         .as_ref()
         .expect("clicking the shown static workspace focuses its window");
-    assert_eq!(focus.target.0, "win-b");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(focus.output.0, "out-b");
     assert_eq!(focus.workspace.as_str(), b_ws.as_str());
     assert_eq!(focus.cmd_seq, Some(2));
@@ -513,7 +521,15 @@ fn cross_output_focus_with_unknown_pointer_keeps_static_writes_absent() {
     );
     assert!(creation_targets(&reply, "out-b").is_empty());
     if let Some(focus) = reply.focus_request.as_ref() {
-        assert_eq!(focus.target.0, "win-b");
+        assert_eq!(
+            focus
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone(),
+            "win-b"
+        );
         assert_eq!(focus.output.0, "out-b");
         assert_eq!(focus.workspace, b_ws);
         assert_eq!(focus.cmd_seq, Some(2));
@@ -1353,7 +1369,7 @@ fn report_follow_arrival(
     });
     report.focus_feedback.push(FocusFeedback {
         id: focus.id.clone(),
-        target: mover_id,
+        target: Some(mover_id),
         revision: focus.issued_revision,
         disposition: FocusDisposition::Called {
             setter: FrameSetter::Accepted,
@@ -1425,10 +1441,12 @@ fn follow_send_to_shown_static_workspace_preserves_focus_without_view_authority(
     assert_eq!(view_of(&reply, "out-b"), view_of(&first, "out-b"));
     assert!(creation_targets(&reply, "out-b").is_empty());
     assert_eq!(
-        reply
-            .focus_request
-            .as_ref()
-            .map(|request| request.target.0.as_str()),
+        reply.focus_request.as_ref().map(|request| request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-a")
     );
     assert!(
@@ -1510,9 +1528,12 @@ fn primary_role_edge_strips_only_inflight_follow_view_authority() {
         );
         if follow {
             assert_eq!(
-                edge.focus_request
-                    .as_ref()
-                    .map(|request| request.target.0.as_str()),
+                edge.focus_request.as_ref().map(|request| request
+                    .target
+                    .window_id()
+                    .expect("window focus target")
+                    .0
+                    .as_str()),
                 Some("win-b")
             );
             assert!(

@@ -189,7 +189,13 @@ fn has_focus_effect(reply: &WorldReplyV4, window: &str) -> bool {
         Some(request) => {
             assert_eq!(request.id, format!("focus-{}", reply.state_revision));
             assert_eq!(request.issued_revision, reply.state_revision);
-            request.target.0 == window
+            request
+                .target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+                == window
         }
         None => false,
     }
@@ -210,7 +216,7 @@ fn focus_effects(reply: &WorldReplyV4) -> Vec<&WindowId> {
                 r.cmd_seq.is_some(),
                 "explicit batch focus carries cmd_seq: {r:?}"
             );
-            &r.target
+            r.target.window_id().expect("window focus target")
         })
         .collect()
 }

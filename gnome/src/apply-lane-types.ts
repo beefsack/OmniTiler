@@ -40,22 +40,19 @@ export interface ApplyHost {
     // Clear native input focus (nothing focused) for a focusless
     // arrival; optional: hosts without it keep the native default.
     readonly unsetInputFocus?: () => boolean;
-    // Consume-once pager-click scope for THIS apply only: the
-    // capture loop arms it synchronously before applying the
-    // click's own committed reply (static secondary: no view
-    // write, no focus request) and clears it after, so a
-    // focusless reply can still leave nothing focused while no
-    // unrelated apply can ever spend the click. Optional.
-    readonly takePendingPagerClickScope?: () => { out: string; ws: string } | null;
-    // Consume-once sole-close clear scope for THIS apply only: the
-    // capture loop arms it synchronously before applying a committed
-    // reply to a cut whose focused window closed leaving no survivor
-    // on its monitor's current workspace while the host fallback
-    // landed on another monitor (no focus request rides that reply),
-    // and clears it after, so the focusless reply can unfocus the
-    // foreign pick while no unrelated apply can ever spend it.
-    // Optional.
-    readonly takePendingSoleCloseScope?: () => { readonly out: string; readonly ws: string; readonly focusedWin: string } | null;
+    // Proved foreground read for the clear-focus spend: a window id,
+    // null for a proved no-focus foreground, undefined when the
+    // read itself is unproved (throwing, dead or unreadable focus
+    // object). A clear never spends on unknown foreground evidence.
+    readonly provedForeground: () => string | null | undefined;
+    // Session-lock read for the clear spend: true unless the
+    // session is proved unlocked (the clear refuses, never spends
+    // blind behind a lock screen).
+    readonly sessionLocked: () => boolean;
+    // Spend-once fence for clear focus requests: true when this
+    // exact (id, rev) clear already spent in this generation.
+    readonly focusClearSpent: (id: string, rev: string) => boolean;
+    readonly markFocusClearSpent: (id: string, rev: string) => void;
     readonly isStillListed: (win: WindowLike) => boolean;
     // Tiler-owned mode (stage 4): selects the output arrival arm
     // in the selection lane. Absent reads as native host-owned.

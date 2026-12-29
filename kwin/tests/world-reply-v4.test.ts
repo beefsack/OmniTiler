@@ -306,6 +306,21 @@ describe("world-reply-v4", () => {
         const badFocusSeq = mutatedPending();
         (badFocusSeq["focusRequest"] as Record<string, unknown>)["cmdSeq"] = "5";
         assert.equal(parseWorldReply(bind(badFocusSeq)), null);
+        // Tagged shape: window requires target, clear forbids it, other kinds refuse.
+        const windowNoTarget = mutatedPending();
+        delete (windowNoTarget["focusRequest"] as Record<string, unknown>)["target"];
+        assert.equal(parseWorldReply(bind(windowNoTarget)), null, "window without target refuses");
+        const clearWithTarget = mutatedPending();
+        (clearWithTarget["focusRequest"] as Record<string, unknown>)["kind"] = "clear";
+        assert.equal(parseWorldReply(bind(clearWithTarget)), null, "clear with target refuses");
+        const clearOk = mutatedPending();
+        const clearRow = clearOk["focusRequest"] as Record<string, unknown>;
+        clearRow["kind"] = "clear";
+        delete clearRow["target"];
+        assert.ok(parseWorldReply(bind(clearOk)) !== null, "well-formed clear parses");
+        const unknownKind = mutatedPending();
+        (unknownKind["focusRequest"] as Record<string, unknown>)["kind"] = "slot-machine";
+        assert.equal(parseWorldReply(bind(unknownKind)), null, "unknown kind refuses");
     });
 
     it("decodes the required nullable focusRequest lane", () => {
@@ -314,7 +329,7 @@ describe("world-reply-v4", () => {
         const pending = parseWorldReply(boundText(doc("reply-close-focus-pending.json")));
         assert.ok(isCoreWorldReply(pending));
         assert.deepEqual(pending.focusRequest, {
-            id: "close-focus-42", target: "C", rev: "42",
+            kind: "window", id: "close-focus-42", target: "C", rev: "42",
             cause: "positive-close", out: "L", ws: "W1",
             cmdSeq: null, afterShown: null,
         });

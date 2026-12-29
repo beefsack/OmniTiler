@@ -105,7 +105,7 @@ function applyBoundReply(target: string, id: string, request: { cause: "automati
         clock: "1",
         gestureSettled: null, gestureAssoc: null, gestureSettledAssoc: null,
         focusRequest: {
-            id, target, rev: "1", cause: request.cause,
+            id, kind: "window", target, rev: "1", cause: request.cause,
             out: "out", ws: "ws",
             cmdSeq: request.cmdSeq, afterShown: null,
         },
@@ -604,7 +604,7 @@ describe("world entry automatic-float stacking", () => {
         h.world.activeWindow = h.wins.find((w) => w.internalId === "win-b") ?? null;
         entryRound(h, {
             workspaces: [{ id: "wl-1", out: "out", bind: "ws1", scope: { kind: "output", out: "out" }, order: 0, mode: "tiled", exist: true, hold: "" }],
-            focusRequest: { id: "focus-3", target: "win-a", rev: "9", cause: "explicit-command", out: "out", ws: "wl-1", cmdSeq: "1", afterShown: null },
+            focusRequest: { kind: "window", id: "focus-3", target: "win-a", rev: "9", cause: "explicit-command", out: "out", ws: "wl-1", cmdSeq: "1", afterShown: null },
         });
         assert.deepEqual(h.world.focused, ["win-a"], "explicit follow actuates");
         assert.ok(!h.logs.some((l) => l.includes("focus-skipped")), "no preservation skip for explicit focus");

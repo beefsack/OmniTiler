@@ -304,7 +304,7 @@ pub(crate) fn close_feedback_row(
 ) -> tiler_core::world_report::FocusFeedback {
     tiler_core::world_report::FocusFeedback {
         id: close_id.to_owned(),
-        target: target.clone(),
+        target: Some(target.clone()),
         revision: issued_revision,
         disposition,
         pre,
@@ -1814,7 +1814,7 @@ mod tests {
             5,
         );
         assert_eq!(row.id, "close-focus-3");
-        assert_eq!(row.target, target);
+        assert_eq!(row.target, Some(target.clone()));
         assert_eq!(row.revision, 3);
         assert_eq!(
             row.disposition,

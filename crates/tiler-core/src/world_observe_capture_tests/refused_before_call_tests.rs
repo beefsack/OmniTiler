@@ -1134,7 +1134,7 @@ fn host_send_refused_before_call_other_foreground_retires_focus_and_warp() {
     // that turn. Seed the correlated tuple to exercise its retirement.
     engine.world.focus.pending_warp = Some(crate::world_cursor::PendingWarp {
         id: "warp-1".to_owned(),
-        target: focus.target.clone(),
+        target: focus.window_id().expect("window pending").clone(),
         revision: focus.issued_revision,
         output: focus.output.clone(),
         workspace: WorkspaceId(focus.workspace.clone()),
@@ -1727,7 +1727,7 @@ fn host_send_follow_close_retires_follow_grant() {
             .focus
             .pending_focus
             .as_ref()
-            .is_none_or(|pending| { pending.target != WindowId("win-a".to_owned()) }),
+            .is_none_or(|pending| { pending.window_id().is_none_or(|target| target.0 != "win-a") }),
         "no pending focus to the closed mover survives: {:?}",
         engine.world.focus.pending_focus
     );
@@ -1885,7 +1885,7 @@ fn host_send_follow_directional_move_supersession_retires_follow_grant() {
     );
     assert_eq!(
         pending.target,
-        WindowId("win-a".to_owned()),
+        crate::world_report::FocusTarget::Window(WindowId("win-a".to_owned())),
         "the newer directional focus targets the mover: {pending:?}"
     );
     // The old target's departing view reconciles back to the source in

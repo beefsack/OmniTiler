@@ -1221,7 +1221,15 @@ fn global_unique_swap_occupied_current_emits_destination_remembered_focus() {
         .focus_request
         .as_ref()
         .expect("retained focus request");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.id, format!("focus-{}", swapped.state_revision));
     assert_eq!(request.issued_revision, swapped.state_revision);
     assert_eq!(
@@ -1284,7 +1292,15 @@ fn global_unique_swap_empty_current_emits_destination_remembered_focus() {
         .focus_request
         .as_ref()
         .expect("retained focus request");
-    assert_eq!(request.target.0, "win-b1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b1"
+    );
     assert_eq!(request.id, format!("focus-{}", swapped.state_revision));
     assert_eq!(request.issued_revision, swapped.state_revision);
     assert_eq!(
@@ -1452,7 +1468,12 @@ fn global_unique_swap_minimized_incoming_and_outgoing_rows_stay_unique() {
         "win-b2 must have allocation: {b2:?}"
     );
     assert_eq!(
-        swapped.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        swapped.focus_request.as_ref().map(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-b2"),
         "B2 keeps controlled focus at A/ws-2: {:?}",
         swapped.focus_request
@@ -2222,7 +2243,15 @@ fn refused_swap_rollback_home_does_not_override_native_move_for_click() {
     let request = reply
         .focus_request
         .expect("click takes effect: focus is natively on out-b");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(request.cmd_seq, Some(41));
 }
 
@@ -3903,13 +3932,10 @@ fn global_unique_host_owned_partial_swap_refusal_keeps_parent_only_when_peer_sta
                 refused.native = natives0.clone();
                 refused.member_attempts = vec![refused_attempt.clone()];
                 let reply = accepted(&mut engine, &refused);
-                refusal_focus_kept = engine
-                    .world
-                    .focus
-                    .pending_focus
-                    .as_ref()
-                    .is_some_and(|p| p.cmd_seq == Some(20) && p.target.0 == "win-b")
-                    && reply.focus_request.as_ref().and_then(|f| f.cmd_seq) == Some(20);
+                refusal_focus_kept = engine.world.focus.pending_focus.as_ref().is_some_and(|p| {
+                    p.cmd_seq == Some(20) && p.window_id().is_some_and(|target| target.0 == "win-b")
+                }) && reply.focus_request.as_ref().and_then(|f| f.cmd_seq)
+                    == Some(20);
                 if !refuse_a {
                     assert!(
                         engine.world.focus.pending_focus.is_none(),

@@ -499,7 +499,7 @@ export function createWorldTraceProbe(deps: WorldTraceProbeDeps): WorldTraceProb
                 const f = parsed.focusRequest;
                 traceLogSafe(
                     `omnitiler:world:trace ev=describe-op lane=focus gen=${gen} req=${req} rev=${rev} obs=${obs} ` +
-                    `op=${traceDiagId(f.id)} target=${traceDiagId(f.target)} out=${traceDiagId(f.out)} ws=${traceDiagId(f.ws)} ` +
+                    `op=${traceDiagId(f.id)} target=${f.kind === "window" ? traceDiagId(f.target) : "-"} out=${traceDiagId(f.out)} ws=${traceDiagId(f.ws)} ` +
                     `cmdSeq=${f.cmdSeq !== null ? traceDiagStamp(f.cmdSeq) : "-"} ` +
                     `afterShownOp=${f.afterShown !== null ? traceDiagId(f.afterShown.op) : "-"}`,
                 );
@@ -1412,7 +1412,7 @@ export function createWorldTraceProbe(deps: WorldTraceProbeDeps): WorldTraceProb
         noteFixtureDescribeReceipt: (parsed) => {
             traceEmitFixtureDescribeReceipt(parsed);
             const focus = parsed.focusRequest;
-            if (focus?.afterShown && traceFixtureProven.has(focus.target)) {
+            if (focus?.afterShown && focus.kind === "window" && traceFixtureProven.has(focus.target)) {
                 if (!traceFixtureFocusParents.has(focus.id) && traceFixtureFocusParents.size >= TRACE_FIXTURE_PROVEN_MAX) {
                     const oldest = traceFixtureFocusParents.keys().next();
                     if (!oldest.done) {
@@ -1464,7 +1464,7 @@ export function createWorldTraceProbe(deps: WorldTraceProbeDeps): WorldTraceProb
             let remaining = OBSERVE_MAX_MEMBERS;
             for (const f of focus) {
                 if (remaining === 0) break;
-                if (!traceFixtureProven.has(f.target)) continue;
+                if (f.target === null || !traceFixtureProven.has(f.target)) continue;
                 remaining--;
                 const key = `${capture} id=${traceDiagId(f.id)} op=${traceDiagId(traceFixtureFocusParents.get(f.id))} ` +
                     `target=${traceDiagId(f.target)} issuingRev=${traceDiagStamp(f.rev)}`;

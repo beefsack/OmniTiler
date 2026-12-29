@@ -335,7 +335,9 @@ fn check_after_shown_invariants(shown: &AfterShown) -> Result<()> {
 
 fn validate_focus_request(request: &FocusRequest) -> Result<()> {
     check_id(&request.id)?;
-    check_id(&request.target.0)?;
+    if let Some(window) = request.target.window_id() {
+        check_id(&window.0)?;
+    }
     check_id(&request.output.0)?;
     check_id(&request.workspace)?;
     let explicit = request.cause == FocusRequestCause::ExplicitCommand;
@@ -643,6 +645,12 @@ pub fn validate_reply_v4(reply: &WorldReplyV4, host: Option<&HostCapabilities>) 
     }
     if let Some(request) = reply.focus_request.as_ref() {
         validate_focus_request(request)?;
+        if let Some(host) = host
+            && !host.clear_focus
+            && request.target == crate::world_report::FocusTarget::Clear
+        {
+            return Err(ReplyValidationError::snapshot("clear-capability-false"));
+        }
     }
     if let Some(preview) = reply.drag_preview.as_ref() {
         validate_drag_preview(preview)?;

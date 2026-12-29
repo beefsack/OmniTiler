@@ -3016,7 +3016,7 @@ mod tests {
     fn feedback_row(id: &str, revision: u64) -> FocusFeedback {
         FocusFeedback {
             id: id.to_owned(),
-            target: WindowId("1001_2".to_owned()),
+            target: Some(WindowId("1001_2".to_owned())),
             revision,
             disposition: FocusDisposition::NotCalled {
                 reason: FocusNoCallReason::NoReason,

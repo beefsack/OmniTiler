@@ -532,7 +532,10 @@ fn ordinary_focus_command_dispatches_effect() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1177,7 +1180,10 @@ fn renderer_older_unchanged_target_executes_after_intervening_observation() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(
@@ -1331,7 +1337,10 @@ fn renderer_equal_revision_with_exact_row_executes() {
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target, WindowId("win-b".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+    );
     assert_eq!(request.id, format!("focus-{}", reply.state_revision));
     assert_eq!(request.issued_revision, reply.state_revision);
     assert_eq!(

@@ -79,6 +79,7 @@ export function gnomeCapabilities(
         detachedFullscreenView: false,
         nonOverlayPager,
         nativeDynamicRoster: dynamicWorkspaces === true,
+        clearFocus: true,
         unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
     };
 }
@@ -110,6 +111,7 @@ export function gnomeOwnedCapabilities(nonOverlayPager = false): HostCapabilitie
         detachedFullscreenView: false,
         nonOverlayPager,
         nativeDynamicRoster: false,
+        clearFocus: true,
         unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
     };
 }
@@ -161,12 +163,6 @@ export interface QueuedInlineCommand {
     readonly stamp: LiveFocusStamp | null;
     readonly implicit: boolean;
     readonly token: string;
-    // Host-local pager-click scope for a pager-submitted
-    // select-workspace entry; null for every other entry. Cleared
-    // when a newer click or a selection switch supersedes this
-    // entry, and dropped with the entry itself on every queue
-    // retirement (cut drop, generation loss). Never on the wire.
-    pagerScope: { readonly out: string; readonly ws: string } | null;
 }
 
 // The one attempted inline cut retained across capture rounds
@@ -208,6 +204,12 @@ export function readLiveFocusStamp(state: RuntimeState): LiveFocusStamp {
         known = false;
     }
     return { focusId, known, epoch: state.focusBreakEpoch };
+}
+
+// Only a proved-unlocked session is unlocked: locked, unknown,
+// and unreadable lock reads all fail closed (held).
+export function sessionLockHeld(isLocked: unknown): boolean {
+    return isLocked !== false;
 }
 
 // Break every unproved press cut: later presses stamp the new
@@ -281,28 +283,6 @@ export function readLiveResizeSignature(): string | null {
 }
 
 export interface RuntimeState {
-    // Host-local pager-click scope armed only for the synchronous
-    // apply of that click's own committed reply (capture-loop arms
-    // it from the exact sent cut; see pagerClickScopeForReply) and
-    // consumed once by that apply pass (see
-    // ApplyHost.takePendingPagerClickScope). Null at every other
-    // time, so an unrelated apply can never spend a click.
-    activePagerClickScope: { readonly out: string; readonly ws: string } | null;
-    // Host-local sole-close clear scope armed only for the synchronous
-    // apply of the sole-close cut's own committed reply (capture-loop
-    // arms it from the exact sent cut; see soleCloseScopeForReply) and
-    // consumed once by that apply pass. Null at every other time.
-    activeSoleCloseScope: { readonly out: string; readonly ws: string; readonly focusedWin: string } | null;
-    // Focused window of the last accepted publication (win, output,
-    // native workspace), retained so the next cut can prove its sole
-    // close positively. Null before the first publication and after
-    // authority loss.
-    lastAcceptedFocus: { readonly win: string; readonly out: string | null; readonly ws: string | null } | null;
-    // Cursor facts of the last accepted publication (position and
-    // hit window), retained so the next cut can tell a resting cursor
-    // from one that moved onto the fallback. Null facts mean the cut
-    // carried no cursor evidence.
-    lastAcceptedCursor: { readonly cursor: { readonly x: number; readonly y: number } | null; readonly hit: string | null } | null;
     client: GnomeWorldClient | null;
     transport: GnomeDbusTransport | null;
     log: OmnitilerLogger;
@@ -393,6 +373,12 @@ export interface RuntimeState {
     // focus request; the transition note only preserves the
     // epoch when the landing matches it, never seeds an advance).
     ownFocusExpectation: string | null;
+    // Spend-once latch for clear focus requests, keyed
+    // `${id}\u0000${rev}`: a clear already spent (called, or
+    // terminally refused) in this generation never re-spends on a
+    // retained re-emission, even when its feedback never reached
+    // core. Cleared with the generation (clearRetained).
+    spentFocusClearKey: string | null;
     // Verified own focus advance, pinned only by applyOutcome
     // from the called, read-back-proved feedback (pre->post) of
     // the dispatched reply's explicit-command focus request: a
@@ -686,10 +672,6 @@ export function createState(): RuntimeState {
     return {
         client: null,
         transport: null,
-        activePagerClickScope: null,
-        activeSoleCloseScope: null,
-        lastAcceptedFocus: null,
-        lastAcceptedCursor: null,
         log: silentLogger,
         debugSettings: null,
         debugLoggingEnabled: false,
@@ -716,6 +698,7 @@ export function createState(): RuntimeState {
         focusBreakEpoch: 0,
         ownFocusExpectation: null,
         ownFocusAdvance: null,
+        spentFocusClearKey: null,
         ffcCursorTracker: null,
         ffcCursorSignalId: null,
         captureWakeId: null,
@@ -889,10 +872,6 @@ export function clearRetained(state: RuntimeState): void {
     // Queued explicit commands belong to the dead generation: they
     // must never ride a later bind as if freshly pressed.
     state.commandQueue = [];
-    state.activePagerClickScope = null;
-    state.activeSoleCloseScope = null;
-    state.lastAcceptedFocus = null;
-    state.lastAcceptedCursor = null;
     // A retained command cut belongs to the dead generation too.
     state.commandCut = null;
     // Authority loss is an origin reset: presses stamped before
@@ -900,6 +879,7 @@ export function clearRetained(state: RuntimeState): void {
     state.focusBreakEpoch += 1;
     state.ownFocusExpectation = null;
     state.ownFocusAdvance = null;
+    state.spentFocusClearKey = null;
     // The gesture inbox belongs to the dead generation too:
     // unacknowledged rows (including a finished grab's terminal
     // drop intent) are discarded, never replayed into the next

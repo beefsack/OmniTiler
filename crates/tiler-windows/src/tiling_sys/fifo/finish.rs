@@ -680,7 +680,7 @@ fn correlated_focus_target(
                 && cmd_seq.is_some()
                 && request.cmd_seq == cmd_seq
         })
-        .map(|request| request.target.0.clone())
+        .and_then(|request| request.target.window_id().map(|window| window.0.clone()))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -41,7 +41,9 @@ Part of the [outcome matrix index](../reference-outcomes.md). Notation, profiles
   origin/column centers selecting the A-vs-C pick).
   `S(S-pan-close)`; queued.
 - Then Ours KDE: Leaf removed, C selected as source-MRU top; `D(D-dec-cos)`
-- Then Ours Windows: Leaf removed, C selected as source-MRU top; `D(D-dec-cos)`
+- Then Ours Windows: Leaf removed, C selected as source-MRU top; `D(D-dec-cos)`.
+  In the multi-output survivors variant below, core requests the survivor
+  but the adapter refuses over a captionless fullscreen foreground.
 - Variant hook: V-CLOSE-FOCUS.
 
 <a id="r-close-02-backfill-close-refocus-fresh-reopen-scrolling"></a>
@@ -186,6 +188,8 @@ is the observation-driven proposal, never the native verb.
   focus-follows-mouse defaults apply (COSMIC off, Hyprland
   `follow_mouse=1` with `focus_on_close=next`, bspwm off, i3 on,
   sway yes).
+- Given (cross-display fullscreen variant): as above, but C is
+  output-fullscreen on R. No global fullscreen obstruction.
 - When (multi-output leg): close A with the profile's verb from the inventory above.
 - Observe (multi-output leg): WS1 retained as shown empty vs
   same-output switch; focus none/on-workspace vs a window on R
@@ -196,6 +200,9 @@ is the observation-driven proposal, never the native verb.
   `focused_or_active_output` falls back to cursor output L.
   `S(S-cos-rem)` + `S(S-cos-send)` + `S(S-cos-focusfix)` +
   `S(S-cos-cursor)` + `S(S-cos-hoverfocus)`.
+  In the fullscreen variant the same output-local fixup gives no
+  window focus and leaves C fullscreen on R ([COSMIC epoch-1.11.0 source](https://github.com/pop-os/cosmic-comp/blob/epoch-1.11.0/src/shell/focus/mod.rs#L638-L704),
+  [target selection](https://github.com/pop-os/cosmic-comp/blob/epoch-1.11.0/src/shell/focus/mod.rs#L829-L881)).
 - Then (multi-output leg) Hyprland: WS1 retained as shown empty (no
   ordinary empty-destroy path); candidate search is same-space only
   (`CLayoutManager` delegates to `CSpace`, so B/C on R are never
@@ -203,6 +210,11 @@ is the observation-driven proposal, never the native verb.
   cursor position; empty-workspace `refocus()` re-queries the
   monitor at the cursor, which is L; focus none, monitor stays L.
   `S(S-hyp-close)` + `S(S-hyp-follow)`.
+  In the fullscreen variant `refocus()` still finds no target on L;
+  with the cursor instead over fullscreen C on R, it can focus C
+  without leaving fullscreen ([Hyprland v0.57.2 unmap source](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/desktop/view/window/Window.cpp#L1694-L1729),
+  [`refocus`](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/managers/input/InputManager.cpp#L1842-L1844),
+  [fullscreen hit-test](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/managers/input/InputManager.cpp#L448-L545)).
 - Then (multi-output leg) bspwm: desktop retained as shown empty
   (explicit-only removal); sole removal clears the desktop focus
   and `remove_node` on the focused monitor's desk runs
@@ -214,11 +226,15 @@ is the observation-driven proposal, never the native verb.
   child and `con_activate` focuses the WS1 node with no
   `workspace_show`/output switch; focus is on the L workspace, not
   B or C. `S(S-i3-close)` + `S(S-i3-wsretain)` + `S(S-i3-ffm)`.
+  In the fullscreen variant the same parent-workspace selection
+  leaves C fullscreen on R ([i3 4.25.1 source](https://github.com/i3/i3/blob/4.25.1/src/con.c#L1651-L1685)).
 - Then (multi-output leg) sway: WS1 retained (output-active spared);
   the destroy handler climbs to the visible parent workspace on L
   and seats focus there; the R windows are never consulted. Focus
   is on the L workspace, output stays L. `S(S-sway-close)` +
   `S(S-sway-wsretain)` + `S(S-sway-ffm)`.
+  In the fullscreen variant the same visible-parent selection leaves
+  C fullscreen on R ([sway 1.12 source](https://github.com/swaywm/sway/blob/1.12/sway/input/seat.c#L234-L325)).
 - Then (multi-output leg) xmonad/Tall+Navigation2D: TBD (multi-output
   sole-close focus/output unestablished at pin).
 - Then (multi-output leg) qtile/Columns: TBD (multi-output sole-close
@@ -236,31 +252,65 @@ is the observation-driven proposal, never the native verb.
   single-output leg).
 - Then (multi-output leg) Ours KDE: (amended 2026-12-24, User-approved)
   WS1 retained shown empty; focus should be none and never follow to R.
-  Gap: no clear-focus instruction, so KWin's fallback stands.
-- Then (multi-output leg) Ours Windows: (amended 2026-12-24,
-  User-approved) same target and same gap as Ours KDE.
+  KWin does not declare `clearFocus`, so its fallback stands.
+  This also applies in the fullscreen variant: no focus request is
+  sent and C stays fullscreen and shown.
+- Then (multi-output leg) Ours Windows: (amended 2026-12-24, User-approved)
+  no `clearFocus`, so the desktop fallback stands on a sole close,
+  including a captionless fullscreen fallback on R. C stays fullscreen
+  and shown.
 - Then (multi-output leg) Ours GNOME: (added 2026-12-24, User-approved)
-  WS1 retained shown empty; the adapter clears Mutter's fallback to R
-  unless the user has since focused something else; native journey TBD.
+  WS1 retained shown empty; GNOME declares `clearFocus` and spends core's
+  clear request unless a newer focus choice supersedes it (User 2026-12-29).
+  GNOME devkit verification in native and tiler-owned modes observed
+  no foreground; a later implicit command refused and a later window
+  activation took focus. No physical input was tested.
+  In the fullscreen variant the same clear applies and leaves C
+  fullscreen and shown, unless the user chose C.
+  In the two-output GNOME devkit in both workspace modes, the close
+  report showed C as fullscreen foreground on R, then a later report
+  showed no foreground. C stayed fullscreen and shown, and the next
+  implicit command was refused. No physical input was tested.
 - Then (multi-output leg) Ours macOS: (added 2026-12-24, User-approved)
   same target and same gap as Ours KDE.
 - Given (multi-output survivors leg, added 2026-12-24, reuses
   R-CLOSE-01): outputs L/R, focused A on L with other tiles on L, tiles
   on R; close A.
+- Given (survivors fullscreen variant): as above, but C is
+  output-fullscreen on R; cursor on L, no global fullscreen obstruction.
 - Then (survivors leg) COSMIC: MRU survivor in L's active workspace
   stack; R is not consulted. The output is the keyboard-focused one,
   else the cursor's
   ([source](https://github.com/pop-os/cosmic-comp/blob/3d55cba06c9cf6f27609cdefb520f7857dba20af/src/shell/focus/mod.rs#L739-L790));
   the case with the cursor on R is unverified.
+  In the fullscreen variant the same L-local selection leaves C
+  fullscreen on R ([COSMIC epoch-1.11.0 source](https://github.com/pop-os/cosmic-comp/blob/epoch-1.11.0/src/shell/focus/mod.rs#L829-L881)).
+- Then (survivors leg) Hyprland: the default `next` candidate search
+  uses A's space on L; a surviving candidate takes focus without a
+  cursor refocus, leaving C fullscreen on R in the fullscreen variant
+  ([Hyprland v0.57.2 source](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/desktop/view/window/Window.cpp#L1694-L1729)).
 - Then (survivors leg) i3: next in the closed container's parent focus
   stack, on L; no output switch
   ([source](https://github.com/i3/i3/blob/903bcd518df32b0e055b17f5da3f988a0187fd3d/src/con.c#L1651-L1685)).
+  In the fullscreen variant the same parent-stack selection on L
+  leaves C fullscreen on R ([i3 4.25.1 source](https://github.com/i3/i3/blob/4.25.1/src/con.c#L1651-L1685)).
 - Then (survivors leg) sway: MRU view under the nearest ancestor, at
   most L's workspace; never R
   ([source](https://github.com/swaywm/sway/blob/1652c54b73f67df17b7b4ab0b0f7048204aa8104/sway/input/seat.c#L234-L325)).
-- Then (survivors leg) Ours (all four): MRU survivor (tiled or ordinary floating; minimised, fullscreen and sticky excluded) on L even
-  when the host focused R; a later user focus change wins; native
-  journey TBD.
+  In the fullscreen variant the same ancestor-local selection on L
+  leaves C fullscreen on R ([sway 1.12 source](https://github.com/swaywm/sway/blob/1.12/sway/input/seat.c#L234-L325)).
+- Then (survivors leg) Ours (all four): focus the MRU survivor (tiled
+  or ordinary floating; minimised, fullscreen and sticky excluded) on
+  L even when the host focused fullscreen C on R. C stays fullscreen
+  and shown. Same-report or later evidence that the user chose C
+  takes precedence. Native journey TBD.
+  Windows exception in native actuation: core requests the survivor,
+  but the adapter's foreground veto refuses it over a captionless
+  fullscreen window. This is a source finding, not a live result.
+  In the GNOME devkit in both workspace modes, the close report
+  showed fullscreen C focused on R; a later report proved the L
+  survivor focused, with C still fullscreen and shown. Native
+  testing on the other hosts and physical input are outstanding.
 - Variant hook: provisional/TBD (sole-close retention hook, to discuss).
 
 ### R-CLOSE-04: close a focused ordinary float over tiles

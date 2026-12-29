@@ -547,7 +547,9 @@ fn local_focus_and_move_stay_local_when_next_display_shown_unreadable() {
     );
     assert_eq!(
         reply.focus_request.as_ref().map(|r| r.target.clone()),
-        Some(WindowId(right.to_owned())),
+        Some(tiler_core::world_report::FocusTarget::Window(WindowId(
+            right.to_owned()
+        ))),
         "local focus right must land on the neighbouring tile"
     );
 
@@ -702,10 +704,10 @@ fn edge_move_refuses_when_next_display_shown_unreadable() {
     );
     assert!(
         reply.focus_request.is_none()
-            || reply
-                .focus_request
-                .as_ref()
-                .is_some_and(|r| r.target == WindowId("win-a".to_owned())),
+            || reply.focus_request.as_ref().is_some_and(|r| {
+                r.target
+                    == tiler_core::world_report::FocusTarget::Window(WindowId("win-a".to_owned()))
+            }),
         "refused edge move must not mint focus for another window, got {:?}",
         reply.focus_request
     );

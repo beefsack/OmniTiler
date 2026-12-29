@@ -129,12 +129,29 @@ impl ModeledNativeHost {
             // Focus is spent at most once per retained focus_request.id.
             if self.seen_focus_ids.insert(fr.id.clone()) {
                 if apply {
-                    self.applied_intermediate_focus
-                        .push((fr.target.0.clone(), fr.id.clone()));
-                    self.native_focused = fr.target.0.clone();
+                    self.applied_intermediate_focus.push((
+                        fr.target
+                            .window_id()
+                            .expect("window focus target")
+                            .0
+                            .clone(),
+                        fr.id.clone(),
+                    ));
+                    self.native_focused = fr
+                        .target
+                        .window_id()
+                        .expect("window focus target")
+                        .0
+                        .clone();
                 } else {
-                    self.omitted_intermediate_focus
-                        .push((fr.target.0.clone(), fr.id.clone()));
+                    self.omitted_intermediate_focus.push((
+                        fr.target
+                            .window_id()
+                            .expect("window focus target")
+                            .0
+                            .clone(),
+                        fr.id.clone(),
+                    ));
                 }
             }
         }
@@ -318,6 +335,7 @@ fn capabilities() -> HostCapabilities {
         detached_fullscreen_view: false,
         non_overlay_pager: false,
         native_dynamic_roster: false,
+        clear_focus: false,
     }
 }
 
@@ -331,7 +349,7 @@ fn handshake_json(adapter: &str, req: &str) -> String {
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
           \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\
-          \"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     )
 }
 
@@ -584,7 +602,13 @@ fn reject_kind_str(kind: CommandRejectKind) -> &'static str {
 }
 
 fn semantic_from_typed(reply: &WorldReplyV4, outcomes: Vec<SemanticOutcome>) -> SemanticWorld {
-    let focus_target = reply.focus_request.as_ref().map(|fr| fr.target.0.clone());
+    let focus_target = reply.focus_request.as_ref().map(|fr| {
+        fr.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+    });
     let mut windows = BTreeMap::new();
     for w in &reply.windows {
         let max_target = w

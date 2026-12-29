@@ -802,7 +802,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
                 { op: "focus", win: "win-a" },
             ]);
             assert.ok(reply5.focusRequest !== null && reply5.focusRequest !== undefined, JSON.stringify(reply5.focusRequest));
-            assert.equal(reply5.focusRequest?.target, "win-a");
+            assert.equal(reply5.focusRequest?.kind === "window" ? reply5.focusRequest.target : undefined, "win-a");
         } finally {
             await transport.close();
         }
@@ -822,7 +822,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.ok(flight !== undefined, JSON.stringify(reply1.transfers));
             const request1 = reply1.focusRequest;
             assert.ok(request1 !== null && request1 !== undefined, "follow send carries a focus request");
-            assert.equal(request1?.target, "win-a");
+            assert.equal(request1?.kind === "window" ? request1.target : undefined, "win-a");
             assert.equal(request1?.out, "out-a");
             assert.equal(request1?.ws, flight.ws, "request targets the destination, not the source");
             assert.equal(request1?.afterShown?.op, flight.op);
@@ -838,7 +838,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false);
             const request2 = reply2.focusRequest;
             assert.ok(request2 !== null && request2 !== undefined, "follow request persists unblocked after retirement");
-            assert.equal(request2?.target, "win-a");
+            assert.equal(request2?.kind === "window" ? request2.target : undefined, "win-a");
             assert.equal(request2?.ws, flight.ws);
         } finally {
             await transport.close();
@@ -888,7 +888,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
                 { op: "focus", win: "win-a" },
             ]);
             assert.ok(reply5.focusRequest !== null && reply5.focusRequest !== undefined, JSON.stringify(reply5.focusRequest));
-            assert.equal(reply5.focusRequest?.target, "win-a");
+            assert.equal(reply5.focusRequest?.kind === "window" ? reply5.focusRequest.target : undefined, "win-a");
         } finally {
             await transport.close();
         }
@@ -912,7 +912,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             // from the frozen member at freeze), never the source.
             const request1 = reply1.focusRequest;
             assert.ok(request1 !== null && request1 !== undefined, "follow send carries a focus request");
-            assert.equal(request1?.target, "win-a");
+            assert.equal(request1?.kind === "window" ? request1.target : undefined, "win-a");
             assert.equal(request1?.out, "out-b", "request targets the destination output");
             assert.equal(request1?.ws, flight.ws, "request targets the destination workspace");
             assert.equal(request1?.afterShown?.op, flight.op);
@@ -934,7 +934,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false, "send flight retires");
             const request2 = reply2.focusRequest;
             assert.ok(request2 !== null && request2 !== undefined, "follow request persists after retirement");
-            assert.equal(request2?.target, "win-a");
+            assert.equal(request2?.kind === "window" ? request2.target : undefined, "win-a");
             assert.equal(request2?.out, "out-b");
             assert.equal(request2?.ws, flight.ws);
             // Proven foreground at the destination, at the frozen
@@ -1325,8 +1325,8 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(rowOf(removed, "win-c").visibility?.shown, false, "survivor view switched away from win-c's workspace");
             assert.equal(rowOf(removed, "win-a").visibility?.shown, false);
             assert.ok(
-                (removed.focusRequest?.target ?? "win-b") === "win-b",
-                `focus stays with win-b: ${JSON.stringify(removed.focusRequest)}`,
+                removed.focusRequest == null || (removed.focusRequest.kind === "window" && removed.focusRequest.target === "win-b"),
+                `focus stays with win-b: request=${JSON.stringify(removed.focusRequest)} reply=${JSON.stringify(removed)}`,
             );
             // out-b returns while win-b still holds focus (facts
             // still observed on out-a). The return reply reclaims
@@ -1345,8 +1345,8 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(rowOf(back, "win-a").ws, hiddenB);
             assert.equal(rowOf(back, "win-a").visibility?.shown, false);
             assert.ok(
-                (back.focusRequest?.target ?? "win-b") === "win-b",
-                `focus stays with win-b on return: ${JSON.stringify(back.focusRequest)}`,
+                back.focusRequest == null || (back.focusRequest.kind === "window" && back.focusRequest.target === "win-b"),
+                `focus stays with win-b on return: request=${JSON.stringify(back.focusRequest)} reply=${JSON.stringify(back)}`,
             );
             const policyFlight = back.transfers.find((t) => t.kind === "window" && t.win === "win-b");
             assert.ok(policyFlight !== undefined, `policy transfer carries win-b home: ${JSON.stringify(back.transfers)}`);
@@ -1384,8 +1384,8 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
                 `quiescence mints no repeated view operation: ${JSON.stringify(settled2.transfers)}`,
             );
             assert.ok(
-                (settled2.focusRequest?.target ?? "win-b") === "win-b",
-                `focus stays with win-b once home: ${JSON.stringify(settled2.focusRequest)}`,
+                settled2.focusRequest == null || (settled2.focusRequest.kind === "window" && settled2.focusRequest.target === "win-b"),
+                `focus stays with win-b once home: request=${JSON.stringify(settled2.focusRequest)} reply=${JSON.stringify(settled2)}`,
             );
         } finally {
             await transport.close();
@@ -1406,8 +1406,8 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(rowOf(removed, "win-c").visibility?.shown, true, "survivor view unchanged on removal");
             assert.equal(rowOf(removed, "win-b").visibility?.shown, false);
             assert.ok(
-                (removed.focusRequest?.target ?? "win-c") === "win-c",
-                `focus stays on the survivor window: ${JSON.stringify(removed.focusRequest)}`,
+                removed.focusRequest == null || (removed.focusRequest.kind === "window" && removed.focusRequest.target === "win-c"),
+                `focus stays on the survivor window: request=${JSON.stringify(removed.focusRequest)} reply=${JSON.stringify(removed)}`,
             );
             const back = await captureHot(client, hotplugSnapshot([
                 { win: "win-a", out: "out-a", suppressed: true },
@@ -1421,8 +1421,8 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(rowOf(back, "win-b").ws, viewB);
             assert.equal(rowOf(back, "win-a").ws, hiddenB);
             assert.ok(
-                (back.focusRequest?.target ?? "win-c") === "win-c",
-                `focus stays on the survivor window on return: ${JSON.stringify(back.focusRequest)}`,
+                back.focusRequest == null || (back.focusRequest.kind === "window" && back.focusRequest.target === "win-c"),
+                `focus stays on the survivor window on return: request=${JSON.stringify(back.focusRequest)} reply=${JSON.stringify(back)}`,
             );
         } finally {
             await transport.close();

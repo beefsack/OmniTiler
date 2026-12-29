@@ -889,7 +889,17 @@ fn shared_world_actions_converge_per_fixture() {
                         case.name, arrival
                     )
                 });
-                assert_eq!(request.target.0, new_id, "{}: admission target", case.name);
+                assert_eq!(
+                    request
+                        .target
+                        .window_id()
+                        .expect("window focus target")
+                        .0
+                        .clone(),
+                    new_id,
+                    "{}: admission target",
+                    case.name
+                );
                 assert_eq!(
                     request.cause,
                     FocusRequestCause::AutomaticAdmission,

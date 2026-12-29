@@ -206,7 +206,7 @@ fn command_consumed_close_reconciles_pinned_settled_assoc_and_reparks_batch() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     let _ = broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -432,7 +432,7 @@ fn wake_epoch_exhaustion_rotates_before_partial_publish_or_settle() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1027,7 +1027,10 @@ fn queued_entry_proof_parks_carried_and_stale_proof_refuses_on_drain() {
         let refused: serde_json::Value =
             serde_json::from_str(&queue(&mut broker, client_cmd, body).expect("in-band refusal"))
                 .expect("refusal JSON");
-        assert_eq!(refused["outcome"], "rejected", "bad queued proof refuses: {body}");
+        assert_eq!(
+            refused["outcome"], "rejected",
+            "bad queued proof refuses: {body}"
+        );
         assert_eq!(refused["kind"], "snapshot-invalid", "{body}");
         assert_eq!(refused["message"], "command-invalid", "{body}");
         assert!(broker.pending.is_empty(), "nothing parks: {body}");
@@ -1057,9 +1060,8 @@ fn queued_entry_proof_parks_carried_and_stale_proof_refuses_on_drain() {
         .dispatch_capture(&bound_capture_env(adapter, &generation, 2, "[]"))
         .expect("drain capture");
     assert!(broker.pending.is_empty(), "capture drains parked queue");
-    let take_req = format!(
-        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"4\"}}"
-    );
+    let take_req =
+        format!("{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"4\"}}");
     let taken: serde_json::Value =
         serde_json::from_str(&broker.take_result(sender, &take_req).expect("take"))
             .expect("take JSON");

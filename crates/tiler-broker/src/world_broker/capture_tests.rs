@@ -929,7 +929,7 @@ fn late_oversize_rolls_back_and_reparks_batch_in_order() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1052,7 +1052,7 @@ fn defensive_duplicate_reparks_without_installing_broker_state() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1203,7 +1203,7 @@ fn unit_p_bound_and_projection_error_classification_vs_oversize() {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1409,9 +1409,12 @@ fn inline_entry_proof_gates_only_its_entry_and_bad_proof_refuses_batch() {
         bound_capture_env(adapter, &generation, 2, "[]"),
         r#"[{"op":"focus","win":"win-b","rendererInput":{"rev":"999999999","target":{"kind":"window","out":"DP-1","ws":"ws-a","win":"win-a"}}},{"op":"focus","win":"win-a"}]"#,
     );
-    let reply: serde_json::Value =
-        serde_json::from_str(&broker.dispatch_capture(&env).expect("proofed inline capture"))
-            .expect("inline reply JSON");
+    let reply: serde_json::Value = serde_json::from_str(
+        &broker
+            .dispatch_capture(&env)
+            .expect("proofed inline capture"),
+    )
+    .expect("inline reply JSON");
     assert_ne!(reply["outcome"], "rejected", "{reply}");
     let results = reply["inlineResults"]
         .as_array()
@@ -1431,9 +1434,7 @@ fn inline_entry_proof_gates_only_its_entry_and_bad_proof_refuses_batch() {
     ] {
         let env = with_inline_commands(
             bound_capture_env(adapter, &generation, 3, "[]"),
-            &format!(
-                "[{{\"op\":\"focus\",\"win\":\"win-a\",\"rendererInput\":{bad_proof}}}]"
-            ),
+            &format!("[{{\"op\":\"focus\",\"win\":\"win-a\",\"rendererInput\":{bad_proof}}}]"),
         );
         let reply: serde_json::Value =
             serde_json::from_str(&broker.dispatch_capture(&env).expect("in-band refusal"))
@@ -1471,9 +1472,12 @@ fn proofed_command_reparks_on_failed_capture_then_drains_with_inline_proof() {
           \"command\":{{\"op\":\"focus\",\"win\":\"win-b\"}},\
           \"rendererInput\":{{\"rev\":\"999999999\",\"target\":{{\"kind\":\"window\",\"out\":\"DP-1\",\"ws\":\"{ws_id}\",\"win\":\"win-a\"}}}}}}"
     );
-    let queued: serde_json::Value =
-        serde_json::from_str(&broker.queue_command(sender, &queued_req).expect("queue proofed"))
-            .expect("queue reply JSON");
+    let queued: serde_json::Value = serde_json::from_str(
+        &broker
+            .queue_command(sender, &queued_req)
+            .expect("queue proofed"),
+    )
+    .expect("queue reply JSON");
     assert_eq!(queued["outcome"], "queued", "{queued}");
     assert_eq!(broker.pending.len(), 1);
 
@@ -1541,11 +1545,13 @@ fn proofed_command_reparks_on_failed_capture_then_drains_with_inline_proof() {
     assert_eq!(inline_results.len(), 1);
     assert_eq!(inline_results[0]["outcome"], "failed", "{reply}");
     assert_eq!(inline_results[0]["kind"], "stale-render-target", "{reply}");
-    assert!(broker.pending.is_empty(), "final capture drains reparked queue");
-
-    let take_req = format!(
-        "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\"}}"
+    assert!(
+        broker.pending.is_empty(),
+        "final capture drains reparked queue"
     );
+
+    let take_req =
+        format!("{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"1\"}}");
     let taken: serde_json::Value =
         serde_json::from_str(&broker.take_result(sender, &take_req).expect("take queued"))
             .expect("take JSON");
@@ -1615,7 +1621,7 @@ fn tray_global_broker() -> (WorldBroker, &'static str, String) {
           \"capabilities\":{{\"hostOwned\":false,\"equalCount\":false,\"sharedNativeRoster\":false,\"birthClear\":false,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
-          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     let _ = broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1669,14 +1675,19 @@ fn tray_seed_global_pair(
     assert!(broker.engine.is_ready(), "seed must reach readiness");
     let view_a = tray_view_of(&seed, "DP-1");
     let view_b = tray_view_of(&seed, "DP-2");
-    assert!(!view_a.is_empty() && !view_b.is_empty(), "views seeded: {seed}");
+    assert!(
+        !view_a.is_empty() && !view_b.is_empty(),
+        "views seeded: {seed}"
+    );
     assert_ne!(view_a, view_b, "distinct views per output: {seed}");
     assert_eq!(
-        tray_workspace_row(&seed, &view_a)["out"], "DP-1",
+        tray_workspace_row(&seed, &view_a)["out"],
+        "DP-1",
         "rendered row homes X on DP-1: {seed}"
     );
     assert_eq!(
-        tray_workspace_row(&seed, &view_b)["out"], "DP-2",
+        tray_workspace_row(&seed, &view_b)["out"],
+        "DP-2",
         "rendered row homes Y on DP-2: {seed}"
     );
     (view_a, view_b, tray_presentation_rev(&seed))
@@ -1707,8 +1718,7 @@ fn tray_take(
     let req = format!(
         "{{\"v\":4,\"gen\":\"{generation}\",\"client\":\"c1\",\"clientCmd\":\"{client_cmd}\"}}"
     );
-    serde_json::from_str(&broker.take_result(sender, &req).expect("take"))
-        .expect("take JSON")
+    serde_json::from_str(&broker.take_result(sender, &req).expect("take")).expect("take JSON")
 }
 
 #[test]
@@ -1724,9 +1734,7 @@ fn proofed_select_workspace_refuses_when_earlier_queued_swap_moves_target() {
         &generation,
         sender,
         "1",
-        &format!(
-            "\"command\":{{\"op\":\"select-workspace\",\"out\":\"DP-2\",\"ws\":\"{x}\"}}"
-        ),
+        &format!("\"command\":{{\"op\":\"select-workspace\",\"out\":\"DP-2\",\"ws\":\"{x}\"}}"),
     );
     // Proofed tray select rendered as (DP-1, X) at the seed revision.
     tray_queue(
@@ -1782,7 +1790,10 @@ fn proofed_select_workspace_accepts_older_rev_with_surviving_home() {
     .expect("second reply JSON");
     let newer_rev: u64 = tray_presentation_rev(&newer).parse().expect("rev u64");
     let seed_rev_n: u64 = seed_rev.parse().expect("seed rev u64");
-    assert!(newer_rev > seed_rev_n, "older proof setup: {seed_rev} -> {newer_rev}");
+    assert!(
+        newer_rev > seed_rev_n,
+        "older proof setup: {seed_rev} -> {newer_rev}"
+    );
 
     // Proofed select at the older rendered revision: the rendered row
     // (DP-1, X) survives, so validation passes and the command executes
@@ -1806,12 +1817,14 @@ fn proofed_select_workspace_accepts_older_rev_with_surviving_home() {
     assert_ne!(reply["outcome"], "rejected", "{reply}");
 
     let taken = tray_take(&mut broker, &generation, sender, "1");
-    assert_eq!(taken["outcome"], "ready", "older surviving proof executes: {taken}");
+    assert_eq!(
+        taken["outcome"], "ready",
+        "older surviving proof executes: {taken}"
+    );
     assert_eq!(tray_view_of(&reply, "DP-1"), y, "{reply}");
     assert_eq!(tray_view_of(&reply, "DP-2"), x, "{reply}");
     assert_eq!(tray_workspace_row(&reply, &x)["out"], "DP-2", "{reply}");
 }
-
 
 // --- Lost native desktop bind in the real KDE roster lane ---
 //
@@ -1834,7 +1847,7 @@ fn tray_roster_broker() -> (WorldBroker, &'static str, String) {
           \"capabilities\":{{\"hostOwned\":true,\"equalCount\":true,\"sharedNativeRoster\":true,\"birthClear\":true,\
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":true,\
-          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false}}}}"
+          \"warp\":false,\"tiledFloatTransfer\":true,\"unavailableFacts\":[],\"detachedFullscreenView\":false,\"nonOverlayPager\":true,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
     );
     let _ = broker.discover_connection(&hs).expect("handshake");
     let generation = broker.generation().to_owned();
@@ -1928,7 +1941,10 @@ fn proofed_select_of_lost_bind_workspace_refuses_stale_in_roster_lane() {
             .expect("seed capture"),
     )
     .expect("seed reply JSON");
-    assert!(broker.engine.is_ready(), "seed must reach readiness: {seed}");
+    assert!(
+        broker.engine.is_ready(),
+        "seed must reach readiness: {seed}"
+    );
     let lost = seed["workspaces"]
         .as_array()
         .expect("workspaces")
@@ -2013,4 +2029,3 @@ fn proofed_select_of_lost_bind_workspace_refuses_stale_in_roster_lane() {
         "no live workspace row for lost workspace: {reply}"
     );
 }
-

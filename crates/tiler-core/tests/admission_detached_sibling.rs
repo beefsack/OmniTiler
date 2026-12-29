@@ -344,7 +344,10 @@ fn admission_focus_exempts_detached_fullscreen_sibling() {
     let request = reply
         .focus_request
         .expect("admission focus must not be withheld by a detached fullscreen sibling");
-    assert_eq!(request.target, WindowId("win-new".to_owned()));
+    assert_eq!(
+        request.target,
+        tiler_core::world_report::FocusTarget::Window(WindowId("win-new".to_owned()))
+    );
     assert_eq!(request.cause, FocusRequestCause::AutomaticAdmission);
 }
 
@@ -417,7 +420,9 @@ fn admission_focus_withheld_for_same_report_current_focus_command() {
     let _ = settlements;
     assert_eq!(
         reply.focus_request.as_ref().map(|r| r.target.clone()),
-        Some(WindowId("win-fs".to_owned())),
+        Some(tiler_core::world_report::FocusTarget::Window(WindowId(
+            "win-fs".to_owned()
+        ))),
         "the current-focus command must act on the focused detached window, not the newcomer"
     );
 }
@@ -505,7 +510,10 @@ fn admission_focus_granted_on_other_display_while_detached_surface_displayed_els
     let request = reply.focus_request.expect(
         "admission on the other display must not be fenced by the detached surface elsewhere",
     );
-    assert_eq!(request.target, WindowId("win-new-b".to_owned()));
+    assert_eq!(
+        request.target,
+        tiler_core::world_report::FocusTarget::Window(WindowId("win-new-b".to_owned()))
+    );
     assert_eq!(request.cause, FocusRequestCause::AutomaticAdmission);
 }
 
@@ -541,7 +549,9 @@ fn admission_focus_withheld_on_other_display_while_fullscreen_focused() {
     };
     assert_eq!(
         reply.focus_request.as_ref().map(|r| r.target.clone()),
-        Some(WindowId("win-fs".to_owned())),
+        Some(tiler_core::world_report::FocusTarget::Window(WindowId(
+            "win-fs".to_owned()
+        ))),
         "the current-focus command must act on the focused fullscreen window, not the other-display newcomer"
     );
 }

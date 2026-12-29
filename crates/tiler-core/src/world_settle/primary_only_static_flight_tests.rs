@@ -320,7 +320,7 @@ fn report_follow_arrival(
     });
     report.focus_feedback.push(FocusFeedback {
         id: focus.id.clone(),
-        target: mover_id.clone(),
+        target: Some(mover_id.clone()),
         revision: focus.issued_revision,
         disposition: FocusDisposition::Called {
             setter: FrameSetter::Accepted,
@@ -1102,10 +1102,12 @@ fn primary_only_static_flight_preserves_already_shown_follow() {
     );
     assert!(settled.transfers.is_empty());
     assert_eq!(
-        settled
-            .focus_request
-            .as_ref()
-            .map(|request| request.target.0.as_str()),
+        settled.focus_request.as_ref().map(|request| request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         None,
         "arrival budget spends the retained request"
     );
@@ -1359,7 +1361,15 @@ fn primary_only_empty_static_secondary_current_focus_follow_publishes() {
         .focus_request
         .clone()
         .expect("follow publishes its focus request");
-    assert_eq!(focus.target.0, "win-a");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
 
     // Arrival in the scoped GNOME landing shape: the mover is
     // reported on the secondary output under its readable native
@@ -2479,7 +2489,15 @@ fn primary_only_bound_static_follow_publishes_on_scoped_occupied_readback() {
         .focus_request
         .clone()
         .expect("follow publishes its focus request");
-    assert_eq!(focus.target.0, "win-a");
+    assert_eq!(
+        focus
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
 
     let mut arrived = report_at(&base, 3);
     report_follow_arrival(&mut arrived, &issued, 0, "native-b1", &focus);

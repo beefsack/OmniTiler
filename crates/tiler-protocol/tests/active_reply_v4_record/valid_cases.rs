@@ -14,11 +14,11 @@ use tiler_core::world_presentation::{
 use tiler_core::world_report::{
     AfterShown, AfterShownMember, AfterShownScope, AuthorityScope, BorderHideReasonV4,
     BorderPresentationV4, DetachedRef, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause,
-    FrameWitness, HoldReason, IntentDesire, NativeCreationDesire, OperationEvent, OperationOutcome,
-    OutputDesire, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane, ScopeAuthority, ScopeStatus,
-    StateProperty, StateTarget, SwitchEvent, SwitchFocus, SwitchOutcome, TilingMode, TransferKind,
-    TransferTargetV4, VisibilityTarget, WindowDesire, WorkspaceDesire, WorldPresentationV4,
-    WorldReplyV4,
+    FocusTarget, FrameWitness, HoldReason, IntentDesire, NativeCreationDesire, OperationEvent,
+    OperationOutcome, OutputDesire, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
+    ScopeAuthority, ScopeStatus, StateProperty, StateTarget, SwitchEvent, SwitchFocus,
+    SwitchOutcome, TilingMode, TransferKind, TransferTargetV4, VisibilityTarget, WindowDesire,
+    WorkspaceDesire, WorldPresentationV4, WorldReplyV4,
 };
 use tiler_protocol::world_protocol::DecodedReplyV4;
 
@@ -538,7 +538,9 @@ pub fn valid_reply_cases() -> Vec<(&'static str, DecodedReplyV4)> {
             obs_with(|d| {
                 d.reply.focus_request = Some(FocusRequest {
                     id: "focus-1".to_owned(),
-                    target: WindowId("win-a".to_owned()),
+                    target: tiler_core::world_report::FocusTarget::Window(WindowId(
+                        "win-a".to_owned(),
+                    )),
                     issued_revision: 1,
                     cause: FocusRequestCause::ExplicitCommand,
                     output: OutputId("out-a".to_owned()),
@@ -571,7 +573,9 @@ pub fn valid_reply_cases() -> Vec<(&'static str, DecodedReplyV4)> {
             obs_with(|d| {
                 d.reply.focus_request = Some(FocusRequest {
                     id: "focus-2".to_owned(),
-                    target: WindowId("win-a".to_owned()),
+                    target: tiler_core::world_report::FocusTarget::Window(WindowId(
+                        "win-a".to_owned(),
+                    )),
                     issued_revision: 1,
                     cause: FocusRequestCause::AutomaticAdmission,
                     output: OutputId("out-a".to_owned()),
@@ -586,12 +590,29 @@ pub fn valid_reply_cases() -> Vec<(&'static str, DecodedReplyV4)> {
             obs_with(|d| {
                 d.reply.focus_request = Some(FocusRequest {
                     id: "focus-3".to_owned(),
-                    target: WindowId("win-a".to_owned()),
+                    target: tiler_core::world_report::FocusTarget::Window(WindowId(
+                        "win-a".to_owned(),
+                    )),
                     issued_revision: 1,
                     cause: FocusRequestCause::FocusFollowsCursor,
                     output: OutputId("out-a".to_owned()),
                     workspace: "ws-a".to_owned(),
                     cmd_seq: None,
+                    after_shown: None,
+                });
+            }),
+        ),
+        (
+            "reply-focus-clear",
+            obs_with(|d| {
+                d.reply.focus_request = Some(FocusRequest {
+                    id: "focus-clear-1".to_owned(),
+                    target: FocusTarget::Clear,
+                    issued_revision: 1,
+                    cause: FocusRequestCause::ExplicitCommand,
+                    output: OutputId("out-a".to_owned()),
+                    workspace: "ws-a".to_owned(),
+                    cmd_seq: Some(1),
                     after_shown: None,
                 });
             }),
@@ -1152,7 +1173,7 @@ pub fn valid_reply_cases() -> Vec<(&'static str, DecodedReplyV4)> {
             boot_with(|d| {
                 d.reply.focus_request = Some(FocusRequest {
                     id: "close-focus-42".to_owned(),
-                    target: WindowId("C".to_owned()),
+                    target: tiler_core::world_report::FocusTarget::Window(WindowId("C".to_owned())),
                     issued_revision: 42,
                     cause: FocusRequestCause::PositiveClose,
                     output: OutputId("L".to_owned()),
@@ -1191,6 +1212,21 @@ pub fn contextual_reject_cases() -> Vec<(&'static str, DecodedReplyV4)> {
                     workspace: tiler_core::directional::WorkspaceId("ws-a".to_owned()),
                     point: (20, 30),
                     pointer_baseline: Some(1),
+                });
+            }),
+        ),
+        (
+            "invalid-focus-clear-unsupported",
+            obs_with(|d| {
+                d.reply.focus_request = Some(FocusRequest {
+                    id: "focus-clear-1".to_owned(),
+                    target: FocusTarget::Clear,
+                    issued_revision: 1,
+                    cause: FocusRequestCause::ExplicitCommand,
+                    output: OutputId("out-a".to_owned()),
+                    workspace: "ws-a".to_owned(),
+                    cmd_seq: Some(1),
+                    after_shown: None,
                 });
             }),
         ),

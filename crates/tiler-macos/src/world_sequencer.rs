@@ -473,9 +473,14 @@ impl WorldSequencer {
         if adapter_incarnation != self.adapter_incarnation || core_generation != state.generation {
             return CloseEnvelope::Stale;
         }
+        // This host declares no clearFocus capability: a Clear row never
+        // adopts as a closeable window envelope.
+        let Some(window) = req.target.window_id().cloned() else {
+            return CloseEnvelope::Stale;
+        };
         if let Some(current) = state.close_current.as_ref() {
             if current.id == req.id
-                && current.target == req.target
+                && req.target.feedback_target().as_ref() == Some(&current.target)
                 && current.issued_revision == req.issued_revision
                 && current.adapter_incarnation == adapter_incarnation
                 && current.core_generation == core_generation
@@ -495,7 +500,7 @@ impl WorldSequencer {
                 .close_current
                 .replace(CloseFocusRecord {
                     id: req.id.clone(),
-                    target: req.target.clone(),
+                    target: window.clone(),
                     issued_revision: req.issued_revision,
                     adapter_incarnation: adapter_incarnation.to_owned(),
                     core_generation: core_generation.to_owned(),
@@ -512,7 +517,7 @@ impl WorldSequencer {
         }
         state.close_current = Some(CloseFocusRecord {
             id: req.id.clone(),
-            target: req.target.clone(),
+            target: window.clone(),
             issued_revision: req.issued_revision,
             adapter_incarnation: adapter_incarnation.to_owned(),
             core_generation: core_generation.to_owned(),
@@ -806,7 +811,7 @@ mod tests {
     ) -> tiler_core::world_report::FocusRequest {
         tiler_core::world_report::FocusRequest {
             id: id.to_owned(),
-            target: WindowId(target.to_owned()),
+            target: tiler_core::world_report::FocusTarget::Window(WindowId(target.to_owned())),
             issued_revision,
             cause: tiler_core::world_report::FocusRequestCause::PositiveClose,
             output: tiler_core::directional::OutputId("macos-display-1".to_owned()),

@@ -266,7 +266,7 @@ impl WorldTransaction<'_> {
         if let (Some(slot), Some(repr)) = (self.world.focus.pending_focus.as_ref(), effect.as_mut())
             && slot.cause == crate::world_report::FocusRequestCause::ExplicitCommand
             && slot.cmd_seq == pending.command_seq
-            && slot.target == repr.target
+            && slot.window_id() == Some(&repr.target)
             && slot.issued_revision == repr.issued_revision
         {
             repr.id = slot.id.clone();
@@ -465,7 +465,7 @@ impl WorldTransaction<'_> {
                     if self.world.focus.pending_focus.as_ref().is_some_and(|slot| {
                         slot.cause == crate::world_report::FocusRequestCause::ExplicitCommand
                             && slot.cmd_seq == pending.command_seq
-                            && &slot.target == focus
+                            && slot.window_id() == Some(focus)
                     }) {
                         self.world.focus.pending_focus = None;
                         // The withheld target no longer owns the cursor:
@@ -602,7 +602,7 @@ impl WorldTransaction<'_> {
             let matches = self.world.focus.pending_focus.as_ref().is_some_and(|slot| {
                 slot.cause == crate::world_report::FocusRequestCause::ExplicitCommand
                     && slot.cmd_seq == Some(focus_seq)
-                    && slot.target == focus
+                    && slot.window_id() == Some(&focus)
                     && slot.after_shown.is_none()
             });
             if matches

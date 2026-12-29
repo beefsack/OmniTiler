@@ -135,6 +135,11 @@ pub struct HostCapabilities {
     /// focused-workspace flag, with no current row while a detached surface
     /// covers that output's Desktop.
     pub non_overlay_pager: bool,
+    /// Host can spend a `clear` focus request (unset the foreground
+    /// without naming a window). Defaults `false`; a host declaring it
+    /// must be able to act on a clear request or refuse it through the
+    /// ordinary feedback lane.
+    pub clear_focus: bool,
     pub unavailable_facts: Vec<FactName>,
 }
 
@@ -158,6 +163,7 @@ impl Default for HostCapabilities {
             detached_fullscreen_view: false,
             native_dynamic_roster: false,
             non_overlay_pager: false,
+            clear_focus: false,
             unavailable_facts: Vec::new(),
         }
     }

@@ -113,7 +113,10 @@ fn immutable_focus_rows_decode_to_exact_typed_facts() {
     assert_eq!(report.focus_feedback.len(), 1);
     let row = &report.focus_feedback[0];
     assert_eq!(row.id, "effect-a");
-    assert_eq!(row.target.0, "win-a");
+    assert_eq!(
+        row.target.as_ref().expect("window feedback target").0,
+        "win-a"
+    );
     assert_eq!(row.revision, 1);
     assert_eq!(
         row.disposition,
@@ -153,7 +156,10 @@ fn immutable_focus_rows_decode_to_exact_typed_facts() {
     let report =
         decode_request(&envelope(&nested_rows("report-focus-feedback-refused"))).expect("decodes");
     let row = &report.focus_feedback[0];
-    assert_eq!(row.target.0, "win-b");
+    assert_eq!(
+        row.target.as_ref().expect("window feedback target").0,
+        "win-b"
+    );
     assert_eq!(
         row.disposition,
         tiler_core::world_report::FocusDisposition::Called {
@@ -622,7 +628,7 @@ fn digest_separates_every_raw_field() {
     id.focus_feedback[0].id = "effect-b".to_owned();
     cases.push(("id", id));
     let mut target = report.clone();
-    target.focus_feedback[0].target = tiler_core::directional::WindowId("win-b".to_owned());
+    target.focus_feedback[0].target = Some(tiler_core::directional::WindowId("win-b".to_owned()));
     cases.push(("target", target));
     let mut rev = report.clone();
     rev.focus_feedback[0].revision = 2;
@@ -773,7 +779,14 @@ fn compact_automatic_ids_decode_and_overlong_spellings_refuse() {
     .expect("compact admission feedback decodes");
     assert_eq!(compact.focus_feedback.len(), 1);
     assert_eq!(compact.focus_feedback[0].id, format!("af-{}", u64::MAX));
-    assert_eq!(compact.focus_feedback[0].target.0, target);
+    assert_eq!(
+        compact.focus_feedback[0]
+            .target
+            .as_ref()
+            .expect("window feedback target")
+            .0,
+        target
+    );
     assert_eq!(compact.focus_feedback[0].revision, u64::MAX);
     let hover = decode_request(&envelope(&serde_json::json!([row(
         &format!("ffc-{}", u64::MAX),

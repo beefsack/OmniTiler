@@ -128,8 +128,7 @@ describe("F6 carried rects: GNOME producer lanes", () => {
         const { win, windows } = rig(605, { x: rect.x, y: rect.y, width: rect.w, height: rect.h });
         win.fullscreen = true;
         const reply = replyShell([tileRow("605", { frame: null, frame_auth: "untouched", floating: true })], {
-            focusRequest: {
-                id: "fx-f6", target: "605", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
+            focusRequest: { kind: "window", id: "fx-f6", target: "605", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
                 afterShown: {
                     op: "op-f6-arr", obs: "1",
                     members: [{ win: "605", out: "o0", ws: "ws-a", frame: null }],

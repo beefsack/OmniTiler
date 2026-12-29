@@ -255,7 +255,13 @@ fn no_focus_journey_focuses_remembered_then_converges() {
         .as_ref()
         .expect("entry-edge destination selection retains win-b2");
     assert_eq!(
-        request.target.0, "win-b2",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b2",
         "entry-edge destination selection: {:?}",
         crossed.focus_request
     );

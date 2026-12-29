@@ -60,26 +60,26 @@ conformance target.
   `crates/tiler-protocol/tests/connection_settings_v4_record.rs` asserts exact byte
   equality in normal mode and re-records under
   `UPDATE_SETTINGS_V4_FIXTURES=1`.
-- Reply witnesses (97 WorldReply: 74 valid-wire, 23 reject-wire) are
+- Reply witnesses (100 WorldReply: 75 valid-wire, 25 reject-wire) are
   typed schema witnesses (not engine-produced behavioral evidence) recorded
   from explicit typed Rust values through the genuine strict reply encoder
   (`encode_reply_v4`, never decoded from old fixture replies or string-patched):
-  - The 74 valid-wire witnesses plus the 4 handshake-contextual rejects
+  - The 75 valid-wire witnesses plus the 5 handshake-contextual rejects
     (`invalid-above-unsupported`, `invalid-warp-unsupported`,
-    `invalid-sticky-native-free-target`,
-    `invalid-pager-detached-unsupported`) start as explicit typed
+    `invalid-sticky-native-free-target`, `invalid-pager-detached-unsupported`,
+    `invalid-focus-clear-unsupported`) start as explicit typed
     `DecodedReplyV4` values in
     `crates/tiler-protocol/tests/active_reply_v4_record/valid_cases.rs`
     and round-trip strictly through `decode_reply_v4`.
-  - The 19 context-free rejects are deliberate mutations of freshly encoded
+  - The 20 context-free rejects are deliberate mutations of freshly encoded
     typed witnesses at the manifest `invalid.pointer` in
     `crates/tiler-protocol/tests/active_reply_v4_record/invalid_cases.rs`,
     preserving the manifest exact kind/message and single-pointer
     counterfactual-repair oracle (copying the source witness value at that
     pointer back restores the source and decodes).
     `invalid-above-unsupported` shares wire bytes with `reply-above-true`
-    (contextual only); the warp and sticky rejects decode context-free
-    and refuse only under their declared handshake capabilities.
+    (contextual only); the warp, sticky and clear-focus rejects decode
+    context-free and refuse only under their declared handshake capabilities.
   - Under the in-place `dragPreview` / `result`-removal amendment,
     `WorldReplyV4` carries required nullable `dragPreview` (`DragPreviewV4`)
     and removes `result` (and `CommandResult::DragPreview`). Compared to the

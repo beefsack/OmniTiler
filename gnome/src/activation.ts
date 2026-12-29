@@ -15,7 +15,8 @@ import GLib from "gi://GLib";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import type { WindowLike } from "gi://Meta";
 import { cmdFocus, type WorldInlineResult } from "../../ts/world-client/src/index";
-import { inlineAdmission, scheduleCaptureWake, soleArmLocked, submitInlineCommand } from "./capture-loop";
+import { inlineAdmission, scheduleCaptureWake, submitInlineCommand } from "./capture-loop";
+import { sessionLockHeld } from "./runtime-state";
 import { stableSequenceId, windowLivenessOk } from "./observe";
 import { constNumber, type RuntimeState } from "./runtime-state";
 
@@ -258,7 +259,7 @@ export class GnomeHiddenActivation {
 
     private lockedNow(): boolean {
         try {
-            return soleArmLocked(Main.sessionMode?.isLocked);
+            return sessionLockHeld(Main.sessionMode?.isLocked);
         } catch (error) {
             void error;
             return true;

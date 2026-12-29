@@ -1923,10 +1923,12 @@ fn edge_output_unrepresentable_underlay_hides_without_blocking_ready_or_neighbor
     };
     assert!(after_cmd.ready);
     assert_eq!(
-        after_cmd
-            .focus_request
-            .as_ref()
-            .map(|req| req.target.0.as_str()),
+        after_cmd.focus_request.as_ref().map(|req| req
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .as_str()),
         Some("win-c")
     );
     assert_eq!(

@@ -286,7 +286,7 @@ fn report_follow_arrival(
     });
     report.focus_feedback.push(FocusFeedback {
         id: focus.id.clone(),
-        target: mover_id.clone(),
+        target: Some(mover_id.clone()),
         revision: focus.issued_revision,
         disposition: FocusDisposition::Called {
             setter: FrameSetter::Accepted,

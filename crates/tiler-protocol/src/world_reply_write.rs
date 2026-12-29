@@ -19,11 +19,11 @@ use tiler_core::world_reply_validation::{
 };
 use tiler_core::world_report::{
     AfterShown, AfterShownScope, AuthorityScope, BorderPresentationV4, DetachedDestination,
-    DetachedRef, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause, FrameWitness,
-    HoldReason, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS, MAX_FOCUS_SELECTED,
-    MAX_FOCUS_VIEWS, NativeCreationDesire, OperationEvent, OutputDesire, RowDiagnostic,
-    ScopeStatus, SwitchEvent, TransferKind, TransferTargetV4, WarpRequest, WindowDesire,
-    WorkspaceDesire, WorldPresentationV4, WorldReplyV4,
+    DetachedRef, DragPreviewV4, FloatOrigin, FocusRequest, FocusRequestCause, FocusTarget,
+    FrameWitness, HoldReason, IntentDesire, MAX_FOCUS_DEPARTING, MAX_FOCUS_MEMBERS,
+    MAX_FOCUS_SELECTED, MAX_FOCUS_VIEWS, NativeCreationDesire, OperationEvent, OutputDesire,
+    RowDiagnostic, ScopeStatus, SwitchEvent, TransferKind, TransferTargetV4, WarpRequest,
+    WindowDesire, WorkspaceDesire, WorldPresentationV4, WorldReplyV4,
 };
 use tiler_core::world_roster::SharedRosterPlan;
 
@@ -363,7 +363,9 @@ fn write_after_shown_v4<S: ReplySink>(shown: &Option<AfterShown>, sink: &mut S) 
 
 pub(crate) fn validate_focus_request_v4(request: &FocusRequest) -> Result<()> {
     check_reply_id(&request.id)?;
-    check_reply_id(&request.target.0)?;
+    if let Some(window) = request.target.window_id() {
+        check_reply_id(&window.0)?;
+    }
     check_reply_id(&request.output.0)?;
     check_reply_id(&request.workspace)?;
     let explicit = request.cause == FocusRequestCause::ExplicitCommand;
@@ -447,7 +449,15 @@ pub(crate) fn write_focus_request_v4<S: ReplySink>(
 ) -> Result<()> {
     sink.write_object(|obj| {
         obj.field_str("id", &request.id)?;
-        obj.field_str("target", &request.target.0)?;
+        match &request.target {
+            FocusTarget::Window(window) => {
+                obj.field_str("kind", "window")?;
+                obj.field_str("target", &window.0)?;
+            }
+            FocusTarget::Clear => {
+                obj.field_str("kind", "clear")?;
+            }
+        }
         obj.field_u64_str("rev", request.issued_revision)?;
         obj.field_str("cause", request.cause.as_str())?;
         obj.field_str("out", &request.output.0)?;

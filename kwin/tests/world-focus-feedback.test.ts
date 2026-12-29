@@ -32,7 +32,7 @@ const focusReqRow = (id: string, target: string, opts?: {
     const cause = opts?.cause ?? "automatic-admission";
     const explicit = cause === "explicit-command";
     return {
-        id, target, rev: opts?.rev ?? "1", cause,
+        kind: "window", id, target, rev: opts?.rev ?? "1", cause,
         out: "out", ws: "ws1",
         cmdSeq: explicit ? (opts?.cmdSeq ?? "1") : null,
         afterShown: opts?.afterShown !== undefined ? opts.afterShown : null,

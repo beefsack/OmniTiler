@@ -56,7 +56,9 @@ pub fn produce(id: &str, fresh_source: &str, pointer: &str) -> String {
         "invalid-operation-outcome-visibility" => (Some(json!("visibility-complete")), unknown),
         "invalid-border-old-absolute" => (Some(json!([8, 8, 800, 600])), extra),
         "invalid-border-cloaked" => (Some(json!("cloaked")), unknown),
-        "invalid-underlay-missing-leaf" | "invalid-close-focus-missing-lane" => (None, malformed),
+        "invalid-underlay-missing-leaf"
+        | "invalid-close-focus-missing-lane"
+        | "invalid-close-focus-missing-target" => (None, malformed),
         "invalid-state-target-count" => {
             let mut targets = source.pointer(pointer).unwrap().as_array().unwrap().clone();
             targets.push(targets[0].clone());

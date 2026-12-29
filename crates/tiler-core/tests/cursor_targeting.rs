@@ -315,7 +315,16 @@ fn expect_admission_request(reply: &WorldReplyV4, window: &str) {
         .focus_request
         .as_ref()
         .unwrap_or_else(|| panic!("admission request for {window}: {reply:?}"));
-    assert_eq!(request.target.0, window, "admission target");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        window,
+        "admission target"
+    );
     assert_eq!(
         request.cause,
         FocusRequestCause::AutomaticAdmission,

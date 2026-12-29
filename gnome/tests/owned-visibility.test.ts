@@ -178,8 +178,7 @@ async function answerTwoPhase(
         intentDesired: opts.intent ?? [],
         ...(opts.focus === true
             ? {
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out, ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out, ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
                         members: [{ win: "71", out, ws, frame: opts.memberFrame ?? null }],
@@ -912,8 +911,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                 ],
                 outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
                 obs: "7",
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: "7", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "7", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs: "7",
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
@@ -1060,8 +1058,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                     { op: "op-t1", kind: "window", win: "71", out: rig.out, ws: rig.ws, follow: true, held: false, cmdSeq: null, parent: null },
                 ],
                 obs: "7",
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: "7", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "7", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs: "7",
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
@@ -1101,8 +1098,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                 ],
                 outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
                 obs: "8",
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: "8", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "8",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "8", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "8",
                     afterShown: {
                         op: "op-71", obs: "8",
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
@@ -1133,8 +1129,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                 ],
                 outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
                 obs: "8",
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: "8", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "8",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "8", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "8",
                     afterShown: null,
                 },
             });
@@ -1299,8 +1294,7 @@ describe("owned quiescence with full level-triggered rows", () => {
             await acceptCapture({
                 ...reply,
                 windows: [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]), ...(reply.windows ?? []).slice(1)],
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
@@ -1413,8 +1407,7 @@ describe("owned quiescence with full level-triggered rows", () => {
                 ],
                 outputs: [{ out: rig.out, view: rig.ws, mode: "tiled", hold: "" }],
                 obs: focusObs,
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: focusObs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: focusObs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs: focusObs,
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [30, 30, 320, 320] }],
@@ -1541,8 +1534,7 @@ describe("owned quiescence with full level-triggered rows", () => {
             await acceptCapture({
                 ...reply,
                 windows: [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]), ...(reply.windows ?? []).slice(1)],
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
@@ -1632,8 +1624,7 @@ describe("owned quiescence with full level-triggered rows", () => {
             const obs = reply.obs ?? "0";
             const withFocus = {
                 ...reply,
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
@@ -1707,8 +1698,7 @@ describe("owned quiescence with full level-triggered rows", () => {
             const obs = reply.obs ?? "0";
             const withFocus = {
                 ...reply,
-                focusRequest: {
-                    id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: "7",
+                focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
                         members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
@@ -3300,7 +3290,7 @@ describe("owned hidden-window activation (section 6)", () => {
     async function answerSwitch(rig: Rig, retained?: NonNullable<WorldReply["focusRequest"]>, includeDialog = false, sourceEmpty = false): Promise<NonNullable<WorldReply["focusRequest"]>> {
         const obs = String(actObs += 1);
         const focusRequest = retained ?? {
-            id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
+            kind: "window" as const, id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
             afterShown: {
                 op: "op-73", obs,
                 members: [{ win: "73", out: rig.out, ws: rig.ws, frame: null },
@@ -4654,7 +4644,6 @@ describe("owned hidden-window activation (section 6)", () => {
                     stamp: null,
                     implicit: false,
                     token: "fill",
-                    pagerScope: null,
                 });
             }
             assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");

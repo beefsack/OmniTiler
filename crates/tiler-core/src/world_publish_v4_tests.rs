@@ -1067,7 +1067,10 @@ fn focus_publication_retains_seated_winner_over_synthetic_carriers() {
         .focus_request
         .as_ref()
         .expect("seated automatic win-c focus request");
-    assert_eq!(request.target, WindowId("win-c".to_owned()));
+    assert_eq!(
+        request.target,
+        crate::world_report::FocusTarget::Window(WindowId("win-c".to_owned()))
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::AutomaticAdmission
@@ -3136,7 +3139,7 @@ fn published_settlement_trace_switch_q1_lifecycle_genuine() {
     ];
     r4.focus_feedback = vec![FocusFeedback {
         id: eff3.id,
-        target: WindowId("win-b".to_owned()),
+        target: Some(WindowId("win-b".to_owned())),
         revision: eff3.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,
@@ -3226,7 +3229,7 @@ fn published_settlement_trace_switch_q1_lifecycle_genuine() {
     ];
     r6.focus_feedback = vec![FocusFeedback {
         id: eff5.id,
-        target: WindowId("win-a".to_owned()),
+        target: Some(WindowId("win-a".to_owned())),
         revision: eff5.issued_revision,
         disposition: crate::world_report::FocusDisposition::Called {
             setter: crate::world_report::FrameSetter::Accepted,

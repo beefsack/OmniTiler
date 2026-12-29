@@ -159,7 +159,7 @@ pub(crate) fn focus_feedback_estimate(row: &FocusFeedback) -> usize {
     "{\"id\":,\"target\":,\"rev\":\"\",\"disposition\":,\"pre\":,\"post\":,\"foregroundProven\":,\"arrival\":[],\"attemptMs\":\"\"}"
         .len()
         + json_string_len(&row.id)
-        + json_string_len(&row.target.0)
+        + row.target.as_ref().map_or(4, |target| json_string_len(&target.0))
         + u64_len(row.revision)
         + disp_len
         + row.pre.as_ref().map_or(4, |id| json_string_len(&id.0))

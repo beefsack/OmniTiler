@@ -1169,7 +1169,15 @@ fn pager_click_minimized_refuses_while_tiled_focus_succeeds() {
         .focus_request
         .as_ref()
         .expect("pager click on tiled retains fx-12 request");
-    assert_eq!(request.target.0, "win-a");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(
         request.cause,
         tiler_core::world_report::FocusRequestCause::ExplicitCommand

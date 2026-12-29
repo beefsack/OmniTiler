@@ -1055,6 +1055,14 @@ export function replyShell(windows: WorldReply["windows"], extra: Partial<WorldR
 export function applyHost(opts: {
     windows: Map<string, WindowLike>;
     focused: string | null;
+    // Clear-spend reads: focusedUnknown makes the proved-foreground
+    // read unproved; locked drives the session-lock veto (absent
+    // reads proved-unlocked in this fake); unsetCalls counts
+    // unsetInputFocus calls, unsetThrows makes it throw.
+    focusedUnknown?: boolean;
+    locked?: boolean;
+    unsetCalls?: { value: number };
+    unsetThrows?: boolean;
     overview?: boolean | null;
     scope: readonly string[];
     workspaceIds?: WorkspaceLifetimeIds;
@@ -1087,6 +1095,7 @@ export function applyHost(opts: {
     let frameSeq = 0;
     const pendingWaylandResizes = new Map<string, PendingWaylandResize>();
     const memberAttemptedSet = opts.memberAttemptedSet ?? new Set<string>();
+    const focusClearSpentSet = new Set<string>();
     const ids = opts.workspaceIds ?? new WorkspaceLifetimeIds();
     return {
         displayLastUserTime: (): number => 42,
@@ -1153,6 +1162,20 @@ export function applyHost(opts: {
         },
         resolveWindow: (winId: string): WindowLike | null => opts.windows.get(winId) ?? null,
         focusedWinId: (): string | null => opts.focused,
+        provedForeground: (): string | null | undefined => (opts.focusedUnknown === true ? undefined : opts.focused),
+        sessionLocked: (): boolean => opts.locked === true,
+        unsetInputFocus: (): boolean => {
+            if (opts.unsetCalls !== undefined) {
+                opts.unsetCalls.value += 1;
+            }
+            if (opts.unsetThrows === true) {
+                throw new Error("unset failed");
+            }
+            opts.focused = null;
+            return true;
+        },
+        focusClearSpent: (id: string, rev: string): boolean => focusClearSpentSet.has(`${id}\u0000${rev}`),
+        markFocusClearSpent: (id: string, rev: string): void => { focusClearSpentSet.add(`${id}\u0000${rev}`); },
         ...(opts.focusFollowsCursorProved === undefined
             ? {}
             : { focusFollowsCursorProved: opts.focusFollowsCursorProved }),

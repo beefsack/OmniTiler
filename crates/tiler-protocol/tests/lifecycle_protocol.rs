@@ -62,6 +62,7 @@ fn resume_capabilities() -> HostCapabilities {
         non_overlay_pager: false,
         native_dynamic_roster: true,
         unavailable_facts: Vec::new(),
+        clear_focus: false,
     }
 }
 

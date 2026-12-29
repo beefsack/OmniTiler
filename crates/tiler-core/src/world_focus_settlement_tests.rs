@@ -174,7 +174,7 @@ fn feedback_row(
 ) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
-        target: WindowId(target.to_owned()),
+        target: Some(WindowId(target.to_owned())),
         revision,
         disposition: map_focus_disposition(setter, reason),
         pre: pre.map(|id| WindowId(id.to_owned())),
@@ -235,7 +235,16 @@ fn explicit_grant(engine: &mut WorldEngine, seq: u64, window: &str) -> PendingFo
         .focus_request
         .as_ref()
         .expect("explicit focus request");
-    assert_eq!(request.target.0, window, "wire target: {reply:?}");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        window,
+        "wire target: {reply:?}"
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::ExplicitCommand,
@@ -278,7 +287,7 @@ fn pending(engine: &WorldEngine) -> PendingFocus {
 fn latched_verdict(slot: &PendingFocus) -> Option<FocusVerdict> {
     slot.feedback
         .as_ref()
-        .map(|row| classify_focus_feedback(&slot.target, row))
+        .map(|row| classify_focus_feedback(&slot.focus_target(), row))
 }
 
 fn assert_pending_feedback_none(engine: &WorldEngine, what: &str) {
@@ -395,7 +404,7 @@ fn opaque_tuple_matching_ignores_forged_and_mismatched_rows() {
     let mut wrong_rev = good.clone();
     wrong_rev.revision = grant.issued_revision + 1;
     let mut wrong_target = good.clone();
-    wrong_target.target = WindowId("w1".to_owned());
+    wrong_target.target = Some(WindowId("w1".to_owned()));
     // Same spelling family, wrong opaque identity: none may mint or latch.
     let reply = accepted(
         &mut engine,
@@ -416,7 +425,7 @@ fn opaque_tuple_matching_ignores_forged_and_mismatched_rows() {
         .as_ref()
         .expect("retained focus request");
     assert_eq!(retained.id, grant.id);
-    assert_eq!(retained.target, grant.target);
+    assert_eq!(retained.target, grant.target.clone());
     assert_eq!(retained.issued_revision, grant.issued_revision);
     assert_pending_feedback_none(&engine, "mismatches latch nothing");
     // The exact tuple latches on a later report.
@@ -439,12 +448,15 @@ fn opaque_tuple_matching_ignores_forged_and_mismatched_rows() {
         .as_ref()
         .expect("retained focus request");
     assert_eq!(retained.id, grant.id);
-    assert_eq!(retained.target, grant.target);
+    assert_eq!(retained.target, grant.target.clone());
     assert_eq!(retained.issued_revision, grant.issued_revision);
     let slot = pending(&engine);
     assert_eq!(slot.feedback, Some(good));
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
 }
@@ -499,7 +511,10 @@ fn proof_holds_despite_nonaccepted_setter() {
         );
         let slot = pending(&engine);
         assert_eq!(
-            classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+            classify_focus_feedback(
+                &slot.focus_target(),
+                slot.feedback.as_ref().expect("feedback")
+            ),
             FocusVerdict::Proven,
             "setter {setter:?} never blocks equality proof"
         );
@@ -539,7 +554,10 @@ fn proof_requires_equality_even_when_proven_flag_set() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Unproven
     );
     // Post equality without the proof flag is not proof either.
@@ -573,7 +591,10 @@ fn proof_requires_equality_even_when_proven_flag_set() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Unproven
     );
 }
@@ -589,7 +610,7 @@ fn settle_once(
     proven: bool,
 ) -> FocusVerdict {
     classify_focus_feedback(
-        &WindowId("w0".to_owned()),
+        &crate::world_report::FocusTarget::Window(WindowId("w0".to_owned())),
         &feedback_row("fx-test", "w0", 7, setter, reason, pre, post, proven, 9),
     )
 }
@@ -792,7 +813,10 @@ fn first_correlated_row_wins_within_and_across_reports() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
     assert_eq!(slot.feedback, Some(first));
@@ -825,7 +849,10 @@ fn first_correlated_row_wins_within_and_across_reports() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
     assert!(
@@ -870,7 +897,10 @@ fn later_contradictions_never_upgrade_a_latched_attempt() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Unproven
     );
     assert_eq!(slot.feedback, Some(noproof));
@@ -904,7 +934,10 @@ fn later_contradictions_never_upgrade_a_latched_attempt() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Unproven
     );
     assert!(
@@ -934,7 +967,10 @@ fn terminal_no_call_retires_the_single_slot() {
         9,
     );
     assert_eq!(
-        classify_focus_feedback(&WindowId("w0".to_owned()), &row),
+        classify_focus_feedback(
+            &crate::world_report::FocusTarget::Window(WindowId("w0".to_owned())),
+            &row
+        ),
         FocusVerdict::Unproven
     );
     accepted(
@@ -1032,7 +1068,7 @@ fn first_tuple_latches_under_hold_incomplete_barrier_and_keeps_stamp() {
         .as_ref()
         .expect("retained focus request");
     assert_eq!(retained.id, grant.id);
-    assert_eq!(retained.target, grant.target);
+    assert_eq!(retained.target, grant.target.clone());
     assert_eq!(retained.issued_revision, grant.issued_revision);
     assert_pending_feedback_none(&engine, "mismatch latches nothing");
     // The first exact match arrives under held/incomplete/barrier and
@@ -1042,7 +1078,10 @@ fn first_tuple_latches_under_hold_incomplete_barrier_and_keeps_stamp() {
     let slot = pending(&engine);
     assert_eq!(slot.feedback, Some(expected));
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
     // A contradictory same-tuple row (refused shape, same opaque identity)
@@ -1060,7 +1099,10 @@ fn first_tuple_latches_under_hold_incomplete_barrier_and_keeps_stamp() {
     strained(&mut engine, 5, vec![same_contra]);
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
     assert!(
@@ -1093,7 +1135,7 @@ fn observation_revisions_retain_pending_slot_until_delayed_feedback() {
             .as_ref()
             .expect("retained focus request");
         assert_eq!(retained.id, grant.id);
-        assert_eq!(retained.target, grant.target);
+        assert_eq!(retained.target, grant.target.clone());
         assert_eq!(retained.issued_revision, grant.issued_revision);
         assert_pending_feedback_none(&engine, "slot waits for feedback");
     }
@@ -1156,24 +1198,36 @@ fn explicit_batch_focus_supersedes_admission_grant() {
         ),
     );
     let request = reply.focus_request.as_ref().expect("explicit-only request");
-    assert_eq!(request.target.0, "w0");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w0"
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::ExplicitCommand
     );
     assert_eq!(request.cmd_seq, Some(2));
     let slot = pending(&engine);
-    assert_eq!(slot.target.0, "w0", "slot follows the surviving grant");
+    assert_eq!(
+        slot.window_id().expect("window target").0,
+        "w0",
+        "slot follows the surviving grant"
+    );
     assert!(slot.feedback.is_none());
     // The retained slot settles by opaque tuple.
     let row = feedback_row(
         &slot.id,
-        &slot.target.0,
+        &slot.window_id().expect("window target").0,
         slot.issued_revision,
         Some(crate::world_report::FrameSetter::Accepted),
         VisibilityReason::Empty,
         Some("w-fore"),
-        Some(slot.target.0.clone()).as_deref(),
+        Some(slot.window_id().expect("window target").0.clone()).as_deref(),
         true,
         9,
     );
@@ -1194,7 +1248,10 @@ fn explicit_batch_focus_supersedes_admission_grant() {
     let slot = pending(&engine);
     assert_eq!(slot.feedback, Some(row));
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
 }
@@ -1224,17 +1281,25 @@ fn newer_emitted_batch_supersedes_older_and_stale_tuples_ignore() {
         ),
     );
     let first_request = first.focus_request.as_ref().expect("explicit-only request");
-    assert_eq!(first_request.target.0, "w0");
+    assert_eq!(
+        first_request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w0"
+    );
     let stale = {
         let slot = pending(&engine);
         vec![feedback_row(
             &slot.id,
-            &slot.target.0,
+            &slot.window_id().expect("window target").0,
             slot.issued_revision,
             Some(crate::world_report::FrameSetter::Accepted),
             VisibilityReason::Empty,
             Some("w-fore"),
-            Some(slot.target.0.clone()).as_deref(),
+            Some(slot.window_id().expect("window target").0.clone()).as_deref(),
             true,
             9,
         )]
@@ -1255,9 +1320,17 @@ fn newer_emitted_batch_supersedes_older_and_stale_tuples_ignore() {
         .focus_request
         .as_ref()
         .expect("fresh explicit request");
-    assert_eq!(request.target.0, "w1");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w1"
+    );
     let slot = pending(&engine);
-    assert_eq!(slot.target.0, "w1");
+    assert_eq!(slot.window_id().expect("window target").0, "w1");
     assert!(slot.feedback.is_none());
     // Stale tuples from the superseded batch cannot change the newer grant.
     accepted(
@@ -1275,7 +1348,7 @@ fn newer_emitted_batch_supersedes_older_and_stale_tuples_ignore() {
         ),
     );
     let slot = pending(&engine);
-    assert_eq!(slot.target.0, "w1");
+    assert_eq!(slot.window_id().expect("window target").0, "w1");
     assert!(slot.feedback.is_none());
 }
 
@@ -1320,14 +1393,22 @@ fn focus_follows_cursor_grant_settles_alone() {
     hover.cursor_hit = Some(WindowId("win-b".to_owned()));
     let reply = accepted(&mut engine, &hover);
     let request = reply.focus_request.as_ref().expect("hover request");
-    assert_eq!(request.target.0, "win-b");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b"
+    );
     assert_eq!(
         request.cause,
         crate::world_report::FocusRequestCause::FocusFollowsCursor
     );
     assert_eq!(request.id, format!("focus-{}", request.issued_revision));
     let slot = pending(&engine);
-    assert_eq!(slot.target.0, "win-b");
+    assert_eq!(slot.window_id().expect("window target").0, "win-b");
     let prior_id = slot.id.clone();
     let prior_target = slot.target.clone();
     let prior_revision = slot.issued_revision;
@@ -1364,7 +1445,10 @@ fn focus_follows_cursor_grant_settles_alone() {
     let slot = pending(&engine);
     assert_eq!(slot.feedback, Some(row));
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
 }
@@ -1403,7 +1487,10 @@ fn settle_under_sweep_hold_and_held_presence_retains() {
         "held row keeps the slot and latches"
     );
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
     // Complete absence of an engine-known lifetime retains, exactly like
@@ -1415,7 +1502,10 @@ fn settle_under_sweep_hold_and_held_presence_retains() {
     );
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
     // Explicit close ends the lifetime and prunes the settled slot.
@@ -1450,7 +1540,7 @@ fn never_known_target_prunes_single_slot() {
     bootstrap_two(&mut engine);
     let grant = explicit_grant(&mut engine, 2, "w0");
     let mut ghost = grant.clone();
-    ghost.target = WindowId("w-ghost".to_owned());
+    ghost.target = crate::world_report::FocusTarget::Window(WindowId("w-ghost".to_owned()));
     ghost.id = "fx-ghost".to_owned();
     engine.world.focus.pending_focus = Some(ghost);
     assert!(
@@ -1523,7 +1613,16 @@ fn explicit_close_prunes_and_reused_id_cannot_match_old_grant() {
         .focus_request
         .as_ref()
         .expect("reused newcomer request");
-    assert_eq!(request.target.0, "w0", "reused id focuses fresh: {reply:?}");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "w0",
+        "reused id focuses fresh: {reply:?}"
+    );
     let slot = pending(&engine);
     assert_ne!(slot.id, grant.id);
     accepted(
@@ -1658,7 +1757,7 @@ fn consumed_command_report_still_settles_feedback() {
                 .as_ref()
                 .expect("retained focus request");
             assert_eq!(retained.id, grant.id);
-            assert_eq!(retained.target, grant.target);
+            assert_eq!(retained.target, grant.target.clone());
             assert_eq!(retained.issued_revision, grant.issued_revision);
         }
         other => panic!("expected consumed, got {other:?}"),
@@ -1666,7 +1765,10 @@ fn consumed_command_report_still_settles_feedback() {
     let slot = pending(&engine);
     assert_eq!(slot.feedback, Some(row));
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
 }
@@ -1706,7 +1808,10 @@ fn duplicate_replay_keeps_settlement_unchanged() {
     assert_eq!(engine.state_revision(), revision);
     let slot = pending(&engine);
     assert_eq!(
-        classify_focus_feedback(&slot.target, slot.feedback.as_ref().expect("feedback")),
+        classify_focus_feedback(
+            &slot.focus_target(),
+            slot.feedback.as_ref().expect("feedback")
+        ),
         FocusVerdict::Proven
     );
 }

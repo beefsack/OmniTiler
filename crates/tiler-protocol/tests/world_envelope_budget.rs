@@ -616,7 +616,15 @@ fn explicit_focus_with_newcomer_fits_preflight_reserve_and_canonical_count() {
     let pre_bound = reply_upper_bound_v4(&input, 0, 1, 2, 0, 1);
     let reply = accepted(&mut engine, &input);
     let explicit = reply.focus_request.as_ref().expect("explicit request");
-    assert_eq!(explicit.target.0, "win-a");
+    assert_eq!(
+        explicit
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-a"
+    );
     assert_eq!(explicit.id, format!("focus-{}", reply.state_revision));
     assert_eq!(explicit.issued_revision, reply.state_revision);
     assert_eq!(explicit.cause, FocusRequestCause::ExplicitCommand);

@@ -61,6 +61,7 @@ const HOST_CAPABILITIES: SharedWorldClient.HostCapabilities = {
     tiledFloatTransfer: false,
     nonOverlayPager: true,
     nativeDynamicRoster: false,
+    clearFocus: false,
     unavailableFacts: ["executable"],
 };
 

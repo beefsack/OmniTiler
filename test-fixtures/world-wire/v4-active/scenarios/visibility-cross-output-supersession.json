@@ -99,7 +99,7 @@
           },
           "capabilities": {
             "above": true,
-            "birthClear": true,
+            "birthClear": true,"clearFocus":false,
             "equalCount": false,
             "fullscreen": true,
             "hostOwned": false,
@@ -479,6 +479,7 @@
           ],
           "focusRequest": {
             "id": "focus-3",
+            "kind": "window",
             "target": "win-a",
             "rev": "3",
             "cause": "explicit-command",
@@ -943,6 +944,7 @@
           ],
           "focusRequest": {
             "id": "focus-6",
+            "kind": "window",
             "target": "win-b",
             "rev": "6",
             "cause": "explicit-command",
@@ -2282,6 +2284,7 @@
           ],
           "focusRequest": {
             "id": "focus-11",
+            "kind": "window",
             "target": "win-old",
             "rev": "11",
             "cause": "explicit-command",
@@ -2767,6 +2770,7 @@
           ],
           "focusRequest": {
             "id": "focus-12",
+            "kind": "window",
             "target": "win-a",
             "rev": "12",
             "cause": "explicit-command",

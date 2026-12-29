@@ -215,10 +215,13 @@ fn assert_capacity_bystander_untouched(reply: &WorldReplyV4, fullscreen: bool) {
         reply.transfers
     );
     assert!(
-        reply
-            .focus_request
-            .as_ref()
-            .is_none_or(|r| r.target.0 != "win-0"),
+        reply.focus_request.as_ref().is_none_or(|r| r
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+            != "win-0"),
         "no focus request targets the bystander: {:?}",
         reply.focus_request
     );
@@ -703,7 +706,13 @@ fn capacity_float_fullscreen_target_domain_cross_focus_executes() {
         "focus lands on the bystander domain: {request:?}"
     );
     assert_ne!(
-        request.target.0, "win-t",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-t",
         "focus leaves the mover: {request:?}"
     );
     assert!(
@@ -788,7 +797,13 @@ fn capacity_float_fullscreen_sibling_local_focus_executes() {
         "local focus stays on out-a: {request:?}"
     );
     assert_ne!(
-        request.target.0, "win-1",
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-1",
         "local focus moves off the subject: {request:?}"
     );
     assert!(
