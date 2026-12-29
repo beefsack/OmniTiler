@@ -57,7 +57,7 @@ Failing open is a safe holding state, not permanent abandonment. OmniTiler must 
 
 ## Gaming And Full-Screen Applications
 
-OmniTiler manages games and full-screen applications like any other window: they belong to workspaces and the user's explicit actions apply to them. It must never degrade them. A full-screen window, exclusive or borderless, is never tiled, resized, refocused, overlaid with borders, highlights or panels, or has its input intercepted unless the user asks. Nothing OmniTiler does may look like cheating to anti-cheat systems. A windowed game is an ordinary window.
+OmniTiler manages full-screen windows like any other window: they belong to workspaces and the user's explicit actions apply to them. It must never degrade them. A full-screen window, exclusive or borderless, is never tiled, resized, refocused, overlaid with borders, highlights or panels, or has its input intercepted unless the user asks. Nothing OmniTiler does may look like cheating to anti-cheat systems. Any window that isn't full-screen is an ordinary window, whatever the app.
 
 Full-screen windows can be restored and made full-screen again, and the user can switch to and from them like any other window. Use the same keys and avoid special cases beyond the safety rules above.
 

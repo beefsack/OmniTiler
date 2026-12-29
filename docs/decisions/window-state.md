@@ -87,9 +87,9 @@
 
 ### Transient dialogs and float visibility
 - Decision: transient dialogs float rather than tile; Windows owned-dialog exclusion is an intentional divergence. Ordinary floats hide when their workspace is not shown and retain frame across switch. Focusing overlapping float raises it; no project lower verb. Closing or minimising a focused ordinary float leaves tiles untouched and refocuses the MRU survivor.
-- Core freezes the source-domain survivor before native fallback convergence, using one recency order for tiled and ordinary floating windows, and uses the retained [close or minimisation request](focus.md#automatic-focus-guards), not workspace-return selection. Existing automatic-focus/fullscreen/game fences and truthful observations remain; sticky and fullscreen windows stay ineligible, and there is no retry.
+- Core freezes the source-domain survivor before native fallback convergence, using one recency order for tiled and ordinary floating windows, and uses the retained [close or minimisation request](focus.md#automatic-focus-guards), not workspace-return selection. Existing automatic-focus/fullscreen fences and truthful observations remain; sticky and fullscreen windows stay ineligible, and there is no retry.
 - Why: not recorded.
-- Assumes / revisit if: parent-focus/modal legs remain TBD; KDE automatic fixed floats use above-tiles layer without project focus writes, qualified by game safety. Relative float order remains host-owned; unload restoration and final native acceptance remain open.
+- Assumes / revisit if: parent-focus/modal legs remain TBD; KDE automatic fixed floats use above-tiles layer without project focus writes, qualified by fullscreen safety. Relative float order remains host-owned; unload restoration and final native acceptance remain open.
 - Status: active, 2026-10-17
 - Evidence: [D23 discriminator](../spec/reference-outcomes.md#d23-best-effort-restore-and-close-discriminators).
 
@@ -118,7 +118,7 @@
 ### Windows fullscreen safety and foreground policy
 - Decision: managed fullscreen retains tree/share, pauses geometry, restores current Engine allocation on exit, precedes maximize and suppresses border/underlay. Unmanageable fullscreen foreground permits only non-activating reconciliation of other verified managed windows; foreground remains excluded/untouched, automatic focus blocked, overlays suppressed, fresh admission/unmaximize/marker/visibility deferred. Invalid/unreadable foreground remains fully blocked. Never synthesize app F11 or guess restore; project toggle uses official style/frame APIs and inert preimage, one attempt per discrete key-down, held repeats consumed.
 - ASSUMPTION: this foreground policy fences actuation, not ordinary command dispatch. Preserve the unknown-foreground and send fences; explicit workspace switching must reach core even over readable fullscreen foreground.
-- Why: preserve unrelated geometry convergence without game focus/overlay disturbance or writes to game.
+- Why: preserve unrelated geometry convergence without fullscreen focus/overlay disturbance or writes to the fullscreen window.
 - Assumes / revisit if: medium-integrity owner cannot manage elevated game; wider game/performance variants and physical input/display remain unproven. Captionless full-monitor windows classify fullscreen on Windows; KDE remains native-flag based.
 - Status: active, 2026-10-19
 - Evidence: [Windows fullscreen](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-fullscreen.md), [single-output dogfood](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-single-output-dogfood.md).

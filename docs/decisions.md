@@ -15,7 +15,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - [Development](decisions/development.md): project identity, licensing, tooling and development entry points.
 - [Engine](decisions/engine.md): portable world ownership, convergence, shared Linux broker, operation policy and KDE route boundaries.
 - [Focus](decisions/focus.md): automatic-focus guards, the retained focus request, the empty execution subject, workspace memory, directional focus and the post-0.1 cycle and container-focus scope.
-- [Gaming](decisions/gaming.md): game membership, anti-cheat limits and pause/release policy. <a id="anti-cheat-mechanism-limits"></a>
+- [Gaming](decisions/gaming.md): fullscreen membership, anti-cheat limits and pause/release policy. <a id="anti-cheat-mechanism-limits"></a>
 - [GNOME](decisions/gnome.md): GNOME 48+ Wayland support floor, native Mutter workspaces (`PrimaryOnly` + `AllOutputs`), Flatpak PID handling, shared broker and EGO delivery.
 - [KDE](decisions/kde.md): KDE support, 4-package Linux split, safe-Rust reconciler, Planner lifecycle and streamlined acceptance gate.
 - [Layout and admission](decisions/layout-and-admission.md): placement, admission (including inactive-destination admission without focus steal), movement, output selection and native workspace adoption; post-0.1 preselected-split, optional-verb and scrollable-column scope, and parked second-layout selection.

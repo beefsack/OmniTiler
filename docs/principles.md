@@ -77,8 +77,7 @@ Durable project trade-off rules, approved by the user.
     from it, or draws over or under it. These rules depend only on fullscreen
     state, never on what the app is. When a window's fullscreen state is
     unreadable or ambiguous, prefer leaving the window alone. A window known
-    not to be fullscreen, including a maximised one, is an ordinary window,
-    whether or not it's a game.
+    not to be fullscreen, including a maximised one, is an ordinary window.
   - Explicit user actions apply to fullscreen windows as workspace members and
     always reach core ([Layering](#layering)), using the same keys without
     special cases beyond these safety rules.
@@ -197,7 +196,7 @@ Durable project trade-off rules, approved by the user.
     affected codec (`tiler-protocol` and host codecs) and active conformance
     fixture in the same change.
   - Explicit user commands always reach core regardless of window state
-    (fullscreen, game, floating, focus). Input capture may decline a chord only
+    (fullscreen, floating, focus). Input capture may decline a chord only
     for mechanical reasons unrelated to window state (no binding, missing
     permission, secure input); after the reply, a platform refuses only what
     the host cannot carry out and reports it as native state, never as a local
