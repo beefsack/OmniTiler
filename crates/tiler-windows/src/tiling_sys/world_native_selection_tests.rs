@@ -1193,7 +1193,7 @@ fn selection_focus_authority_is_explicit_selection_only() {
         .focus_request
         .as_mut()
         .expect("focus")
-        .target = WindowId("w9".to_owned());
+        .target = tiler_core::world_report::FocusTarget::Window(WindowId("w9".to_owned()));
     assert!(
         !WorldSequencer::selection_focus_authority_for(
             Some(&selects[0]),

@@ -1250,7 +1250,7 @@ fn rejected_command_catchup_never_strands_the_next_command() {
         );
         assert_eq!(
             hit.target,
-            WindowId(want.to_owned()),
+            tiler_core::world_report::FocusTarget::Window(WindowId(want.to_owned())),
             "correct focus target"
         );
         hit.id.clone()
