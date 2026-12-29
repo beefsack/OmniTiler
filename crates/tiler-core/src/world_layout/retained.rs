@@ -98,10 +98,11 @@ impl WorldLayout {
             _ => return Err(LayoutFailure::Semantics(RefusalKind::FocusMismatch)),
         };
 
-        let hints: BTreeMap<WindowId, WindowSizeHints> = observed
+        let mut hints: BTreeMap<WindowId, WindowSizeHints> = observed
             .iter()
             .map(|entry| (entry.window.clone(), entry.hints))
             .collect();
+        self.merge_hidden_tiled_hints_for(&mut hints, original.leaves.keys());
 
         if let Some(geometry) =
             project_retained_candidate(key, original, bounds, gap, &hints, observed)

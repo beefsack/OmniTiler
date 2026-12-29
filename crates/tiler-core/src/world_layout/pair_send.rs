@@ -194,7 +194,7 @@ impl WorldLayout {
         if !pair.validate_pair_topology() {
             return Err(refuse(RefusalKind::MalformedTopology));
         }
-        let hints = hints_from_observed(observed);
+        let hints = hints_from_observed(observed, &self.hidden_tiled_hints, pair.leaf_windows());
         let geometry = project_pair_geometry(pair, &hints)
             .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
         if !pair_geometry_covers_domains(&geometry, pair)
@@ -289,7 +289,7 @@ impl WorldLayout {
             return Err(refuse(RefusalKind::MalformedTopology));
         }
 
-        let hints = hints_from_observed(observed);
+        let hints = hints_from_observed(observed, &self.hidden_tiled_hints, pair.leaf_windows());
         let stored_anchor = pair
             .target
             .last_active

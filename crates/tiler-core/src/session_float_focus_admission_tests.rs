@@ -125,7 +125,7 @@ fn admit_with_placement(
             revision: layout.accepted_revision(key),
             admitted_leaf: layout.focus_leaf(key).cloned(),
             geometry: layout
-                .project_retained_tiled_geometry(key, d.bounds, d.gap, &BTreeMap::new(), &[])
+                .project_retained_tiled_geometry(key, d.bounds, d.gap, BTreeMap::new(), &[])
                 .unwrap_or_default(),
         };
     }
@@ -255,7 +255,7 @@ fn float_focus_convergence_admits_newcomer_at_prior_tiled_focus() {
     // shared retained-geometry read path: A keeps its 60x80 left half, B/C
     // split the right half 60x40 each.
     let mut frames: Vec<(String, Rect)> = layout
-        .project_retained_tiled_geometry(&key, d.bounds, d.gap, &BTreeMap::new(), &[])
+        .project_retained_tiled_geometry(&key, d.bounds, d.gap, BTreeMap::new(), &[])
         .expect("projects")
         .into_iter()
         .map(|g| (g.window.0, g.rect))

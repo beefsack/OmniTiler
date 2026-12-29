@@ -126,7 +126,7 @@ impl WorldLayout {
             }
         };
 
-        let hints = hints_from_observed(&observed);
+        let hints = hints_from_observed(&observed, &self.hidden_tiled_hints, pair.leaf_windows());
         let is_cross = matches!(plan.operation, MoveOperation::CrossOutput { .. });
 
         let desired_geometry: Vec<DesiredGeometry> = if is_cross {

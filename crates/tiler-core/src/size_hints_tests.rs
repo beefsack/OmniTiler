@@ -118,7 +118,7 @@ fn project(
 ) -> Vec<DesiredGeometry> {
     let (bounds, gap) = layout.domain_geometry(key).expect("domain geometry");
     layout
-        .project_retained_tiled_geometry(key, bounds, gap, hints, observed)
+        .project_retained_tiled_geometry(key, bounds, gap, hints.clone(), observed)
         .expect("projects")
 }
 

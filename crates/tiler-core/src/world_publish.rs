@@ -669,7 +669,7 @@ impl WorldTransaction<'_> {
                     &key,
                     inset.bounds,
                     inset.gap,
-                    &hints,
+                    hints,
                     &shielded,
                 ) else {
                     if let Some(scope) = scopes.last_mut() {

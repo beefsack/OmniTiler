@@ -104,7 +104,11 @@ impl WorldLayout {
             let _ = sync_domain_focus_from_window(&mut working, observed_focus);
         }
 
-        let hints = hints_from_observed(&observed_windows);
+        let hints = hints_from_observed(
+            &observed_windows,
+            &self.hidden_tiled_hints,
+            working.leaves.keys(),
+        );
         let fixed_admission = if is_fresh {
             false
         } else {
@@ -268,7 +272,11 @@ impl WorldLayout {
             let _ = sync_domain_focus_from_window(&mut working, observed_focus);
         }
 
-        let hints = hints_from_observed(&observed_windows);
+        let hints = hints_from_observed(
+            &observed_windows,
+            &self.hidden_tiled_hints,
+            working.leaves.keys(),
+        );
         let fixed_admission = if is_fresh {
             false
         } else {
@@ -391,7 +399,7 @@ impl WorldLayout {
         let (mut pair, observed) = self.prepare_converged_occupied_pair(ctx)?;
         sync_pair_source_focus_from_window(&mut pair, mover);
 
-        let hints = hints_from_observed(&observed);
+        let hints = hints_from_observed(&observed, &self.hidden_tiled_hints, pair.leaf_windows());
         let (source_leaf, base) = begin_pair_drag_validated(
             &pair,
             mover,
@@ -536,7 +544,7 @@ impl WorldLayout {
         sync_pair_source_focus_from_window(&mut pair, ctx.observed_focus);
         sync_pair_source_focus_from_window(&mut pair, mover);
 
-        let hints = hints_from_observed(&observed);
+        let hints = hints_from_observed(&observed, &self.hidden_tiled_hints, pair.leaf_windows());
         let (source_leaf, base) = begin_pair_drag_validated(
             &pair,
             mover,
@@ -626,7 +634,7 @@ impl WorldLayout {
         let (mut pair, observed) = self.prepare_converged_occupied_pair(ctx)?;
         sync_pair_source_focus_from_window(&mut pair, mover);
 
-        let hints = hints_from_observed(&observed);
+        let hints = hints_from_observed(&observed, &self.hidden_tiled_hints, pair.leaf_windows());
         let (source_leaf, base) = begin_pair_drag_validated(
             &pair,
             mover,

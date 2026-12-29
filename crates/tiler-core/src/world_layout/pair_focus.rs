@@ -9,6 +9,7 @@ use crate::directional::{
 };
 use crate::geometry::Rect;
 use crate::session::{DesiredGeometry, ObservedWindow, RefusalKind};
+use crate::size_hints::WindowSizeHints;
 
 use super::focus::domain_focus_resolves;
 use super::observation::exception_observation_matches;
@@ -79,6 +80,7 @@ impl WorldLayout {
                 &observed,
                 self.config.fixed_size_admission,
                 float_subject,
+                &self.hidden_tiled_hints,
             )?
         } else {
             match pair_local_focus(
@@ -87,6 +89,7 @@ impl WorldLayout {
                 direction,
                 &observed,
                 self.config.fixed_size_admission,
+                &self.hidden_tiled_hints,
             ) {
                 Ok(plan) => plan,
                 Err(PairOperationFailure::Layout(LayoutFailure::Semantics(
@@ -99,6 +102,7 @@ impl WorldLayout {
                         &observed,
                         self.config.fixed_size_admission,
                         false,
+                        &self.hidden_tiled_hints,
                     )?
                 }
                 Err(err) => return Err(err),
@@ -194,6 +198,7 @@ fn pair_local_focus(
     direction: Direction,
     observed: &[ObservedWindow],
     fixed_admission: bool,
+    hidden_tiled_hints: &BTreeMap<WindowId, WindowSizeHints>,
 ) -> Result<PlannedPairFocus, PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
     validate_pair_focus_observation(pair, subject, observed, fixed_admission)?;
@@ -268,7 +273,7 @@ fn pair_local_focus(
         return Err(refuse(RefusalKind::Unchanged));
     }
 
-    let hints = hints_from_observed(observed);
+    let hints = hints_from_observed(observed, hidden_tiled_hints, pair.leaf_windows());
     let geometry = project_pair_geometry(pair, &hints)
         .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
     if !pair_geometry_covers_domains(&geometry, pair) {
@@ -293,6 +298,7 @@ fn pair_cross_output_focus(
     observed: &[ObservedWindow],
     fixed_admission: bool,
     float_subject: bool,
+    hidden_tiled_hints: &BTreeMap<WindowId, WindowSizeHints>,
 ) -> Result<PlannedPairFocus, PairOperationFailure> {
     let refuse = |kind| PairOperationFailure::Layout(LayoutFailure::Semantics(kind));
     let origin = observed.iter().find(|entry| &entry.window == subject);
@@ -404,7 +410,7 @@ fn pair_cross_output_focus(
         None
     };
 
-    let hints = hints_from_observed(observed);
+    let hints = hints_from_observed(observed, hidden_tiled_hints, pair.leaf_windows());
     let geometry = project_pair_geometry(pair, &hints)
         .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
     if !pair_geometry_covers_domains(&geometry, pair) {

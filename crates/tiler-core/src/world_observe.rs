@@ -192,7 +192,7 @@ impl WorldTransaction<'_> {
             // missing homing entry, so absence retains instead of
             // dropping into the minimise lane. A complete inventory
             // proves the departure and keeps the staged gate.
-            let homed = self.world.staged.homing.get(window) == Some(key)
+            let homed = self.effectively_homed_in(window, key)
                 || (!inventory_complete
                     && already_suppressed
                     && !self.world.staged.facts.contains_key(window)
@@ -251,6 +251,118 @@ impl WorldTransaction<'_> {
             }
         }
         suppressed
+    }
+
+    /// Effective retained home for `window` against the layout key
+    /// `key`: staged homing already names `key`, or a retained
+    /// whole-workspace migration flight targets `key`, lists `window`
+    /// as a member, and staged homing still names that flight's source
+    /// key. The second lane covers in-flight cross-output migration:
+    /// the command commit already moved the layout domain to the
+    /// target key while native facts (and therefore staged homing)
+    /// still report the source output, so the retained leaf lives in
+    /// `key` even though its staged home is the old source key. The old
+    /// home is accepted only with that matching retained migration
+    /// proof; no other stale homing qualifies.
+    fn effectively_homed_in(&self, window: &WindowId, key: &DomainKey) -> bool {
+        let Some(homed) = self.world.staged.homing.get(window) else {
+            return false;
+        };
+        if homed == key {
+            return true;
+        }
+        self.world.settlement.retained.iter().any(|retained| {
+            matches!(&retained.target.kind, TransferKind::Migration)
+                && retained.target.target_output == key.output
+                && retained.target.target_workspace == key.workspace.0
+                && homed.output == retained.source_output
+                && homed.workspace.0 == retained.source_workspace
+                && retained.members.contains(window)
+        })
+    }
+
+    /// Supplemental current-report hints for retained tiled leaves of
+    /// `key` that owned suppression hides this report. Eligibility
+    /// mirrors the positive-proof lane of [`Self::suppressed_for`]:
+    /// state-neutral level-triggered suppression on, `suppression_owned`
+    /// known-true, `minimized` known-false, derived hidden yet neither
+    /// held nor excluded, effectively homed in `key` (see
+    /// [`Self::effectively_homed_in`]), not closed, and a retained
+    /// tiled leaf of `key`. Declared hints default to
+    /// [`WindowSizeHints::none`](crate::size_hints::WindowSizeHints::none)
+    /// for a fact carrying none, exactly like visible staged entries,
+    /// and merge retained learned minima ([`Self::effective_hints`]);
+    /// only a non-empty effective result is inserted. The derived
+    /// classification gates first, so a held fact (classification holds
+    /// ordinary tiled windows whose hints are unknown) yields no entry
+    /// in either lane. Projection input only: no observation, membership,
+    /// or authority is added. Host-owned and other hosts without the
+    /// capability pair get an empty map, so their inputs are unchanged.
+    pub(crate) fn hidden_tiled_hints_for(
+        &self,
+        key: &DomainKey,
+    ) -> BTreeMap<WindowId, crate::size_hints::WindowSizeHints> {
+        let mut hints = BTreeMap::new();
+        if !self.connection.level_triggered_visibility()
+            || !self.connection.state_neutral_suppression()
+        {
+            return hints;
+        }
+        for window in self.world.layout.tiled_windows(key) {
+            if self.world.staged.closes.contains(window) || !self.effectively_homed_in(window, key)
+            {
+                continue;
+            }
+            let Some(fact) = self.world.staged.facts.get(window) else {
+                continue;
+            };
+            if fact.visibility.suppression_owned != Some(true) || fact.minimized != Some(false) {
+                continue;
+            }
+            let derived = self.derived_for(window);
+            if !derived.hidden || derived.hold || derived.excluded || derived.own_excluded {
+                continue;
+            }
+            let declared = fact
+                .hints
+                .unwrap_or_else(crate::size_hints::WindowSizeHints::none);
+            let effective = self.effective_hints(window, declared);
+            if effective != crate::size_hints::WindowSizeHints::none() {
+                hints.insert(window.clone(), effective);
+            }
+        }
+        hints
+    }
+
+    /// Refresh the layout's frame-scoped supplemental hints from the
+    /// current staged report (see [`Self::hidden_tiled_hints_for`]).
+    /// Runs at the end of `build_staged_domains`, the one point where
+    /// homing is freshly assigned (restage clears it), so command
+    /// planning, convergence, repair, and publish on this report all
+    /// read the same map; a capability-off or fact-less report clears
+    /// it. Iteration follows the layout domains as they stand at that
+    /// build, so a same-report command commit that already moved a
+    /// domain (cross-output migration) is seen under its new key and
+    /// its in-flight hidden members are kept by the retained-migration
+    /// lane of [`Self::effectively_homed_in`]; command paths that
+    /// restage after their commit refresh again under the new keys.
+    /// Learned minima cannot change for a hidden window within a
+    /// report (learning requires a visible eligible fact); builds on
+    /// command paths after `settle_frames` refresh again, while a
+    /// plain no-command report publishes from the pre-settlement
+    /// build - harmless for the same reason, and a window visible by
+    /// publish time is read through its observed entry, not this
+    /// supplemental map.
+    fn refresh_hidden_tiled_hints(&mut self) {
+        let mut hints = BTreeMap::new();
+        if self.connection.level_triggered_visibility()
+            && self.connection.state_neutral_suppression()
+        {
+            for key in self.world.layout.domain_keys() {
+                hints.extend(self.hidden_tiled_hints_for(&key));
+            }
+        }
+        self.world.layout.set_hidden_tiled_hints(hints);
     }
 
     /// Whether one window is safety/own-process excluded this report.
@@ -810,6 +922,7 @@ impl WorldTransaction<'_> {
             }
         }
         self.world.staged.domains = domains;
+        self.refresh_hidden_tiled_hints();
     }
 
     /// Retained logical homing for one window: the single-owner core

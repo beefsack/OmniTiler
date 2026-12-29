@@ -59,6 +59,12 @@ pub(super) struct PairCandidate {
 }
 
 impl PairCandidate {
+    /// Candidate tiled lifetimes across both pair domains: the only
+    /// windows whose supplemental hidden hints a pair projection can read.
+    pub(super) fn leaf_windows(&self) -> impl Iterator<Item = &WindowId> + '_ {
+        self.source.leaves.keys().chain(self.target.leaves.keys())
+    }
+
     #[must_use]
     pub(super) fn source_key(&self) -> DomainKey {
         self.source_domain.key()

@@ -91,7 +91,13 @@ impl WorldLayout {
         // A clean but minimum-infeasible fitted topology declines too. A
         // projection failure is not infeasibility and falls through to the
         // normal validation gates.
-        if fitted_topology_is_min_infeasible(domain, &tree, &links, observed) {
+        if fitted_topology_is_min_infeasible(
+            domain,
+            &tree,
+            &links,
+            observed,
+            &self.hidden_tiled_hints,
+        ) {
             return Err(fit(FitDeclineReason::MinInfeasible, 0));
         }
 
@@ -145,10 +151,11 @@ impl WorldLayout {
             return Err(commit_failed());
         }
 
-        let hints: BTreeMap<WindowId, WindowSizeHints> = observed
+        let mut hints: BTreeMap<WindowId, WindowSizeHints> = observed
             .iter()
             .map(|entry| (entry.window.clone(), entry.hints))
             .collect();
+        self.merge_hidden_tiled_hints_for(&mut hints, windows.keys());
 
         // One candidate, built with the existing constructor semantics; no
         // output/workspace identity is copied from links into stored state.
@@ -244,9 +251,13 @@ fn fitted_topology_is_min_infeasible(
     tree: &Node,
     links: &[WindowLink],
     observed: &[EngineWindow],
+    hidden_tiled_hints: &BTreeMap<WindowId, WindowSizeHints>,
 ) -> bool {
-    let by_window: BTreeMap<&WindowId, WindowSizeHints> =
-        observed.iter().map(|w| (&w.window, w.hints)).collect();
+    let by_window = super::state::build_hints(
+        observed.iter().map(|w| (w.window.clone(), w.hints)),
+        hidden_tiled_hints,
+        links.iter().map(|link| &link.window),
+    );
     let by_leaf: BTreeMap<&NodeId, &WindowId> =
         links.iter().map(|l| (&l.leaf, &l.window)).collect();
     let resolve = |leaf: &NodeId| {

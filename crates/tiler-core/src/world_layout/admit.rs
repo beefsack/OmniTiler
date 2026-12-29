@@ -215,10 +215,11 @@ impl WorldLayout {
         let mut candidate = original.clone();
 
         let policy = self.policy.as_ref();
-        let hints: BTreeMap<WindowId, WindowSizeHints> = observed
+        let mut hints: BTreeMap<WindowId, WindowSizeHints> = observed
             .iter()
             .map(|observed_entry| (observed_entry.window.clone(), observed_entry.hints))
             .collect();
+        self.merge_hidden_tiled_hints_for(&mut hints, candidate.leaves.keys());
 
         let mut admitted_leaf: Option<NodeId> = None;
         let mut geometry: Vec<DesiredGeometry> = Vec::new();

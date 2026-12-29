@@ -322,10 +322,18 @@ impl WorldLayout {
 
         // Carried-order fresh admissions with global evolving anchor
         // `(adomain, aleaf)` and shared node IDs / counter.
-        let hints_all: BTreeMap<WindowId, WindowSizeHints> = observed
+        let mut hints_all: BTreeMap<WindowId, WindowSizeHints> = observed
             .iter()
             .map(|entry| (entry.window.clone(), entry.hints))
             .collect();
+        self.merge_hidden_tiled_hints_for(
+            &mut hints_all,
+            candidate
+                .source
+                .leaves
+                .keys()
+                .chain(candidate.target.leaves.keys()),
+        );
         let mut adomain = original_focus_domain.clone();
         let mut aleaf = original_focus_leaf.clone();
         let hypr = self.config.fresh_placement == FreshPlacement::CursorOutputCursorClosest;

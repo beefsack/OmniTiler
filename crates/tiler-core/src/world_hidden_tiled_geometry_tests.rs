@@ -2055,3 +2055,1013 @@ fn suppressed_capacity_victims_stay_parked_until_reveal() {
         "peer3 publishes a tile frame: {r:?}"
     );
 }
+
+// --- Matched live hints (2026-12-30 witness, hidden-tiles-live) ---
+// Live minima: Files peers 360x294, Calendar 360x600, on a 1280x800
+// output (work area inset 8 => domain 8,40,1264,752). Sending Calendar
+// to the hidden Files destination must plan the tile it will have on
+// reveal (live reveal: 360x372); the live issuing plan gave 360x600
+// because suppressed peers' hints did not reach the projection.
+fn matched_hints(window: &str) -> WindowSizeHints {
+    let (min_w, min_h) = match window {
+        "cal" => (360, 600),
+        "files1" | "files2" | "files3" => (360, 294),
+        _ => return WindowSizeHints::none(),
+    };
+    WindowSizeHints {
+        min_w: Some(min_w),
+        min_h: Some(min_h),
+        max_w: None,
+        max_h: None,
+    }
+}
+
+fn matched_fact(window: &str, hidden: bool) -> WindowFact {
+    let mut fact = sfact(window, "out-a", 0);
+    fact.hints = Some(matched_hints(window));
+    // Live native frames (witness inputs), replacing the bogus 40x90
+    // synthetic rects; retained-tree sends do not refit to them.
+    fact.rect = Some(match window {
+        "cal" => rect(644, 200, 628, 600),
+        "files1" => rect(8, 40, 628, 752),
+        "files2" => rect(644, 40, 628, 372),
+        "files3" => rect(644, 420, 628, 372),
+        _ => rect(8, 40, 628, 752),
+    });
+    if hidden {
+        fact.visibility.visible = Some(false);
+        fact.visibility.suppression_owned = Some(true);
+        fact.host_hidden = Some(true);
+    }
+    fact
+}
+
+fn matched_visible() -> Vec<WindowFact> {
+    ["cal", "source-peer", "files1", "files2", "files3"]
+        .into_iter()
+        .map(|w| matched_fact(w, false))
+        .collect()
+}
+
+fn matched_dest_hidden() -> Vec<WindowFact> {
+    ["cal", "source-peer", "files1", "files2", "files3"]
+        .into_iter()
+        .map(|w| matched_fact(w, w.starts_with("files")))
+        .collect()
+}
+
+fn matched_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    focused: &str,
+) -> WorldReportV4 {
+    let mut r = report(seq, windows, command_seq, command, focused);
+    r.screens[0].full_rect = Some(rect(0, 0, 1280, 800));
+    r.screens[0].work_area = Some(rect(0, 32, 1280, 768));
+    r
+}
+
+fn build_matched_hidden_dest() -> (WorldEngine, u64, String, String) {
+    let mut engine = engine_with_caps(caps_both());
+    let boot = accepted(
+        &mut engine,
+        &matched_report(1, matched_visible(), None, None, "cal"),
+    );
+    let source = row(&boot, "cal").workspace.clone();
+    let dest = ring_ids(&boot, "out-a")[1].clone();
+    let mut seq = 2u64;
+    for id in ["files1", "files2", "files3"] {
+        let sent = accepted(
+            &mut engine,
+            &matched_report(
+                seq,
+                matched_visible(),
+                Some(seq),
+                Some(send_numbered(id, false)),
+                id,
+            ),
+        );
+        assert_eq!(row(&sent, id).workspace, dest, "send {id} to dest");
+        let mut seen = matched_report(seq + 1, matched_visible(), None, None, "cal");
+        if let Some(transfer) = sent
+            .transfers
+            .iter()
+            .find(|t| t.kind == crate::world_report::TransferKind::Window(WindowId(id.to_owned())))
+        {
+            seen.member_attempts
+                .push(proving_attempt(&transfer.operation_id, id, &source, &dest));
+        }
+        accepted(&mut engine, &seen);
+        seq += 2;
+    }
+    // View destination and settle with files3 focused (the anchor the
+    // Calendar insertion will split), then switch home and hide it.
+    let select = |ws: &str| WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ws.to_owned()),
+    };
+    accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            matched_visible(),
+            Some(seq),
+            Some(select(&dest)),
+            "files3",
+        ),
+    );
+    seq += 1;
+    for _ in 0..2 {
+        accepted(
+            &mut engine,
+            &matched_report(seq, matched_visible(), None, None, "files3"),
+        );
+        seq += 1;
+    }
+    accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            matched_visible(),
+            Some(seq),
+            Some(select(&source)),
+            "cal",
+        ),
+    );
+    seq += 1;
+    for _ in 0..2 {
+        accepted(
+            &mut engine,
+            &matched_report(seq, matched_dest_hidden(), None, None, "cal"),
+        );
+        seq += 1;
+    }
+    (engine, seq, source, dest)
+}
+
+/// Reveal frames on the 8,40,1264,752 domain for this fixture's
+/// send-built tree (three columns, the third split files3/cal). The
+/// live tree was nested (files1 | files2 over files3/cal) with
+/// 528/728 shares; send insertions never refit orientation/shares
+/// from native rects, so exact live coordinates are not reachable
+/// here without seeding topology. Cal's tile is live-shaped though:
+/// 372 high, below its 600 minimum, at issue and on reveal.
+fn matched_reveal_frames() -> [(&'static str, Rect); 4] {
+    [
+        ("files1", rect(8, 40, 360, 752)),
+        ("files2", rect(376, 40, 360, 752)),
+        ("files3", rect(744, 40, 528, 372)),
+        ("cal", rect(744, 420, 528, 372)),
+    ]
+}
+
+fn run_matched_send(
+    follow: bool,
+    issue_windows: Vec<WindowFact>,
+    reveal_windows: Vec<WindowFact>,
+) -> (
+    crate::world_report::WorldReplyV4,
+    crate::world_report::WorldReplyV4,
+) {
+    let (mut engine, seq, source, dest) = build_matched_hidden_dest();
+    let issue = accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            issue_windows,
+            Some(seq),
+            Some(send_numbered("cal", follow)),
+            "cal",
+        ),
+    );
+    let mut seen = matched_report(seq + 1, reveal_windows, None, None, "cal");
+    if let Some(transfer) = issue
+        .transfers
+        .iter()
+        .find(|t| t.kind == crate::world_report::TransferKind::Window(WindowId("cal".to_owned())))
+    {
+        seen.member_attempts.push(proving_attempt(
+            &transfer.operation_id,
+            "cal",
+            &source,
+            &dest,
+        ));
+    }
+    let reveal = accepted(&mut engine, &seen);
+    (issue, reveal)
+}
+
+fn assert_matched_exact(
+    issue: &crate::world_report::WorldReplyV4,
+    reveal: &crate::world_report::WorldReplyV4,
+    follow: bool,
+) {
+    let cal_frame = rect(744, 420, 528, 372);
+    let issue_row = row(issue, "cal");
+    let issue_frame = issue_row
+        .effective_frame
+        .or(issue_row.allocation)
+        .expect("issuing cal plan frame");
+    assert_eq!(
+        issue_frame, cal_frame,
+        "follow={follow}: issuing cal frame equals the reveal oracle (live witness issue was 360x600 at [912,192])"
+    );
+    assert!(
+        !issue_row.floating,
+        "follow={follow}: cal tiles at issue: {issue_row:?}"
+    );
+    assert_eq!(
+        issue_row.float_origin, None,
+        "follow={follow}: no capacity float at issue"
+    );
+    if follow {
+        let frozen = issue
+            .focus_request
+            .as_ref()
+            .expect("follow focus")
+            .after_shown
+            .as_ref()
+            .expect("frozen arrival")
+            .members
+            .iter()
+            .find(|m| m.win.0 == "cal")
+            .expect("cal frozen");
+        assert_eq!(
+            frozen.frame,
+            Some(cal_frame),
+            "follow: frozen cal tile matches issuing reply"
+        );
+    }
+    // Visible-tree oracle: exact live reveal frames for every tile.
+    // Cal's 372 height is below its 600 minimum: with every peer
+    // visible the minima are jointly infeasible and projection stays
+    // proportional, never a capacity float.
+    for (id, frame) in matched_reveal_frames() {
+        let r = row(reveal, id);
+        assert_eq!(
+            r.effective_frame,
+            Some(frame),
+            "follow={follow}: reveal {id} frame"
+        );
+        assert!(
+            !r.floating,
+            "follow={follow}: reveal {id} tiles, not capacity-floated: {r:?}"
+        );
+        assert_eq!(r.float_origin, None, "follow={follow}: reveal {id} origin");
+    }
+}
+
+#[test]
+fn matched_live_hints_send_follow_plan_survives_reveal() {
+    let (issue, reveal) = run_matched_send(true, matched_dest_hidden(), matched_visible());
+    assert_matched_exact(&issue, &reveal, true);
+}
+
+#[test]
+fn matched_live_hints_send_stay_plan_survives_reveal() {
+    let (issue, reveal) = run_matched_send(false, matched_dest_hidden(), matched_visible());
+    assert_matched_exact(&issue, &reveal, false);
+}
+
+/// No hints (`None`) on the hidden facts at issue: classification
+/// holds an ordinary tiled window with unknown hints
+/// (`window_classify`: `fact.hints.is_none()` holds absent a proven
+/// float membership), so the held lane yields no supplemental entry
+/// and the issuing plan falls back to the pre-fix shape (live:
+/// 360x600-class tile at y=192) - class parity with the visible lane,
+/// which also keeps held windows out of managed geometry. The reveal
+/// oracle still applies its own hints once readable. Distinct from a
+/// readable declared-empty fact (`Some(WindowSizeHints::none())`),
+/// which is not held and merges learned minima; see
+/// `learned_floor_from_production_report_moves_hidden_plan`.
+#[test]
+fn matched_missing_hidden_hints_fall_back_at_issue_only() {
+    let mut issue_windows = matched_dest_hidden();
+    for fact in &mut issue_windows {
+        if fact.window.0.starts_with("files") {
+            fact.hints = None;
+        }
+    }
+    let (issue, reveal) = run_matched_send(true, issue_windows, matched_visible());
+    let issue_frame = row(&issue, "cal")
+        .effective_frame
+        .or(row(&issue, "cal").allocation)
+        .expect("issue cal");
+    assert_eq!(
+        issue_frame,
+        rect(644, 192, 628, 600),
+        "no-hints issue reproduces the live baseline shape"
+    );
+    assert_eq!(
+        row(&reveal, "cal").effective_frame,
+        Some(rect(744, 420, 528, 372)),
+        "reveal oracle unchanged"
+    );
+    assert_suppressed_rows(&issue, &["files1", "files2", "files3"]);
+}
+
+/// Learned minima merge into hidden entries exactly like visible ones:
+/// Production-path learned floor with a readable declared-empty fact:
+/// files1 proves a 500px floor while visible (accepted frame attempt
+/// growing past its 360px tile, learned by `settle_frames`), then the
+/// destination hides and files1 reports declared-empty hints
+/// (`Some(WindowSizeHints::none())`, not held). The learned floor must
+/// merge into the hidden supplemental entry exactly like the visible
+/// reveal, moving the issuing send plan. A `hints = None` hidden
+/// report in between proves the held nuance: classification holds the
+/// ordinary tiled leaf, so no entry is built for that report either.
+#[test]
+fn learned_floor_from_production_report_moves_hidden_plan() {
+    let (mut engine, mut seq, source, dest) = build_matched_hidden_dest();
+    let select = |ws: &str| WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ws.to_owned()),
+    };
+    // View the destination so files1 is visible and eligible to learn.
+    // Focus files3 there, matching the builder's dest anchor for the
+    // later Calendar insertion.
+    accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            matched_visible(),
+            Some(seq),
+            Some(select(&dest)),
+            "files3",
+        ),
+    );
+    seq += 1;
+    // Prove growth: core asked for the 360px tile, the app held 500px.
+    let grown = rect(8, 40, 500, 752);
+    let mut learn_windows = matched_visible();
+    for fact in &mut learn_windows {
+        if fact.window.0 == "files1" {
+            fact.rect = Some(grown);
+        }
+    }
+    let mut learn_report = matched_report(seq, learn_windows, None, None, "files3");
+    learn_report.monotonic_ms = 1000;
+    learn_report.frames = vec![crate::world_report::FrameAttempt {
+        window: WindowId("files1".to_owned()),
+        target: rect(8, 40, 360, 752),
+        disposition: crate::world_report::FrameSetter::Accepted,
+        readback: Some(grown),
+        dpi_before: None,
+        dpi_after: None,
+        attempt_id: 9000 + seq,
+        attempt_ms: Some(1000),
+        purpose: crate::world_report::FramePurpose::Layout,
+    }];
+    accepted(&mut engine, &learn_report);
+    seq += 1;
+    let learned = engine
+        .world
+        .settlement
+        .learned_mins
+        .get(&WindowId("files1".to_owned()))
+        .copied()
+        .expect("production settle_frames learned a floor for files1");
+    assert_eq!(learned.min_w, Some(500), "learned from the visible report");
+    // Switch home and hide the destination; from here files1 reports
+    // readable declared-empty hints (no declared floor of its own).
+    let declared_empty = |hidden: bool| {
+        let mut facts = if hidden {
+            matched_dest_hidden()
+        } else {
+            matched_visible()
+        };
+        for fact in &mut facts {
+            if fact.window.0 == "files1" {
+                fact.hints = Some(WindowSizeHints::none());
+            }
+        }
+        facts
+    };
+    accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            declared_empty(false),
+            Some(seq),
+            Some(select(&source)),
+            "cal",
+        ),
+    );
+    seq += 1;
+    for _ in 0..2 {
+        accepted(
+            &mut engine,
+            &matched_report(seq, declared_empty(true), None, None, "cal"),
+        );
+        seq += 1;
+    }
+    // Held nuance: hints=None on the hidden ordinary tiled leaf is
+    // held by classification, so it builds no supplemental entry.
+    let mut held_windows = declared_empty(true);
+    for fact in &mut held_windows {
+        if fact.window.0 == "files1" {
+            fact.hints = None;
+        }
+    }
+    accepted(
+        &mut engine,
+        &matched_report(seq, held_windows, None, None, "cal"),
+    );
+    seq += 1;
+    let held = engine
+        .world
+        .staged
+        .derived
+        .get(&WindowId("files1".to_owned()))
+        .copied()
+        .expect("files1 classified in the held report");
+    assert!(
+        held.hold,
+        "hints=None holds an ordinary tiled leaf: {held:?}"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .learned_mins
+            .contains_key(&WindowId("files1".to_owned())),
+        "hidden reports cannot disprove the learned floor"
+    );
+    // Issue the send with the readable declared-empty hidden fact.
+    let issue = accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            declared_empty(true),
+            Some(seq),
+            Some(send_numbered("cal", true)),
+            "cal",
+        ),
+    );
+    let issue_frame = row(&issue, "cal").effective_frame.expect("issue cal");
+    assert_eq!(
+        issue_frame,
+        rect(884, 420, 388, 372),
+        "production-learned 500px floor squeezes the cal column at issue"
+    );
+    assert_suppressed_rows(&issue, &["files1", "files2", "files3"]);
+    let mut seen = matched_report(seq + 1, declared_empty(false), None, None, "cal");
+    if let Some(transfer) = issue
+        .transfers
+        .iter()
+        .find(|t| t.kind == crate::world_report::TransferKind::Window(WindowId("cal".to_owned())))
+    {
+        seen.member_attempts.push(proving_attempt(
+            &transfer.operation_id,
+            "cal",
+            &source,
+            &dest,
+        ));
+    }
+    let reveal = accepted(&mut engine, &seen);
+    assert_eq!(
+        row(&reveal, "cal").effective_frame,
+        Some(issue_frame),
+        "learned-floor issue frame must survive reveal"
+    );
+}
+
+fn matched_with_files1_min(min_w: i32, hidden_dest: bool) -> Vec<WindowFact> {
+    let mut facts = if hidden_dest {
+        matched_dest_hidden()
+    } else {
+        matched_visible()
+    };
+    for fact in &mut facts {
+        if fact.window.0 == "files1" {
+            fact.hints = Some(WindowSizeHints {
+                min_w: Some(min_w),
+                min_h: Some(294),
+                max_w: None,
+                max_h: None,
+            });
+        }
+    }
+    facts
+}
+
+/// Changed hidden hints are picked up by the NEXT plan (a second
+/// stay-send into the still-hidden destination) with no frame write
+/// to any hidden row, and the new plan is the reveal oracle.
+fn second_send_frame(files1_min_w: i32) -> Rect {
+    let (mut engine, seq, source, dest) = build_matched_hidden_dest();
+    let first = accepted(
+        &mut engine,
+        &matched_report(
+            seq,
+            matched_dest_hidden(),
+            Some(seq),
+            Some(send_numbered("cal", false)),
+            "cal",
+        ),
+    );
+    let mut second_windows = matched_with_files1_min(files1_min_w, true);
+    for fact in &mut second_windows {
+        if fact.window.0 == "cal" {
+            fact.visibility.visible = Some(false);
+            fact.visibility.suppression_owned = Some(true);
+            fact.host_hidden = Some(true);
+        }
+    }
+    let mut second_report = matched_report(
+        seq + 1,
+        second_windows,
+        Some(seq + 1),
+        Some(send_numbered("source-peer", false)),
+        "source-peer",
+    );
+    if let Some(transfer) = first
+        .transfers
+        .iter()
+        .find(|t| t.kind == crate::world_report::TransferKind::Window(WindowId("cal".to_owned())))
+    {
+        second_report.member_attempts.push(proving_attempt(
+            &transfer.operation_id,
+            "cal",
+            &source,
+            &dest,
+        ));
+    }
+    let issue = accepted(&mut engine, &second_report);
+    assert_suppressed_rows(&issue, &["files1", "files2", "files3", "cal"]);
+    let issue_frame = row(&issue, "source-peer")
+        .effective_frame
+        .or(row(&issue, "source-peer").allocation)
+        .expect("second issue frame");
+    let mut reveal_report = matched_report(
+        seq + 2,
+        matched_with_files1_min(files1_min_w, false),
+        None,
+        None,
+        "source-peer",
+    );
+    if let Some(transfer) = issue.transfers.iter().find(|t| {
+        t.kind == crate::world_report::TransferKind::Window(WindowId("source-peer".to_owned()))
+    }) {
+        reveal_report.member_attempts.push(proving_attempt(
+            &transfer.operation_id,
+            "source-peer",
+            &source,
+            &dest,
+        ));
+    }
+    let reveal = accepted(&mut engine, &reveal_report);
+    assert_eq!(
+        row(&reveal, "source-peer").effective_frame,
+        Some(issue_frame),
+        "second-send plan survives reveal at min_w={files1_min_w}"
+    );
+    issue_frame
+}
+
+#[test]
+fn matched_changed_hidden_hints_replan_next_send_without_hidden_writes() {
+    let baseline = second_send_frame(360);
+    let changed = second_send_frame(500);
+    assert_ne!(
+        baseline, changed,
+        "changed hidden hint must move the next hidden-endpoint plan"
+    );
+}
+
+/// Display reproject while the destination stays hidden: the send is
+/// issued at a shrunk display and the issuing tile must equal the
+/// reveal oracle at the new bounds (and differ from the old bounds).
+#[test]
+fn matched_display_shrink_reprojects_hidden_dest_plan() {
+    let (mut engine, seq, source, dest) = build_matched_hidden_dest();
+    let small =
+        |s: u64, windows: Vec<WindowFact>, cmd_seq: Option<u64>, command: Option<WorldCommand>| {
+            let mut r = matched_report(s, windows, cmd_seq, command, "cal");
+            r.screens[0].full_rect = Some(rect(0, 0, 800, 600));
+            r.screens[0].work_area = Some(rect(0, 32, 800, 568));
+            r
+        };
+    let issue = accepted(
+        &mut engine,
+        &small(
+            seq,
+            matched_dest_hidden(),
+            Some(seq),
+            Some(send_numbered("cal", true)),
+        ),
+    );
+    let issue_frame = row(&issue, "cal").effective_frame.expect("issue cal");
+    assert_suppressed_rows(&issue, &["files1", "files2", "files3"]);
+    let mut seen = small(seq + 1, matched_visible(), None, None);
+    if let Some(transfer) = issue
+        .transfers
+        .iter()
+        .find(|t| t.kind == crate::world_report::TransferKind::Window(WindowId("cal".to_owned())))
+    {
+        seen.member_attempts.push(proving_attempt(
+            &transfer.operation_id,
+            "cal",
+            &source,
+            &dest,
+        ));
+    }
+    let reveal = accepted(&mut engine, &seen);
+    assert_eq!(
+        row(&reveal, "cal").effective_frame,
+        Some(issue_frame),
+        "shrunk-display issue survives reveal"
+    );
+    assert_ne!(
+        issue_frame,
+        rect(744, 420, 528, 372),
+        "new bounds must reproject the tile"
+    );
+}
+
+/// Bounds-driven capacity parity: at a display too small for the plain
+/// three-tile tree, hidden limited peers park as suppressed capacity
+/// floats at issue and restore as visible capacity floats at reveal -
+/// the same victim set as the no-hints visible reveal. This parity is
+/// driven by the tiny bounds, not by hints: minimum overconstraint
+/// alone never selects victims (B6, the plain-project failure does,
+/// and the hinted allocator keeps base sizes when minima are
+/// infeasible), so hints neither cause nor prevent eviction here.
+fn tiny_capacity_victims(
+    limited: bool,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    use crate::world_report::FloatOrigin;
+    let (mut engine, seq, _, dest) = build_matched_hidden_dest();
+    let dest_key = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(dest.clone()),
+    };
+    let tint = |facts: &mut Vec<WindowFact>| {
+        if !limited {
+            for fact in facts.iter_mut() {
+                if fact.window.0.starts_with("files") {
+                    fact.hints = Some(WindowSizeHints::none());
+                }
+            }
+        }
+    };
+    let mut partial = matched_dest_hidden();
+    partial[2].visibility.visible = Some(true);
+    partial[2].visibility.suppression_owned = Some(false);
+    partial[2].host_hidden = Some(false);
+    tint(&mut partial);
+    let mut select_report = matched_report(
+        seq,
+        partial.clone(),
+        Some(seq),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(dest.clone()),
+        }),
+        "files1",
+    );
+    select_report.screens[0].full_rect = Some(rect(0, 0, 24, 24));
+    select_report.screens[0].work_area = Some(rect(0, 0, 24, 24));
+    let selected = accepted(&mut engine, &select_report);
+    assert_suppressed_rows(&selected, &["files2", "files3"]);
+    let mut parked = std::collections::BTreeSet::new();
+    for id in ["files1", "files2", "files3"] {
+        if engine
+            .world
+            .layout()
+            .is_capacity_float(&dest_key, &WindowId(id.to_owned()))
+        {
+            parked.insert(id.to_owned());
+        }
+    }
+    let mut revealed = matched_visible();
+    tint(&mut revealed);
+    let mut reveal_report = matched_report(seq + 1, revealed, None, None, "files1");
+    reveal_report.screens[0].full_rect = Some(rect(0, 0, 24, 24));
+    reveal_report.screens[0].work_area = Some(rect(0, 0, 24, 24));
+    let reveal = accepted(&mut engine, &reveal_report);
+    let mut victims = std::collections::BTreeSet::new();
+    for id in ["files1", "files2", "files3"] {
+        let r = row(&reveal, id);
+        if r.floating {
+            assert_eq!(
+                r.float_origin,
+                Some(FloatOrigin::Capacity),
+                "{id} capacity origin at reveal (limited={limited})"
+            );
+            assert_eq!(r.allocation, None, "{id} takes no tile slot at reveal");
+            victims.insert(id.to_owned());
+        }
+    }
+    (parked, victims)
+}
+
+#[test]
+fn matched_capacity_victims_bounds_driven_parity_hidden_vs_visible() {
+    let (parked_limited, victims_limited) = tiny_capacity_victims(true);
+    let (parked_plain, victims_plain) = tiny_capacity_victims(false);
+    assert!(!victims_limited.is_empty(), "tiny tree must evict someone");
+    assert_eq!(
+        parked_limited, parked_plain,
+        "parked capacity set at issue: limited vs no-hints"
+    );
+    assert_eq!(
+        victims_limited, victims_plain,
+        "reveal capacity victims: limited vs no-hints visible oracle"
+    );
+    assert_eq!(
+        parked_limited, victims_limited,
+        "parked victims restore as the same visible capacity floats"
+    );
+}
+
+/// Cross-output migration flight must keep planning the visible tile
+/// with its still-hidden limited peers' hints: the frame issued in
+/// the migration command's own reply (destination layout, while the
+/// native facts still report the stale source output) must equal the
+/// frame on every later in-flight report, the settled arrival with
+/// the peers still hidden, and the final all-visible reveal. The
+/// all-visible pre-migration frames are the oracle, so a hint drop
+/// during flight (visible tile widened to a plain third) fails at
+/// issue even though arrival/reveal would re-plan correctly.
+#[test]
+fn migration_flight_hidden_hints_plan_matches_settled_and_reveal() {
+    // Two matched 1280x800 outputs: out-b at x=1280, same work area
+    // shape, so destination tiles are the source tiles rebased +1280.
+    fn mig_report(
+        seq: u64,
+        windows: Vec<WindowFact>,
+        command_seq: Option<u64>,
+        command: Option<WorldCommand>,
+        focused: &str,
+    ) -> WorldReportV4 {
+        let mut r = matched_report(seq, windows, command_seq, command, focused);
+        let mut b = screen("out-b", 1280);
+        b.full_rect = Some(rect(1280, 0, 1280, 800));
+        b.work_area = Some(rect(1280, 32, 1280, 768));
+        r.screens.push(b);
+        r
+    }
+    // files3 stays visible; files1/files2 are the hidden limited peers.
+    // files3 is the unpinned remainder of the tree (528px beside the two
+    // 360px-pinned peers), so dropping either hidden lane widens it
+    // observably instead of being masked by the visible tile's own floor.
+    let files_state = |hidden_peers: bool, on_b: bool| {
+        let mut facts = matched_visible();
+        for f in &mut facts {
+            let id = f.window.0.clone();
+            if hidden_peers && (id == "files1" || id == "files2") {
+                f.visibility.visible = Some(false);
+                f.visibility.suppression_owned = Some(true);
+                f.host_hidden = Some(true);
+            }
+            if on_b && id.starts_with("files") {
+                f.output = Some(OutputId("out-b".to_owned()));
+                if let Some(r) = &mut f.rect {
+                    r.x += 1280;
+                }
+            }
+        }
+        facts
+    };
+    let mut engine = engine_with_caps(caps_both());
+    let boot = accepted(
+        &mut engine,
+        &mig_report(1, matched_visible(), None, None, "cal"),
+    );
+    let source = row(&boot, "cal").workspace.clone();
+    let dest = ring_ids(&boot, "out-a")[1].clone();
+    let mut seq = 2u64;
+    for id in ["files1", "files2", "files3"] {
+        let sent = accepted(
+            &mut engine,
+            &mig_report(
+                seq,
+                matched_visible(),
+                Some(seq),
+                Some(send_numbered(id, false)),
+                id,
+            ),
+        );
+        assert_eq!(row(&sent, id).workspace, dest, "send {id} to dest");
+        let mut seen = mig_report(seq + 1, matched_visible(), None, None, "cal");
+        if let Some(transfer) = sent
+            .transfers
+            .iter()
+            .find(|t| t.kind == crate::world_report::TransferKind::Window(WindowId(id.to_owned())))
+        {
+            seen.member_attempts
+                .push(proving_attempt(&transfer.operation_id, id, &source, &dest));
+        }
+        accepted(&mut engine, &seen);
+        seq += 2;
+    }
+    let select = |ws: &str| WorldCommand::SelectWorkspace {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(ws.to_owned()),
+    };
+    accepted(
+        &mut engine,
+        &mig_report(
+            seq,
+            matched_visible(),
+            Some(seq),
+            Some(select(&dest)),
+            "files3",
+        ),
+    );
+    seq += 1;
+    let mut settled_visible = None;
+    for _ in 0..2 {
+        settled_visible = Some(accepted(
+            &mut engine,
+            &mig_report(seq, matched_visible(), None, None, "files3"),
+        ));
+        seq += 1;
+    }
+    // Same-topology all-visible oracle on out-a.
+    let settled_visible = settled_visible.expect("settled visible reports");
+    let pre: std::collections::BTreeMap<String, Rect> = ["files1", "files2", "files3"]
+        .iter()
+        .map(|id| {
+            (
+                id.to_string(),
+                row(&settled_visible, id)
+                    .effective_frame
+                    .expect("oracle tile"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pre["files3"].w, 528,
+        "visible oracle leaves files3 the 528px remainder beside the two 360px-pinned peers"
+    );
+    let rebased = |id: &str| Rect {
+        x: pre[id].x + 1280,
+        ..pre[id]
+    };
+    // Hide the limited peers; the visible tile must already plan with
+    // their hints pre-migration (same topology, source output). Each
+    // publish plans afresh from the current hints - no issued frame is
+    // reused - so a dropped hidden hint widens files3 on this report.
+    for _ in 0..2 {
+        let hidden_reply = accepted(
+            &mut engine,
+            &mig_report(seq, files_state(true, false), None, None, "files3"),
+        );
+        seq += 1;
+        assert_eq!(
+            row(&hidden_reply, "files3").effective_frame,
+            Some(pre["files3"]),
+            "pre-migration hidden-hint plan equals the visible oracle"
+        );
+        assert_suppressed_rows(&hidden_reply, &["files1", "files2"]);
+    }
+    // Issue the cross-output migration. The reply must carry the
+    // actual Migration flight and the visible tile's target frame on
+    // the destination output. This publish also plans afresh.
+    let (outcome, dispositions) = engine.handle_report(
+        &mig_report(
+            seq,
+            files_state(true, false),
+            Some(seq),
+            Some(WorldCommand::MigrateWorkspace {
+                source_output: OutputId("out-a".to_owned()),
+                target_output: OutputId("out-b".to_owned()),
+                workspace: WorkspaceId(dest.clone()),
+            }),
+            "files3",
+        ),
+        &[],
+    );
+    let issued = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("migration must accept, got {other:?}"),
+    };
+    assert!(
+        dispositions.iter().any(|d| matches!(
+            d.disposition,
+            crate::world_report::CommandDisposition::Executed(_)
+        )),
+        "migration must execute, got {dispositions:?}"
+    );
+    seq += 1;
+    let migration = issued
+        .transfers
+        .iter()
+        .find(|t| matches!(t.kind, crate::world_report::TransferKind::Migration))
+        .expect("issuing reply retains the migration flight");
+    assert_eq!(migration.target_output, OutputId("out-b".to_owned()));
+    let issue_frame = row(&issued, "files3")
+        .effective_frame
+        .expect("visible tile gets a migration target frame");
+    assert_eq!(
+        row(&issued, "files3").output,
+        OutputId("out-b".to_owned()),
+        "issued frame is on the destination output, not the stale source"
+    );
+    assert_eq!(
+        row(&issued, "files3").workspace,
+        migration.target_workspace,
+        "visible tile homes on the migration target workspace at issue"
+    );
+    assert_eq!(
+        issue_frame,
+        rebased("files3"),
+        "issued migration target frame equals the hinted reveal oracle rebased to out-b"
+    );
+    assert_suppressed_rows(&issued, &["files1", "files2"]);
+    let proving = |window: &str| crate::world_report::MemberAttempt {
+        operation_id: migration.operation_id.clone(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: migration.target_workspace.clone(),
+        disposition: crate::world_report::FrameSetter::Accepted.into(),
+        pre: Some(crate::world_report::WorkspaceRef::Logical {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(dest.clone()),
+        }),
+        post: Some(crate::world_report::WorkspaceRef::Logical {
+            output: OutputId("out-b".to_owned()),
+            workspace: WorkspaceId(migration.target_workspace.clone()),
+        }),
+        attempt_ms: 7,
+    };
+    // In flight: native facts still report the stale source output
+    // (files_state(true, false)) while peers stay hidden. The flight
+    // and the hinted target frame must survive unchanged; each publish
+    // plans afresh, so a dropped hint or dropped suppressed peer
+    // widens files3 here rather than reusing the issued frame.
+    for _ in 0..2 {
+        let inflight = accepted(
+            &mut engine,
+            &mig_report(seq, files_state(true, false), None, None, "files3"),
+        );
+        seq += 1;
+        assert!(
+            inflight.transfers.iter().any(|t| {
+                matches!(t.kind, crate::world_report::TransferKind::Migration)
+                    && t.operation_id == migration.operation_id
+                    && t.target_output == OutputId("out-b".to_owned())
+            }),
+            "migration flight retained in flight: {:?}",
+            inflight.transfers
+        );
+        assert_eq!(
+            row(&inflight, "files3").output,
+            OutputId("out-b".to_owned()),
+            "in-flight row still targets the destination output despite stale source facts"
+        );
+        assert_eq!(
+            row(&inflight, "files3").effective_frame,
+            Some(issue_frame),
+            "in-flight frame equals the issued migration target frame"
+        );
+        assert_suppressed_rows(&inflight, &["files1", "files2"]);
+    }
+    // Settled arrival: facts now report out-b, peers still hidden,
+    // with proving attempts for every migrating member.
+    let mut arrival = mig_report(seq, files_state(true, true), None, None, "files3");
+    arrival.member_attempts = ["files1", "files2", "files3"]
+        .iter()
+        .map(|w| proving(w))
+        .collect();
+    let arrived = accepted(&mut engine, &arrival);
+    seq += 1;
+    assert_eq!(
+        row(&arrived, "files3").effective_frame,
+        Some(issue_frame),
+        "settled arrival (peers hidden) equals the issued migration frame"
+    );
+    assert_suppressed_rows(&arrived, &["files1", "files2"]);
+    // Reveal: same topology, all visible on out-b. Every tile must
+    // land on its rebased all-visible oracle, the visible tile
+    // included - no replan on reveal.
+    let mut reveal = mig_report(seq, files_state(false, true), None, None, "files3");
+    reveal.member_attempts = ["files1", "files2", "files3"]
+        .iter()
+        .map(|w| proving(w))
+        .collect();
+    let revealed = accepted(&mut engine, &reveal);
+    for id in ["files1", "files2", "files3"] {
+        assert_eq!(
+            row(&revealed, id).effective_frame,
+            Some(rebased(id)),
+            "reveal {id} frame equals its rebased oracle (same topology)"
+        );
+        assert!(
+            !row(&revealed, id).floating,
+            "reveal {id} tiles, not capacity-floated"
+        );
+    }
+    assert_eq!(
+        row(&revealed, "files3").effective_frame,
+        Some(issue_frame),
+        "reveal frame equals the issued migration frame: no hint-drop replan"
+    );
+}

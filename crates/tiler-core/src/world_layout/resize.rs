@@ -19,6 +19,7 @@ use super::observation::{
     domain_observed_known_match, domain_pointer_observation_matches, valid_observed_shapes,
 };
 use super::outcome::{LayoutFailure, PointerCornerResizeOutcome, ResizeOutcome};
+use super::pair_operation::hints_from_observed;
 use super::projection::{project_borrowed_geometry, sort_geometry};
 use super::state::{DomainLayout, WorldLayout};
 use super::topology::{collect_leaves, validate_domain_topology};
@@ -143,7 +144,8 @@ impl WorldLayout {
         let Some(tree) = candidate.tree.clone() else {
             return Err(refuse(RefusalKind::FocusMismatch));
         };
-        let hints = hints_from_observed(observed);
+        let hints =
+            hints_from_observed(observed, &self.hidden_tiled_hints, candidate.leaves.keys());
         let accepted_geometry = project_resize_geometry(key, &tree, &candidate, &hints)
             .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
 
@@ -369,7 +371,8 @@ impl WorldLayout {
             return Err(refuse(RefusalKind::MalformedTopology));
         }
 
-        let hints = hints_from_observed(observed);
+        let hints =
+            hints_from_observed(observed, &self.hidden_tiled_hints, candidate.leaves.keys());
         let accepted_geometry = project_resize_geometry(key, &tree, &candidate, &hints)
             .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
 
@@ -610,7 +613,8 @@ impl WorldLayout {
             return Err(refuse(RefusalKind::MalformedTopology));
         }
 
-        let hints = hints_from_observed(observed);
+        let hints =
+            hints_from_observed(observed, &self.hidden_tiled_hints, candidate.leaves.keys());
         let accepted_geometry = project_resize_geometry(key, &tree, &candidate, &hints)
             .ok_or_else(|| refuse(RefusalKind::MalformedTopology))?;
 
@@ -748,13 +752,6 @@ impl WorldLayout {
             },
         ))
     }
-}
-
-fn hints_from_observed(observed: &[ObservedWindow]) -> BTreeMap<WindowId, WindowSizeHints> {
-    observed
-        .iter()
-        .map(|entry| (entry.window.clone(), entry.hints))
-        .collect()
 }
 
 fn project_resize_geometry(

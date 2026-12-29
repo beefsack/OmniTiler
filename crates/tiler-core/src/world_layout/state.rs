@@ -8,6 +8,7 @@ use crate::policy::{LayoutPolicy, default_policy};
 #[cfg(test)]
 use crate::session::MinimizedSlot;
 use crate::session::{DomainKey, ExceptionFlags, ExceptionRecord};
+use crate::size_hints::WindowSizeHints;
 
 use super::group_alloc::GroupAllocator;
 use crate::size_hints::FixedSizePredicate;
@@ -42,6 +43,14 @@ pub(crate) struct WorldLayout {
     /// `fixed_tile_override` marker. Lifetime-keyed (like membership), so
     /// domain moves need no carry.
     pub(super) fixed_pins: BTreeSet<WindowId>,
+    /// Frame-scoped supplemental hints for owned-suppressed retained
+    /// tiled leaves: the current report's declared hints (with retained
+    /// learned minima merged by the transaction) for leaves project-owned
+    /// suppression hides this report. Refreshed by the transaction at
+    /// every staged-domain build; empty on hosts without owned state-neutral
+    /// level-triggered suppression and in direct layout use. Projection
+    /// input only: never observed geometry, membership, or authority.
+    pub(super) hidden_tiled_hints: BTreeMap<WindowId, WindowSizeHints>,
 }
 
 /// Layout configuration, owned once by [`WorldLayout`].
@@ -180,7 +189,29 @@ impl WorldLayout {
                 fresh_cursor: None,
             },
             fixed_pins: BTreeSet::new(),
+            hidden_tiled_hints: BTreeMap::new(),
         }
+    }
+
+    /// Replace the frame-scoped supplemental hints for owned-suppressed
+    /// retained tiled leaves (see the field). Transaction-owned: set from
+    /// the current report at restage, never persisted as layout truth.
+    pub(crate) fn set_hidden_tiled_hints(&mut self, hints: BTreeMap<WindowId, WindowSizeHints>) {
+        self.hidden_tiled_hints = hints;
+    }
+
+    /// Merge supplemental suppressed-leaf hints for `wanted` windows into
+    /// an observed hint map. Only `wanted` lifetimes are looked up, so a
+    /// per-domain caller never copies the global hidden map. Observed
+    /// (visible) entries win: a window present in observation keeps its
+    /// visible hints, and missing/held hidden facts simply have no entry,
+    /// resolving to no hints downstream exactly as visible.
+    pub(super) fn merge_hidden_tiled_hints_for<'w>(
+        &self,
+        hints: &mut BTreeMap<WindowId, WindowSizeHints>,
+        wanted: impl IntoIterator<Item = &'w WindowId>,
+    ) {
+        merge_hidden_hints(hints, &self.hidden_tiled_hints, wanted);
     }
 
     /// Select fixed-size float admission for subsequent admissions only.
@@ -257,7 +288,41 @@ impl WorldLayout {
                 floating_geometry: exception.floating_geometry,
             })
     }
+}
 
+/// Merge supplemental hints for `wanted` lifetimes into `hints`; existing
+/// (observed) entries win. Lookup is per wanted window, never a scan of
+/// the whole supplemental map.
+pub(super) fn merge_hidden_hints<'w>(
+    hints: &mut BTreeMap<WindowId, WindowSizeHints>,
+    hidden: &BTreeMap<WindowId, WindowSizeHints>,
+    wanted: impl IntoIterator<Item = &'w WindowId>,
+) {
+    if hidden.is_empty() {
+        return;
+    }
+    for window in wanted {
+        if !hints.contains_key(window)
+            && let Some(declared) = hidden.get(window)
+        {
+            hints.insert(window.clone(), *declared);
+        }
+    }
+}
+
+/// The one shared way to build a hint map from observed entries plus
+/// supplemental hidden entries scoped to `wanted` candidate lifetimes.
+pub(super) fn build_hints<'w>(
+    observed: impl IntoIterator<Item = (WindowId, WindowSizeHints)>,
+    hidden: &BTreeMap<WindowId, WindowSizeHints>,
+    wanted: impl IntoIterator<Item = &'w WindowId>,
+) -> BTreeMap<WindowId, WindowSizeHints> {
+    let mut hints: BTreeMap<WindowId, WindowSizeHints> = observed.into_iter().collect();
+    merge_hidden_hints(&mut hints, hidden, wanted);
+    hints
+}
+
+impl WorldLayout {
     /// Public minimize restore-slot snapshot, homed by the owning map key.
     #[cfg(test)]
     #[must_use]

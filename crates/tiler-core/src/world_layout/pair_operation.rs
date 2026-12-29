@@ -17,7 +17,7 @@ use super::observation::domain_observed_known_match;
 use super::outcome::PairOperationFailure;
 use super::pair::{PairAssemblyFailure, PairCandidate};
 use super::projection::{project_borrowed_geometry, sort_geometry};
-use super::state::WorldLayout;
+use super::state::{WorldLayout, build_hints};
 
 /// Borrowed geometry and observation context for one two-domain pair operation.
 #[derive(Debug, Clone, Copy)]
@@ -164,13 +164,18 @@ pub(super) fn pair_observed_known_match(
         && domain_observed_known_match(&target_key, &pair.target, &target_obs, fixed_admission)
 }
 
-pub(super) fn hints_from_observed(
+pub(super) fn hints_from_observed<'w>(
     observed: &[ObservedWindow],
+    hidden_tiled_hints: &BTreeMap<WindowId, WindowSizeHints>,
+    wanted: impl IntoIterator<Item = &'w WindowId>,
 ) -> BTreeMap<WindowId, WindowSizeHints> {
-    observed
-        .iter()
-        .map(|entry| (entry.window.clone(), entry.hints))
-        .collect()
+    build_hints(
+        observed
+            .iter()
+            .map(|entry| (entry.window.clone(), entry.hints)),
+        hidden_tiled_hints,
+        wanted,
+    )
 }
 
 pub(super) fn project_pair_geometry(

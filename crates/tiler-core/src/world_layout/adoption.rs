@@ -439,6 +439,7 @@ impl WorldLayout {
             Some(focus_leaf),
             None,
             FreshOutcomeKind::Converged,
+            &self.hidden_tiled_hints,
         )?;
         if let Some(slot) = self.domains.get_mut(key) {
             *slot = focused;
@@ -494,6 +495,7 @@ impl WorldLayout {
                 Some(focus_leaf),
                 None,
                 FreshOutcomeKind::SerialSeed,
+                &self.hidden_tiled_hints,
             )
             .ok_or(FreshDomainFailure::SeedFailed)?;
             if let Some(slot) = self.domains.get_mut(key) {
@@ -511,6 +513,7 @@ impl WorldLayout {
             focus_leaf,
             target.clone(),
             FreshOutcomeKind::SerialSeed,
+            &self.hidden_tiled_hints,
         ) {
             if let Some(slot) = self.domains.get_mut(key) {
                 *slot = focused;
@@ -592,11 +595,18 @@ fn observed_semantic(observed: &[EngineWindow]) -> Vec<ObservedWindow> {
     observed.iter().map(observed_window_from_engine).collect()
 }
 
-fn fresh_hints(observed: &[EngineWindow]) -> BTreeMap<WindowId, WindowSizeHints> {
-    observed
-        .iter()
-        .map(|entry| (entry.window.clone(), entry.hints))
-        .collect()
+fn fresh_hints<'w>(
+    observed: &[EngineWindow],
+    hidden_tiled_hints: &BTreeMap<WindowId, WindowSizeHints>,
+    wanted: impl IntoIterator<Item = &'w WindowId>,
+) -> BTreeMap<WindowId, WindowSizeHints> {
+    super::state::build_hints(
+        observed
+            .iter()
+            .map(|entry| (entry.window.clone(), entry.hints)),
+        hidden_tiled_hints,
+        wanted,
+    )
 }
 
 pub(super) fn domain_is_empty(domain: &DomainLayout) -> bool {
@@ -639,6 +649,7 @@ fn seed_placement(domain: &DomainLayout) -> Rect {
 /// `(focus_domain, focus_leaf)` pair, or `None` for a floored exception anchor)
 /// and any capacity float target. `None` means the projector refused; the
 /// caller decides whether that falls through or becomes a seed failure.
+#[allow(clippy::too_many_arguments)]
 fn project_anchor_result(
     key: &DomainKey,
     domain: &OutputDomain,
@@ -647,8 +658,9 @@ fn project_anchor_result(
     focus_leaf: Option<NodeId>,
     native_capacity_float: Option<WindowId>,
     kind: FreshOutcomeKind,
+    hidden_tiled_hints: &BTreeMap<WindowId, WindowSizeHints>,
 ) -> Option<FreshDomainOutcome> {
-    let hints = fresh_hints(observed);
+    let hints = fresh_hints(observed, hidden_tiled_hints, focused.leaves.keys());
     let geometry =
         project_retained_candidate(key, focused, domain.bounds, domain.gap, &hints, observed)?;
     Some(FreshDomainOutcome {

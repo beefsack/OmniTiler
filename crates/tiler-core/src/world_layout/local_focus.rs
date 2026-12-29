@@ -172,10 +172,11 @@ impl WorldLayout {
             return Err(refuse(RefusalKind::Unchanged));
         }
 
-        let hints: BTreeMap<WindowId, WindowSizeHints> = observed
+        let mut hints: BTreeMap<WindowId, WindowSizeHints> = observed
             .iter()
             .map(|entry| (entry.window.clone(), entry.hints))
             .collect();
+        self.merge_hidden_tiled_hints_for(&mut hints, candidate.leaves.keys());
         let mut desired_geometry = project_borrowed_geometry(
             key,
             tree,

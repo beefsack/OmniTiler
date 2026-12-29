@@ -265,16 +265,17 @@ impl WorldLayout {
         key: &DomainKey,
         bounds: Rect,
         gap: i32,
-        hints: &BTreeMap<WindowId, WindowSizeHints>,
+        mut hints: BTreeMap<WindowId, WindowSizeHints>,
         observed: &[EngineWindow],
     ) -> Option<Vec<DesiredGeometry>> {
         let domain = self.domain(key)?;
+        self.merge_hidden_tiled_hints_for(&mut hints, domain.leaves.keys());
         project_retained_candidate_with_order(
             key,
             domain,
             bounds,
             gap,
-            hints,
+            &hints,
             observed,
             GeometryOrder::Window,
         )
@@ -314,7 +315,8 @@ impl WorldLayout {
             Some(window) if window == foreground => {}
             _ => return Err(GroupHideReason::FocusChanged),
         }
-        let hints = hints_for_domain();
+        let mut hints = hints_for_domain();
+        self.merge_hidden_tiled_hints_for(&mut hints, domain.leaves.keys());
         let resolve = |leaf: &NodeId| {
             leaf_to_window
                 .get(leaf)

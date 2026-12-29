@@ -365,10 +365,11 @@ impl WorldLayout {
         // Fresh normal admissions in carried slice order. Anchor order uses
         // the evolving admission focus for non-Hypr placements and the
         // observed focus leaf for Hypr, then the shared fresh anchor.
-        let hints_all: BTreeMap<WindowId, WindowSizeHints> = observed
+        let mut hints_all: BTreeMap<WindowId, WindowSizeHints> = observed
             .iter()
             .map(|entry| (entry.window.clone(), entry.hints))
             .collect();
+        self.merge_hidden_tiled_hints_for(&mut hints_all, candidate.leaves.keys());
         let mut evolving = original_focus_leaf.clone();
         let mut new_counter = self.admission_seq_next;
         let hypr = config.fresh_placement == FreshPlacement::CursorOutputCursorClosest;
