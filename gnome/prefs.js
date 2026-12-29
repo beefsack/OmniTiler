@@ -5,6 +5,7 @@
 
 import Adw from "gi://Adw?version=1";
 import Gio from "gi://Gio";
+import GLib from "gi://GLib";
 import Gtk from "gi://Gtk?version=4.0";
 import { ExtensionPreferences } from "resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js";
 import { launchSettingsApp, resolveSettingsAppInfo } from "./settings-launcher.js";
@@ -13,6 +14,11 @@ import { launchSettingsApp, resolveSettingsAppInfo } from "./settings-launcher.j
 // watching it is the whole status surface here, no wire calls.
 const PLANNER_SERVICE = "com.omnitiler.Planner";
 const MUTTER_SCHEMA = "org.gnome.mutter";
+const SHELL_BUS_NAME = "org.gnome.Shell";
+const SHELL_OBJECT_PATH = "/org/gnome/Shell";
+const SHELL_PROPERTIES_INTERFACE = "org.freedesktop.DBus.Properties";
+const SHELL_VERSION_TIMEOUT_MS = 500;
+const PER_DISPLAY_MIN_MAJOR = 50;
 const NO_VALUE = "Unavailable";
 const SETTINGS_SUBTITLE = {
     launched: "Full settings app",
@@ -36,6 +42,42 @@ function readValue(settings, key, kind) {
     } catch (error) {
         void error;
         return null;
+    }
+}
+
+// Strict major parse: the whole string must be dot-separated
+// numeric components, so "50foo" proves nothing.
+function parseShellMajor(version) {
+    if (typeof version !== "string") {
+        return null;
+    }
+    const match = /^([0-9]+)(?:\.[0-9]+)*$/.exec(version);
+    return match === null ? null : Number.parseInt(match[1], 10);
+}
+
+// Proved GNOME 50+ only via the running Shell's ShellVersion over
+// the session bus (bounded call); any failure is unproved.
+function shellVersionProved50Plus() {
+    try {
+        const connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
+        const result = connection.call_sync(
+            SHELL_BUS_NAME,
+            SHELL_OBJECT_PATH,
+            SHELL_PROPERTIES_INTERFACE,
+            "Get",
+            new GLib.Variant("(ss)", [SHELL_BUS_NAME, "ShellVersion"]),
+            null,
+            Gio.DBusCallFlags?.NO_AUTO_START ?? 0,
+            SHELL_VERSION_TIMEOUT_MS,
+            null,
+        );
+        const unpacked = typeof result?.deep_unpack === "function" ? result.deep_unpack() : null;
+        const version = Array.isArray(unpacked) ? unpacked[0] : unpacked;
+        const major = parseShellMajor(version);
+        return major !== null && major >= PER_DISPLAY_MIN_MAJOR;
+    } catch (error) {
+        void error;
+        return false;
     }
 }
 
@@ -96,15 +138,19 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
         let mutterSettings = null;
         try { mutterSettings = new Gio.Settings({ schema_id: MUTTER_SCHEMA }); } catch (error) { void error; }
 
-        const addValueRow = (group, title, source, key, kind) => {
+        const addValueRow = (group, title, source, key, kind, afterRefresh) => {
             const row = new Adw.ActionRow({ title, subtitle: NO_VALUE });
-            const refresh = () => { row.subtitle = readValue(source, key, kind) ?? NO_VALUE; };
+            const refresh = () => {
+                row.subtitle = readValue(source, key, kind) ?? NO_VALUE;
+                afterRefresh?.();
+            };
             if (source !== null && typeof source.connect === "function") {
                 try { handlerIds.push([source, source.connect(`changed::${key}`, refresh)]); }
                 catch (error) { void error; }
             }
             refresh();
             group.add(row);
+            return row;
         };
 
         const prefsGroup = new Adw.PreferencesGroup({
@@ -119,7 +165,25 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
         page.add(prefsGroup);
 
         const scopeGroup = new Adw.PreferencesGroup({ title: "Workspace scope" });
-        addValueRow(scopeGroup, "Workspaces only on primary", mutterSettings, "workspaces-only-on-primary", "bool");
+        const perDisplayProved = shellVersionProved50Plus();
+        let primaryRow = null;
+        const refreshPrimaryRow = () => {
+            if (primaryRow === null) {
+                return;
+            }
+            const mutterValue = readValue(mutterSettings, "workspaces-only-on-primary", "bool");
+            // The management claim needs all three: proved GNOME
+            // 50+, the per-display key on, and Mutter primary-only
+            // on. Otherwise the row keeps the ordinary Mutter value.
+            primaryRow.subtitle = perDisplayProved
+                && mutterValue === "On"
+                && readValue(settings, "per-display-workspaces", "bool") === "On"
+                ? "OmniTiler manages workspaces on each display"
+                : mutterValue ?? NO_VALUE;
+        };
+        primaryRow = addValueRow(scopeGroup, "Workspaces only on primary", mutterSettings, "workspaces-only-on-primary", "bool", refreshPrimaryRow);
+        refreshPrimaryRow();
+        addValueRow(scopeGroup, "Workspaces per display (GNOME 50+)", settings, "per-display-workspaces", "bool", refreshPrimaryRow);
         page.add(scopeGroup);
 
         const installed = resolveSettingsAppInfo() !== null;

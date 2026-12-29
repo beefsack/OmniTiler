@@ -23,6 +23,10 @@
       <default>'per-output-local'</default>
       <summary>Workspace scope mode</summary>
     </key>
+    <key name="per-display-workspaces" type="b">
+      <default>false</default>
+      <summary>Workspaces per display (GNOME 50+, experimental)</summary>
+    </key>
     <key name="move-same-axis" type="s">
       <default>'group-with-neighbor'</default>
       <summary>Same-axis move</summary>

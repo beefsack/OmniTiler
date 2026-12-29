@@ -116,10 +116,26 @@ export function gnomeOwnedCapabilities(nonOverlayPager = false): HostCapabilitie
     };
 }
 
-// The owned-mode switch, resolved once at enable: the developer
-// setting AND the capability probe must both hold. Stage 4 reads
-// the setting from the developer environment switch below; stage
-// 5 connects the user-facing GSettings key.
+// The owned-mode switch: the user-facing GSettings key OR the
+// developer environment switch below, AND the capability probe
+// must hold. An unreadable key (null tri-state) reads off for
+// that source; the developer source can still carry it. The
+// source name rides the enable/toggle log lines so a refusal or
+// an activation is attributable without ambient guessing.
+export const PER_DISPLAY_WORKSPACES_KEY = "per-display-workspaces";
+
+export function ownedModeSource(keyRequested: boolean | null, devRequested: boolean): string | null {
+    const fromKey = keyRequested === true;
+    const fromDev = devRequested === true;
+    if (fromKey && fromDev) {
+        return "key+dev-env";
+    }
+    if (fromKey) {
+        return "key";
+    }
+    return fromDev ? "dev-env" : null;
+}
+
 export function resolveOwnedMode(requested: boolean, probeAvailable: boolean): boolean {
     return requested === true && probeAvailable === true;
 }
@@ -596,6 +612,12 @@ export interface RuntimeState {
     // sweep and every release path share one instance. Null only
     // before that construction or after teardown drops it.
     visibility: GnomeVisibility | null;
+    // Developer source of the owned-mode request, captured at
+    // enable; the user key is re-read live on its changed signal.
+    ownedDevSwitch: boolean;
+    // Drain timer for ledger residue after a toggle-off; null
+    // when no drain is armed.
+    ledgerDrainTimerId: number | null;
     // Section 6 hidden-window activation lane (activation.ts):
     // created at enable in owned mode only, null in native mode
     // where no user-time pick is ever judged or submitted.
@@ -770,6 +792,8 @@ export function createState(): RuntimeState {
         homeSeedWindows: new WeakSet<WindowLike>(),
         homeSeedSnapshotTaken: false,
         ownedMode: false,
+        ownedDevSwitch: false,
+        ledgerDrainTimerId: null,
         intentStore: null,
         intentGate: null,
         ownedPhaseEpoch: 0,
@@ -795,16 +819,11 @@ export function armOwnedVisibility(state: RuntimeState): void {
     }
 }
 
-// Snapshot the window objects present right now as the
-// first-start seed set (once per enable). The attempt is
-// marked taken before the read, so a failed or non-array
-// read leaves the set empty and nothing seeds until the
-// next enable takes a fresh snapshot; an empty roster is
-// a valid snapshot.
+// Snapshot the windows present right now as the first-start
+// seed set, re-armed on every entry into owned mode so windows
+// created during a native interval seed into the next cycle.
+// A failed or non-array read leaves that arm's additions empty.
 function snapshotHomeSeedWindows(state: RuntimeState): void {
-    if (state.homeSeedSnapshotTaken) {
-        return;
-    }
     state.homeSeedSnapshotTaken = true;
     try {
         const wins = global.display.list_all_windows();
@@ -821,11 +840,9 @@ function snapshotHomeSeedWindows(state: RuntimeState): void {
     }
 }
 
-// Seed eligibility read for captureObservation: only objects in
-// the arm-time snapshot seed. Native mode never snapshots, so
-// nothing is eligible there (the native report nulls seeds
-// regardless). A failed arm-time read leaves the set empty, so
-// nothing is eligible until the next enable.
+// Only arm-time snapshot objects seed. Native mode never
+// snapshots, so nothing is eligible there; a failed arm-time
+// read leaves nothing eligible until the next arm.
 export function isHomeSeedEligible(state: RuntimeState, win: WindowLike): boolean {
     if (state.ownedMode !== true) {
         return false;

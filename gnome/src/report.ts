@@ -150,6 +150,12 @@ export function buildReport(
             .map((w) => w.win))
         : undefined;
     const focused = snapshot.focusedGlobal;
+    // The foreground leg is an OutputId, never the focused window id:
+    // ride the focused window's observed output from this capture, or
+    // null when focus is empty, unknown, or outside the capture.
+    const actionForeground = snapshot.foregroundKnown && focused !== ""
+        ? snapshot.windows.find((w) => w.win === focused)?.out ?? null
+        : null;
     const input: WorldReportV4Input = {
         screens,
         windows,
@@ -168,7 +174,7 @@ export function buildReport(
         gesture: extras?.gestureBarrier === true,
         cursor: extras?.cursor ?? null,
         ...(extras?.gestureIngress !== undefined ? { gestureIngress: extras.gestureIngress } : {}),
-        actionForeground: focused === "" ? null : focused,
+        actionForeground,
         actionCached: null,
         actionOutputs: snapshot.outputs.map((r) => r.out),
         presentation: extras?.presentation !== undefined ? extras.presentation.fact : {

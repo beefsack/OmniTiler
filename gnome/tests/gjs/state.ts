@@ -112,6 +112,9 @@ export const gjsFake = {
     // When true, Mutter-schema boolean reads throw (unreadable
     // settings): the M1 withhold-authority path.
     mutterBooleansThrow: false,
+    // `org.gnome.Shell` `ShellVersion` answered by the fake session
+    // bus; null models a missing/unreadable property.
+    shellVersion: "50.0" as string | null,
     dbusCalls: [] as RecordedDbusCall[],
     // Async system-bus acquisitions + owned logind signal
     // subscriptions recorded through the fake Gio surface.
@@ -203,6 +206,7 @@ export const gjsFake = {
             ["dynamic-workspaces", true],
         ]);
         this.mutterBooleansThrow = false;
+        this.shellVersion = "50.0";
         this.dbusCalls = [];
         this.logindBusGets = [];
         this.logindSubs = [];

@@ -58,6 +58,7 @@ function setupWindow(configure?: () => void): FakeWindow {
         ["border-enabled", false],
         ["debug-logging", true],
         ["focus-follows-cursor", false],
+        ["per-display-workspaces", false],
     ]);
     gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
     const window = new FakeWindow();
@@ -124,8 +125,8 @@ function assertCleanupCounts(
 ): void {
     assert.deepEqual(calls.unwatched, [watchId]);
     assert.deepEqual(gjsFake.watches, []);
-    assert.equal(calls.prefsDisconnected.length, 5);
-    assert.equal(new Set(calls.prefsDisconnected).size, 5);
+    assert.equal(calls.prefsDisconnected.length, 6);
+    assert.equal(new Set(calls.prefsDisconnected).size, 6);
     assert.equal(calls.mutterDisconnected.length, 1);
 }
 
@@ -148,6 +149,7 @@ describe("preferences window", () => {
         assert.equal(rowByTitle(window, "Debug logging").subtitle, "On");
         assert.equal(rowByTitle(window, "Focus follows cursor").subtitle, "Off");
         assert.equal(rowByTitle(window, "Workspaces only on primary").subtitle, "On");
+        assert.equal(rowByTitle(window, "Workspaces per display (GNOME 50+)").subtitle, "Off");
 
         const image = Image.instances[0];
         assert.ok(image !== undefined, "icon image missing");
@@ -180,6 +182,44 @@ describe("preferences window", () => {
         gjsFake.mutterBooleans.set("workspaces-only-on-primary", false);
         __fireMutterChanged("changed::workspaces-only-on-primary");
         assert.equal(rowByTitle(window, "Workspaces only on primary").subtitle, "Off");
+    });
+
+    it("replaces the primary-only wording while workspaces per display is on", () => {
+        const window = setupWindow();
+        gjsFake.prefsSettingValues.set("per-display-workspaces", true);
+        __firePrefsChanged("per-display-workspaces");
+        assert.equal(rowByTitle(window, "Workspaces per display (GNOME 50+)").subtitle, "On");
+        assert.equal(
+            rowByTitle(window, "Workspaces only on primary").subtitle,
+            "OmniTiler manages workspaces on each display",
+        );
+        // The claim also requires Mutter primary-only ON: with it
+        // off, the row keeps the ordinary Mutter wording.
+        gjsFake.mutterBooleans.set("workspaces-only-on-primary", false);
+        __fireMutterChanged("changed::workspaces-only-on-primary");
+        assert.equal(rowByTitle(window, "Workspaces only on primary").subtitle, "Off");
+        gjsFake.prefsSettingValues.set("per-display-workspaces", false);
+        __firePrefsChanged("per-display-workspaces");
+        assert.equal(rowByTitle(window, "Workspaces only on primary").subtitle, "Off");
+    });
+
+    it("keeps ordinary Mutter wording when GNOME 50+ is not proved", () => {
+        for (const version of ["49.8", "50foo", null] as const) {
+            const window = setupWindow((): void => {
+                gjsFake.shellVersion = version;
+            });
+            gjsFake.prefsSettingValues.set("per-display-workspaces", true);
+            __firePrefsChanged("per-display-workspaces");
+            assert.equal(
+                rowByTitle(window, "Workspaces only on primary").subtitle,
+                "On",
+                `ShellVersion ${String(version)} must not claim per-display management`,
+            );
+            assert.equal(
+                rowByTitle(window, "Workspaces per display (GNOME 50+)").subtitle,
+                "On",
+            );
+        }
     });
 
     it("keeps the launcher insensitive and silent when no desktop entry exists", () => {

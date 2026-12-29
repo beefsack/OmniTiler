@@ -6,6 +6,8 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import {
@@ -24,6 +26,7 @@ import { shellHost as stateShellHost } from "../src/shell-host";
 import { buildReport, type RetainedAttempts } from "../src/report";
 import {
     OWNED_DEV_ENV_KEY,
+    PER_DISPLAY_WORKSPACES_KEY,
     armOwnedVisibility,
     clearRetained,
     createState,
@@ -31,16 +34,18 @@ import {
     gnomeIdentity,
     gnomeOwnedCapabilities,
     ownedDevSwitchRequested,
+    isHomeSeedEligible,
     ownedIntentReady,
+    ownedModeSource,
     readGnomeSettingsSnapshot,
     resolveOwnedMode,
     type RuntimeState,
 } from "../src/runtime-state";
 import { GnomeVisibility, type VisibilityHost } from "../src/visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "../src/world-intent";
-import { __flushGlue } from "./gjs/GLib";
+import { __flushGlue, __pendingGlue, __setTimeoutFailure } from "./gjs/GLib";
 import { __appearPlanner, __fireMutterChanged } from "./gjs/Gio";
-import { __resetMain, layoutManager } from "./gjs/main";
+import { __fireSessionUpdated, __resetMain, __setSessionLocked, layoutManager } from "./gjs/main";
 import MetaFake from "./gjs/Meta";
 import { gjsFake } from "./gjs/state";
 import {
@@ -966,6 +971,7 @@ describe("developer switch through enable()", () => {
         ext: OmnitilerExtension;
         scope: Record<string, unknown>;
         win: FakeWindow;
+        display: FakeDisplay;
         state: RuntimeState;
     }
 
@@ -982,7 +988,7 @@ describe("developer switch through enable()", () => {
         const display = new FakeDisplay(manager, [win], win);
         const scope = installFakeGlobal(display, manager);
         scope.get_pointer = (): [number, number] => [5, 5];
-        return { ext: new OmnitilerExtension(), scope, win, state: null as unknown as RuntimeState };
+        return { ext: new OmnitilerExtension(), scope, win, display, state: null as unknown as RuntimeState };
     }
 
     function stateOf(rig: EntryRig): RuntimeState {
@@ -1174,7 +1180,7 @@ describe("developer switch through enable()", () => {
             await bootOwnedParked(ext);
             completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"], ["DP-1", "ACME", "MonTwo", "S2"]]);
             await flushMicrotasks();
-            const state = stateOf({ ext, scope, win: pri, state: null as unknown as RuntimeState });
+            const state = stateOf({ ext, scope, win: pri, display, state: null as unknown as RuntimeState });
             assert.equal(state.ownedMode, true);
             assert.deepEqual(state.workspaceGates, [false, true], "boot gates are the schema defaults");
             // Ledger-hide the ordinary secondary window, then
@@ -1279,6 +1285,523 @@ describe("developer switch through enable()", () => {
             assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 0);
         } finally {
             logs.restore();
+            missing.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    // Per-display-workspaces user toggle (design section 9, stage 5):
+    // schema key OR developer switch, probed, resolved before the
+    // enable sweep, unreadable reads off, and live changes
+    // re-handshake with release-before-disable.
+    function setupEntryKey(keyTri: boolean | "throw" | null): EntryRig {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const settings = shortcutSettings({}, keyTri === true ? { [PER_DISPLAY_WORKSPACES_KEY]: true } : {});
+        if (keyTri === "throw") {
+            const orig = settings.get_boolean.bind(settings);
+            settings.get_boolean = (k: string): boolean => {
+                if (k === PER_DISPLAY_WORKSPACES_KEY) {
+                    throw new Error("unreadable in test");
+                }
+                return orig(k);
+            };
+        }
+        gjsFake.settings = settings;
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [5, 5];
+        return { ext: new OmnitilerExtension(), scope, win, display, state: null as unknown as RuntimeState };
+    }
+
+    async function parkOwnedKey(rig: EntryRig): Promise<void> {
+        await bootOwned(rig);
+        await acceptCapture();
+        __flushGlue();
+        await flushMicrotasks();
+        pendingPlannerBody("WaitWorldWake");
+    }
+
+    function setKey(rig: EntryRig, value: boolean): void {
+        const state = stateOf(rig);
+        const settings = state.extensionSettings as unknown as { set_boolean: (k: string, v: boolean) => void };
+        settings.set_boolean(PER_DISPLAY_WORKSPACES_KEY, value);
+    }
+
+    it("ships per-display-workspaces default false in the schema", () => {
+        const fromRoot = join(process.cwd(), "gnome", "schemas", "org.gnome.shell.extensions.omnitiler.gschema.xml");
+        const fromGnome = join(process.cwd(), "schemas", "org.gnome.shell.extensions.omnitiler.gschema.xml");
+        const xml = readFileSync(existsSync(fromRoot) ? fromRoot : fromGnome, "utf8");
+        const match = xml.match(/<key name="per-display-workspaces" type="b">\s*<default>(true|false)<\/default>/);
+        assert.ok(match !== null, "per-display-workspaces boolean key present");
+        assert.equal(match[1], "false", "per-display-workspaces defaults off");
+    });
+
+    it("resolves key OR dev switch with source, unreadable key off", () => {
+        assert.equal(PER_DISPLAY_WORKSPACES_KEY, "per-display-workspaces");
+        assert.equal(ownedModeSource(true, false), "key");
+        assert.equal(ownedModeSource(false, true), "dev-env");
+        assert.equal(ownedModeSource(true, true), "key+dev-env");
+        assert.equal(ownedModeSource(null, true), "dev-env");
+        assert.equal(ownedModeSource(false, false), null);
+        assert.equal(ownedModeSource(null, false), null);
+    });
+
+    it("enables owned mode from the key alone at startup, source logged", async () => {
+        const rig = setupEntryKey(true);
+        const logs = captureConsole();
+        try {
+            const { hs } = await bootOwned(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, true);
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, false);
+            const on = ownedLines(logs.lines, "owned-mode-on");
+            assert.equal(on.length, 1);
+            assert.equal(on[0]?.includes("source=key"), true, `source logged: ${on[0]}`);
+        } finally {
+            logs.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("stays native at startup when the key is unreadable", async () => {
+        const rig = setupEntryKey("throw");
+        try {
+            const hs = await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, true);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("live toggle off releases every hidden window before the native re-handshake", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            setKey(rig, false);
+            assert.equal(rig.win.mappedInhibitCount, 0, "hidden window released synchronously on toggle off");
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            assert.equal(state.intentStore, null);
+            assert.equal(state.activation, null);
+            const hs = await waitForPendingPlannerBody("DiscoverWorld");
+            assert.equal(hs.type, "handshake", "toggle off re-handshakes fresh, never resume");
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, true, "native capabilities after toggle off");
+            await acceptPlannerBind();
+            await acceptCapture();
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("live toggle on re-handshakes owned and seeds the first gather", async () => {
+        const rig = setupEntryKey(null);
+        try {
+            await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false);
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true, "toggle on flips owned mode synchronously");
+            assert.equal(state.visibilityArmed, true);
+            const hs = await waitForPendingPlannerBody("DiscoverWorld");
+            assert.equal(hs.type, "handshake");
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, false, "owned capabilities after toggle on");
+            await acceptPlannerBind();
+            await completeIntentSeed();
+            const cap = await waitForPendingPlannerBody("DescribeWorld");
+            const report = cap.report as { windows?: Array<Record<string, unknown>> };
+            const row = report.windows?.find((entry) => entry.win === "71");
+            assert.equal(row?.homeSeed, 0, "first owned capture seeds the native workspace for the gather");
+            await acceptCapture();
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("second toggle-on cycle seeds windows created during the native interval", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(isHomeSeedEligible(state, rig.win as unknown as WindowLike), true, "first-cycle window seeds");
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false, "clean toggle off completes synchronously");
+            const manager = rig.display.get_workspace_manager() as unknown as FakeManager;
+            const bornNative = new FakeWindow(72, "App", { x: 400, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            rig.display.addWindow(bornNative);
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true);
+            assert.equal(isHomeSeedEligible(state, bornNative as unknown as WindowLike), true,
+                "window created during the native interval joins the seed set on the second toggle-on");
+            const bornOwned = new FakeWindow(73, "App", { x: 800, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            rig.display.addWindow(bornOwned);
+            assert.equal(isHomeSeedEligible(state, bornOwned as unknown as WindowLike), false,
+                "window created after toggle-on does not seed");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("partial release disarms at once; ledger-only timer drains the residue while disarmed", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            const manager = rig.display.get_workspace_manager() as unknown as FakeManager;
+            const second = new FakeWindow(72, "App", { x: 400, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            rig.display.addWindow(second);
+            // Fixture shortcut for "second joined and a capture saw
+            // it": the hideable predicate reads the live set.
+            state.liveSet.add(second as unknown as WindowLike);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(state.visibility?.hideFamilyContaining(second as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            assert.equal(second.mappedInhibitCount, 1);
+            let secondThrows = true;
+            const origSecond = second.uninhibit_mapped.bind(second);
+            second.uninhibit_mapped = (): void => {
+                if (secondThrows) {
+                    throw new Error("second uninhibit boom");
+                }
+                origSecond();
+            };
+            state.client = null;
+            __flushGlue();
+            setKey(rig, false);
+            assert.equal(rig.win.mappedInhibitCount, 0, "sibling released promptly on the initial armed pass");
+            assert.equal(second.mappedInhibitCount, 1, "throwing window stays inhibited");
+            assert.equal(state.visibility?.isLedgered(second as unknown as WindowLike), true, "surviving entry stays in the ledger, never skipped or cleared while disarmed");
+            assert.equal(state.ownedMode, false, "owned mode leaves immediately despite the residue");
+            assert.equal(state.visibilityArmed, false, "disarmed immediately");
+            assert.equal(state.activation, null, "activation lane cancelled on leaving owned");
+            assert.equal(state.intentStore, null, "intent store dropped on leaving owned");
+            assert.equal(state.intentGate, null, "intent gate dropped on leaving owned");
+            assert.notEqual(state.ledgerDrainTimerId, null, "one ledger-only drain timer armed while disarmed");
+            // Captures and structural events must not fight the drain:
+            // the residue stays ledgered at one count, never re-inhibited.
+            rig.display.fire("notify::focus-window");
+            __flushGlue();
+            assert.equal(state.ownedMode, false);
+            assert.equal(second.mappedInhibitCount, 1, "native captures never re-inhibit the residue");
+            secondThrows = false;
+            __flushGlue();
+            assert.equal(second.mappedInhibitCount, 0, "drain timer releases the residue while disarmed");
+            assert.equal(state.visibility?.isLedgered(second as unknown as WindowLike), false);
+            assert.equal(state.ledgerDrainTimerId, null, "drain timer stops once the ledger is empty");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("foreign inhibited and unreadable windows never block toggle-off", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            const manager = rig.display.get_workspace_manager() as unknown as FakeManager;
+            const foreign = new FakeWindow(72, "App", { x: 400, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            rig.display.addWindow(foreign);
+            foreign.inhibit_mapped();
+            foreign.uninhibit_mapped = (): void => { throw new Error("foreign uninhibit boom"); };
+            const unreadable = new FakeWindow(73, "App", { x: 800, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+            rig.display.addWindow(unreadable);
+            unreadable.is_mapped_inhibited = (): boolean => { throw new Error("unreadable inhibit read"); };
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            state.client = null;
+            __flushGlue();
+            setKey(rig, false);
+            assert.equal(rig.win.mappedInhibitCount, 0, "own ledger entry released");
+            assert.equal(state.ownedMode, false, "toggle-off completes despite foreign and unreadable windows");
+            assert.equal(state.visibilityArmed, false);
+            assert.equal(state.ledgerDrainTimerId, null, "no drain timer for foreign or unreadable roster windows");
+            __flushGlue();
+            assert.equal(foreign.mappedInhibitCount, 1, "foreign count untouched by the ledger-only drain");
+            assert.equal(state.ledgerDrainTimerId, null, "still no timer after a main-loop turn");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("re-on with residue cancels the drain timer and keeps the ledger intact", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            let throws = true;
+            const orig = rig.win.uninhibit_mapped.bind(rig.win);
+            rig.win.uninhibit_mapped = (): void => {
+                if (throws) {
+                    throw new Error("uninhibit boom");
+                }
+                orig();
+            };
+            state.client = null;
+            __flushGlue();
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false);
+            assert.notEqual(state.ledgerDrainTimerId, null, "drain timer armed on the residue");
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true, "re-on re-enters owned mode normally");
+            assert.equal(state.visibilityArmed, true);
+            assert.equal(state.ledgerDrainTimerId, null, "re-on cancels the drain timer");
+            assert.equal(rig.win.mappedInhibitCount, 1, "residue count neither released nor double-inhibited");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), true, "ledger entry survives the native interval");
+            rig.display.fire("notify::focus-window");
+            __flushGlue();
+            assert.equal(rig.win.mappedInhibitCount, 1, "no double inhibit after re-on");
+            throws = false;
+            setKey(rig, false);
+            assert.equal(rig.win.mappedInhibitCount, 0, "a later clean toggle-off releases the residue");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), false);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.ledgerDrainTimerId, null);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("rapid flips with a truly hidden window end on the last key and never strand it", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1, "window truly hidden at flip start");
+            let throws = true;
+            const orig = rig.win.uninhibit_mapped.bind(rig.win);
+            rig.win.uninhibit_mapped = (): void => {
+                if (throws) {
+                    throw new Error("uninhibit boom");
+                }
+                orig();
+            };
+            state.client = null;
+            __flushGlue();
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false, "flip 1 (off) lands immediately");
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true, "flip 2 (on) lands immediately");
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false, "flip 3 (off) lands immediately");
+            assert.equal(state.visibilityArmed, false);
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true, "flip 4 (on) lands immediately");
+            assert.equal(rig.win.mappedInhibitCount, 1, "still hidden, never stranded shown or double-inhibited");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), true);
+            throws = false;
+            setKey(rig, false);
+            assert.equal(rig.win.mappedInhibitCount, 0, "final clean toggle-off releases it");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), false);
+            assert.equal(state.ownedMode, false, "ends on the last requested state");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("drain-timer arm failure still disarms; residue recovers on a later cycle", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            let throws = true;
+            const orig = rig.win.uninhibit_mapped.bind(rig.win);
+            rig.win.uninhibit_mapped = (): void => {
+                if (throws) {
+                    throw new Error("uninhibit boom");
+                }
+                orig();
+            };
+            state.client = null;
+            __flushGlue();
+            __setTimeoutFailure(true);
+            setKey(rig, false);
+            __setTimeoutFailure(false);
+            assert.equal(state.ownedMode, false, "disarms even when the drain timer cannot arm");
+            assert.equal(state.visibilityArmed, false);
+            assert.equal(state.ledgerDrainTimerId, null, "no timer armed");
+            assert.equal(rig.win.mappedInhibitCount, 1, "residue stays inhibited and ledgered, never cleared in native mode");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), true);
+            throws = false;
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true);
+            setKey(rig, false);
+            assert.equal(rig.win.mappedInhibitCount, 0, "later toggle cycle recovers the residue");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), false);
+            assert.equal(state.ownedMode, false);
+        } finally {
+            __setTimeoutFailure(false);
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("persistent drain failure backs off from 250ms doubling to the 5000ms cap, retains the entry and recovers", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            let throws = true;
+            const orig = rig.win.uninhibit_mapped.bind(rig.win);
+            rig.win.uninhibit_mapped = (): void => {
+                if (throws) {
+                    throw new Error("persistent uninhibit boom");
+                }
+                orig();
+            };
+            state.client = null;
+            __flushGlue();
+            const drainInterval = (): number | null =>
+                gjsFake.glueQueue.find((entry) => entry.id === state.ledgerDrainTimerId)?.interval ?? null;
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false, "toggle-off disarms at once despite the residue");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), true, "entry retained after the failed initial release");
+            assert.equal(drainInterval(), 250, "first drain arm after toggle-off is 250ms");
+            for (const interval of [500, 1000, 2000, 4000, 5000, 5000, 5000]) {
+                __flushGlue();
+                assert.equal(rig.win.mappedInhibitCount, 1, "still inhibited while uninhibit keeps failing");
+                assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), true, "entry retained, never skipped or cleared");
+                assert.notEqual(state.ledgerDrainTimerId, null, "drain timer never abandons the ledger");
+                assert.equal(drainInterval(), interval, `re-arm delay is ${interval}ms`);
+            }
+            throws = false;
+            __flushGlue();
+            assert.equal(rig.win.mappedInhibitCount, 0, "drain recovers once uninhibit succeeds again");
+            assert.equal(state.visibility?.isLedgered(rig.win as unknown as WindowLike), false);
+            assert.equal(state.ledgerDrainTimerId, null, "timer stops once the ledger is empty");
+            throws = true;
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false);
+            assert.equal(drainInterval(), 250, "a fresh toggle-off starts the backoff again at 250ms");
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("native startup then live enable: the lock signal cancels a pending pick", async () => {
+        const rig = setupEntryKey(null);
+        try {
+            await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false, "native at startup");
+            assert.equal(state.activation, null, "no activation lane at startup in native mode");
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true, "live toggle-on enters owned mode");
+            assert.notEqual(state.activation, null, "activation lane constructed on live enable");
+            await waitForPendingPlannerBody("DiscoverWorld");
+            await acceptPlannerBind();
+            await completeIntentSeed();
+            await waitForPendingPlannerBody("DescribeWorld");
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            rig.win.userTime = 19000;
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            rig.win.userTime = 20000;
+            assert.notEqual(state.activation, null, "activation lane present after live enable");
+            const activation = state.activation as unknown as NonNullable<RuntimeState["activation"]>;
+            let cancels = 0;
+            const origCancel = activation.cancelPending.bind(activation);
+            activation.cancelPending = (): void => {
+                cancels += 1;
+                origCancel();
+            };
+            const pendingIdles = (): number =>
+                gjsFake.glueQueue.filter((entry) => entry.kind === "idle").length;
+            activation.noteUserTime(rig.win as unknown as WindowLike);
+            assert.equal(pendingIdles(), 1, "the pick is deferred, not submitted in-turn");
+            __setSessionLocked(true);
+            __fireSessionUpdated();
+            assert.equal(cancels, 1, "lock signal cancels the pending pick");
+            assert.equal(pendingIdles(), 0, "the deferred pick idle is removed, so it can never submit after unlock");
+            __setSessionLocked(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(cancels, 1, "no further cancellation after unlock");
+        } finally {
+            __setSessionLocked(false);
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("focus signal fired synchronously from inside uninhibit does not re-enter or re-hide", async () => {
+        const rig = setupEntryKey(true);
+        try {
+            await parkOwnedKey(rig);
+            const state = stateOf(rig);
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            const orig = rig.win.uninhibit_mapped.bind(rig.win);
+            let calls = 0;
+            let fired = false;
+            rig.win.uninhibit_mapped = (): void => {
+                calls += 1;
+                if (!fired) {
+                    fired = true;
+                    rig.display.fire("notify::focus-window");
+                }
+                orig();
+            };
+            state.client = null;
+            __flushGlue();
+            setKey(rig, false);
+            assert.equal(calls, 1, "nested structural entry does not re-enter the release");
+            assert.equal(rig.win.mappedInhibitCount, 0);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            __flushGlue();
+            assert.equal(rig.win.mappedInhibitCount, 0, "the nested wake captures native and never re-hides");
+            assert.equal(calls, 1);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("toggle on without the probe stays native and does not re-handshake", async () => {
+        const missing = withMetaPrototypeMissing(["inhibit_mapped", "uninhibit_mapped", "is_mapped_inhibited"]);
+        const rig = setupEntryKey(null);
+        try {
+            await bootNative(rig);
+            const state = stateOf(rig);
+            const handshakes = (): number =>
+                gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length;
+            const before = handshakes();
+            setKey(rig, true);
+            await flushMicrotasks();
+            assert.equal(state.ownedMode, false, "probe absent: toggle on is refused");
+            assert.equal(handshakes(), before, "no re-handshake while staying native");
+        } finally {
             missing.restore();
             rig.ext.disable();
             cleanGlobal(rig.scope);

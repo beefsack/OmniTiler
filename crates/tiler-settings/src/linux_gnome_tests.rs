@@ -12,6 +12,8 @@ struct FakeRunner {
     fail_get: StdMutex<bool>,
     /// Makes `list-recursively` (the whole-settings load) fail.
     fail_list_recursively: StdMutex<bool>,
+    /// Injected `ShellVersion` result; `None` mirrors a 50.x shell.
+    shell_version: StdMutex<Option<Result<String, String>>>,
 }
 
 impl FakeRunner {
@@ -138,14 +140,56 @@ impl CommandRunner for FakeRunner {
     }
 }
 
+struct FakeShellVersionProvider(Arc<FakeRunner>);
+
+impl ShellVersionProvider for FakeShellVersionProvider {
+    fn shell_version(&self) -> Result<String, String> {
+        match self.0.shell_version.lock().expect("fake lock").clone() {
+            Some(result) => result,
+            None => Ok("50.0".to_owned()),
+        }
+    }
+}
+
+/// Provider whose answer changes between calls (last answer repeats),
+/// so a render reading the version twice can disagree with itself.
+struct SequenceShellVersionProvider {
+    results: Vec<Result<String, String>>,
+    calls: StdMutex<usize>,
+}
+
+impl ShellVersionProvider for SequenceShellVersionProvider {
+    fn shell_version(&self) -> Result<String, String> {
+        let mut calls = self.calls.lock().expect("fake lock");
+        let index = (*calls).min(self.results.len().saturating_sub(1));
+        *calls += 1;
+        self.results[index].clone()
+    }
+}
+
 fn fake_backend(fake: Arc<FakeRunner>) -> GnomeSettingsBackend {
+    fake_backend_with_provider(
+        Arc::clone(&fake),
+        Arc::new(FakeShellVersionProvider(fake)) as Arc<dyn ShellVersionProvider>,
+    )
+}
+
+fn fake_backend_with_provider(
+    fake: Arc<FakeRunner>,
+    provider: Arc<dyn ShellVersionProvider>,
+) -> GnomeSettingsBackend {
     let store = GnomeSettingsStore::with_runner(
         fake,
         "gsettings",
         SchemaLocation::Dir(PathBuf::from("/fake/schemas")),
     );
-    GnomeSettingsBackend::with_parts(store, GnomeEnv::default(), Arc::new(OfflineControl))
-        .expect("fake backend constructs")
+    GnomeSettingsBackend::with_parts_and_shell_version(
+        store,
+        GnomeEnv::default(),
+        Arc::new(OfflineControl),
+        provider,
+    )
+    .expect("fake backend constructs")
 }
 
 #[test]
@@ -980,6 +1024,7 @@ fn schema_xml_matches_catalog_and_owned_declarations() {
         (FIRST_RUN_COMPLETED_KEY, "false"),
         (TOP_BAR_PAGER_KEY, "true"),
         (REPLACE_ACTIVITIES_BUTTON_KEY, "true"),
+        (PER_DISPLAY_WORKSPACES_KEY, "false"),
     ] {
         expected.push(host_key.to_owned());
         let entry = by_name
@@ -1409,6 +1454,275 @@ fn process_runner_keeps_output_after_invalid_utf8() {
     assert!(output.success);
     assert_eq!(output.stdout, "a\u{fffd}b");
     assert_eq!(output.stderr, "c\u{fffd}d");
+}
+
+#[test]
+fn per_display_workspaces_toggle_gated_on_shell_version() {
+    // GNOME 50+: a writable toggle with the approved help text.
+    let fake = Arc::new(FakeRunner::with_values(&[(
+        "per-display-workspaces",
+        "true",
+    )]));
+    let backend = fake_backend(Arc::clone(&fake));
+    let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+    let field = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces.per-display")
+        .expect("per-display field");
+    assert_eq!(field.label, "Workspaces per display (GNOME 50+)");
+    assert_eq!(
+        field.description,
+        "Experimental: lock and unlock are untested"
+    );
+    assert_eq!(field.kind, PlatformFieldKind::Toggle { value: true });
+    backend
+        .set_platform_field("workspaces.per-display", PlatformFieldValue::Toggle(false))
+        .expect("supported shell writes the key");
+    assert_eq!(
+        fake.values
+            .lock()
+            .expect("lock")
+            .get("per-display-workspaces"),
+        Some(&"false".to_owned())
+    );
+
+    // GNOME 49: read-only badge, writes refuse.
+    let fake = Arc::new(FakeRunner::with_values(&[(
+        "per-display-workspaces",
+        "false",
+    )]));
+    *fake.shell_version.lock().expect("lock") = Some(Ok("49.8".to_owned()));
+    let backend = fake_backend(Arc::clone(&fake));
+    let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+    let field = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces.per-display")
+        .expect("per-display field");
+    assert_eq!(
+        field.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Needs GNOME 50".to_owned(),
+            severity: HealthSeverity::Advisory,
+        }
+    );
+    assert!(
+        backend
+            .set_platform_field("workspaces.per-display", PlatformFieldValue::Toggle(true))
+            .is_err()
+    );
+    assert!(
+        backend
+            .plan_platform_field("workspaces.per-display", PlatformFieldValue::Toggle(true))
+            .is_err()
+    );
+}
+
+#[test]
+fn per_display_mode_replaces_primary_only_wording() {
+    let fake = Arc::new(FakeRunner::with_values(&[
+        ("workspaces-only-on-primary", "true"),
+        ("per-display-workspaces", "true"),
+    ]));
+    let backend = fake_backend(Arc::clone(&fake));
+    let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+    let field = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces-only-on-primary")
+        .expect("primary field");
+    assert_eq!(
+        field.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "OmniTiler manages workspaces on each display".to_owned(),
+            severity: HealthSeverity::Healthy,
+        }
+    );
+    let item = backend
+        .health_items()
+        .into_iter()
+        .find(|item| item.id == "gnome-workspaces-only-on-primary")
+        .expect("scope health item");
+    assert_eq!(
+        item.detail,
+        "Mutter is set to workspaces-only-on-primary. OmniTiler manages workspaces on each display."
+    );
+}
+
+#[test]
+fn parse_shell_major_rejects_malformed_versions() {
+    assert_eq!(parse_shell_major("50.2"), Some(50));
+    assert_eq!(parse_shell_major("50"), Some(50));
+    assert_eq!(parse_shell_major("49.8"), Some(49));
+    assert_eq!(parse_shell_major("50foo"), None);
+    assert_eq!(parse_shell_major(""), None);
+    assert_eq!(parse_shell_major("50."), None);
+    assert_eq!(parse_shell_major(".5"), None);
+    assert_eq!(parse_shell_major("fifty"), None);
+}
+
+#[test]
+fn per_display_claim_requires_proved_gnome_50() {
+    // GNOME 49 with the key set and Mutter primary-only: no management
+    // claim in either the badge or System Health.
+    let fake = Arc::new(FakeRunner::with_values(&[
+        ("workspaces-only-on-primary", "true"),
+        ("per-display-workspaces", "true"),
+    ]));
+    *fake.shell_version.lock().expect("lock") = Some(Ok("49.8".to_owned()));
+    let backend = fake_backend(Arc::clone(&fake));
+    let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+    let field = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces-only-on-primary")
+        .expect("primary field");
+    assert_eq!(
+        field.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Primary only".to_owned(),
+            severity: HealthSeverity::Healthy,
+        }
+    );
+    let item = backend
+        .health_items()
+        .into_iter()
+        .find(|item| item.id == "gnome-workspaces-only-on-primary")
+        .expect("scope health item");
+    assert_eq!(
+        item.detail,
+        "Mutter is set to workspaces-only-on-primary. OmniTiler uses the primary-only scope."
+    );
+
+    // Malformed version ("50foo") with the key set: still no claim.
+    let fake = Arc::new(FakeRunner::with_values(&[
+        ("workspaces-only-on-primary", "true"),
+        ("per-display-workspaces", "true"),
+    ]));
+    *fake.shell_version.lock().expect("lock") = Some(Ok("50foo".to_owned()));
+    let backend = fake_backend(Arc::clone(&fake));
+    let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+    let field = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces-only-on-primary")
+        .expect("primary field");
+    assert_eq!(
+        field.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Primary only".to_owned(),
+            severity: HealthSeverity::Healthy,
+        }
+    );
+
+    // Missing/unreadable version with the key set: no claim, and
+    // the toggle itself is unavailable rather than writable.
+    let fake = Arc::new(FakeRunner::with_values(&[
+        ("workspaces-only-on-primary", "true"),
+        ("per-display-workspaces", "true"),
+    ]));
+    *fake.shell_version.lock().expect("lock") = Some(Err("no session bus".to_owned()));
+    let backend = fake_backend(Arc::clone(&fake));
+    let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
+    let field = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces-only-on-primary")
+        .expect("primary field");
+    assert_eq!(
+        field.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Primary only".to_owned(),
+            severity: HealthSeverity::Healthy,
+        }
+    );
+    let toggle = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces.per-display")
+        .expect("per-display field");
+    assert_eq!(
+        toggle.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Unavailable".to_owned(),
+            severity: HealthSeverity::Advisory,
+        }
+    );
+    assert!(
+        backend
+            .set_platform_field("workspaces.per-display", PlatformFieldValue::Toggle(false))
+            .is_err()
+    );
+}
+
+#[test]
+fn workspaces_render_badge_and_toggle_agree_on_one_version_snapshot() {
+    // The provider flips between calls: reading the version twice in
+    // one render would pair a GNOME 50 badge claim with a
+    // "Needs GNOME 50" toggle (or the reverse). Both fields must
+    // follow the first, snapshot answer.
+    let backend = |results: Vec<Result<String, String>>| {
+        let fake = Arc::new(FakeRunner::with_values(&[
+            ("workspaces-only-on-primary", "true"),
+            ("per-display-workspaces", "true"),
+        ]));
+        fake_backend_with_provider(
+            fake,
+            Arc::new(SequenceShellVersionProvider {
+                results,
+                calls: StdMutex::new(0),
+            }),
+        )
+    };
+
+    let sections = backend(vec![Ok("50.0".to_owned()), Ok("49.8".to_owned())])
+        .platform_sections(catalog::SettingsPageId::Workspaces);
+    let badge = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces-only-on-primary")
+        .expect("primary field");
+    assert_eq!(
+        badge.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "OmniTiler manages workspaces on each display".to_owned(),
+            severity: HealthSeverity::Healthy,
+        }
+    );
+    let toggle = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces.per-display")
+        .expect("per-display field");
+    assert_eq!(toggle.kind, PlatformFieldKind::Toggle { value: true });
+
+    let sections = backend(vec![Ok("49.8".to_owned()), Ok("50.0".to_owned())])
+        .platform_sections(catalog::SettingsPageId::Workspaces);
+    let badge = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces-only-on-primary")
+        .expect("primary field");
+    assert_eq!(
+        badge.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Primary only".to_owned(),
+            severity: HealthSeverity::Healthy,
+        }
+    );
+    let toggle = sections[0]
+        .fields
+        .iter()
+        .find(|f| f.id == "workspaces.per-display")
+        .expect("per-display field");
+    assert_eq!(
+        toggle.kind,
+        PlatformFieldKind::ReadOnlyStatus {
+            badge: "Needs GNOME 50".to_owned(),
+            severity: HealthSeverity::Advisory,
+        }
+    );
 }
 
 #[test]

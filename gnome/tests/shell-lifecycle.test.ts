@@ -4585,8 +4585,9 @@ describe("deferred-commit Wayland resize through the real broker", () => {
     it("strip attach failure leaves Activities untouched, and a throwing presentation teardown still restores them", () => {
         gjsFake.reset();
         __resetMain();
-        // No pager surface: strip attach fails, no session handler
-        // connects, and Activities is never hidden.
+        // No pager surface: strip attach fails and connects no
+        // strip session handler, and Activities is never hidden.
+        // (The extension's lock listener still connects.)
         const settings = shortcutSettings();
         gjsFake.settings = settings;
         const activities = lifecycleActivities(true);
@@ -4602,9 +4603,10 @@ describe("deferred-commit Wayland resize through the real broker", () => {
             ext.enable();
             assert.equal(activities.visible, true);
             assert.equal(activities.hideCalls, hidesAfterShellInstall, "failed attach never hid Activities");
-            assert.equal(__sessionHandlerCount(), 1, "failed attach connected no session handler");
+            assert.equal(__sessionHandlerCount(), 2, "Shell handler plus the extension lock listener; failed attach connected no strip handler");
             ext.disable();
             assert.equal(activities.visible, true);
+            assert.equal(__sessionHandlerCount(), 1, "only Shell's session handler remains after disable");
         } finally {
             ext.disable();
             cleanGlobal(scope);

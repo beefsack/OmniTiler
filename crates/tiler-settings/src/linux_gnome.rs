@@ -92,11 +92,18 @@ const TOP_BAR_PAGER_KEY: &str = "top-bar-pager";
 const REPLACE_ACTIVITIES_BUTTON_KEY: &str = "replace-activities-button";
 const TOP_BAR_PAGER_FIELD_ID: &str = "desktop.top-bar-pager";
 const REPLACE_ACTIVITIES_BUTTON_FIELD_ID: &str = "desktop.replace-activities-button";
+const PER_DISPLAY_WORKSPACES_KEY: &str = "per-display-workspaces";
+const PER_DISPLAY_WORKSPACES_FIELD_ID: &str = "workspaces.per-display";
+/// First Shell major carrying `Meta.Window.inhibit_mapped`.
+const PER_DISPLAY_WORKSPACES_MIN_MAJOR: u32 = 50;
 const FOCUS_FOLLOWS_CURSOR_KEY: &str = "focus-follows-cursor";
 const FIRST_RUN_COMPLETED_KEY: &str = "first-run-completed";
 const SHELL_EXTENSIONS_BUS: &str = "org.gnome.Shell.Extensions";
 const SHELL_EXTENSIONS_PATH: &str = "/org/gnome/Shell/Extensions";
 const SHELL_EXTENSIONS_INTERFACE: &str = "org.gnome.Shell.Extensions";
+const SHELL_BUS: &str = "org.gnome.Shell";
+const SHELL_OBJECT_PATH: &str = "/org/gnome/Shell";
+const SHELL_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum GnomeSettingsError {
@@ -175,6 +182,53 @@ fn boxed(error: GnomeSettingsError) -> BoxError {
 /// candidates and still fails closed if none carry the supported keys.
 pub trait ExtensionInfoResolver: Send + Sync {
     fn extension_path(&self) -> Option<PathBuf>;
+}
+
+/// Source of the running Shell's `ShellVersion` string. Production
+/// reads it from the running `org.gnome.Shell` over the session bus;
+/// tests inject a fixed value (or failure) so no bus is touched.
+pub trait ShellVersionProvider: Send + Sync {
+    fn shell_version(&self) -> Result<String, String>;
+}
+
+/// Blocking-proxy read of `org.gnome.Shell` `ShellVersion` at
+/// `/org/gnome/Shell`, bounded by [`SHELL_VERSION_TIMEOUT`] (the
+/// same 500ms bound the broker health path uses). Any failure -
+/// no bus, no such property, non-string value - is an error the
+/// caller treats as unproved, never as a guessed version.
+pub struct DBusShellVersionProvider;
+
+impl ShellVersionProvider for DBusShellVersionProvider {
+    fn shell_version(&self) -> Result<String, String> {
+        let connection = zbus::blocking::connection::Builder::session()
+            .and_then(|builder| builder.method_timeout(SHELL_VERSION_TIMEOUT).build())
+            .map_err(|error| error.to_string())?;
+        let proxy = zbus::blocking::Proxy::new(
+            &connection,
+            SHELL_BUS,
+            SHELL_OBJECT_PATH,
+            "org.freedesktop.DBus.Properties",
+        )
+        .map_err(|error| error.to_string())?;
+        let reply = proxy
+            .call_method("Get", &("org.gnome.Shell", "ShellVersion"))
+            .map_err(|error| error.to_string())?;
+        let value: zbus::zvariant::OwnedValue = reply
+            .body()
+            .deserialize()
+            .map_err(|error| error.to_string())?;
+        String::try_from(value).map_err(|_| "ShellVersion is not a string".to_owned())
+    }
+}
+
+/// Provider for test-constructed backends that never proved a
+/// version: every read fails closed.
+struct UnavailableShellVersionProvider;
+
+impl ShellVersionProvider for UnavailableShellVersionProvider {
+    fn shell_version(&self) -> Result<String, String> {
+        Err("no Shell version provider injected".to_owned())
+    }
 }
 
 /// Extracts the `path` entry from a `GetExtensionInfo` reply. The reply
@@ -619,6 +673,7 @@ fn owned_keys() -> Vec<String> {
     keys.push(DEBUG_LOGGING_KEY.to_owned());
     keys.push(TOP_BAR_PAGER_KEY.to_owned());
     keys.push(REPLACE_ACTIVITIES_BUTTON_KEY.to_owned());
+    keys.push(PER_DISPLAY_WORKSPACES_KEY.to_owned());
     keys.push(FIRST_RUN_COMPLETED_KEY.to_owned());
     keys.sort();
     keys.dedup();
@@ -758,8 +813,25 @@ fn platform_bool_key(id: &str) -> Option<&'static str> {
         "debug-logging" => Some(DEBUG_LOGGING_KEY),
         TOP_BAR_PAGER_FIELD_ID => Some(TOP_BAR_PAGER_KEY),
         REPLACE_ACTIVITIES_BUTTON_FIELD_ID => Some(REPLACE_ACTIVITIES_BUTTON_KEY),
+        PER_DISPLAY_WORKSPACES_FIELD_ID => Some(PER_DISPLAY_WORKSPACES_KEY),
         _ => None,
     }
+}
+
+/// Major version from a `ShellVersion` string such as `50.2`.
+/// Strict: the whole string must be dot-separated numeric
+/// components, so `50foo`, `50.`, `.5`, and empty input all
+/// prove nothing (`None`).
+fn parse_shell_major(version: &str) -> Option<u32> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if parts.any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    major.parse().ok()
 }
 
 /// The platform-field lane covers only the host-only boolean toggles.
@@ -998,6 +1070,7 @@ pub struct GnomeSettingsBackend {
     location: SchemaLocation,
     monitor: MonitorHandle,
     shortcuts: GnomeShortcutBackend,
+    shell_version_provider: Arc<dyn ShellVersionProvider>,
 }
 
 struct MonitorHandle {
@@ -1216,15 +1289,33 @@ impl GnomeSettingsBackend {
             location,
             monitor,
             shortcuts,
+            shell_version_provider: Arc::new(DBusShellVersionProvider),
         })
     }
 
     /// Test constructor over an injected runner/env/control. Still runs the
-    /// fail-closed probe.
+    /// fail-closed probe. No Shell version is proved through this
+    /// constructor; use [`Self::with_parts_and_shell_version`]
+    /// where a version matters.
     pub fn with_parts(
         store: GnomeSettingsStore,
         env: GnomeEnv,
         control: Arc<dyn DaemonControlClient>,
+    ) -> Result<Self, GnomeSettingsError> {
+        Self::with_parts_and_shell_version(
+            store,
+            env,
+            control,
+            Arc::new(UnavailableShellVersionProvider),
+        )
+    }
+
+    /// Test constructor with an injected Shell-version provider.
+    pub fn with_parts_and_shell_version(
+        store: GnomeSettingsStore,
+        env: GnomeEnv,
+        control: Arc<dyn DaemonControlClient>,
+        shell_version_provider: Arc<dyn ShellVersionProvider>,
     ) -> Result<Self, GnomeSettingsError> {
         store.probe()?;
         let location = store.location.clone();
@@ -1236,6 +1327,7 @@ impl GnomeSettingsBackend {
             location,
             monitor: MonitorHandle::stopped(),
             shortcuts,
+            shell_version_provider,
         })
     }
 
@@ -1405,6 +1497,9 @@ impl SettingsHostBackend for GnomeSettingsBackend {
             .reset_key(REPLACE_ACTIVITIES_BUTTON_KEY)
             .map_err(boxed)?;
         self.store
+            .reset_key(PER_DISPLAY_WORKSPACES_KEY)
+            .map_err(boxed)?;
+        self.store
             .reset_key(FIRST_RUN_COMPLETED_KEY)
             .map_err(boxed)?;
         let raw = self.load_raw().map_err(boxed)?;
@@ -1494,34 +1589,76 @@ impl SettingsHostBackend for GnomeSettingsBackend {
                     ),
                 }],
             }],
-            SettingsPageId::Workspaces => vec![PlatformSettingsSection {
-                id: "gnome-workspaces".to_owned(),
-                page,
-                title: "GNOME workspaces".to_owned(),
-                subtitle: None,
-                fields: vec![PlatformFieldDescriptor {
-                    id: "workspaces-only-on-primary".to_owned(),
-                    label: "Workspaces only on primary".to_owned(),
-                    description:
-                        "Read from Mutter; change it in GNOME Settings. OmniTiler never writes it silently."
-                            .to_owned(),
-                    kind: {
-                        let (badge, severity) = match self.workspaces_only_on_primary() {
-                            Ok(true) => ("Primary only", HealthSeverity::Healthy),
-                            Ok(false) => ("All displays", HealthSeverity::Healthy),
-                            // An unread Mutter scope is unknown, not healthy.
-                            Err(_) => ("Unavailable", HealthSeverity::Advisory),
-                        };
-                        PlatformFieldKind::ReadOnlyStatus {
-                            badge: badge.to_owned(),
-                            severity,
-                        }
-                    },
-                    mutates_host_os: false,
-                    advanced: false,
-                }],
-                actions: Vec::new(),
-            }],
+            SettingsPageId::Workspaces => {
+                // One snapshot per render: the badge claim and the toggle
+                // gating must agree even if the provider's answer changes
+                // between calls.
+                let shell_major = self.shell_major_version();
+                vec![PlatformSettingsSection {
+                    id: "gnome-workspaces".to_owned(),
+                    page,
+                    title: "GNOME workspaces".to_owned(),
+                    subtitle: None,
+                    fields: vec![
+                        PlatformFieldDescriptor {
+                            id: "workspaces-only-on-primary".to_owned(),
+                            label: "Workspaces only on primary".to_owned(),
+                            description:
+                                "Read from Mutter; change it in GNOME Settings. OmniTiler never writes it silently."
+                                    .to_owned(),
+                            kind: {
+                                let (badge, severity) = match self.workspaces_only_on_primary() {
+                                    Ok(true)
+                                        if self.per_display_workspaces_enabled_for(&shell_major) =>
+                                    {
+                                        (
+                                            "OmniTiler manages workspaces on each display",
+                                            HealthSeverity::Healthy,
+                                        )
+                                    }
+                                    Ok(true) => ("Primary only", HealthSeverity::Healthy),
+                                    Ok(false) => ("All displays", HealthSeverity::Healthy),
+                                    // An unread Mutter scope is unknown, not healthy.
+                                    Err(_) => ("Unavailable", HealthSeverity::Advisory),
+                                };
+                                PlatformFieldKind::ReadOnlyStatus {
+                                    badge: badge.to_owned(),
+                                    severity,
+                                }
+                            },
+                            mutates_host_os: false,
+                            advanced: false,
+                        },
+                        PlatformFieldDescriptor {
+                            id: PER_DISPLAY_WORKSPACES_FIELD_ID.to_owned(),
+                            label: "Workspaces per display (GNOME 50+)".to_owned(),
+                            description: "Experimental: lock and unlock are untested".to_owned(),
+                            kind: match &shell_major {
+                                Ok(major) if *major >= PER_DISPLAY_WORKSPACES_MIN_MAJOR => {
+                                    match self.bool_key(PER_DISPLAY_WORKSPACES_KEY) {
+                                        Ok(value) => PlatformFieldKind::Toggle { value },
+                                        Err(_) => PlatformFieldKind::ReadOnlyStatus {
+                                            badge: "Unavailable".to_owned(),
+                                            severity: HealthSeverity::Advisory,
+                                        },
+                                    }
+                                }
+                                Ok(_) => PlatformFieldKind::ReadOnlyStatus {
+                                    badge: "Needs GNOME 50".to_owned(),
+                                    severity: HealthSeverity::Advisory,
+                                },
+                                Err(_) => PlatformFieldKind::ReadOnlyStatus {
+                                    badge: "Unavailable".to_owned(),
+                                    severity: HealthSeverity::Advisory,
+                                },
+                            },
+                            mutates_host_os: false,
+                            advanced: false,
+                        },
+                    ],
+                    actions: Vec::new(),
+                }]
+            }
             _ => Vec::new(),
         }
     }
@@ -1533,6 +1670,7 @@ impl SettingsHostBackend for GnomeSettingsBackend {
     ) -> Result<(), SettingsBackendError> {
         let (key, enabled) = plan_platform_bool(id, &value)
             .map_err(|detail| boxed(GnomeSettingsError::InvalidValue { detail }))?;
+        self.ensure_per_display_writable(key)?;
         self.store
             .set_and_verify_bool(key, enabled)
             .map_err(boxed)?;
@@ -1557,6 +1695,7 @@ impl SettingsHostBackend for GnomeSettingsBackend {
     ) -> Result<PlatformMutationPlan, SettingsBackendError> {
         let (key, enabled) = plan_platform_bool(id, &value)
             .map_err(|detail| boxed(GnomeSettingsError::InvalidValue { detail }))?;
+        self.ensure_per_display_writable(key)?;
         let before = self.store.get_raw(key).map_err(boxed)?;
         let after = format_bool_header(enabled).to_owned();
         // The token binds the observed native state and the exact proposed
@@ -1581,6 +1720,7 @@ impl SettingsHostBackend for GnomeSettingsBackend {
     ) -> Result<String, SettingsBackendError> {
         let (key, enabled) = plan_platform_bool(&plan.field_id, &plan.value)
             .map_err(|detail| boxed(GnomeSettingsError::InvalidValue { detail }))?;
+        self.ensure_per_display_writable(key)?;
         let after = format_bool_header(enabled);
         let first = plan
             .changes
@@ -1640,9 +1780,13 @@ impl SettingsHostBackend for GnomeSettingsBackend {
             Ok(true) => items.push(HealthCheckItem {
                 id: "gnome-workspaces-only-on-primary".to_owned(),
                 title: "Workspaces on primary display only".to_owned(),
-                detail:
+                detail: if self.per_display_workspaces_enabled() {
+                    "Mutter is set to workspaces-only-on-primary. OmniTiler manages workspaces on each display."
+                        .to_owned()
+                } else {
                     "Mutter is set to workspaces-only-on-primary. OmniTiler uses the primary-only scope."
-                        .to_owned(),
+                        .to_owned()
+                },
                 severity: HealthSeverity::Advisory,
                 mandatory: false,
                 remediation: HealthRemediation::None,
@@ -1708,6 +1852,37 @@ impl GnomeSettingsBackend {
 
     fn debug_logging(&self) -> Result<bool, String> {
         self.bool_key(DEBUG_LOGGING_KEY)
+    }
+
+    fn shell_major_version(&self) -> Result<u32, String> {
+        let version = self.shell_version_provider.shell_version()?;
+        parse_shell_major(&version).ok_or_else(|| format!("unparseable ShellVersion: {version}"))
+    }
+
+    /// Effective per-display state: the GSettings key AND a proved
+    /// GNOME 50+. Callers only use this for the management claim
+    /// under Mutter `workspaces-only-on-primary = true`.
+    fn per_display_workspaces_enabled(&self) -> bool {
+        let shell_major = self.shell_major_version();
+        self.per_display_workspaces_enabled_for(&shell_major)
+    }
+
+    fn per_display_workspaces_enabled_for(&self, shell_major: &Result<u32, String>) -> bool {
+        matches!(shell_major, Ok(major) if *major >= PER_DISPLAY_WORKSPACES_MIN_MAJOR)
+            && self.bool_key(PER_DISPLAY_WORKSPACES_KEY).unwrap_or(false)
+    }
+
+    /// The per-display toggle only exists on GNOME 50+; refuse writes
+    /// from any other lane (the section renders it read-only there).
+    fn ensure_per_display_writable(&self, key: &str) -> Result<(), SettingsBackendError> {
+        if key == PER_DISPLAY_WORKSPACES_KEY
+            && !matches!(self.shell_major_version(), Ok(major) if major >= PER_DISPLAY_WORKSPACES_MIN_MAJOR)
+        {
+            return Err(boxed(GnomeSettingsError::InvalidValue {
+                detail: "Workspaces per display needs GNOME 50".to_owned(),
+            }));
+        }
+        Ok(())
     }
 
     fn workspaces_only_on_primary(&self) -> Result<bool, GnomeSettingsError> {

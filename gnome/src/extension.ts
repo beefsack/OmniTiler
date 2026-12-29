@@ -27,6 +27,7 @@ import { createStateActivation } from "./activation";
 import {
     MUTTER_SCHEMA,
     OWNED_DEV_ENV_KEY,
+    PER_DISPLAY_WORKSPACES_KEY,
     armOwnedVisibility,
     cancelShowSettleWait,
     clearRetained,
@@ -37,6 +38,7 @@ import {
     gnomeIdentity,
     gnomeOwnedCapabilities,
     ownedDevSwitchRequested,
+    ownedModeSource,
     readExtensionBool,
     readWorkspaceGates,
     resolveOwnedMode,
@@ -63,7 +65,7 @@ import { createInputTracker, unsubscribeCursorTracking } from "./grab-input";
 import { createShortcutBinder } from "./shortcut-wiring";
 import { fetchDisplayConfig } from "./display-config";
 import { watchPrepareForSleep } from "./logind";
-import { wireSignals } from "./signal-wiring";
+import { cancelLedgerDrain, wireSignals } from "./signal-wiring";
 import { createStateVisibility } from "./visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "./world-intent";
 import type { WorldIntentStore } from "../../ts/world-client/src/index";
@@ -108,25 +110,29 @@ export default class OmnitilerExtension extends Extension {
             // the probe verdict is recorded and, in owned mode, the
             // ledger arms here - before the enable sweep and
             // independent of whether settings are readable below.
-            // The requested input is the developer-only switch
-            // (environment variable the private-devkit launcher
-            // sets and strips everywhere else); stage 5 connects
-            // the user-facing GSettings key.
+            // Requested: user key OR developer switch (env var the
+            // private-devkit launcher sets and strips everywhere
+            // else); an unreadable key reads off for its source.
             let devSwitch = false;
             try {
                 devSwitch = ownedDevSwitchRequested(GLib.getenv(OWNED_DEV_ENV_KEY));
             } catch (error) {
                 void error;
             }
-            state.ownedMode = resolveOwnedMode(devSwitch, state.visibility.available);
+            state.ownedDevSwitch = devSwitch;
+            const keySource = ownedModeSource(
+                extensionBoolTriIn(state.debugSettings, PER_DISPLAY_WORKSPACES_KEY),
+                devSwitch,
+            );
+            state.ownedMode = resolveOwnedMode(keySource !== null, state.visibility.available);
             armOwnedVisibility(state);
             if (state.ownedMode === true) {
                 state.activation = createStateActivation(state);
             }
             if (state.ownedMode) {
-                state.log.info("event=owned-mode-on source=dev-env");
-            } else if (devSwitch) {
-                state.log.warn("event=owned-mode-refused reason=visibility-unavailable needs=GNOME-50+ fallback=native");
+                state.log.info(`event=owned-mode-on source=${keySource}`);
+            } else if (keySource !== null) {
+                state.log.warn(`event=owned-mode-refused source=${keySource} reason=visibility-unavailable needs=GNOME-50+ fallback=native`);
             }
             try {
                 state.visibility.releaseAllAndSweep("enable");
@@ -517,12 +523,11 @@ export default class OmnitilerExtension extends Extension {
                 state.client = null;
             }
         }
-        // Owned mode only: intent store + apply gate over the
-        // same transport (native mode reads/writes no intent
-        // bytes, exactly as before stage 4). A fail-closed
-        // construction arms one retry on state, re-attempted
-        // from requestBind on existing bind events only.
-        if (state.ownedMode) {
+        // Intent store + apply gate, constructed in owned mode
+        // only. The retry closure is installed unconditionally so
+        // a live toggle into owned mode constructs through the
+        // same lane.
+        {
             const tryConstructIntent = (): boolean => {
                 if (state.intentStore !== null && state.intentGate !== null) {
                     return true;
@@ -556,7 +561,7 @@ export default class OmnitilerExtension extends Extension {
                 }
             };
             state.intentRetry = tryConstructIntent;
-            if (!tryConstructIntent()) {
+            if (state.ownedMode && !tryConstructIntent()) {
                 // Fail closed until a retry lands on a bind
                 // event: binder/capture guards refuse all owned
                 // traffic meanwhile. Native mode is untouched.
@@ -616,6 +621,7 @@ export default class OmnitilerExtension extends Extension {
         } catch (error) {
             void error;
         }
+        cancelLedgerDrain(state);
         // A pending owned phase 2 must not write after the
         // release below: cancel its redraw later first (the
         // disposed/epoch rechecks are the second fence).
@@ -678,10 +684,22 @@ export default class OmnitilerExtension extends Extension {
             void error;
         }
         state.displayConfigCancellable = null;
+        // Every disconnect runs even if one throws; the first
+        // thrown value still propagates after the loop.
+        let firstThrown: { readonly value: unknown } | null = null;
         for (const disconnect of [...state.signalIds].reverse()) {
-            disconnect();
+            try {
+                disconnect();
+            } catch (error) {
+                if (firstThrown === null) {
+                    firstThrown = { value: error };
+                }
+            }
         }
         state.signalIds = [];
+        if (firstThrown !== null) {
+            throw firstThrown.value;
+        }
         for (const win of [...state.windowWiring.keys()]) {
             unwireWindow(state, win);
         }

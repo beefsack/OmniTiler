@@ -238,6 +238,25 @@ const fakeSession = {
         }
         return res;
     },
+    call_sync(
+        busName: string,
+        _objectPath: string,
+        _interfaceName: string,
+        _methodName: string,
+        _parameters: unknown,
+        _replyType: unknown,
+        _flags: number,
+        _timeoutMs: number,
+        _cancellable: unknown,
+    ): unknown {
+        if (busName === "org.gnome.Shell") {
+            if (gjsFake.shellVersion === null) {
+                throw new Error("ShellVersion unavailable");
+            }
+            return new FakeVariant("(v)", [gjsFake.shellVersion]);
+        }
+        throw new Error(`unexpected synchronous call to ${busName}`);
+    },
 };
 
 // Fake system-bus connection for the logind PrepareForSleep

@@ -6,6 +6,7 @@
 // down in reverse order by extension.ts teardown.
 
 import Clutter from "gi://Clutter";
+import GLib from "gi://GLib";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
@@ -26,7 +27,8 @@ import {
     type SignalTarget,
 } from "./capture-loop";
 import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
-import { EXTENSION_SETTINGS_KEYS, cancelShowSettleWait, clearRetained, noteLiveFocusTransition, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
+import { createStateActivation } from "./activation";
+import { EXTENSION_SETTINGS_KEYS, PER_DISPLAY_WORKSPACES_KEY, armOwnedVisibility, cancelShowSettleWait, clearRetained, extensionBoolTriIn, gnomeCapabilities, gnomeIdentity, gnomeOwnedCapabilities, noteLiveFocusTransition, ownedModeSource, readExtensionBool, readWorkspaceGates, refreshStateAppearance, resolveOwnedMode, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 import { noteShowSettlePending, noteShowSettleTransition } from "./show-settle";
@@ -48,11 +50,185 @@ export function noteWorkspaceActivated(state: RuntimeState): void {
     noteShowSettlePending(state, releaseShowSettleCapture);
 }
 
+// Live per-display-workspaces toggle (design section 9): turning
+// off releases the ledger FIRST while still armed, then disarms
+// and re-handshakes native at once, even if an entry survives.
+// A survivor stays ledgered and one timer drains it ledger-only
+// (below); a flip back on cancels that timer and takes the
+// normal toggle-on path. No reentrancy fence is needed around
+// uninhibit_mapped: in Mutter 50+ it only decrements the inhibit
+// count synchronously and queues the showing calculation, so a
+// nested focus signal merely schedules a capture. Turning on
+// re-arms the home-seed snapshot and constructs the intent lane.
+// A flip landing on the current mode is a no-op (in native mode
+// it re-arms the drain timer if a previous arm failed).
+const LEDGER_DRAIN_DELAY_MS = 250;
+const LEDGER_DRAIN_MAX_DELAY_MS = 5000;
+
+export function cancelLedgerDrain(state: RuntimeState): void {
+    const id = state.ledgerDrainTimerId;
+    state.ledgerDrainTimerId = null;
+    if (id !== null) {
+        try {
+            GLib.source_remove(id);
+        } catch (error) {
+            void error;
+        }
+    }
+}
+
+function ledgerResidue(state: RuntimeState): boolean {
+    try {
+        return state.visibility?.hasLedgerEntries() === true;
+    } catch (error) {
+        void error;
+        return false;
+    }
+}
+
+// One drain timer while disarmed: each firing releases the
+// ledger once and re-arms only while entries remain, doubling
+// the delay (250ms from a toggle-off, capped at 5000ms) so a
+// persistent uninhibit failure backs off without ever dropping
+// the entry. The delay rides the re-arm closure, not state.
+function scheduleLedgerDrain(state: RuntimeState, delayMs: number = LEDGER_DRAIN_DELAY_MS): void {
+    if (state.ledgerDrainTimerId !== null || state.disposed || state.ownedMode || !ledgerResidue(state)) {
+        return;
+    }
+    let id: number | null = null;
+    try {
+        id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, (): boolean => {
+            state.ledgerDrainTimerId = null;
+            if (state.disposed || state.ownedMode) {
+                return false;
+            }
+            try {
+                state.visibility?.releaseAll("owned-mode-off-drain");
+            } catch (error) {
+                void error;
+            }
+            scheduleLedgerDrain(state, Math.min(delayMs * 2, LEDGER_DRAIN_MAX_DELAY_MS));
+            return false;
+        });
+    } catch (error) {
+        void error;
+        id = null;
+    }
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id === 0) {
+        state.log.warn("event=ledger-drain-arm-failed");
+        return;
+    }
+    state.ledgerDrainTimerId = id;
+}
+
+function finishOwnedOff(state: RuntimeState): void {
+    try {
+        state.activation?.dispose();
+    } catch (error) {
+        void error;
+    }
+    state.activation = null;
+    const phase2Cancel = state.ownedPhase2Cancel;
+    state.ownedPhase2Cancel = null;
+    try {
+        phase2Cancel?.();
+    } catch (error) {
+        void error;
+    }
+    try {
+        state.intentGate?.dispose();
+        state.intentStore?.stop();
+    } catch (error) {
+        void error;
+    }
+    state.intentGate = null;
+    state.intentStore = null;
+    state.ownedMode = false;
+    armOwnedVisibility(state);
+    state.log.info("event=owned-mode-off");
+    clearRetained(state);
+    state.settingsGeneration += 1;
+    state.freshHandshakeRequired = true;
+    applyCapturePauseLane(state);
+    const client = state.client;
+    if (client !== null) {
+        const gates = readWorkspaceGates(state) ?? state.workspaceGates ?? [false, false] as const;
+        try {
+            client.rebindCapabilities(
+                gnomeIdentity(),
+                gnomeCapabilities(gates[0], gates[1], state.pagerReady),
+            );
+        } catch (error) {
+            void error;
+        }
+    }
+    requestBind(state);
+    scheduleLedgerDrain(state);
+}
+
+export function notePerDisplayWorkspacesChanged(state: RuntimeState): void {
+    if (state.disposed) {
+        return;
+    }
+    const source = ownedModeSource(
+        extensionBoolTriIn(state.extensionSettings, PER_DISPLAY_WORKSPACES_KEY),
+        state.ownedDevSwitch === true,
+    );
+    const desired = resolveOwnedMode(source !== null, state.visibility?.available === true);
+    if (desired === state.ownedMode) {
+        if (!desired) {
+            scheduleLedgerDrain(state);
+        }
+        return;
+    }
+    if (!desired) {
+        try {
+            state.visibility?.releaseAllAndSweep("per-display-workspaces-off");
+        } catch (error) {
+            void error;
+        }
+        finishOwnedOff(state);
+        return;
+    }
+    cancelLedgerDrain(state);
+    state.ownedMode = true;
+    armOwnedVisibility(state);
+    try {
+        state.activation = createStateActivation(state);
+    } catch (error) {
+        void error;
+        state.activation = null;
+    }
+    if (state.intentRetry?.() !== true && state.intentStore === null) {
+        state.log.warn("event=intent-store-unavailable owned-fail-closed");
+    }
+    state.log.info(`event=owned-mode-on source=${source}`);
+    clearRetained(state);
+    state.settingsGeneration += 1;
+    state.freshHandshakeRequired = true;
+    applyCapturePauseLane(state);
+    const client = state.client;
+    if (client !== null) {
+        try {
+            client.rebindCapabilities(gnomeIdentity(), gnomeOwnedCapabilities(state.pagerReady));
+        } catch (error) {
+            void error;
+        }
+    }
+    requestBind(state);
+}
+
 export function wireSignals(state: RuntimeState): void {
     const bag = state.signalIds;
     // Focus/view/eligibility/membership changes hide retained
     // presentation synchronously, then schedule fresh capture.
-    const onStructural = (): void => structuralInvalid(state);
+    // There is no owned-off release lane here: toggle-off already
+    // disarmed, native captures never hide or sweep, and any
+    // ledger residue is drained by its own timer (or a later
+    // toggle cycle), never fought by a capture.
+    const onStructural = (): void => {
+        structuralInvalid(state);
+    };
     const display = global.display as SignalTarget;
     const wireFromSignal = (win: unknown, transition: boolean): void => {
         if (state.disposed) {
@@ -245,25 +421,25 @@ export function wireSignals(state: RuntimeState): void {
             }
         }, bag);
     }
-    // Owned only: lock cancels pending activation work. The
-    // deferred-turn lock check is the second fence.
-    if (state.activation !== null) {
-        connectSafe(Main.sessionMode as unknown as SignalTarget, "updated", (): void => {
-            if (state.disposed) {
-                return;
-            }
-            let locked = false;
-            try {
-                locked = Main.sessionMode?.isLocked === true;
-            } catch (error) {
-                void error;
-                locked = true;
-            }
-            if (locked) {
-                state.activation?.cancelPending();
-            }
-        }, bag);
-    }
+    // Lock cancels pending activation work; the deferred-turn
+    // lock check is the second fence. Registered unconditionally:
+    // the activation lane may only be constructed later, on a
+    // live toggle into owned mode.
+    connectSafe(Main.sessionMode as unknown as SignalTarget, "updated", (): void => {
+        if (state.disposed) {
+            return;
+        }
+        let locked = false;
+        try {
+            locked = Main.sessionMode?.isLocked === true;
+        } catch (error) {
+            void error;
+            locked = true;
+        }
+        if (locked) {
+            state.activation?.cancelPending();
+        }
+    }, bag);
     connectSafe(Main.overview as SignalTarget, "showing", (): void => {
         state.log.debug("event=overview-showing-writes-deferred");
         // Strict immediate hide + structural fence: a capture
@@ -375,6 +551,9 @@ export function wireSignals(state: RuntimeState): void {
         // strip only. These keys are not computational snapshot
         // keys, so no capture, settings publication, or rebind
         // rides this lane; the strip re-reads nothing itself.
+        connectSafe(extSettings as SignalTarget, `changed::${PER_DISPLAY_WORKSPACES_KEY}`, (): void => {
+            notePerDisplayWorkspacesChanged(state);
+        }, bag);
         for (const key of ["top-bar-pager", "replace-activities-button"]) {
             connectSafe(extSettings as SignalTarget, `changed::${key}`, (): void => {
                 if (state.disposed) {

@@ -942,6 +942,19 @@ export class GnomeVisibility {
         return this.deadlineId !== null;
     }
 
+    // True while OmniTiler's own ledger still holds an entry: a
+    // window we inhibited whose release has not yet landed.
+    // Foreign-inhibited and unreadable roster windows never count
+    // here - they are not ours to drain and must never wedge a
+    // toggle-off. The owned-mode off transition disarms at once
+    // and drains only these entries (releaseAll works disarmed
+    // while the ledger is non-empty); entries are dropped only
+    // by a landed uninhibit, so none is skipped or cleared in
+    // native mode.
+    hasLedgerEntries(): boolean {
+        return this.ledger.size > 0;
+    }
+
     cancelReleaseDeadline(): void {
         this.deadlineEpoch += 1;
         const id = this.deadlineId;
