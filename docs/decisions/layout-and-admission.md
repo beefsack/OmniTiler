@@ -213,16 +213,16 @@
 - Evidence: [best-effort admission](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/best-effort-admission.md).
 
 ### Best-effort D6: command and transfer coverage
-- Decision: Apply to fresh/rejoin admission, explicit tile, startup/enable, sends, R4, drag and retained-geometry capacity repair. Named sends search destination only. R4 retains exact whole-target directional wrap and uses D3 but not D2. Transfers preserve source until existing arrival/transaction proof; same-output floats preserve frame, cross-output floats use established native move-only remap once, never guessed frame. Drag retains target/side and fresh preview/finish agreement; without honest float preview refuse/snap back, never float only at finish. Promised old slots/migration first preserve retained topology, then D7/D9, not new anchor. Host capabilities remain gates.
+- Decision: Apply to fresh/rejoin admission, explicit tile, startup/enable, sends, R4, drag and retained-geometry capacity repair. Named sends search destination only. R4 retains exact whole-target directional wrap and uses D3 but not D2. Transfers preserve source until existing arrival/transaction proof; same-output floats preserve frame, cross-output floats use established native move-only remap once, never guessed frame. Drag retains target/side and fresh preview/finish agreement; without honest float preview refuse/snap back, never float only at finish. Promised old slots/migration first preserve retained topology, then D7, not new anchor. Host capabilities remain gates.
 - Why: not recorded.
 - Assumes / revisit if: D2 fallback is not applied to R4; ordinary host capability fences stay authoritative.
 - Status: active, 2026-10-17
 - Evidence: [best-effort admission](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/best-effort-admission.md).
 
 ### Best-effort D7: capacity eviction
-- Decision: Float the shortest newest-first eligible victim prefix until retained projection succeeds, contracting branches by existing survivor-share rules. Ordering is first successful tiled admission and remains for same lifetime across moves/retiles; ties use descending lifetime identity. Clean-fit adoption shares one initial sequence; serial legs retain actual successful order, not ID sort.
+- Decision: Float the shortest newest-first eligible victim prefix until retained projection succeeds, contracting branches by existing survivor-share rules. Ordering is first successful tiled admission and remains for same lifetime across moves/retiles; ties use descending lifetime identity. Clean-fit adoption shares one initial sequence; serial legs retain actual successful order, not ID sort. Admission, startup, sends and retained operation projections use strict geometry, with no capacity-overlap allocation; never fabricate native rectangles. B6 minimum settlement and ordinary native/frame overlaps are separate.
 - Why: not recorded.
-- Assumes / revisit if: protect reserved fullscreen/maximized slots, fixed explicit-tile overrides and unsafe/excluded members; defer during gestures. Impossible protected remainder or invalid usable area remains narrowly held. Evictions persist as ordinary floats.
+- Assumes / revisit if: protect reserved fullscreen/maximized slots, fixed explicit-tile overrides and unsafe/excluded members; defer during gestures. Impossible protected remainder, unrepresentable target or invalid usable area remains narrowly held. Evictions persist as ordinary floats. Any future imported capacity allocation needs an explicit contract, not implicit overlap authority.
 - Status: active, User 2026-11-13 fixes D7 victim floating rather than selectable overlap retention; ordering, protection, holds and focus rules remain.
 - Evidence: [fixed-float removal](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/c9-product-evidence.md#fixed-float-implementation), [best-effort admission](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/best-effort-admission.md).
 
@@ -232,13 +232,6 @@
 - Assumes / revisit if: seed order remains per specified spatial tuple and focus-last rule.
 - Status: active, 2026-10-17
 - Evidence: [best-effort admission](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/best-effort-admission.md).
-
-### Best-effort D9: retired capacity-overlap projection
-- Decision: Retire positive-overflow capacity projection and accepted-overlap marks with the D3 overlap alternative. No remaining producer or persisted/imported accepted-overlap mark requires retention. Admission, startup, sends and retained operation projections use strict geometry; D7 repairs exhausted retained trees by floating eligible victims. Invalid bounds, unrepresentable targets and impossible protected remainders still hold narrowly; never fabricate native rectangles. B6 minimum settlement and ordinary native/frame overlaps are not this retired policy.
-- Why: not recorded.
-- Assumes / revisit if: any future imported capacity allocation needs an explicit contract, not implicit overlap authority.
-- Status: retired, User 2026-11-13 supersedes D9's capacity-overlap allocation and retention, preserving strict projection, minimum handling and safety holds.
-- Evidence: [fixed-float route audit](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/c9-product-evidence.md#fixed-float-implementation).
 
 ### Best-effort D10: settings
 - Decision: Anchor fallback and no-space behavior are fixed by D2/D3, not exposed in storage, controls or settings messages. Removed `anchorFallback` and `noSpaceResult` inputs follow unknown-field handling without adopting values or discarding valid siblings; KDE leaves removed stored keys untouched, Windows ignores them on load and omits them on save. Settings Apply alone causes no capacity reflow, retry or reclassification; subsequent admissions and actual changed-bounds/gaps capacity decisions use the fixed policies. Native validity and saved/requested/confirmed state remain separate.

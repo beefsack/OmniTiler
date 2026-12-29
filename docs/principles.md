@@ -37,10 +37,13 @@ Durable project trade-off rules, approved by the user.
   document; anything derivable from code or tests in a code comment or change
   record. State a thing once and link from elsewhere.
 - Principles, spec behavior, contract shape and decisions change only with
-  user approval. Amendments carry their own date and explicit user-approval
-  record; never retroactively edit an earlier dated decision entry to absorb a
-  later change. Before 0.1, a decision whose revisit condition is met is
+  user approval. Before 0.1, a decision whose revisit condition is met is
   reopened by default.
+- Decision files state only what applies now. When the user approves a change,
+  update the entry in place with the approval date and remove text that no
+  longer applies. Keep every reason, assumption, rejected option and revisit
+  condition that still matters. Never change a decision's meaning without user
+  approval. Git holds the history.
 
 ## General
 

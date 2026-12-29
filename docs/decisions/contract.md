@@ -179,7 +179,7 @@
 - Evidence: [review R8, F3, F16](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/core-interface-review.md).
 
 ### Size units and scaling (R10)
-- Decision: each screen fact carries output scale in adapter units per logical pixel (Windows DPI/96, KDE 1, macOS 1). Settings/constants are logical pixels; core scales gaps, border/underlay, drop zones, resize minimums and keyboard steps per output. Adapters pass unscaled styles. Scale arrives every screen report; core retains none and replans on change.
+- Decision: each screen fact carries output scale in adapter units per logical pixel (Windows DPI/96, KDE 1, macOS 1). Settings/constants are logical pixels; core scales gaps, border/underlay, drop zones (including group edges), resize minimums and keyboard steps per output. Adapters pass unscaled styles. Scale arrives every screen report; core retains none and replans on change.
 - Why: settings/constants meant physical pixels on Windows but logical pixels on KDE/macOS; Windows gaps ignored scaling while border followed window DPI.
 - Rejected: adapter-unit declaration with Windows gap scaling; status quo/comment-only.
 - Assumes / revisit if: each host reports scale/resolution changes (Windows display/DPI/settings events, KDE `screensChanged`, macOS screen-parameter notification); Windows DPI transition rebase preserves core target.

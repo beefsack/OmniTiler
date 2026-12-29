@@ -190,11 +190,6 @@
 - Status: active, 2026-10-09
 - Evidence: [output selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md).
 
-### Workspace migration D4: destination
-- Decision: Retire the aligned trailing-cell destination replacement and its supersession of common insertion.
-- Why: The aligned grid is replaced by the [common v4 per-output model](#common-v4-per-output-workspaces).
-- Status: retired, 2026-11-08.
-
 ### Workspace migration D5: source refill
 - Decision: Setting defaults to `last-remaining-workspace`, alternative `most-recently-used-workspace`; KDE `migrationSourceRefill`, Windows `core.migration_source_refill` schema-v1 missing defaults to last-remaining, no migration. Apply affects later migrations. MRU uses per-output history; snapshot previous stable ID before map mutation, eligible only if live, still assigned to source remaining ring and not migrated. Surviving empties qualify; missing/removed/migrated/out-of-scope falls back to last remaining. In both modes preserve a still-scoped live source current. Empty migration remains allowed and retains its backing ID except on the [shared-roster slot route](#common-v4-per-output-workspaces).
 - User decision (2026-11-20): in supported v4, a retained paired source-refill view names its migration through required nullable `TransferTarget.parent`. Consumers match it to the migration's opaque `op`, never infer a parent from token spelling, and gate paired refill on migration arrival. An unparented view has no migration relation. The native-free binding in D6 is unchanged.
@@ -232,11 +227,6 @@
 - Assumes / revisit if: reconnect selection policy remains unchanged; hotplug-driven observed changes still enter ordinary history.
 - Status: active, 2026-10-08
 - Evidence: [REQ-WS-12](../spec/functional-spec.md#workspaces).
-
-### KDE aligned workspace lifecycle
-- Decision: Retire the full native-position grid, per-output occupied-extent trailing cell and global hole/removal rules.
-- Why: Replace platform-specific aligned lifecycle with the [common v4 per-output model](#common-v4-per-output-workspaces).
-- Status: retired, 2026-11-08.
 
 ### Common v4 per-output workspaces
 - Decision: Per-output rings use stable logical workspace identities and preserve survivor order on prune. Migration inserts the moved logical workspace after destination current, preserving its ID, contents, layout, tiling mode and remembered focus; native backing is resolved separately. On the shared-roster slot route, migration reuses the assigned existing slot when present rather than requiring fresh backing. Relocating an existing occupant requires explicit core authority for that window; unreadable occupancy or refusal must not relabel the slot or release the source without proof. Independent-roster backing rules are unchanged.

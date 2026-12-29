@@ -94,7 +94,8 @@ exact `path:line` references so the reviewer can jump straight to the code:
    buckets so the reviewer can evaluate each and recommend choices on open
    items:
    - **Made / ratified:** Active decisions and contract/spec updates with
-     document links and dates.
+     document links and dates. Entries are updated in place, so quote the old
+     and new text of any that changed.
    - **Implicit / implementation choices:** Non-obvious design choices made in
      code (retry caps, fallbacks, declined review notes) even if not recorded
      in `docs/decisions/`.
