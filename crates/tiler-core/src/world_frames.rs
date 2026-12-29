@@ -804,8 +804,8 @@ impl WorldTransaction<'_> {
             .chain(self.world.settlement.learned_mins.keys())
             .chain(self.world.settlement.frame_bursts.keys())
             .filter(|window| {
-                !self.world.staged.facts.contains_key(window)
-                    && !self.world.workspace.members.contains_key(window)
+                !self.world.staged.facts.contains_key(*window)
+                    && !self.world.workspace.members.contains_key(*window)
             })
             .cloned()
             .collect();

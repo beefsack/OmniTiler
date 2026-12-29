@@ -187,6 +187,14 @@ impl From<&str> for WindowId {
     }
 }
 
+// `WindowId` derives Ord/Eq/Hash on its lone String field, so borrowed
+// str lookups order exactly like owned WindowId lookups.
+impl std::borrow::Borrow<str> for WindowId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Explicit command window subject: either a named window or execution-time
 /// canonical focus (`win:{"currentFocus":true}`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

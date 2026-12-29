@@ -123,7 +123,7 @@ impl WorldTransaction<'_> {
             .automatic_focus_tokens
             .keys()
             .filter(|target| {
-                self.world.workspace.members.contains_key(target)
+                self.world.workspace.members.contains_key(*target)
                     || self.world.engine_knows_window_any(target)
             })
             .cloned()

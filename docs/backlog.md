@@ -74,6 +74,7 @@ fixtures, Callgrind report-cost gate, and `unsafe_guardrail` all green.
 
 - **Portable settings, `tiler-core::shortcuts` & shared observability (`D6.3`, `D8.4`, `GN2`, `S1`, `S4`)**:
   - `[host: any]` Define `apps.rules`, `update_check` and platform-section JSON v2 persistence shapes when Wave 2 consumers adopt v2.
+  - `[host: any]` Retire a tiled window's minimized restore slot on complete inventory departure so a reused ID counts as new ([window lifetime](decisions/window-state.md#born-maximized-policy-and-tile-overlays)); ordinary GNOME closes already report the departure explicitly.
   - `[host: kde]` Restore both displays when the host refuses to swap two empty workspaces in `global-unique` mode: undo the crossed workspace lists and views without overwriting a newer selection, and retire the refused view transfer.
   - `[host: kde]` Report zero-size and out-of-range live frames as unknown in attempt readbacks and arrival brackets, as GNOME does, so one bad rectangle cannot make the broker reject the whole report.
   - `[host: kde]` Hold only the affected screen when its monitor or work area has invalid bounds, as GNOME does: check whether one bad rectangle can make the broker reject the whole report.

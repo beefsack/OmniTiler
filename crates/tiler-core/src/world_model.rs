@@ -1870,26 +1870,49 @@ impl WorldTransaction<'_> {
             }
             current.insert(key, known);
         }
-        // Same-lifetime safety exclusions keep the spent mark: the
-        // exclusion retires the slot without ever closing the lifetime,
-        // so the lift restores without a fresh admission intent. An
-        // explicit close is never staged excluded and still prunes.
-        let excluded_here: BTreeSet<String> = self
-            .world
-            .staged
-            .excluded
-            .iter()
-            .map(|id| id.0.clone())
-            .collect();
-        self.world
-            .focus
-            .admission_focus_spent
-            .retain(|id| known_now.contains(id) || excluded_here.contains(id));
-        // Admission policy shares the fresh-placement bootstrap phase:
-        // the baseline report itself stays quiet (startup adoption), and
-        // incomplete inventories never mint (no speculative ingress
-        // across a gap). Only a complete report after the baseline mints.
-        if !self.world.placement_bootstrapped || !self.world.staged.observation.inventory_complete {
+        // Retain the spent mark while the lifetime is live in any source;
+        // close or proven complete absence prunes, incomplete proves
+        // nothing. Direct borrowed lookups, no per-report sets.
+        let inventory_complete = self.world.staged.observation.inventory_complete;
+        {
+            let spent = &mut self.world.focus.admission_focus_spent;
+            let staged = &self.world.staged;
+            let members = &self.world.workspace.members;
+            spent.retain(|id| {
+                let id = id.as_str();
+                !staged.closes.contains(id)
+                    && (!inventory_complete
+                        || known_now.contains(id)
+                        || members.contains_key(id)
+                        || staged.facts.contains_key(id)
+                        || staged.excluded.contains(id)
+                        || staged.held_windows.iter().any(|held| held.window.0 == id))
+            });
+        }
+        // Bootstrap adoption stays quiet and seeds every live lifetime
+        // spent (homing derives from facts, so facts cover held scopes).
+        if !self.world.placement_bootstrapped {
+            if inventory_complete {
+                let spent = &mut self.world.focus.admission_focus_spent;
+                spent.extend(
+                    known_now
+                        .iter()
+                        .cloned()
+                        .chain(self.world.workspace.members.keys().map(|id| id.0.clone()))
+                        .chain(self.world.staged.facts.keys().map(|id| id.0.clone()))
+                        .chain(
+                            self.world
+                                .staged
+                                .held_windows
+                                .iter()
+                                .map(|held| held.window.0.clone()),
+                        )
+                        .chain(self.world.staged.excluded.iter().map(|id| id.0.clone())),
+                );
+            }
+            return Vec::new();
+        }
+        if !inventory_complete {
             return Vec::new();
         }
         let transferred: BTreeSet<&str> = self
@@ -1951,6 +1974,11 @@ impl WorldTransaction<'_> {
             let converged = current.get(&domain.key);
             for window in &domain.windows {
                 let id = window.window.0.as_str();
+                // Spent lifetimes never qualify again; filtering here
+                // keeps a revealed peer from shadowing a genuine newcomer.
+                if self.world.focus.admission_focus_spent.contains(id) {
+                    continue;
+                }
                 if before.contains(id) || transferred.contains(id) {
                     continue;
                 }
@@ -2004,8 +2032,9 @@ impl WorldTransaction<'_> {
                     // never raw hints, so hint loss still withholds and
                     // born-fullscreen bypasses stay ordinary. An explicit
                     // tile win (D3) is ordinary admission and keeps its
-                    // intent. Each withheld newcomer spends here so it
-                    // never replays, while selection continues to the last
+                    // intent. Each withheld newcomer is converged, so the
+                    // post-choice known_now marking below spends it
+                    // without replay, while selection continues to the last
                     // non-withheld newcomer, preserving ordinary selection.
                     if self.world.layout.contains_domain(&domain.key)
                         && self
@@ -2017,29 +2046,28 @@ impl WorldTransaction<'_> {
                             .layout
                             .has_fixed_tile_override(&domain.key, &window.window)
                     {
-                        self.world
-                            .focus
-                            .admission_focus_spent
-                            .insert(window.window.0.clone());
                         continue;
                     }
                     // REQ-INS-07b: a newcomer homed on an inactive workspace
                     // (not currently displayed on its output) must not steal
-                    // focus or trigger a view switch; spend each inactive
-                    // birth individually so it never replays on later
-                    // selection and never overrides an eligible active
-                    // newcomer.
+                    // focus or trigger a view switch; the post-choice
+                    // marking spends each inactive birth so it never
+                    // replays on later selection and never overrides an
+                    // eligible active newcomer.
                     if !domain_active {
-                        self.world
-                            .focus
-                            .admission_focus_spent
-                            .insert(window.window.0.clone());
                         continue;
                     }
                     newcomer = Some((window.window.clone(), domain.key.clone()));
                 }
             }
         }
+        // Spend every converged lifetime known this report after the
+        // choice: burst losers, fresh seeds, and settled transfers never
+        // replay. Explicit pending focus never consults this set.
+        self.world
+            .focus
+            .admission_focus_spent
+            .extend(known_now.iter().cloned());
         let Some((target, target_key)) = newcomer else {
             return Vec::new();
         };
@@ -2058,10 +2086,6 @@ impl WorldTransaction<'_> {
                             || self.window_detached_surface_displayed(&window.window))
                 })
         }) {
-            self.world
-                .focus
-                .admission_focus_spent
-                .insert(target.0.clone());
             return Vec::new();
         }
         // Focused-fullscreen pause mirrors `validate_pending_focus`:
@@ -2069,10 +2093,6 @@ impl WorldTransaction<'_> {
         // publish-time validation would fence after the logical cursor
         // has already advanced to the newcomer.
         if crate::world_cursor::cursor_game_paused(self) {
-            self.world
-                .focus
-                .admission_focus_spent
-                .insert(target.0.clone());
             return Vec::new();
         }
         // Focused float/sticky ownership: never activate a newcomer over
@@ -2086,10 +2106,6 @@ impl WorldTransaction<'_> {
             let focused = WindowId(self.world.staged.observation.focused_global.clone());
             let shape = self.derived_for(&focused);
             if shape.floating || shape.sticky {
-                self.world
-                    .focus
-                    .admission_focus_spent
-                    .insert(target.0.clone());
                 return Vec::new();
             }
         }
@@ -2109,10 +2125,6 @@ impl WorldTransaction<'_> {
                         fact.fullscreen == Some(true) || fact.maximized == Some(true)
                     }));
             if sticky || float_overlay {
-                self.world
-                    .focus
-                    .admission_focus_spent
-                    .insert(target.0.clone());
                 return Vec::new();
             }
         }
@@ -2121,18 +2133,6 @@ impl WorldTransaction<'_> {
         // a later report (safety over liveness; the at-most-once
         // watermark still records it as spent).
         if self.world.staged.gesture_barrier {
-            self.world
-                .focus
-                .admission_focus_spent
-                .insert(target.0.clone());
-            return Vec::new();
-        }
-        if !self
-            .world
-            .focus
-            .admission_focus_spent
-            .insert(target.0.clone())
-        {
             return Vec::new();
         }
         let token = self.automatic_focus_token(&target);

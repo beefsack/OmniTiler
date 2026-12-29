@@ -26,6 +26,10 @@ pub(crate) struct DetachedCursorGuard {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FocusState {
+    /// Lifetimes that have spent automatic admission. Explicit close clears
+    /// the mark; complete inventory absence clears it only if no other
+    /// liveness source remains. A retained layout restore slot still
+    /// counts as live here, even when the window is absent from inventory.
     pub(crate) admission_focus_spent: BTreeSet<String>,
     pub(crate) automatic_focus_tokens: BTreeMap<WindowId, u64>,
     pub(crate) pending_focus: Option<PendingFocus>,

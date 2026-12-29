@@ -226,7 +226,7 @@ impl WorldTransaction<'_> {
         let live_members: Vec<WindowId> = retained
             .members
             .iter()
-            .filter(|m| !self.world.staged.closes.contains(m))
+            .filter(|m| !self.world.staged.closes.contains(*m))
             .cloned()
             .collect();
         if !live_members.is_empty()
@@ -299,7 +299,7 @@ impl WorldTransaction<'_> {
             let pruned: Vec<WindowId> = retained
                 .members
                 .iter()
-                .filter(|m| !self.world.staged.closes.contains(m))
+                .filter(|m| !self.world.staged.closes.contains(*m))
                 .cloned()
                 .collect();
             if pruned.is_empty()
@@ -798,6 +798,17 @@ impl WorldTransaction<'_> {
                     &retained.source_output,
                     &retained.target.target_workspace,
                 );
+                // Proven arrivals spend admission focus.
+                if arrived > 0 {
+                    for member in &pruned {
+                        if self.staged_homing(member).as_ref() == Some(&target_key) {
+                            self.world
+                                .focus
+                                .admission_focus_spent
+                                .insert(member.0.clone());
+                        }
+                    }
+                }
             }
             // Settle to observed; the retained logical mapping persists
             // (rolled back above for the wholly-unarrived case).
@@ -880,7 +891,7 @@ impl WorldTransaction<'_> {
         let pruned: Vec<WindowId> = retained
             .members
             .iter()
-            .filter(|m| !self.world.staged.closes.contains(m))
+            .filter(|m| !self.world.staged.closes.contains(*m))
             .cloned()
             .collect();
         if pruned.is_empty() && !retained.migration_initial_empty && !retained.members.is_empty() {
@@ -1009,6 +1020,11 @@ impl WorldTransaction<'_> {
             &retained.source_output,
             &retained.target.target_workspace,
         );
+        // Every surviving member is proven at the target: spend admission.
+        self.world
+            .focus
+            .admission_focus_spent
+            .extend(surviving.iter().map(|member| member.0.clone()));
         // Native-free selection route: the frozen binding owns both views
         // through the existing selection completion, so no logical echo
         // proof gates the Migration. All members arrived (or the move was

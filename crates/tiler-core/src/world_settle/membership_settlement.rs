@@ -331,6 +331,11 @@ impl WorldTransaction<'_> {
                                 // operation owns (the raw arrival proof
                                 // or a fresh receipt there) before the
                                 // flight drops.
+                                // Proven arrival spends admission focus.
+                                self.world
+                                    .focus
+                                    .admission_focus_spent
+                                    .insert(window.0.clone());
                                 self.latch_follow_from_member_arrival(
                                     &retained,
                                     raw_arrival_proves,
@@ -427,6 +432,11 @@ impl WorldTransaction<'_> {
                         // as outside input. A different known staged homing
                         // stays newer external input and wins below.
                         if key == source_key && raw_arrival_proves {
+                            // Proven arrival spends admission focus.
+                            self.world
+                                .focus
+                                .admission_focus_spent
+                                .insert(window.0.clone());
                             self.latch_follow_from_member_arrival(&retained, raw_arrival_proves);
                         } else if key != source_key {
                             // Strict PrimaryOnly crossing continuation: an
