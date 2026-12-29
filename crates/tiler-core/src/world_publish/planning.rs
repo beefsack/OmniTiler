@@ -155,6 +155,9 @@ impl WorldTransaction<'_> {
             for window in self.world.layout().minimized_windows(&key) {
                 candidates.insert(window.clone());
             }
+            for window in self.world.layout().suppressed_exception_windows(&key) {
+                candidates.insert(window.clone());
+            }
         }
         let mut rows = Vec::new();
         for window in candidates {
@@ -311,6 +314,35 @@ impl WorldTransaction<'_> {
                     crate::world_maximize::AutomaticClearRoute::HeldBorn { born_paused },
                 );
             }
+        }
+        for window in layout.suppressed_exception_windows(key) {
+            if self.is_excluded_window(window) {
+                continue;
+            }
+            if let Some(target) = self.transfer_target_for(window)
+                && target != *key
+            {
+                continue;
+            }
+            if live.contains(&window.0) || !emitted.insert(window.0.clone()) {
+                continue;
+            }
+            windows.push(WindowDesire {
+                lifetime: window.clone(),
+                output: key.output.clone(),
+                workspace: key.workspace.0.clone(),
+                allocation: None,
+                effective_frame: None,
+                frame_authority: ScopeAuthority::Hold(reason),
+                membership_authority: ScopeAuthority::Hold(reason),
+                frame_operation: None,
+                floating: false,
+                float_origin: None,
+                command_seq: None,
+                visibility: None,
+                visibility_authority: ScopeAuthority::Untouched,
+                state: Vec::new(),
+            });
         }
         for window in layout.minimized_windows(key) {
             if self.is_excluded_window(window) {

@@ -444,6 +444,9 @@ impl WorldTransaction<'_> {
             for window in self.world.layout.minimized_windows(&domain.key) {
                 known.insert(window.0.clone());
             }
+            for window in self.world.layout.suppressed_exception_windows(&domain.key) {
+                known.insert(window.0.clone());
+            }
             known_before.insert(domain.key.clone(), known);
         }
         let mut slotted_before: BTreeSet<WindowId> = BTreeSet::new();

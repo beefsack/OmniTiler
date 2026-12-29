@@ -1277,6 +1277,7 @@ fn sixty_five_share_keyboard_resize_succeeds_without_count_cap() {
             gap: 0,
             outer_gap: 0,
             exceptions: BTreeMap::new(),
+            suppressed_exceptions: BTreeMap::new(),
             focused_leaf: Some(focused_leaf),
             focus_stack,
             focus_history: Vec::new(),

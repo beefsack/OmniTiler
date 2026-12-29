@@ -152,6 +152,72 @@ impl WorldTransaction<'_> {
             .is_some_and(|fact| fact.minimized == Some(true) || fact.host_hidden == Some(true))
     }
 
+    /// Parkable exceptions in `key` this report keeps off the visible
+    /// map. The union of the two former lanes, with closed, rehomed,
+    /// and excluded windows excluded by both:
+    ///
+    /// - Positive proof (visible exceptions, and already-parked
+    ///   records alike): the state-neutral level-triggered path is on,
+    ///   `suppression_owned` is known-true, `minimized` is known-false,
+    ///   the fact is not held/excluded, and the window is homed in
+    ///   `key` and not closed. Held/unreadable facts never qualify
+    ///   here; a close always wins.
+    /// - Retention (already-parked records only): missing or held facts
+    ///   retain the record, as do readable facts that don't rule out
+    ///   owned suppression. A known minimise still leaves parked
+    ///   storage. Retention authorises nothing by itself.
+    pub(crate) fn suppressed_for(
+        &self,
+        key: &DomainKey,
+        closed_windows: &[WindowId],
+    ) -> BTreeSet<WindowId> {
+        let mut suppressed = BTreeSet::new();
+        let positive_proof = self.connection.level_triggered_visibility()
+            && self.connection.state_neutral_suppression();
+        for window in self
+            .world
+            .layout
+            .exception_windows(key)
+            .chain(self.world.layout.suppressed_exception_windows(key))
+        {
+            if closed_windows.contains(window) || self.world.staged.homing.get(window) != Some(key)
+            {
+                continue;
+            }
+            let parked = self.world.layout.has_suppressed_exception(key, window);
+            let Some(fact) = self.world.staged.facts.get(window) else {
+                // Unknown this report: only an already-parked record
+                // retains; a visible exception never parks on absence.
+                if parked {
+                    suppressed.insert(window.clone());
+                }
+                continue;
+            };
+            if fact.minimized == Some(true) {
+                // Known minimise leaves parked storage for the minimise lane.
+                continue;
+            }
+            let derived = self.derived_for(window);
+            if derived.excluded || derived.own_excluded {
+                continue;
+            }
+            if positive_proof
+                && fact.visibility.suppression_owned == Some(true)
+                && fact.minimized == Some(false)
+                && derived.hidden
+                && !derived.hold
+                && (parked || self.world.layout.has_parkable_exception(key, window))
+            {
+                suppressed.insert(window.clone());
+                continue;
+            }
+            if parked && (derived.hold || fact.visibility.suppression_owned != Some(false)) {
+                suppressed.insert(window.clone());
+            }
+        }
+        suppressed
+    }
+
     /// Whether one window is safety/own-process excluded this report.
     /// Excluded windows hold no membership, slot, or control, complete
     /// and incomplete alike.

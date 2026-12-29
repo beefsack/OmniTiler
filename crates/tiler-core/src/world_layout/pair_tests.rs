@@ -822,3 +822,54 @@ fn same_output_round_trip_and_absent_target_splits_none() {
     assert_eq!(empty_s.leaves, s_orig.leaves);
     assert_eq!(empty_s.focused_leaf, s_orig.focused_leaf);
 }
+
+#[test]
+fn repartition_retained_geometry_respects_suppressed_owner_and_preserves_slot_fallback() {
+    use super::pair::repartition_retained_geometry;
+
+    let rect = Rect {
+        x: 10,
+        y: 10,
+        w: 100,
+        h: 80,
+    };
+    let parked = WindowId("parked".to_owned());
+    let slotted = WindowId("slotted".to_owned());
+    let flags = ExceptionFlags {
+        floating: true,
+        sticky: false,
+        fullscreen: false,
+        maximized: false,
+    };
+    let mut source = DomainLayout::new(bounds_100(), 4, 0);
+    let mut target = DomainLayout::new(bounds_100(), 4, 0);
+    target.suppressed_exceptions.insert(
+        parked.clone(),
+        DomainException {
+            flags,
+            floating_geometry: Some(rect),
+            born_fullscreen_hold: false,
+        },
+    );
+    // Slot-only membership keeps the existing source fallback.
+    target.minimized_slots.insert(
+        slotted.clone(),
+        DomainRestoreSlot {
+            leaf: NodeId("leaf-slotted".to_owned()),
+            tree: Node::Leaf {
+                id: NodeId("leaf-slotted".to_owned()),
+            },
+        },
+    );
+    let mut source_retained = BTreeMap::new();
+    source_retained.insert(slotted.clone(), rect);
+    let mut target_retained = BTreeMap::new();
+    target_retained.insert(parked.clone(), rect);
+
+    repartition_retained_geometry(&source_retained, &target_retained, &mut source, &mut target);
+
+    assert_eq!(target.retained_float_geometry.get(&parked), Some(&rect));
+    assert!(!source.retained_float_geometry.contains_key(&parked));
+    assert_eq!(source.retained_float_geometry.get(&slotted), Some(&rect));
+    assert!(!target.retained_float_geometry.contains_key(&slotted));
+}

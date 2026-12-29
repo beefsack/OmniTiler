@@ -30,6 +30,7 @@ pub(crate) struct WorkspaceSwapSide {
 struct ExtractedException {
     window: WindowId,
     exception: DomainException,
+    suppressed: bool,
     geometry: Option<Rect>,
     automatic_fixed: bool,
     fixed_tile_override: bool,
@@ -212,6 +213,7 @@ fn prepare_side(
     let sticky_ids: BTreeSet<WindowId> = source
         .exceptions
         .keys()
+        .chain(source.suppressed_exceptions.keys())
         .filter(|w| sticky_windows.contains(*w))
         .cloned()
         .collect();
@@ -220,6 +222,7 @@ fn prepare_side(
     let sticky = extract_exception_floats(&mut stripped, &sticky_ids);
     let stripped_empty = stripped.leaves.is_empty()
         && stripped.exceptions.is_empty()
+        && stripped.suppressed_exceptions.is_empty()
         && stripped.minimized_slots.is_empty();
 
     let moved = if stripped_empty && sticky.is_empty() {
@@ -252,12 +255,17 @@ fn extract_exception_floats(
 ) -> Vec<ExtractedException> {
     let mut out = Vec::new();
     for id in ids {
-        let Some(exception) = domain.exceptions.remove(id) else {
-            continue;
+        let (exception, suppressed) = match domain.exceptions.remove(id) {
+            Some(exception) => (exception, false),
+            None => match domain.suppressed_exceptions.remove(id) {
+                Some(exception) => (exception, true),
+                None => continue,
+            },
         };
         out.push(ExtractedException {
             window: id.clone(),
             exception,
+            suppressed,
             geometry: domain.retained_float_geometry.remove(id),
             automatic_fixed: domain.automatic_fixed.remove(id),
             fixed_tile_override: domain.fixed_tile_override.remove(id),
@@ -271,6 +279,7 @@ fn extract_exception_floats(
 fn insert_exception_floats(domain: &mut DomainLayout, carried: Vec<ExtractedException>) {
     for carry in carried {
         if domain.exceptions.contains_key(&carry.window)
+            || domain.suppressed_exceptions.contains_key(&carry.window)
             || domain.leaves.contains_key(&carry.window)
         {
             continue;
@@ -292,7 +301,13 @@ fn insert_exception_floats(domain: &mut DomainLayout, carried: Vec<ExtractedExce
         if let Some(order) = carry.admission_order {
             domain.admission_order.insert(carry.window.clone(), order);
         }
-        domain.exceptions.insert(carry.window, carry.exception);
+        if carry.suppressed {
+            domain
+                .suppressed_exceptions
+                .insert(carry.window, carry.exception);
+        } else {
+            domain.exceptions.insert(carry.window, carry.exception);
+        }
     }
 }
 
@@ -308,10 +323,9 @@ fn split_sticky_stay(
     if sticky_ids.is_empty() {
         return None;
     }
-    if !sticky_ids
-        .iter()
-        .all(|id| source.exceptions.contains_key(id))
-    {
+    if !sticky_ids.iter().all(|id| {
+        source.exceptions.contains_key(id) || source.suppressed_exceptions.contains_key(id)
+    }) {
         return None;
     }
     if source_key.output != target.output {
@@ -333,6 +347,8 @@ fn split_sticky_stay(
     stay.focus_history.clear();
     stay.last_active = None;
     stay.exceptions.retain(|id, _| sticky_ids.contains(id));
+    stay.suppressed_exceptions
+        .retain(|id, _| sticky_ids.contains(id));
     stay.retained_float_geometry
         .retain(|id, _| sticky_ids.contains(id));
     stay.automatic_fixed.retain(|id| sticky_ids.contains(id));

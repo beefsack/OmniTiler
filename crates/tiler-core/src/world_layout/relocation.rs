@@ -244,7 +244,10 @@ fn relocation_candidate(
     if !validate_domain_topology(&source_key, source) {
         return None;
     }
-    if source.leaves.is_empty() && source.exceptions.is_empty() && source.minimized_slots.is_empty()
+    if source.leaves.is_empty()
+        && source.exceptions.is_empty()
+        && source.suppressed_exceptions.is_empty()
+        && source.minimized_slots.is_empty()
     {
         return None;
     }
@@ -252,7 +255,11 @@ fn relocation_candidate(
         return None;
     }
     let moved = build_relocated_candidate(source, key, bounds, gap, outer_gap)?;
-    if moved.leaves.is_empty() && moved.exceptions.is_empty() && moved.minimized_slots.is_empty() {
+    if moved.leaves.is_empty()
+        && moved.exceptions.is_empty()
+        && moved.suppressed_exceptions.is_empty()
+        && moved.minimized_slots.is_empty()
+    {
         return None;
     }
     Some((source_key, moved))
@@ -314,6 +321,7 @@ fn reconcile_selected(
         }
         let committed_empty = original.leaves.is_empty()
             && original.exceptions.is_empty()
+            && original.suppressed_exceptions.is_empty()
             && original.minimized_slots.is_empty();
         if committed_empty {
             return Ok((
@@ -429,8 +437,6 @@ fn focus_homed_on_other_domain(
     layout.domains.iter().any(|(other, domain)| {
         other != key
             && source_exclusion.is_none_or(|source| other != source)
-            && (domain.leaves.contains_key(window)
-                || domain.exceptions.contains_key(window)
-                || domain.minimized_slots.contains_key(window))
+            && (domain.contains_member(window) || domain.minimized_slots.contains_key(window))
     })
 }

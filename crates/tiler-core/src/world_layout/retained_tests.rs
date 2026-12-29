@@ -766,3 +766,51 @@ fn relocate_domain_is_atomic_on_validation_failure() {
     assert!(!layout.contains_domain(&target));
     assert_eq!(layout.domain(&cross).unwrap().accepted_revision, before_rev);
 }
+
+#[test]
+fn reconcile_retained_focus_on_parked_float_on_other_domain_is_none_focus() {
+    let bounds = rect(0, 0, 800, 600);
+    let local_key = key_for("out-a", "ws");
+    let other_key = key_for("out-b", "ws");
+
+    let mut layout = WorldLayout::new();
+    let mut local = DomainLayout::new(bounds, 0, 0);
+    local.tree = Some(Node::Leaf { id: leaf("leaf-a") });
+    local.leaves.insert(window("win-a"), leaf("leaf-a"));
+    local.focused_leaf = None;
+    local.accepted_revision = 3;
+    layout.domains.insert(local_key.clone(), local);
+
+    let mut other = DomainLayout::new(bounds, 0, 0);
+    other.suppressed_exceptions.insert(
+        window("win-parked"),
+        DomainException {
+            flags: ExceptionFlags {
+                floating: true,
+                sticky: false,
+                fullscreen: false,
+                maximized: false,
+            },
+            floating_geometry: Some(rect(10, 10, 100, 80)),
+            born_fullscreen_hold: false,
+        },
+    );
+    layout.domains.insert(other_key, other);
+
+    let observed = vec![observed_window("win-a", "out-a", "ws", false)];
+    let outcome = layout
+        .reconcile_retained(
+            &local_key,
+            bounds,
+            0,
+            0,
+            &window("win-parked"),
+            &observed,
+            &[],
+        )
+        .expect("parked cross-domain focus reconciles as focus-none")
+        .expect("retained target reconciles");
+
+    assert_eq!(outcome.focus_leaf, None);
+    assert_eq!(outcome.base_revision, 3);
+}

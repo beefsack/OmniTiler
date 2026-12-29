@@ -734,6 +734,71 @@ fn empty_pair_preview_never_installs_source_convergence() {
 }
 
 #[test]
+fn empty_pair_preview_closed_reused_id_is_fresh_leaf_not_restored_parked_record() {
+    let bounds_a = Rect {
+        x: 0,
+        y: 0,
+        w: 800,
+        h: 400,
+    };
+    let bounds_b = Rect {
+        x: 800,
+        y: 0,
+        w: 800,
+        h: 400,
+    };
+    let key_a = ws_key("out-a", "ws-1");
+    let key_b = ws_key("out-b", "ws-1");
+    let desc_a = domain_desc(&key_a, bounds_a, 0);
+    let desc_b = domain_desc(&key_b, bounds_b, 0);
+
+    let mut layout = WorldLayout::new();
+    let mut d_a = two_tile_domain(bounds_a, 0, "g-a", [("w1", "a1"), ("w2", "a2")], 2);
+    d_a.suppressed_exceptions.insert(
+        win("x1"),
+        DomainException {
+            flags: ExceptionFlags {
+                floating: true,
+                sticky: false,
+                fullscreen: false,
+                maximized: false,
+            },
+            floating_geometry: Some(Rect {
+                x: 11,
+                y: 12,
+                w: 130,
+                h: 90,
+            }),
+            born_fullscreen_hold: false,
+        },
+    );
+    layout.domains.insert(key_a.clone(), d_a);
+
+    // Reused ID x1 is observed as a fresh tiled window on source while
+    // the dead parked float x1 is closed; x1 is the drag mover, so a
+    // restored parked record (exception, not leaf) would refuse.
+    let obs = vec![
+        eng("w1", &key_a, 0, 400),
+        eng("w2", &key_a, 400, 400),
+        eng("x1", &key_a, 0, 400),
+    ];
+    let closed = vec![win("x1")];
+    let ctx = PairOperationContext {
+        source_domain: &desc_a,
+        target_domain: &desc_b,
+        source_outer_gap: 0,
+        target_outer_gap: Some(0),
+        observed_focus: &win("w1"),
+        observed: &obs,
+        closed: &closed,
+    };
+
+    layout
+        .run_empty_pair_drag_preview(&ctx, &win("x1"))
+        .expect("reused ID previews as fresh tiled mover");
+}
+
+#[test]
 fn fresh_empty_cross_source_singleton_preview_and_drop_preserve_ordinary_projection() {
     let mut layout = WorldLayout::new();
     let key_a = ws_key("out-a", "ws-1");
@@ -1370,6 +1435,7 @@ fn local_drag_insertion_index_sixty_five_succeeds_without_count_cap() {
             gap: 0,
             outer_gap: 0,
             exceptions: BTreeMap::new(),
+            suppressed_exceptions: BTreeMap::new(),
             focused_leaf: Some(nid("leaf-0")),
             focus_stack,
             focus_history: Vec::new(),

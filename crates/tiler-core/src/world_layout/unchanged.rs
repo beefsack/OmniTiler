@@ -58,6 +58,7 @@ impl WorldLayout {
         }
         // Provenance convergence could adopt, mirror or prune must be absent.
         if !retained.exceptions.is_empty()
+            || !retained.suppressed_exceptions.is_empty()
             || !retained.minimized_slots.is_empty()
             || !retained.automatic_fixed.is_empty()
             || !retained.fixed_tile_override.is_empty()

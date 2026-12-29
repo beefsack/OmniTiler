@@ -68,6 +68,9 @@ impl WorldLayout {
         let hidden = hidden_for_pair(&pair, &observed, ctx.closed);
         let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
 
+        for window in ctx.closed {
+            pair.forget_suppressed_exception(window);
+        }
         self.converge_pair(&mut pair, &observed, focus, &hidden)?;
 
         for window in ctx.closed {
@@ -291,8 +294,10 @@ pub(super) fn settle_pair_focus_and_prune(pair: &mut PairCandidate, accepted_foc
         .leaves
         .keys()
         .chain(pair.source.exceptions.keys())
+        .chain(pair.source.suppressed_exceptions.keys())
         .chain(pair.target.leaves.keys())
         .chain(pair.target.exceptions.keys())
+        .chain(pair.target.suppressed_exceptions.keys())
         .cloned()
         .collect();
     let mut live_or_slotted = live.clone();

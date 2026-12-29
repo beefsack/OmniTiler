@@ -105,9 +105,11 @@ impl WorldLayout {
             observed_focus,
             &BTreeSet::new(),
             config,
+            None,
         )?;
         if candidate.leaves.is_empty()
             && candidate.exceptions.is_empty()
+            && candidate.suppressed_exceptions.is_empty()
             && candidate.minimized_slots.is_empty()
         {
             return Ok(counts);

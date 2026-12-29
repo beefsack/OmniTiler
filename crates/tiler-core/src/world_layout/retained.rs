@@ -59,6 +59,7 @@ impl WorldLayout {
             }
             let committed_empty = original.leaves.is_empty()
                 && original.exceptions.is_empty()
+                && original.suppressed_exceptions.is_empty()
                 && original.minimized_slots.is_empty();
             if observed.is_empty() && committed_empty {
                 self.domains.remove(key);
@@ -139,6 +140,7 @@ impl WorldLayout {
                 // nothing at all remains, in which case retire it.
                 if candidate.leaves.is_empty()
                     && candidate.exceptions.is_empty()
+                    && candidate.suppressed_exceptions.is_empty()
                     && candidate.minimized_slots.is_empty()
                 {
                     self.domains.remove(key);

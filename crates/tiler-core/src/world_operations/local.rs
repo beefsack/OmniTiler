@@ -474,12 +474,17 @@ impl WorldTransaction<'_> {
     ) -> Result<(WindowId, Vec<EngineWindow>, bool), CommandApplied> {
         let windows = self.shielded_windows(domain_key, &domain_report.windows);
         self.world.command_result = None;
-        let preconverged = match self.world.layout.converge_retained_observation(
-            domain_key,
-            &windows,
-            &focused_window,
-            closed_windows,
-        ) {
+        let suppressed = self.suppressed_for(domain_key, closed_windows);
+        let preconverged = match self
+            .world
+            .layout
+            .converge_retained_observation_with_suppressed(
+                domain_key,
+                &windows,
+                &focused_window,
+                closed_windows,
+                &suppressed,
+            ) {
             Ok(convergence) => convergence.is_some(),
             Err(err) => return Err(reject_layout_failure(err)),
         };

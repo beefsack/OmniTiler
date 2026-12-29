@@ -37,7 +37,15 @@ transient (no dialog flag) is a different fixture and is not claimed.
 - Observe: transient float vs tile, parent-relative placement, and
   modal focus fence; dialog and modal flags recorded separately.
 - Then COSMIC: D floats (Wayland parent branch; X11 dialog-or-modal
-  branch). Placement is cascade, not parent-relative (arrival with no position reuses last geometry else spawn_order cascade); newcomer takes focus on the active workspace, and a later parent focus request succeeds with no modal fence (modal only feeds the X11 dialog branch; no fence branch in focus validity). Dialog vs modal recorded separately: Wayland modal has no branch, X11 modal floats via the same dialog branch. `S(S-cos-admit)` + `S(S-cos-floatpos)` + `S(S-cos-mapfocus)` + `S(S-cos-modal)`.
+  branch). Placement is cascade, not parent-relative (arrival with no
+  position reuses last geometry else spawn_order cascade); newcomer takes
+  focus on the active workspace. `S(S-cos-admit)` + `S(S-cos-floatpos)` +
+  `S(S-cos-mapfocus)`. At `epoch-1.11.0`, a later parent request through
+  `set_focus` can focus A for non-modal D, but a modal D redirects it to
+  the deepest modal descendant. This recognises both Wayland and X11
+  modal state (`src/shell/focus/mod.rs:199-218`;
+  `src/shell/mod.rs:2253-2276,2334-2336`;
+  `src/shell/element/surface.rs:1001-1015`).
 - Then Hyprland/Dwindle: D floats (X11 dialog/transient/modal/parent/fixed-size suggest float; Wayland parent or either-dim fixed-size suggests float with the modal flag recorded separately but not floating on its own). Placement centers in the work area, not parent-relative (X11 requested geometry or rule position excepted). Newcomer D takes focus (DIALOG keeps initial focus; no-focus rule/silent/grab excepted). A later parent-focus request succeeds with no fence for non-modal D, while a Wayland modal child fences parent focus under shipped `modal_parent_blocking=true` (X11 has no modal fence). `S(S-hyp-spc)` + `S(S-hyp-newfocus)`.
 - Then bspwm: D floats centered (transient rule plus dialog-type
   center); no modal mechanism exists so no fence.

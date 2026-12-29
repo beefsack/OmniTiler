@@ -74,6 +74,10 @@ pub(super) struct DomainLayout {
     pub(super) focus_history: Vec<NodeId>,
     pub(super) last_active: Option<NodeId>,
     pub(super) exceptions: BTreeMap<WindowId, DomainException>,
+    /// Non-sticky exceptions, including born-fullscreen holds, retained
+    /// while project-owned suppression hides them. Non-visible membership
+    /// only: never published as visible exceptions or used as minimize slots.
+    pub(super) suppressed_exceptions: BTreeMap<WindowId, DomainException>,
     pub(super) retained_float_geometry: BTreeMap<WindowId, Rect>,
     /// Classifier-created automatic fixed floats.
     pub(super) automatic_fixed: BTreeSet<WindowId>,
@@ -124,6 +128,7 @@ impl DomainLayout {
             focus_history: Vec::new(),
             last_active: None,
             exceptions: BTreeMap::new(),
+            suppressed_exceptions: BTreeMap::new(),
             retained_float_geometry: BTreeMap::new(),
             automatic_fixed: BTreeSet::new(),
             fixed_tile_override: BTreeSet::new(),
@@ -132,6 +137,16 @@ impl DomainLayout {
             minimized_slots: BTreeMap::new(),
             accepted_revision: 0,
         }
+    }
+
+    /// Whether `window` owns a live (non-slot) membership in this domain:
+    /// a tiled leaf, a visible exception, or a parked suppressed exception.
+    /// Minimized restore slots are deliberately excluded.
+    #[must_use]
+    pub(super) fn contains_member(&self, window: &WindowId) -> bool {
+        self.leaves.contains_key(window)
+            || self.exceptions.contains_key(window)
+            || self.suppressed_exceptions.contains_key(window)
     }
 }
 

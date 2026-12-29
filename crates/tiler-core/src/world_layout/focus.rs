@@ -372,11 +372,13 @@ impl WorldLayout {
         domain.automatic_fixed.retain(|id| {
             domain.leaves.contains_key(id)
                 || domain.exceptions.contains_key(id)
+                || domain.suppressed_exceptions.contains_key(id)
                 || domain.minimized_slots.contains_key(id)
         });
         domain.fixed_tile_override.retain(|id| {
             domain.leaves.contains_key(id)
                 || domain.exceptions.contains_key(id)
+                || domain.suppressed_exceptions.contains_key(id)
                 || domain.minimized_slots.contains_key(id)
         });
     }
@@ -387,12 +389,15 @@ impl WorldLayout {
     /// restore-slotted. Domain-scoped, like the local operation that calls it.
     /// Domain-level capacity provenance prune for a local candidate.
     pub(super) fn prune_domain_capacity_state(domain: &mut DomainLayout) {
-        domain
-            .capacity_floats
-            .retain(|id| domain.leaves.contains_key(id) || domain.exceptions.contains_key(id));
+        domain.capacity_floats.retain(|id| {
+            domain.leaves.contains_key(id)
+                || domain.exceptions.contains_key(id)
+                || domain.suppressed_exceptions.contains_key(id)
+        });
         domain.admission_order.retain(|id, _| {
             domain.leaves.contains_key(id)
                 || domain.exceptions.contains_key(id)
+                || domain.suppressed_exceptions.contains_key(id)
                 || domain.minimized_slots.contains_key(id)
         });
     }

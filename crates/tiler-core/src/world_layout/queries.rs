@@ -36,6 +36,27 @@ impl WorldLayout {
             .is_some_and(|domain| domain.exceptions.contains_key(window))
     }
 
+    /// Whether a window has a retained suppressed non-sticky exception
+    /// in this domain, including a born-fullscreen hold.
+    #[must_use]
+    pub(crate) fn has_suppressed_exception(&self, key: &DomainKey, window: &WindowId) -> bool {
+        self.domain(key)
+            .is_some_and(|domain| domain.suppressed_exceptions.contains_key(window))
+    }
+
+    /// Whether `window` has a parkable exception (any non-sticky
+    /// exception) in `key`: the only record eligible to move to the
+    /// suppressed map.
+    #[must_use]
+    pub(crate) fn has_parkable_exception(&self, key: &DomainKey, window: &WindowId) -> bool {
+        self.domain(key).is_some_and(|domain| {
+            domain
+                .exceptions
+                .get(window)
+                .is_some_and(super::convergence_phases::is_parkable_exception)
+        })
+    }
+
     /// Whether a window has a retained minimize restore slot in this domain.
     #[must_use]
     pub(crate) fn has_minimized_slot(&self, key: &DomainKey, window: &WindowId) -> bool {
@@ -49,6 +70,7 @@ impl WorldLayout {
         self.domains.values().any(|domain| {
             domain.leaves.contains_key(window)
                 || domain.exceptions.contains_key(window)
+                || domain.suppressed_exceptions.contains_key(window)
                 || domain.minimized_slots.contains_key(window)
         })
     }
@@ -126,6 +148,17 @@ impl WorldLayout {
                 .iter()
                 .map(|(window, exception)| (window.clone(), exception.flags))
         })
+    }
+
+    /// Suppressed non-sticky exceptions retained in one domain, including
+    /// born-fullscreen holds, in window-id order.
+    pub(crate) fn suppressed_exception_windows(
+        &self,
+        key: &DomainKey,
+    ) -> impl Iterator<Item = &WindowId> {
+        self.domain(key)
+            .into_iter()
+            .flat_map(|domain| domain.suppressed_exceptions.keys())
     }
 
     /// Minimize restore-slot identities retained in one domain.
@@ -206,6 +239,7 @@ impl WorldLayout {
             total
                 .saturating_add(domain.leaves.len())
                 .saturating_add(domain.exceptions.len())
+                .saturating_add(domain.suppressed_exceptions.len())
                 .saturating_add(domain.minimized_slots.len())
         })
     }
@@ -234,6 +268,13 @@ impl WorldLayout {
         self.domains
             .values()
             .flat_map(|domain| domain.exceptions.keys().cloned())
+    }
+
+    /// All retained suppressed non-sticky exceptions, including born-fullscreen holds.
+    pub(crate) fn all_suppressed_exception_windows(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.domains
+            .values()
+            .flat_map(|domain| domain.suppressed_exceptions.keys().cloned())
     }
 
     /// All retained minimize-slot windows.
@@ -492,6 +533,7 @@ impl WorldLayout {
             return true;
         };
         source_domain.exceptions.remove(window);
+        source_domain.suppressed_exceptions.remove(window);
         source_domain.retained_float_geometry.remove(window);
         source_domain.automatic_fixed.remove(window);
         source_domain.fixed_tile_override.remove(window);
@@ -535,7 +577,7 @@ impl WorldLayout {
         {
             return false;
         }
-        if target.leaves.contains_key(window) || target.exceptions.contains_key(window) {
+        if target.contains_member(window) {
             return false;
         }
 
@@ -789,6 +831,142 @@ mod tests {
         assert_eq!(
             layout.retained_float_geometry(&key, &win_b),
             Some(durable_rect)
+        );
+    }
+
+    fn float_exception(geometry: Rect) -> DomainException {
+        DomainException {
+            flags: ExceptionFlags {
+                floating: true,
+                sticky: false,
+                fullscreen: false,
+                maximized: false,
+            },
+            floating_geometry: Some(geometry),
+            born_fullscreen_hold: false,
+        }
+    }
+
+    fn key(output: &str) -> DomainKey {
+        DomainKey {
+            output: OutputId(output.to_owned()),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        }
+    }
+
+    fn bounds() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        }
+    }
+
+    #[test]
+    fn adopt_rehomed_float_placement_removes_source_suppressed_record() {
+        let mut layout = WorldLayout::new();
+        let source_key = key("out-a");
+        let target_key = key("out-b");
+        let window = WindowId("win-float".to_owned());
+        let old_rect = Rect {
+            x: 1,
+            y: 2,
+            w: 100,
+            h: 80,
+        };
+        let new_rect = Rect {
+            x: 900,
+            y: 50,
+            w: 300,
+            h: 200,
+        };
+
+        let mut source = DomainLayout::new(bounds(), 0, 0);
+        source
+            .suppressed_exceptions
+            .insert(window.clone(), float_exception(old_rect));
+        source
+            .retained_float_geometry
+            .insert(window.clone(), old_rect);
+        let mut target = DomainLayout::new(bounds(), 0, 0);
+        target
+            .exceptions
+            .insert(window.clone(), float_exception(old_rect));
+        layout.domains.insert(source_key.clone(), source);
+        layout.domains.insert(target_key.clone(), target);
+
+        assert!(layout.adopt_rehomed_float_placement(&source_key, &target_key, &window, new_rect));
+
+        let source = layout.domain(&source_key).expect("source retained");
+        assert!(!source.suppressed_exceptions.contains_key(&window));
+        assert!(!source.exceptions.contains_key(&window));
+        assert!(!source.retained_float_geometry.contains_key(&window));
+        assert_eq!(
+            layout.exception_float_geometry(&target_key, &window),
+            Some(new_rect)
+        );
+    }
+
+    #[test]
+    fn move_exception_float_refuses_parked_target_duplicate_without_mutation() {
+        let mut layout = WorldLayout::new();
+        let source_key = key("out-a");
+        let target_key = key("out-b");
+        let window = WindowId("win-float".to_owned());
+        let old_rect = Rect {
+            x: 1,
+            y: 2,
+            w: 100,
+            h: 80,
+        };
+        let parked_rect = Rect {
+            x: 3,
+            y: 4,
+            w: 120,
+            h: 90,
+        };
+        let new_rect = Rect {
+            x: 900,
+            y: 50,
+            w: 300,
+            h: 200,
+        };
+
+        let mut source = DomainLayout::new(bounds(), 0, 0);
+        source
+            .exceptions
+            .insert(window.clone(), float_exception(old_rect));
+        let mut target = DomainLayout::new(bounds(), 0, 0);
+        target
+            .suppressed_exceptions
+            .insert(window.clone(), float_exception(parked_rect));
+        layout.domains.insert(source_key.clone(), source);
+        layout.domains.insert(target_key.clone(), target);
+
+        assert!(!layout.move_exception_float_with_placement(
+            &source_key,
+            &target_key,
+            &window,
+            new_rect
+        ));
+
+        let source = layout.domain(&source_key).expect("source retained");
+        assert_eq!(
+            source
+                .exceptions
+                .get(&window)
+                .and_then(|r| r.floating_geometry),
+            Some(old_rect)
+        );
+        let target = layout.domain(&target_key).expect("target retained");
+        assert!(!target.exceptions.contains_key(&window));
+        assert_eq!(
+            target
+                .suppressed_exceptions
+                .get(&window)
+                .and_then(|r| r.floating_geometry),
+            Some(parked_rect)
         );
     }
 }

@@ -518,6 +518,9 @@ impl WorldLayout {
             .collect();
         let hidden = hidden_for_pair(&pair, &observed, ctx.closed);
         let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
+        for window in ctx.closed {
+            pair.forget_suppressed_exception(window);
+        }
         self.converge_pair(&mut pair, &observed, focus, &hidden)?;
         for window in ctx.closed {
             pair.forget_minimized_slot(window);
@@ -751,6 +754,7 @@ impl WorldLayout {
             focus,
             &BTreeSet::new(),
             legacy_config,
+            None,
         )?;
         Ok((converged, counter, true))
     }

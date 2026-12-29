@@ -696,3 +696,114 @@ fn stale_last_active_falls_through_to_stack_then_overlap() {
         .expect("cross-output focus selects surviving leaf");
     assert_eq!(plan.to_window.0, "win-2");
 }
+
+#[test]
+fn prepare_converged_pair_closed_reused_id_does_not_restore_parked_record() {
+    use crate::seed::EngineWindow;
+
+    use super::pair_operation::PairOperationContext;
+
+    let old_rect = Rect {
+        x: 11,
+        y: 12,
+        w: 130,
+        h: 90,
+    };
+    let (s_desc, t_desc) = pair_domains();
+    let s_key = s_desc.key();
+    let t_key = t_desc.key();
+
+    let mut world = WorldLayout::new();
+    let mut source = single_leaf_domain("s1", "l-s1", 2);
+    source.suppressed_exceptions.insert(
+        WindowId("x1".to_owned()),
+        DomainException {
+            flags: ExceptionFlags {
+                floating: true,
+                sticky: false,
+                fullscreen: false,
+                maximized: false,
+            },
+            floating_geometry: Some(old_rect),
+            born_fullscreen_hold: false,
+        },
+    );
+    source
+        .retained_float_geometry
+        .insert(WindowId("x1".to_owned()), old_rect);
+    world.domains.insert(s_key.clone(), source);
+    world
+        .domains
+        .insert(t_key.clone(), single_leaf_domain("t1", "l-t1", 3));
+
+    let eng = |window: &str, desc: &OutputDomain, rect: Rect, floating: bool| EngineWindow {
+        window: WindowId(window.to_owned()),
+        output: desc.id.clone(),
+        workspace: desc.workspace.clone(),
+        rect,
+        floating,
+        fit_excluded: floating,
+        fullscreen: false,
+        maximized: false,
+        sticky: false,
+        fixed_auto: false,
+        fixed_suppress: false,
+        hints: WindowSizeHints::none(),
+    };
+    // Reused ID x1 is a fresh floating window on source carrying a new
+    // frame; closed carries the dead parked float with the same ID.
+    let new_rect = Rect {
+        x: 40,
+        y: 41,
+        w: 140,
+        h: 95,
+    };
+    let observed = vec![
+        eng("s1", &s_desc, bounds_200(), false),
+        eng("x1", &s_desc, new_rect, true),
+        eng("t1", &t_desc, bounds_200(), false),
+    ];
+    let closed = vec![WindowId("x1".to_owned())];
+    let ctx = PairOperationContext {
+        source_domain: &s_desc,
+        target_domain: &t_desc,
+        source_outer_gap: 0,
+        target_outer_gap: Some(0),
+        observed_focus: &WindowId("s1".to_owned()),
+        observed: &observed,
+        closed: &closed,
+    };
+
+    world
+        .prepare_converged_pair(&ctx, true)
+        .expect("pair converges with reused closed ID");
+
+    let x1 = WindowId("x1".to_owned());
+    let source = world.domain(&s_key).expect("source installed");
+    assert!(
+        !source.leaves.contains_key(&x1),
+        "reused ID admitted floating"
+    );
+    assert_ne!(
+        source
+            .exceptions
+            .get(&x1)
+            .and_then(|record| record.floating_geometry),
+        Some(old_rect),
+        "reused ID does not carry the old parked record's frame"
+    );
+    assert!(
+        source.exceptions.contains_key(&x1),
+        "reused ID admitted as a fresh floating exception"
+    );
+    assert!(!source.suppressed_exceptions.contains_key(&x1));
+    assert_ne!(
+        source.retained_float_geometry.get(&x1),
+        Some(&old_rect),
+        "old parked geometry not restored"
+    );
+    let target = world.domain(&t_key).expect("target installed");
+    assert!(!target.exceptions.contains_key(&x1));
+    assert!(!target.suppressed_exceptions.contains_key(&x1));
+    assert!(!target.retained_float_geometry.contains_key(&x1));
+}

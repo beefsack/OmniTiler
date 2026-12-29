@@ -1864,6 +1864,10 @@ impl WorldTransaction<'_> {
             for window in self.world.layout.minimized_windows(&key) {
                 known_now.insert(window.0.clone());
             }
+            for window in self.world.layout.suppressed_exception_windows(&key) {
+                known.insert(window.0.clone());
+                known_now.insert(window.0.clone());
+            }
             current.insert(key, known);
         }
         // Same-lifetime safety exclusions keep the spent mark: the
@@ -2170,6 +2174,7 @@ impl WorldTransaction<'_> {
             }
             let held_here = self.world.layout.is_tiled_window(&domain.key, id)
                 || self.world.layout.is_exception(&domain.key, id)
+                || self.world.layout.has_suppressed_exception(&domain.key, id)
                 || self.world.layout.has_minimized_slot(&domain.key, id);
             if held_here {
                 closed.push(id.clone());
@@ -2273,12 +2278,18 @@ impl WorldTransaction<'_> {
                 return;
             }
         } else {
-            if let Err(failure) = self.world.layout.converge_retained_observation(
-                &key,
-                &windows,
-                &domain.focused,
-                &closed_windows,
-            ) {
+            let suppressed = self.suppressed_for(&key, &closed_windows);
+            if let Err(failure) = self
+                .world
+                .layout
+                .converge_retained_observation_with_suppressed(
+                    &key,
+                    &windows,
+                    &domain.focused,
+                    &closed_windows,
+                    &suppressed,
+                )
+            {
                 self.world.hold_reasons.insert(
                     key.clone(),
                     Self::classify_sweep_hold(SweepFailure::Layout(failure)),
@@ -2390,20 +2401,34 @@ impl WorldTransaction<'_> {
         closed_windows: &[WindowId],
     ) -> Result<(), HoldReason> {
         let key = domain.key();
-        let disjoint = !windows.is_empty()
+        // Compute the suppressed set before the disjoint check: still
+        // parked records are absent from `windows`, so a visible
+        // newcomer on a suppressed-only domain must not drop them.
+        // Closed, departed, or otherwise unparked records yield an
+        // empty set and the domain still drops.
+        let suppressed = self.suppressed_for(&key, closed_windows);
+        let disjoint = suppressed.is_empty()
+            && !windows.is_empty()
             && self.world.layout.contains_domain(&key)
             && !windows.iter().any(|w| {
                 self.world.layout.is_tiled_window(&key, &w.window)
                     || self.world.layout.is_exception(&key, &w.window)
+                    || self.world.layout.has_suppressed_exception(&key, &w.window)
                     || self.world.layout.has_minimized_slot(&key, &w.window)
             });
         if disjoint {
             self.world.layout.drop_domain(&key);
         }
-        if let Err(failure) =
-            self.world
-                .layout
-                .converge_retained_observation(&key, windows, focused, closed_windows)
+        if let Err(failure) = self
+            .world
+            .layout
+            .converge_retained_observation_with_suppressed(
+                &key,
+                windows,
+                focused,
+                closed_windows,
+                &suppressed,
+            )
         {
             return Err(Self::classify_sweep_hold(SweepFailure::Layout(failure)));
         }

@@ -314,6 +314,7 @@ impl WorldTransaction<'_> {
         live.extend(self.world.layout.all_tiled_windows());
         live.extend(self.world.layout.all_exception_windows());
         live.extend(self.world.layout.all_minimized_windows());
+        live.extend(self.world.layout.all_suppressed_exception_windows());
         live.sort();
         live.dedup();
         for win in live {

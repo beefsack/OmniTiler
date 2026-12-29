@@ -19,8 +19,9 @@ use super::capacity::repair_domain_candidate;
 use super::convergence_phases::{
     ClassificationDomains, admit_observed_window_leg, append_seeded_order,
     candidate_focus_stack_fallback, classify_observed_windows, collect_protected_tiled,
-    demote_tiled_to_floating, fresh_admit_anchor, remove_missing_known_window,
-    restore_slot_into_domain, retain_convergence_provenance,
+    demote_tiled_to_floating, exception_unions_equal, fresh_admit_anchor,
+    remove_missing_known_window, restore_slot_into_domain, restore_suppressed_exception,
+    retain_convergence_provenance,
 };
 use super::focus::{domain_focus_resolves, settle_domain_focus_tail};
 use super::observation::valid_observed_shapes;
@@ -68,13 +69,21 @@ impl WorldLayout {
                 return Err(refuse(RefusalKind::CrossDomainMismatch));
             }
             if (pair.source.leaves.contains_key(&entry.window)
-                || pair.source.exceptions.contains_key(&entry.window))
+                || pair.source.exceptions.contains_key(&entry.window)
+                || pair
+                    .source
+                    .suppressed_exceptions
+                    .contains_key(&entry.window))
                 && entry_key != source_key
             {
                 return Err(refuse(RefusalKind::CrossDomainMismatch));
             }
             if (pair.target.leaves.contains_key(&entry.window)
-                || pair.target.exceptions.contains_key(&entry.window))
+                || pair.target.exceptions.contains_key(&entry.window)
+                || pair
+                    .target
+                    .suppressed_exceptions
+                    .contains_key(&entry.window))
                 && entry_key != target_key
             {
                 return Err(refuse(RefusalKind::CrossDomainMismatch));
@@ -119,6 +128,13 @@ impl WorldLayout {
         }
 
         let mut candidate = pair.clone();
+        // Observed suppressed records restore to visible exceptions with
+        // their exact records before classification; unobserved suppressed
+        // records simply ride the candidate clone.
+        for id in observed_by_id.keys() {
+            restore_suppressed_exception(&mut candidate.source, id);
+            restore_suppressed_exception(&mut candidate.target, id);
+        }
         let mut global_retained = orig_retained.clone();
         let mut global_automatic = orig_automatic.clone();
         let mut global_override = orig_override.clone();
@@ -145,10 +161,21 @@ impl WorldLayout {
             .exceptions
             .keys()
             .chain(pair.target.exceptions.keys())
+            .chain(pair.source.suppressed_exceptions.keys())
+            .chain(pair.target.suppressed_exceptions.keys())
             .cloned()
             .collect();
         for id in known_tiled.iter().chain(known_exceptions.iter()) {
             if observed_by_id.contains_key(id) {
+                continue;
+            }
+            // Unobserved suppressed records are non-visible retained
+            // membership, never a missing-window removal here; the
+            // sweep's suppression keep set (and explicit closes) own
+            // their lifetime.
+            if pair.source.suppressed_exceptions.contains_key(id)
+                || pair.target.suppressed_exceptions.contains_key(id)
+            {
                 continue;
             }
             if pair.source.leaves.contains_key(id) || pair.source.exceptions.contains_key(id) {
@@ -206,8 +233,10 @@ impl WorldLayout {
             .leaves
             .keys()
             .chain(candidate.source.exceptions.keys())
+            .chain(candidate.source.suppressed_exceptions.keys())
             .chain(candidate.target.leaves.keys())
             .chain(candidate.target.exceptions.keys())
+            .chain(candidate.target.suppressed_exceptions.keys())
             .cloned()
             .collect();
         candidate
@@ -224,8 +253,10 @@ impl WorldLayout {
                              id: &WindowId| {
             source.leaves.contains_key(id)
                 || source.exceptions.contains_key(id)
+                || source.suppressed_exceptions.contains_key(id)
                 || target.leaves.contains_key(id)
                 || target.exceptions.contains_key(id)
+                || target.suppressed_exceptions.contains_key(id)
         };
 
         // Shared existing tree node IDs across both domains, then global sorted
@@ -504,12 +535,23 @@ impl WorldLayout {
                     || candidate.target.minimized_slots.contains_key(id)
             },
         );
+        // Suppression moves between maps are state-neutral: compare unions.
         let changed = candidate.source.tree != pair.source.tree
             || candidate.target.tree != pair.target.tree
             || candidate.source.leaves != pair.source.leaves
             || candidate.target.leaves != pair.target.leaves
-            || candidate.source.exceptions != pair.source.exceptions
-            || candidate.target.exceptions != pair.target.exceptions
+            || !exception_unions_equal(
+                &candidate.source.exceptions,
+                &candidate.source.suppressed_exceptions,
+                &pair.source.exceptions,
+                &pair.source.suppressed_exceptions,
+            )
+            || !exception_unions_equal(
+                &candidate.target.exceptions,
+                &candidate.target.suppressed_exceptions,
+                &pair.target.exceptions,
+                &pair.target.suppressed_exceptions,
+            )
             || candidate.source.minimized_slots != pair.source.minimized_slots
             || candidate.target.minimized_slots != pair.target.minimized_slots
             || global_retained != orig_retained
@@ -536,16 +578,16 @@ impl WorldLayout {
             &mut candidate.target,
         );
         let source_leaves = candidate.source.leaves.clone();
-        let source_exceptions = candidate.source.exceptions.clone();
         let target_leaves = candidate.target.leaves.clone();
-        let target_exceptions = candidate.target.exceptions.clone();
         repartition_window_set(
             &global_automatic,
             &BTreeSet::new(),
             &source_leaves,
-            &source_exceptions,
+            &candidate.source.exceptions,
+            &candidate.source.suppressed_exceptions,
             &target_leaves,
-            &target_exceptions,
+            &candidate.target.exceptions,
+            &candidate.target.suppressed_exceptions,
             &mut candidate.source.automatic_fixed,
             &mut candidate.target.automatic_fixed,
         );
@@ -553,9 +595,11 @@ impl WorldLayout {
             &global_override,
             &BTreeSet::new(),
             &source_leaves,
-            &source_exceptions,
+            &candidate.source.exceptions,
+            &candidate.source.suppressed_exceptions,
             &target_leaves,
-            &target_exceptions,
+            &candidate.target.exceptions,
+            &candidate.target.suppressed_exceptions,
             &mut candidate.source.fixed_tile_override,
             &mut candidate.target.fixed_tile_override,
         );
@@ -563,9 +607,11 @@ impl WorldLayout {
             &global_capacity,
             &BTreeSet::new(),
             &source_leaves,
-            &source_exceptions,
+            &candidate.source.exceptions,
+            &candidate.source.suppressed_exceptions,
             &target_leaves,
-            &target_exceptions,
+            &candidate.target.exceptions,
+            &candidate.target.suppressed_exceptions,
             &mut candidate.source.capacity_floats,
             &mut candidate.target.capacity_floats,
         );
@@ -649,7 +695,11 @@ fn sync_repair_inputs(
         .collect();
     domain.capacity_floats = global_capacity
         .iter()
-        .filter(|id| domain.leaves.contains_key(*id) || domain.exceptions.contains_key(*id))
+        .filter(|id| {
+            domain.leaves.contains_key(*id)
+                || domain.exceptions.contains_key(*id)
+                || domain.suppressed_exceptions.contains_key(*id)
+        })
         .cloned()
         .collect();
 }

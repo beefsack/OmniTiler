@@ -110,6 +110,7 @@ pub(super) fn validate_domain_topology_with_focus(
     if domain
         .exceptions
         .keys()
+        .chain(domain.suppressed_exceptions.keys())
         .chain(domain.minimized_slots.keys())
         .any(|window| window.0.is_empty())
     {
@@ -145,7 +146,12 @@ pub(super) fn validate_domain_topology_with_focus(
     if domain
         .exceptions
         .keys()
-        .any(|window| domain.leaves.contains_key(window))
+        .chain(domain.suppressed_exceptions.keys())
+        .any(|window| {
+            domain.leaves.contains_key(window)
+                || (domain.exceptions.contains_key(window)
+                    && domain.suppressed_exceptions.contains_key(window))
+        })
     {
         return false;
     }

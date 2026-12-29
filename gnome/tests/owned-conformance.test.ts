@@ -1429,3 +1429,55 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
         }
     });
 });
+
+for (const shape of ["pick", "parent-pick", "move", "plain-float-move"]) it(`owned visibility retains ${shape} focus`, async () => {
+    const transport = BrokerEvalTransport.start();
+    try {
+        const client = await boundOwnedClient(transport, "per-output-local");
+        function frame(focused: string, hidden: boolean): ObserveSnapshot {
+            const seed = (win: string, homeSeed: number, x: number) => ({
+                ...observedFact(win, { x, y: 10, w: 650, h: 500 }), homeSeed, out: "out-a", nativeWs: "",
+            });
+            const parent = {...seed("editor", 0, 0), hidden, suppressedByUs: hidden};
+            const modal = {...seed("print", 0, 40), ...(shape === "plain-float-move" ? {} : {windowType: "dialog", transient: true, modal: true, transientFor: "editor"}), hidden, suppressedByUs: hidden};
+            const calendar = {...seed("calendar", 1, 700), hidden: !hidden, suppressedByUs: !hidden};
+            return {...ownedSnapshot(0), workspaceCount: 3, focusedGlobal: focused, windows: [parent, modal, calendar]};
+        }
+        if (shape === "move" || shape === "plain-float-move") {
+            const initial = frame("calendar", false);
+            let here = {...initial, windows: initial.windows.map(w => w.win === "calendar"
+                ? {...w, homeSeed: 0, hidden: false, suppressedByUs: false}
+                : w)};
+            const start = await captureWith(client, here, []);
+            assert.equal(rowOf(start, "calendar").ws, rowOf(start, "print").ws);
+            if (shape === "plain-float-move") {
+                const floated = await captureWith(client, here, [], [{op:"toggle-float",win:"print",rect:null}]);
+                assert.equal(floated.inlineResults?.[0]?.outcome, "ready");
+            }
+            const down = await captureWith(client, here, [], [{op:"send-relative",win:"calendar",source:{explicit:"out-a"},delta:1,follow:true}]);
+            const away = {...frame("calendar", true), windows: frame("calendar", true).windows.map(w => ({...w, homeSeed: null}))};
+            const downReceipt = applyMemberFor(down, "calendar", 0, { out: "out-a", ws: rowOf(start, "calendar").ws }, "out-a").members;
+            assert.equal(downReceipt.length, 1);
+            await captureWith(client, away, downReceipt);
+            const up = await captureWith(client, away, [], [{op:"send-relative",win:"calendar",source:{explicit:"out-a"},delta:-1,follow:true}]);
+            const upReceipt = applyMemberFor(up, "calendar", 0, { out: "out-a", ws: rowOf(down, "calendar").ws }, "out-a").members;
+            assert.equal(upReceipt.length, 1);
+            here = {...here, windows: here.windows.map(w => ({...w, homeSeed: null}))};
+            const returned = await captureWith(client, here, upReceipt);
+            assert.equal(up.inlineResults?.[0]?.outcome, "ready");
+            assert.equal(returned.focusRequest?.kind === "window" ? returned.focusRequest.target : null, "calendar");
+            return;
+        }
+        const last = await captureWith(client, frame("editor", false), []);
+        assert.equal(rowOf(last, "print").ws, rowOf(last, "editor").ws);
+        await captureWith(client, frame("editor", false), [], [{op:"select-relative",out:"out-a",delta:1}]);
+        await captureWith(client, frame("calendar", true), []);
+        const pickTarget = shape === "parent-pick" ? "editor" : "print";
+        const picked = await captureWith(client, frame("", true), [], [{op:"focus",win:pickTarget}]);
+        const granted = picked.focusRequest;
+        assert.equal(granted?.kind === "window" && granted.target, pickTarget);
+        assert.deepEqual(granted?.afterShown?.members.map(w => w.win).sort(), ["editor", "print"]);
+        const next = await captureWith(client, frame("", false), []);
+        assert.equal(next.focusRequest?.id, granted?.id);
+    } finally { await transport.close(); }
+});

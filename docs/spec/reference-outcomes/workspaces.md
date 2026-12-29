@@ -478,6 +478,22 @@ OmniTiler's relative next continues to fill the spare (REQ-WS-14).
   User 2026-10-17 keep-SW_HIDE decision and native KDE shell ownership;
   no listing override, switch-versus-pull policy or runtime change added.
 
+#### R-WS-07 variant: explicitly activate a hidden parent with a modal child
+
+- Given: WS1 contains parent A and its modal transient D; WS2 is shown.
+- When: explicitly activate A. Observe whether WS1 is shown and which
+  window receives focus. This tests compositor activation, not whether
+  an external switcher lists A or D.
+
+| Reference / version | Outcome and tagged source |
+| --- | --- |
+| COSMIC `epoch-1.11.0` | Toplevel management shows A's workspace, then common `set_focus` redirects to the deepest modal descendant (`src/wayland/handlers/toplevel_management.rs:33-62,86-91,137`; `src/shell/focus/mod.rs:199-218`; `src/shell/mod.rs:2253-2276,2334-2336`). |
+| Hyprland `v0.57.2` | Explicit selector focus shows A's workspace, then default modal-parent blocking refuses A on Wayland without redirecting the request. The workspace switch can independently restore its own focus. Foreign-toplevel activation also runs the modal fence before raw focus; X11 is exempt (`src/config/shared/actions/ConfigActions.cpp:538-555`; `src/desktop/state/FocusState.cpp:75-95`; `src/config/values/ConfigValues.cpp:194`; `src/protocols/ForeignToplevelWlr.cpp:23-31`; `src/desktop/view/window/Window.cpp:825-845`). |
+| i3 `4.25.1` | Criteria focus or pager `_NET_ACTIVE_WINDOW` shows WS1 and focuses A without modal redirection (`src/commands.c:1449-1474`; `src/con.c:292-328`; `src/handlers.c:779-791`). No built-in Alt+Tab listing. |
+| sway `1.12` | Criteria focus or foreign-toplevel activation selects WS1 and focuses A's container without modal redirection (`sway/commands/focus.c:381-399`; `sway/tree/view.c:735-751`; `sway/input/seat.c:1130-1197,1255-1276`). No built-in Alt+Tab listing. |
+
+Other profiles and external switcher filtering for this variant are TBD.
+
 ## New scenarios (GWT; fixtures/actions/discriminators per the approved expansion record)
 
 Notation, profiles, baselines, legend, and projection rules live in the

@@ -79,6 +79,9 @@ impl WorldLayout {
                 return Err(LayoutFailure::Semantics(RefusalKind::CrossDomainMismatch).into());
             }
         }
+        // Suppressed (non-visible) floats are not in the carried observed
+        // slice by definition; they are not part of this exact-set fence
+        // and carry to the target below.
         let all_retained_observed = original
             .leaves
             .keys()
@@ -123,22 +126,28 @@ impl WorldLayout {
         let stay_focus = stay_has_active.then_some(focused_window);
 
         let empty_hidden = BTreeSet::new();
-        let (moved_converged, moved_counter, _) = self.converge_candidate(
+        let suppressed_ids: BTreeSet<WindowId> =
+            original.suppressed_exceptions.keys().cloned().collect();
+        let (moved_converged, moved_counter, _) = self.converge_candidate_with_config(
             &source_key,
             &original,
             &moved_obs,
             moved_focus,
             &empty_hidden,
+            self.config,
+            Some(&suppressed_ids),
         )?;
         let stay = if stay_obs.is_empty() {
             None
         } else {
-            let (stay_converged, stay_counter, _) = self.converge_candidate(
+            let (stay_converged, stay_counter, _) = self.converge_candidate_with_config(
                 &source_key,
                 &original,
                 &stay_obs,
                 stay_focus,
                 &empty_hidden,
+                self.config,
+                Some(&empty_hidden),
             )?;
             Some((stay_converged, stay_counter))
         };
@@ -187,10 +196,11 @@ impl WorldLayout {
             .leaves
             .keys()
             .chain(moved.exceptions.keys())
+            .chain(moved.suppressed_exceptions.keys())
             .cloned()
             .collect();
         members.sort();
-        let floats = moved.exceptions.len();
+        let floats = moved.exceptions.len() + moved.suppressed_exceptions.len();
 
         self.admission_seq_next = next_counter;
         self.domains.remove(&source_key);

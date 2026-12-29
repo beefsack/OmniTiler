@@ -971,6 +971,7 @@ fn focus_route_sixty_five_levels_deep_succeeds_without_count_cap() {
             gap: 0,
             outer_gap: 0,
             exceptions: BTreeMap::new(),
+            suppressed_exceptions: BTreeMap::new(),
             focused_leaf: Some(l0),
             focus_stack,
             focus_history: Vec::new(),

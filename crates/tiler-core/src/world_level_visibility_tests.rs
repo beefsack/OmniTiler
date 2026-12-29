@@ -7178,3 +7178,7 @@ fn backstop_unstaged_home_holds_unreadable() {
         );
     });
 }
+
+#[cfg(test)]
+#[path = "world_suppressed_visibility_tests.rs"]
+mod suppressed_visibility_tests;

@@ -77,10 +77,16 @@ impl WorldLayout {
         }
 
         let target_key = ctx.target_domain.key();
+        // A retained target holding only suppressed (non-visible) floats
+        // is still an occupied retained domain: assembling it fresh would
+        // discard their records.
         let target_observed_nonempty = ctx
             .observed
             .iter()
-            .any(|w| w.output == target_key.output && w.workspace == target_key.workspace);
+            .any(|w| w.output == target_key.output && w.workspace == target_key.workspace)
+            || self
+                .domain(&target_key)
+                .is_some_and(|domain| !domain.suppressed_exceptions.is_empty());
         let mut pair = self.assemble_send_pair_with_target(
             ctx.source_domain,
             ctx.target_domain,
@@ -93,6 +99,9 @@ impl WorldLayout {
             .collect();
         let hidden = BTreeSet::new();
         let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
+        for window in ctx.closed {
+            pair.forget_suppressed_exception(window);
+        }
         self.converge_pair(&mut pair, &observed, focus, &hidden)?;
         self.install_pair(&pair, ctx.source_outer_gap, None)
             .map_err(|_| PairOperationFailure::Assembly(PairAssemblyFailure::CommitRejected))?;

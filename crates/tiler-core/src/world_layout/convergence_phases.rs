@@ -118,6 +118,86 @@ pub(super) fn born_fullscreen_exception() -> DomainException {
     }
 }
 
+/// Whether `exception` may park in the suppressed (non-visible) map:
+/// every non-sticky exception, including maximised/fullscreen-flagged
+/// records and born-fullscreen holds. Sticky windows stay visible
+/// across views, so they never park.
+pub(super) fn is_parkable_exception(exception: &DomainException) -> bool {
+    !exception.flags.sticky
+}
+
+/// Move a parkable exception in `domain` to the suppressed map,
+/// keeping the exact record (flags and live floating geometry). Returns
+/// whether a record moved.
+pub(super) fn park_exception(domain: &mut DomainLayout, id: &WindowId) -> bool {
+    match domain.exceptions.get(id) {
+        Some(exception) if is_parkable_exception(exception) => {
+            let record = domain.exceptions.remove(id).expect("checked above");
+            domain.suppressed_exceptions.insert(id.clone(), record);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Restore a suppressed exception in `domain` to the visible exceptions
+/// map with its exact record. Returns whether a record moved.
+pub(super) fn restore_suppressed_exception(domain: &mut DomainLayout, id: &WindowId) -> bool {
+    match domain.suppressed_exceptions.remove(id) {
+        Some(record) => {
+            domain.exceptions.insert(id.clone(), record);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the union of visible+suppressed exception records is equal
+/// across two domains, without cloning either map: the common exact
+/// per-map equality short-circuits, otherwise both unions are compared
+/// by a merge walk over the sorted maps. Disjointness within a domain
+/// is a topology invariant; a duplicated id across maps would surface
+/// as a length mismatch in the walk.
+pub(super) fn exception_unions_equal(
+    a_exceptions: &BTreeMap<WindowId, DomainException>,
+    a_suppressed: &BTreeMap<WindowId, DomainException>,
+    b_exceptions: &BTreeMap<WindowId, DomainException>,
+    b_suppressed: &BTreeMap<WindowId, DomainException>,
+) -> bool {
+    if a_exceptions == b_exceptions && a_suppressed == b_suppressed {
+        return true;
+    }
+    if a_exceptions.len() + a_suppressed.len() != b_exceptions.len() + b_suppressed.len() {
+        return false;
+    }
+    type Merged<'a> =
+        std::iter::Peekable<std::collections::btree_map::Iter<'a, WindowId, DomainException>>;
+    fn next_merged<'a>(
+        exceptions: &mut Merged<'a>,
+        suppressed: &mut Merged<'a>,
+    ) -> Option<(&'a WindowId, &'a DomainException)> {
+        match (exceptions.peek(), suppressed.peek()) {
+            (Some((id, _)), Some((sid, _))) if sid < id => suppressed.next(),
+            (Some(_), _) => exceptions.next(),
+            (None, _) => suppressed.next(),
+        }
+    }
+    let mut a_exc = a_exceptions.iter().peekable();
+    let mut a_sup = a_suppressed.iter().peekable();
+    let mut b_exc = b_exceptions.iter().peekable();
+    let mut b_sup = b_suppressed.iter().peekable();
+    loop {
+        match (
+            next_merged(&mut a_exc, &mut a_sup),
+            next_merged(&mut b_exc, &mut b_sup),
+        ) {
+            (None, None) => return true,
+            (Some((aid, arec)), Some((bid, brec))) if aid == bid && arec == brec => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Remove a missing known tiled window (storing its pre-removal restore slot)
 /// or missing exception from `domain`.
 pub(super) fn remove_missing_known_window(

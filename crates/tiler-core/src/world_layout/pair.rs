@@ -74,6 +74,20 @@ impl PairCandidate {
     pub(super) fn forget_minimized_slot(&mut self, window: &WindowId) {
         self.source.minimized_slots.remove(window);
         self.target.minimized_slots.remove(window);
+        self.forget_suppressed_exception(window);
+    }
+
+    pub(super) fn forget_suppressed_exception(&mut self, window: &WindowId) {
+        for domain in [&mut self.source, &mut self.target] {
+            if domain.suppressed_exceptions.remove(window).is_none() {
+                continue;
+            }
+            domain.retained_float_geometry.remove(window);
+            domain.automatic_fixed.remove(window);
+            domain.fixed_tile_override.remove(window);
+            domain.capacity_floats.remove(window);
+            domain.admission_order.remove(window);
+        }
     }
 
     /// Source-equivalent pair topology guard (`session.rs::validate_topology`):
@@ -213,6 +227,7 @@ impl PairCandidate {
         source.focus_history = self.source.focus_history.clone();
         source.last_active = self.source.last_active.clone();
         source.exceptions = self.source.exceptions.clone();
+        source.suppressed_exceptions = self.source.suppressed_exceptions.clone();
         source.minimized_slots = self.source.minimized_slots.clone();
         source.accepted_revision = self.pair_revision;
 
@@ -228,6 +243,7 @@ impl PairCandidate {
         target.focus_history = target_focus_history;
         target.last_active = target_last_active;
         target.exceptions = self.target.exceptions.clone();
+        target.suppressed_exceptions = self.target.suppressed_exceptions.clone();
         target.minimized_slots = target_minimized;
         target.accepted_revision = self.pair_revision;
 
@@ -242,8 +258,10 @@ impl PairCandidate {
             &self.target.automatic_fixed,
             &source.leaves,
             &source.exceptions,
+            &source.suppressed_exceptions,
             &target.leaves,
             &target.exceptions,
+            &target.suppressed_exceptions,
             &mut source.automatic_fixed,
             &mut target.automatic_fixed,
         );
@@ -252,8 +270,10 @@ impl PairCandidate {
             &self.target.fixed_tile_override,
             &source.leaves,
             &source.exceptions,
+            &source.suppressed_exceptions,
             &target.leaves,
             &target.exceptions,
+            &target.suppressed_exceptions,
             &mut source.fixed_tile_override,
             &mut target.fixed_tile_override,
         );
@@ -262,8 +282,10 @@ impl PairCandidate {
             &self.target.capacity_floats,
             &source.leaves,
             &source.exceptions,
+            &source.suppressed_exceptions,
             &target.leaves,
             &target.exceptions,
+            &target.suppressed_exceptions,
             &mut source.capacity_floats,
             &mut target.capacity_floats,
         );
@@ -479,6 +501,8 @@ impl WorldLayout {
                 && !target.leaves.contains_key(id)
                 && !source.exceptions.contains_key(id)
                 && !target.exceptions.contains_key(id)
+                && !source.suppressed_exceptions.contains_key(id)
+                && !target.suppressed_exceptions.contains_key(id)
         };
         source.minimized_slots.retain(remove_stale_slot);
         target.minimized_slots.retain(remove_stale_slot);
@@ -586,12 +610,16 @@ fn domain_is_empty_for_retire(domain: &DomainLayout) -> bool {
 }
 
 fn domains_disjoint(source: &DomainLayout, target: &DomainLayout) -> bool {
-    let source_present =
-        |id: &WindowId| source.leaves.contains_key(id) || source.exceptions.contains_key(id);
+    let source_present = |id: &WindowId| {
+        source.leaves.contains_key(id)
+            || source.exceptions.contains_key(id)
+            || source.suppressed_exceptions.contains_key(id)
+    };
     if target
         .leaves
         .keys()
         .chain(target.exceptions.keys())
+        .chain(target.suppressed_exceptions.keys())
         .any(source_present)
     {
         return false;
@@ -682,9 +710,9 @@ pub(super) fn repartition_retained_geometry(
         combined.entry(id.clone()).or_insert(*rect);
     }
     for (id, rect) in combined {
-        if source.leaves.contains_key(&id) || source.exceptions.contains_key(&id) {
+        if source.contains_member(&id) {
             source.retained_float_geometry.insert(id, rect);
-        } else if target.leaves.contains_key(&id) || target.exceptions.contains_key(&id) {
+        } else if target.contains_member(&id) {
             target.retained_float_geometry.insert(id, rect);
         } else {
             source.retained_float_geometry.insert(id, rect);
@@ -698,17 +726,25 @@ pub(super) fn repartition_window_set(
     target_set: &BTreeSet<WindowId>,
     source_leaves: &BTreeMap<WindowId, NodeId>,
     source_exceptions: &BTreeMap<WindowId, DomainException>,
+    source_suppressed: &BTreeMap<WindowId, DomainException>,
     target_leaves: &BTreeMap<WindowId, NodeId>,
     target_exceptions: &BTreeMap<WindowId, DomainException>,
+    target_suppressed: &BTreeMap<WindowId, DomainException>,
     out_source: &mut BTreeSet<WindowId>,
     out_target: &mut BTreeSet<WindowId>,
 ) {
     let mut combined: BTreeSet<WindowId> = source_set.clone();
     combined.extend(target_set.iter().cloned());
     for id in combined {
-        if source_leaves.contains_key(&id) || source_exceptions.contains_key(&id) {
+        if source_leaves.contains_key(&id)
+            || source_exceptions.contains_key(&id)
+            || source_suppressed.contains_key(&id)
+        {
             out_source.insert(id);
-        } else if target_leaves.contains_key(&id) || target_exceptions.contains_key(&id) {
+        } else if target_leaves.contains_key(&id)
+            || target_exceptions.contains_key(&id)
+            || target_suppressed.contains_key(&id)
+        {
             out_target.insert(id);
         } else {
             out_source.insert(id);
@@ -729,11 +765,13 @@ pub(super) fn repartition_admission_order(
     for (id, seq) in combined {
         if source.leaves.contains_key(&id)
             || source.exceptions.contains_key(&id)
+            || source.suppressed_exceptions.contains_key(&id)
             || source.minimized_slots.contains_key(&id)
         {
             source.admission_order.insert(id, seq);
         } else if target.leaves.contains_key(&id)
             || target.exceptions.contains_key(&id)
+            || target.suppressed_exceptions.contains_key(&id)
             || target.minimized_slots.contains_key(&id)
         {
             target.admission_order.insert(id, seq);

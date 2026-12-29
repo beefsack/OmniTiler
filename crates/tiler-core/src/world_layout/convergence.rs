@@ -23,8 +23,9 @@ use super::capacity::repair_domain_candidate;
 use super::convergence_phases::{
     ClassificationDomains, admit_observed_window_leg, append_seeded_order,
     candidate_focus_stack_fallback, classify_observed_windows, collect_protected_tiled,
-    demote_tiled_to_floating, fresh_admit_anchor, remove_missing_known_window,
-    restore_slot_into_domain, retain_convergence_provenance,
+    demote_tiled_to_floating, exception_unions_equal, fresh_admit_anchor, park_exception,
+    remove_missing_known_window, restore_slot_into_domain, restore_suppressed_exception,
+    retain_convergence_provenance,
 };
 use super::focus::{domain_focus_resolves, settle_domain_focus_tail};
 use super::observation::valid_observed_shapes;
@@ -47,12 +48,49 @@ impl WorldLayout {
     /// updates the shared admission high-water mark on success), and then
     /// forgets explicitly closed minimize restore slots revision-neutrally.
     /// Returns `Ok(None)` when `key` is absent without mutating state.
+    #[cfg(test)]
     pub(crate) fn converge_retained_observation(
         &mut self,
         key: &DomainKey,
         windows: &[EngineWindow],
         focused_window: &WindowId,
         closed_windows: &[WindowId],
+    ) -> Result<Option<ObservationConvergence>, LayoutFailure> {
+        self.converge_retained_observation_inner(key, windows, focused_window, closed_windows, None)
+    }
+
+    /// Like [`Self::converge_retained_observation`], but `suppressed`
+    /// names the existing parkable exceptions project-owned suppression
+    /// still hides this report: visible ones move to the non-visible
+    /// suppressed map instead of being removed, and already-parked ones
+    /// (including held/unknown facts) stay. Pre-existing suppressed
+    /// records outside the set (closed, minimised, departed, or no
+    /// longer suppressed) drop. Observed suppressed records restore
+    /// first.
+    pub(crate) fn converge_retained_observation_with_suppressed(
+        &mut self,
+        key: &DomainKey,
+        windows: &[EngineWindow],
+        focused_window: &WindowId,
+        closed_windows: &[WindowId],
+        suppressed: &BTreeSet<WindowId>,
+    ) -> Result<Option<ObservationConvergence>, LayoutFailure> {
+        self.converge_retained_observation_inner(
+            key,
+            windows,
+            focused_window,
+            closed_windows,
+            Some(suppressed),
+        )
+    }
+
+    fn converge_retained_observation_inner(
+        &mut self,
+        key: &DomainKey,
+        windows: &[EngineWindow],
+        focused_window: &WindowId,
+        closed_windows: &[WindowId],
+        suppressed: Option<&BTreeSet<WindowId>>,
     ) -> Result<Option<ObservationConvergence>, LayoutFailure> {
         let Some(domain) = self.domain(key) else {
             return Ok(None);
@@ -64,6 +102,7 @@ impl WorldLayout {
             .leaves
             .keys()
             .chain(domain.exceptions.keys())
+            .chain(domain.suppressed_exceptions.keys())
             .chain(domain.minimized_slots.keys())
         {
             if !observed_ids.contains(id) && !closed_ids.contains(id) {
@@ -77,10 +116,11 @@ impl WorldLayout {
         } else {
             Some(focused_window)
         };
-        let counts = self.converge_domain(key, &observed, focus, &hidden)?;
+        let counts = self.converge_domain_inner(key, &observed, focus, &hidden, suppressed)?;
         if let Some(domain) = self.domains.get_mut(key) {
             for window in closed_windows {
                 domain.minimized_slots.remove(window);
+                domain.suppressed_exceptions.remove(window);
             }
         }
         Ok(Some(counts))
@@ -91,6 +131,7 @@ impl WorldLayout {
     /// `observed` is the full carried slice for this domain; admission legs
     /// follow its order, not a sorted map. `hidden` names same-lifetime
     /// minimized windows whose fixed-size markers survive removal.
+    #[cfg(test)]
     pub(crate) fn converge_domain(
         &mut self,
         key: &DomainKey,
@@ -98,11 +139,29 @@ impl WorldLayout {
         observed_focus: Option<&WindowId>,
         hidden: &BTreeSet<WindowId>,
     ) -> Result<ObservationConvergence, LayoutFailure> {
+        self.converge_domain_inner(key, observed, observed_focus, hidden, None)
+    }
+
+    fn converge_domain_inner(
+        &mut self,
+        key: &DomainKey,
+        observed: &[ObservedWindow],
+        observed_focus: Option<&WindowId>,
+        hidden: &BTreeSet<WindowId>,
+        suppressed: Option<&BTreeSet<WindowId>>,
+    ) -> Result<ObservationConvergence, LayoutFailure> {
         let Some(original) = self.domain(key) else {
             return Err(LayoutFailure::Semantics(RefusalKind::CrossDomainMismatch));
         };
-        let (candidate, counter, counts) =
-            self.converge_candidate(key, original, observed, observed_focus, hidden)?;
+        let (candidate, counter, counts) = self.converge_candidate_with_config(
+            key,
+            original,
+            observed,
+            observed_focus,
+            hidden,
+            self.config,
+            suppressed,
+        )?;
         *self.domains.get_mut(key).expect("domain validated above") = candidate;
         self.admission_seq_next = counter;
         Ok(counts)
@@ -128,9 +187,11 @@ impl WorldLayout {
             observed_focus,
             hidden,
             self.config,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn converge_candidate_with_config(
         &self,
         key: &DomainKey,
@@ -139,6 +200,7 @@ impl WorldLayout {
         observed_focus: Option<&WindowId>,
         hidden: &BTreeSet<WindowId>,
         config: LayoutConfig,
+        suppressed: Option<&BTreeSet<WindowId>>,
     ) -> Result<(DomainLayout, u64, ObservationConvergence), LayoutFailure> {
         let refuse = LayoutFailure::Semantics;
 
@@ -169,11 +231,30 @@ impl WorldLayout {
         let mut removed = 0usize;
         let mut admitted = 0usize;
 
+        // Observed suppressed records restore to visible exceptions with
+        // their exact records before any classification, so a reveal is
+        // never a fresh admission. Unobserved suppressed records retain
+        // by default; an explicit suppressed set drops those outside it.
+        for id in observed_by_id.keys() {
+            restore_suppressed_exception(&mut candidate, id);
+        }
+        if let Some(suppressed) = suppressed {
+            candidate
+                .suppressed_exceptions
+                .retain(|id, _| suppressed.contains(id));
+        }
+
         // Missing known tiled/exception windows first, in chain iteration
         // order. A removed tiled leaf stores the pre-removal tree and its leaf
-        // for restore, regardless of the hidden set.
+        // for restore, regardless of the hidden set. A missing parkable
+        // exception named by the suppressed set moves to the suppressed
+        // map instead of being removed.
         for id in original.leaves.keys().chain(original.exceptions.keys()) {
             if observed_by_id.contains_key(id) {
+                continue;
+            }
+            if suppressed.is_some_and(|set| set.contains(id)) && park_exception(&mut candidate, id)
+            {
                 continue;
             }
             remove_missing_known_window(&mut candidate, id, policy)?;
@@ -197,9 +278,15 @@ impl WorldLayout {
             .leaves
             .keys()
             .chain(original.exceptions.keys())
+            .chain(original.suppressed_exceptions.keys())
             .cloned()
             .collect();
-        let original_exceptions: BTreeSet<WindowId> = original.exceptions.keys().cloned().collect();
+        let original_exceptions: BTreeSet<WindowId> = original
+            .exceptions
+            .keys()
+            .chain(original.suppressed_exceptions.keys())
+            .cloned()
+            .collect();
         let mut automatic_fixed = std::mem::take(&mut candidate.automatic_fixed);
         let mut fixed_tile_override = std::mem::take(&mut candidate.fixed_tile_override);
         let mut capacity_floats = std::mem::take(&mut candidate.capacity_floats);
@@ -223,7 +310,9 @@ impl WorldLayout {
 
         // Slots for windows present again are stale, never restore sources.
         candidate.minimized_slots.retain(|id, _| {
-            !candidate.leaves.contains_key(id) && !candidate.exceptions.contains_key(id)
+            !candidate.leaves.contains_key(id)
+                && !candidate.exceptions.contains_key(id)
+                && !candidate.suppressed_exceptions.contains_key(id)
         });
 
         // Restore attempt: exact stored-tree fast path, else best-effort
@@ -343,7 +432,9 @@ impl WorldLayout {
         candidate.capacity_floats = capacity_floats;
         candidate.admission_order = admission_order;
         candidate.capacity_floats.retain(|id| {
-            candidate.leaves.contains_key(id) || candidate.exceptions.contains_key(id)
+            candidate.leaves.contains_key(id)
+                || candidate.exceptions.contains_key(id)
+                || candidate.suppressed_exceptions.contains_key(id)
         });
 
         // D7 repair with observation hints, protected fullscreen/maximized/
@@ -410,7 +501,11 @@ impl WorldLayout {
             &mut capacity_floats,
             &mut admission_order,
             hidden,
-            |id| candidate.leaves.contains_key(id) || candidate.exceptions.contains_key(id),
+            |id| {
+                candidate.leaves.contains_key(id)
+                    || candidate.exceptions.contains_key(id)
+                    || candidate.suppressed_exceptions.contains_key(id)
+            },
             |id| candidate.minimized_slots.contains_key(id),
         );
         candidate.automatic_fixed = automatic_fixed;
@@ -419,9 +514,17 @@ impl WorldLayout {
         candidate.admission_order = admission_order;
 
         // Changed predicate excludes focus/MRU/history/last-active/revision.
+        // Suppression moves between the visible and suppressed maps are
+        // state-neutral: compare the union so a hide or reveal alone
+        // never advances the revision.
         let changed = candidate.tree != original.tree
             || candidate.leaves != original.leaves
-            || candidate.exceptions != original.exceptions
+            || !exception_unions_equal(
+                &candidate.exceptions,
+                &candidate.suppressed_exceptions,
+                &original.exceptions,
+                &original.suppressed_exceptions,
+            )
             || candidate.retained_float_geometry != original.retained_float_geometry
             || candidate.automatic_fixed != original.automatic_fixed
             || candidate.fixed_tile_override != original.fixed_tile_override

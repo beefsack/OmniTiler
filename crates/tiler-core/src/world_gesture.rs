@@ -848,15 +848,17 @@ impl WorldTransaction<'_> {
                     return GestureOutcome::Settled { committed: false };
                 };
                 let windows = self.shielded_windows(&retained.home, &domain_report.windows);
+                let suppressed = self.suppressed_for(&domain_key, &domain_report.closed);
                 if self.world.layout.contains_domain(&domain_key)
                     && self
                         .world
                         .layout
-                        .converge_retained_observation(
+                        .converge_retained_observation_with_suppressed(
                             &domain_key,
                             &windows,
                             &domain_report.focused,
                             &domain_report.closed,
+                            &suppressed,
                         )
                         .is_err()
                 {
@@ -985,15 +987,17 @@ impl WorldTransaction<'_> {
             return GestureOutcome::Settled { committed: false };
         };
         let windows = self.shielded_windows(&retained.home, &domain_report.windows);
+        let suppressed = self.suppressed_for(&domain_key, &domain_report.closed);
         let preconverged = if self.world.layout.contains_domain(&domain_key) {
             if self
                 .world
                 .layout
-                .converge_retained_observation(
+                .converge_retained_observation_with_suppressed(
                     &domain_key,
                     &windows,
                     &domain_report.focused,
                     &domain_report.closed,
+                    &suppressed,
                 )
                 .is_err()
             {

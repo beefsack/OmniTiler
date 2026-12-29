@@ -600,7 +600,10 @@ fn fresh_hints(observed: &[EngineWindow]) -> BTreeMap<WindowId, WindowSizeHints>
 }
 
 pub(super) fn domain_is_empty(domain: &DomainLayout) -> bool {
-    domain.leaves.is_empty() && domain.exceptions.is_empty() && domain.minimized_slots.is_empty()
+    domain.leaves.is_empty()
+        && domain.exceptions.is_empty()
+        && domain.suppressed_exceptions.is_empty()
+        && domain.minimized_slots.is_empty()
 }
 
 fn empty_projection(base_revision: u64) -> RetainedProjectionOutcome {

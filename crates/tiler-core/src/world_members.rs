@@ -1299,6 +1299,12 @@ impl WorldTransaction<'_> {
         }
         let nonempty = self.world.layout.tiled_count(source) > 0
             || self.world.layout.exception_count(source) > 0
+            || self
+                .world
+                .layout
+                .suppressed_exception_windows(source)
+                .next()
+                .is_some()
             || self.world.layout.minimized_count(source) > 0;
         if !nonempty {
             return true;
@@ -1353,6 +1359,12 @@ impl WorldTransaction<'_> {
         }
         let nonempty = self.world.layout.tiled_count(source) > 0
             || self.world.layout.exception_count(source) > 0
+            || self
+                .world
+                .layout
+                .suppressed_exception_windows(source)
+                .next()
+                .is_some()
             || self.world.layout.minimized_count(source) > 0;
         if !nonempty {
             self.world.layout.drop_domain(source);
