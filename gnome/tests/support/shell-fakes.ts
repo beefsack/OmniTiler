@@ -1086,7 +1086,7 @@ export function applyHost(opts: {
     nowMsClock?: { value: string };
     ownedMode?: boolean;
     isSuppressedByUs?: (win: WindowLike) => boolean;
-    hideDepartingFamily?: (win: WindowLike) => boolean;
+    hideDepartingFamily?: NonNullable<ApplyHost["hideDepartingFamily"]>;
     grabActive?: () => boolean;
     memberAttemptedSet?: Set<string>;
     previousLogicalHome?: (win: string) => { out: string; ws: string } | null;

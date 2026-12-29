@@ -91,7 +91,7 @@ it("an unspent owned selection holds all departures, including the focused windo
 
 type MoveFollowDirection = { seq: number; targetOut: string; targetWs: string; sourceOut: string; sourceWs: string; otherOut: string; otherWs: string };
 
-function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection): void {
+function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection, early = true): void {
     // The mover is already the live foreground on its shown destination
     // row, but its frozen arrival frame never matches, so the focus
     // stays unspent (no feedback) forever. Departures must still hide
@@ -103,24 +103,25 @@ function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection): void {
         const otherDeparture = new FakeWindow(dir.seq + 2, "App", mover.rect, mover.workspace!);
         windows.set(String(dir.seq + 1), sourceDeparture);
         windows.set(String(dir.seq + 2), otherDeparture);
-        const hidden: WindowLike[] = [];
-        let foreground: WindowLike | null = mover;
+        const hidden: [WindowLike, boolean | undefined][] = [];
+        let foreground: WindowLike | null = early ? mover : null;
         const host = {
             ...showingHost(windows, {
                 ownedMode: true,
                 liveMembership: (win) => win === mover
                     ? { out: dir.targetOut, ws: "0" }
                     : { out: dir.sourceOut, ws: "0" },
-                hideDepartingFamily: (win) => {
+                hideDepartingFamily: (win, earlyHide) => {
                     if (win === foreground) {
                         foreground = null;
                     }
-                    hidden.push(win);
+                    hidden.push([win, earlyHide]);
                     return true;
                 },
             }),
             focusedWinId: () => foreground === null ? null : String(foreground.get_stable_sequence()),
             ownedFocusAfterFrames: true,
+            ...(early ? {} : { ownedFocusDeadline: "spent" as const }),
         };
         const departure = {
             frame: null, frame_auth: "untouched" as const,
@@ -156,9 +157,11 @@ function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection): void {
             },
         });
         const outcome = applyWorldReply(host, reply, new Map([[String(dir.seq), observedFact(String(dir.seq), RECT)]]), false);
-        assert.equal(outcome.focusFeedback, null, `seq ${dir.seq}: unproven readiness stays unspent`);
-        assert.deepEqual(hidden.map((win) => String(win.get_stable_sequence())), [String(dir.seq + 1), String(dir.seq + 2)], `seq ${dir.seq}: departures hide this turn`);
-        assert.equal(foreground, mover, `seq ${dir.seq}: hiding departures keeps the mover focused`);
+        if (early) {
+            assert.equal(outcome.focusFeedback, null, `seq ${dir.seq}: unproven readiness stays unspent`);
+            assert.equal(foreground, mover, `seq ${dir.seq}: hiding departures keeps the mover focused`);
+        }
+        assert.deepEqual(hidden, [[sourceDeparture, early], [otherDeparture, early]], `seq ${dir.seq}: departures hide this turn with the expected early-hide flag`);
     }
 }
 
@@ -170,6 +173,11 @@ it("move-follow onto the second output: a live focused shown target does not hol
 it("move-follow onto the first output: a live focused shown target does not hold departures", () => {
     moveFollowHidesUnprovenDepartures(
         { seq: 330, targetOut: "o0", targetWs: "ws-a", sourceOut: "o1", sourceWs: "ws-old", otherOut: "o0", otherWs: "ws-other" });
+});
+
+it("normal departure hiding after the focus deadline does not use the early-hide flag", () => {
+    moveFollowHidesUnprovenDepartures(
+        { seq: 340, targetOut: "o0", targetWs: "ws-b", sourceOut: "o0", sourceWs: "ws-old", otherOut: "o1", otherWs: "ws-other" }, false);
 });
 
 describe("guard 1: ordinary focus showability", () => {
