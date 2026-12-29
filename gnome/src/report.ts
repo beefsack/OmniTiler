@@ -38,7 +38,11 @@ function windowFactOf(
         below: row.below,
         fullScreenable: row.fullScreenable,
         minimized: row.minimized,
-        hidden: row.hidden,
+        // Mutter's effective hide includes minimization; report that
+        // through minimized, not as an independent host hide. Native
+        // home and owned suppression still ride separately, and live
+        // apply still reads is_hidden().
+        hidden: row.minimized && row.suppressedByUs !== true ? false : row.hidden,
         fullScreen: row.fullScreen,
         maximizeMode: row.maximizeFlags,
         onAllDesktops: row.alwaysOnAllWorkspaces,

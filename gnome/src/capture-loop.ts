@@ -53,7 +53,7 @@ import {
     scheduleDefinitiveRetry,
     settleCommandCut,
 } from "./command-lane";
-import { captureSettledObservation, holdCaptureForShowSettle, noteShowSettleTransition, pruneClosedShowSettleWindows, type ShowSettleRelease } from "./show-settle";
+import { captureSettledObservation, holdCaptureForShowSettle, noteShowSettlePending, noteShowSettleTransition, pruneClosedShowSettleWindows, type ShowSettleRelease } from "./show-settle";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import type { GnomeCaptureClientOutcome, GnomeWorldClient } from "./world-client";
 import type { PendingGestureIngress } from "./input";
@@ -1039,6 +1039,13 @@ export function wireWindow(state: RuntimeState, win: WindowLike): void {
             }
             if (signal === "workspace-changed" || signal === "notify::minimized") {
                 noteShowSettleTransition(state, win);
+            }
+            if (signal === "notify::minimized") {
+                try {
+                    if (win.minimized === true && global.display.get_focus_window() === win) {
+                        noteShowSettlePending(state, releaseShowSettleCapture);
+                    }
+                } catch (error) { void error; }
             }
             if (signal in STRUCTURAL_WINDOW_SIGNALS) {
                 structuralInvalid(state);

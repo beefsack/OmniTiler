@@ -623,7 +623,7 @@ built-in shortcut launch with propagated startup context.
 ### Empty-workspace focus across outputs
 
 Related to [cursor-first targeting](#cursor-first-output-targeting-discriminators).
-The selected outcome is capability-gated: see [REQ-WS-04](functional-spec.md) and the [focus decision](../decisions/focus.md#close-focus-stays-on-the-closing-display).
+The selected outcome is capability-gated: see [REQ-WS-04](functional-spec.md) and the [focus decision](../decisions/focus.md#close-and-minimise-focus-stay-on-the-source-display).
 GNOME devkit command-handler tests in native and tiler-owned modes found no foreground after an explicit empty selection. A later implicit shortcut had no window subject, and a later activation took focus. In native mode the result also held with a fullscreen window on the other display, which stayed shown and fullscreen. Physical input was not tested.
 
 | Variant | Minimal action sequence | Discriminator | Unsupported outcome / evidence |

@@ -57,6 +57,7 @@ pub(crate) struct PendingFocus {
     /// time. A same-display eligible-float recording leaves this
     /// false forever, even if that window later moves cross-display.
     pub(crate) recorded_fallback_via_other_output: bool,
+    pub(crate) stale_minimized_foreground: Option<WindowId>,
 }
 
 impl PendingFocus {
@@ -568,6 +569,7 @@ impl WorldTransaction<'_> {
                 feedback: None,
                 recorded_fallback: None,
                 recorded_fallback_via_other_output: false,
+                stale_minimized_foreground: None,
             });
         }
     }
@@ -600,28 +602,37 @@ impl WorldTransaction<'_> {
         }
     }
 
-    /// Freeze the positive-close survivor before `converge_logical_pre`
-    /// rewrites history: retire the existing row on terminal ingress facts,
-    /// then mint at most one row for a newly qualifying focused positive
-    /// close. A distinct newly qualifying close supersedes the old slot
-    /// with a new id (Q1); observing the same pending close again keeps
-    /// the id through [`WorldEngine::note_focus_decision`]. The run-level
-    /// winner pass below owns every other cause and the same-report
-    /// precedence between close and explicit/admission/hover (Q2): the
-    /// close mints here even when the report carries a command, and a
-    /// same-report explicit/admission winner supersedes it there. Non-focus
-    /// and refused commands produce no focus candidate, so the minted
-    /// close survives them unchanged.
-    pub(crate) fn freeze_close_focus(
+    // None means the preceding cut cannot prove a visible, unminimized
+    // foreground or an already minimized one.
+    pub(crate) fn prior_focused_minimization(&self, focused: &WindowId) -> Option<bool> {
+        let prior = &self.world.staged;
+        let fact = prior.facts.get(focused)?;
+        if fact.minimized == Some(true) {
+            return Some(true);
+        }
+        (prior.observation.inventory_complete
+            && fact.minimized == Some(false)
+            && fact.host_hidden != Some(true)
+            && fact.visibility.visible != Some(false)
+            && fact.visibility.suppression_owned != Some(true)
+            && !prior.excluded.contains(focused))
+        .then_some(false)
+    }
+
+    /// Freeze the MRU survivor of the focused window's close or minimize
+    /// before `converge_logical_pre` incorporates the host fallback. Both
+    /// use the retained `positive-close` lane with its existing window
+    /// and clear spends. The run-level winner pass handles competing
+    /// same-report commands and focus candidates.
+    pub(crate) fn freeze_departure_focus(
         &mut self,
         report: &WorldReportV4,
         issuing_revision: u64,
         predecessor: Option<u64>,
+        prior_focus: Option<(&WindowId, Option<bool>)>,
     ) {
-        self.retire_pending_focus(report, predecessor);
-        // Incomplete inventory, bare absence, or duplicate silence never
-        // qualifies: positive close evidence only.
-        if !report.inventory_complete || report.closed.is_empty() {
+        self.retire_pending_focus(report, predecessor, prior_focus);
+        if !report.inventory_complete {
             return;
         }
         // Unknown foreground never originates a request: only a proven
@@ -629,8 +640,8 @@ impl WorldTransaction<'_> {
         if !report.foreground_known {
             return;
         }
-        // Only the positively closed globally focused lifetime originates a
-        // request. The origin is the truthful prior global observation from
+        // Only the previously focused lifetime can originate a request.
+        // The origin is the truthful prior global observation from
         // the last accepted report, never local per-domain session focus:
         // floats are not tiled-linked, other outputs sort first, and an
         // empty first domain must not veto a focused close elsewhere. A
@@ -640,20 +651,31 @@ impl WorldTransaction<'_> {
         // domain: that origin is indistinguishable from a stale inert
         // request firing after user intent moved on (or from another
         // display), so the host fallback for the second close stands.
-        let cohort: std::collections::BTreeSet<WindowId> = report.closed.iter().cloned().collect();
-        let prior = self.world.prior_context.prev_focused_global.clone();
-        if prior.is_empty() {
+        let Some((focused_window, prior_focused_minimization)) = prior_focus else {
             return;
-        }
-        let focused_window = WindowId(prior);
-        if !cohort.contains(&focused_window) {
+        };
+        let closed = self.world.staged.closes.contains(focused_window);
+        let minimized = !closed
+            && prior_focused_minimization == Some(false)
+            && !self.world.staged.excluded.contains(focused_window)
+            && self
+                .world
+                .staged
+                .facts
+                .get(focused_window)
+                .is_some_and(|fact| {
+                    fact.minimized == Some(true)
+                        && fact.host_hidden != Some(true)
+                        && fact.visibility.suppression_owned != Some(true)
+                });
+        if !minimized && (!closed || prior_focused_minimization == Some(true)) {
             return;
         }
         // Ordinary float close uses its retained source home: the recency
         // survivor still comes from the source domain. Members still carry
         // the pre-reconcile home here; staged homing is post-classification
         // and already dropped the closed lifetime.
-        let source = match self.core_homing(&focused_window) {
+        let source = match self.core_homing(focused_window) {
             Some(source) => source,
             None => return,
         };
@@ -665,8 +687,38 @@ impl WorldTransaction<'_> {
         {
             return;
         }
-        // Pure recency over tiled and ordinary floating survivors alike,
-        // excluding the entire close cohort (see `close_focus_survivor`).
+        // A native selector change can hide the source before convergence
+        // updates the retained logical view. Do not correct that switch.
+        if minimized && self.connection.host_owned_workspace_domains() {
+            let current = self.physical_current_ref(&source.output);
+            let native = self.native_binding_for(&source.output.0, &source.workspace.0);
+            let same_view = current
+                .as_ref()
+                .and_then(crate::world_report::ViewRef::native_workspace)
+                .zip(native.as_deref())
+                .is_some_and(|(actual, expected)| actual.as_str() == expected);
+            if !same_view && !self.static_follow_view_shown(&source.output, &source.workspace.0) {
+                return;
+            }
+        }
+        let mut cohort = self.world.staged.closes.clone();
+        if minimized {
+            cohort.extend(
+                self.world
+                    .staged
+                    .facts
+                    .iter()
+                    .filter(|(_, fact)| fact.minimized == Some(true))
+                    .map(|(window, _)| window.clone()),
+            );
+            let fallback = WindowId(report.focused_global.clone());
+            if !fallback.0.is_empty()
+                && !cohort.contains(&fallback)
+                && self.same_report_intent_evidence(report, &fallback, &cohort, predecessor)
+            {
+                return;
+            }
+        }
         let survivor = self.close_focus_survivor(&source, &cohort);
         let survivor = match survivor {
             Some(survivor) => survivor,
@@ -713,6 +765,7 @@ impl WorldTransaction<'_> {
                         feedback: None,
                         recorded_fallback: None,
                         recorded_fallback_via_other_output: false,
+                        stale_minimized_foreground: None,
                     });
                     self.world.focus.logical_focus_cursor = None;
                 }
@@ -826,6 +879,8 @@ impl WorldTransaction<'_> {
             feedback: None,
             recorded_fallback,
             recorded_fallback_via_other_output: via_other_output,
+            stale_minimized_foreground: (minimized && &fallback == focused_window)
+                .then(|| focused_window.clone()),
         });
         // The accepted close choice advances the execution-time cursor
         // immediately, like every other accepted focus choice.
@@ -1299,7 +1354,12 @@ impl WorldTransaction<'_> {
     /// Settle only the older request. Newer intent wins before equality or
     /// correlated feedback: a final own arrival cannot erase earlier intent.
     /// Positive close correction is a separate decision made below this gate.
-    fn retire_pending_focus(&mut self, report: &WorldReportV4, predecessor: Option<u64>) {
+    fn retire_pending_focus(
+        &mut self,
+        report: &WorldReportV4,
+        predecessor: Option<u64>,
+        prior_focus: Option<(&WindowId, Option<bool>)>,
+    ) {
         let Some(mut pending) = self.world.focus.pending_focus.take() else {
             return;
         };
@@ -1320,12 +1380,39 @@ impl WorldTransaction<'_> {
             ("no-call", "focus-unproven")
         } else {
             let mut diagnostics = self.diagnostics.take();
-            let adjudicated = self.adjudicate_focus_changes(
-                report,
-                &pending,
-                predecessor,
-                reborrow_sink(&mut diagnostics),
-            );
+            let adjudicated = self
+                .adjudicate_focus_changes(
+                    report,
+                    &pending,
+                    predecessor,
+                    reborrow_sink(&mut diagnostics),
+                )
+                .or_else(|| {
+                    // Restoring the departing window can prove new intent
+                    // without changing foreground identity.
+                    let (window, Some(true)) = prior_focus? else {
+                        return None;
+                    };
+                    if pending.stale_minimized_foreground.as_ref() != Some(window)
+                        || report.focused_global != window.0
+                        || !self.activation_supersedes(Some(window), &pending)
+                        || !self.world.staged.facts.get(window).is_some_and(|fact| {
+                            fact.minimized == Some(false)
+                                && fact.host_hidden != Some(true)
+                                && fact.visibility.suppression_owned != Some(true)
+                        })
+                    {
+                        return None;
+                    }
+                    trace_foreground_intent(
+                        reborrow_sink(&mut diagnostics),
+                        report,
+                        &pending,
+                        None,
+                        Some(&report.focused_global),
+                    );
+                    Some(FocusEvidenceVerdict::Superseded("foreground-intent"))
+                });
             self.diagnostics = diagnostics;
             evidence_gap = matches!(
                 &adjudicated,
@@ -1449,6 +1536,7 @@ impl WorldTransaction<'_> {
             feedback: None,
             recorded_fallback: None,
             recorded_fallback_via_other_output: false,
+            stale_minimized_foreground: None,
         };
         matches!(
             self.adjudicate_focus_changes(report, &pending, predecessor, reborrow_sink(&mut sink)),
@@ -1561,6 +1649,7 @@ impl WorldTransaction<'_> {
             feedback: None,
             recorded_fallback: None,
             recorded_fallback_via_other_output: false,
+            stale_minimized_foreground: None,
         });
     }
 

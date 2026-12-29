@@ -357,6 +357,12 @@ impl WorldTransaction<'_> {
         // classifier sees pending first-admission wins this same report
         // with no second ingestion. Later command restages reuse the
         // classification-only `restage_classification` and never reingest.
+        let prior_focused_global = &self.world.prior_context.prev_focused_global;
+        let prior_focused =
+            (!prior_focused_global.is_empty()).then(|| WindowId(prior_focused_global.clone()));
+        let prior_focus = prior_focused
+            .as_ref()
+            .map(|window| (window, self.prior_focused_minimization(window)));
         let observation = WorldEngine::capture_effective_observation_v4(report, effective);
         self.ingest_staged_intent(&observation);
         self.stage_captured_v4(effective, observation);
@@ -380,10 +386,9 @@ impl WorldTransaction<'_> {
         self.world
             .layout
             .set_fresh_cursor(self.world.staged.observation.cursor);
-        // Freeze the positive-close survivor before convergence ingests the
-        // host fallback: the retained request records the pre-close MRU
-        // winner while later observations stay truthful.
-        self.freeze_close_focus(report, issuing_revision, predecessor);
+        // Freeze the MRU survivor of close or minimise before convergence
+        // ingests the host fallback.
+        self.freeze_departure_focus(report, issuing_revision, predecessor, prior_focus);
         self.converge_logical_pre();
         self.prepare_stored_homes();
         self.settle_views_pre();

@@ -29,7 +29,7 @@ import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
 import { EXTENSION_SETTINGS_KEYS, cancelShowSettleWait, clearRetained, noteLiveFocusTransition, readExtensionBool, readWorkspaceGates, refreshStateAppearance, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
-import { noteShowSettleActivated, noteShowSettleTransition } from "./show-settle";
+import { noteShowSettlePending, noteShowSettleTransition } from "./show-settle";
 
 declare const global: {
     display: DisplayLike;
@@ -45,7 +45,7 @@ declare const global: {
 // activations both emit it); see show-settle.ts for the gate
 // design. Arming here stays before the structural fence.
 export function noteWorkspaceActivated(state: RuntimeState): void {
-    noteShowSettleActivated(state, releaseShowSettleCapture);
+    noteShowSettlePending(state, releaseShowSettleCapture);
 }
 
 export function wireSignals(state: RuntimeState): void {

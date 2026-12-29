@@ -1031,8 +1031,33 @@ describe("off-workspace hidden normalisation (producer)", () => {
         assert.equal(visibilityOf(reportRow(allSnap, "803")), null);
     });
 
-    it("keeps genuine hides when minimized is true or not explicitly false", () => {
-        for (const minimized of [true, undefined, null, 1] as unknown[]) {
+    it("keeps the snapshot hide but reports minimization separately from host hiding", () => {
+        const manager = new MultiManager();
+        const win = rawHiddenWindow(804, manager.workspaces[0] as WorkspaceLike);
+        setMinimizedRaw(win, true);
+        const snap = captureHidden(win, manager);
+        assert.equal(snap.windows[0]?.hidden, true);
+        const row = reportRow(snap, "804");
+        assert.equal(row.minimized, true);
+        assert.equal(row.hostHidden, false);
+        assert.notEqual(visibilityOf(row), true);
+    });
+
+    it("retains host hiding for a minimized window under owned suppression", () => {
+        const manager = new MultiManager();
+        const win = rawHiddenWindow(804, manager.workspaces[0] as WorkspaceLike);
+        setMinimizedRaw(win, true);
+        const snap = captureHidden(win, manager);
+        const [window] = snap.windows;
+        assert.ok(window);
+        const row = reportRow({ ...snap, windows: [{ ...window, suppressedByUs: true }] }, "804");
+        assert.equal(row.minimized, true);
+        assert.equal(row.hostHidden, true);
+        assert.notEqual(visibilityOf(row), true);
+    });
+
+    it("keeps genuine hides when minimized is unknown or non-boolean", () => {
+        for (const minimized of [undefined, null, 1]) {
             const manager = new MultiManager();
             const win = rawHiddenWindow(804, manager.workspaces[0] as WorkspaceLike);
             setMinimizedRaw(win, minimized);

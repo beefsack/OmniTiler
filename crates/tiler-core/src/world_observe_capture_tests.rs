@@ -4269,6 +4269,7 @@ fn warp_newer_pending_focus_other_lifetime_clears_without_effects() {
         feedback: None,
         recorded_fallback: None,
         recorded_fallback_via_other_output: false,
+        stale_minimized_foreground: None,
     });
     assert_eq!(
         engine.tx(|tx| tx.warp_for_publish(&rows, &BTreeSet::new(), 10)),

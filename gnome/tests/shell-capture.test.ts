@@ -2530,6 +2530,38 @@ describe("workspace activation show-settle gate", () => {
         }
     });
 
+    it("captures foreground minimization together with Mutter's settled fallback", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, display, scope, winA, winB, manager } = bootTwoWorkspaces(false);
+        winB.change_workspace(manager.workspaces[0] as WorkspaceLike);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            winA.minimized = true;
+            winA.fire("notify::minimized", winA as never);
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "must not report the still-focused minimized window");
+            display.focus = winB;
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted, "the focus wake must respect the show barrier");
+            display.modelShowPass();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1);
+            assert.equal(reportRow("960").minimized, true);
+            assert.equal(reportRow("960").hostHidden, false);
+            const report = pendingPlannerBody("DescribeWorld").report as { focused?: string };
+            assert.equal(report.focused, "961");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
     it("gates the in-flight loop continuation when the flip lands mid-capture", async () => {
         gjsFake.reset();
         __resetMain();
@@ -2559,7 +2591,7 @@ describe("workspace activation show-settle gate", () => {
         }
     });
 
-    it("keeps a genuine raw-hidden active window hidden after the show pass", async () => {
+    it("keeps a minimized window invisible without claiming an independent host hide", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -2575,7 +2607,11 @@ describe("workspace activation show-settle gate", () => {
             display.modelShowPass();
             await flushMicrotasks();
             assert.equal(captureCount(), booted + 1, "the gate releases even though the minimized window never shows");
-            assert.equal(reportRow("961").hostHidden, true, "minimized active window stays genuinely host-hidden");
+            assert.equal(reportRow("961").hostHidden, false, "effective hide is not an independent host hide");
+            const visibility = reportRow("961").visibility;
+            assert.ok(visibility && typeof visibility === "object" && "visible" in visibility);
+            assert.equal(visibility.visible, false);
+            assert.equal(reportRow("961").minimized, true);
             assert.equal(reportRow("960").hostHidden, false);
             await acceptCapture();
         } finally {
@@ -3648,7 +3684,8 @@ describe("workspace activation show-settle gate", () => {
             winB.fire("notify::minimized", winB as never);
             await flushMicrotasks();
             assert.equal(captureCount(), booted + 5);
-            assert.equal(reportRow("961").hostHidden, true);
+            assert.equal(reportRow("961").minimized, true);
+            assert.equal(reportRow("961").hostHidden, false);
             await acceptCapture();
             winB.minimized = false;
             winB.fire("notify::minimized", winB as never);

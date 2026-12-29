@@ -768,6 +768,10 @@ continuity and the handling of unresolved native writes.
 | `detachedSurface` | DetachedRef | required nullable | Exact detached fullscreen membership, null on capability-false hosts. |
 | `homeSeed` | native workspace index | required nullable | read only on a window's first admission with no stored intent. It creates the logical rows, the carry rule gathers the windows onto the active native workspace, relative order is kept and numbers may compact when gaps are pruned, and secondary windows under primary-only have no native history and join the current view. Seeds are not carried on the handshake. Amendment (User 2026-12-24). |
 
+- `hostHidden` reports independent host hiding, not effective hiding
+  caused solely by minimisation. A minimised window remains invisible
+  (`visibility.visible` must not be true). Live safety checks continue to
+  use raw host state.
 - With `detachedSurface:null`, an omitted or empty `nativeWs` is a read gap,
   explicit null is known neither, and a bounded nonempty ID is Desktop
   membership. Known neither does not prove a Desktop receipt; non-sticky
@@ -1849,7 +1853,7 @@ v2 presentation relay are unchanged.
 | | `target` | WindowId | omit for `clear` | Frozen window lifetime; required for `window`. |
 | | `rev` | Counter | no | Immutable issuing revision. |
 | | `cause` | `explicit-command/automatic-admission/focus-follows-cursor/positive-close` | no | Closed focus-request vocabulary. |
-| | `out,ws` | OutputId, WorkspaceId | no | Frozen activation scope; close retains its frozen source domain. |
+| | `out,ws` | OutputId, WorkspaceId | no | Frozen activation scope; close and minimisation retain their frozen source domain. |
 | | `cmdSeq` | Counter | yes | Originating explicit command only; null for every other cause. |
 | | `afterShown` | AfterShown | yes | Frozen issuing selection dependencies, defined below. |
 
@@ -1878,7 +1882,10 @@ v2 presentation relay are unchanged.
   declares `clearFocus`. `focusRequest:null` means leave focus alone.
   An empty-workspace selection can issue an `explicit-command` clear for its
   chosen scope, with its command sequence and no window arrival dependency.
-  A sole close uses `positive-close` and the frozen source scope. Apply
+  A clear after closing or positively minimising the sole focused window
+  uses `positive-close` and the frozen source scope. A visible source
+  window can withhold clear even when it is ineligible for survivor focus.
+  Apply
   only while the intended view is shown and native foreground is readable;
   a newer independent focus choice, lock or unknown foreground prevents
   spending the request. A pending clear owns the implicit shortcut subject
@@ -1898,22 +1905,32 @@ v2 presentation relay are unchanged.
   only when the pointer enters a window while the setting is on: the pointer
   has moved and the window under it differs from the previous accepted report.
   Movement within one window, or a window appearing under a resting pointer,
-  never originates a request. Positive-close requests freeze the pre-close
-  source-domain tiled MRU survivor before ingesting native fallback, excluding the whole
-  close cohort; ordinary float close uses the same tiled survivor policy, with
-  no float/sticky/fullscreen candidate expansion. Bare absence, incomplete
-  inventory and off-current omission never originate a request. Survivor reflow
-  is independent of activation or observed focus.
+  never originates a request. The
+  `positive-close` cause also covers proven minimisation of the previously
+  focused window. Both departures freeze the source-domain survivor before
+  ingesting native fallback, excluding the close cohort and minimised
+  windows. Eligible tiled and ordinary floating windows share one recency
+  order; sticky and fullscreen windows are ineligible. A minimise origin
+  requires complete inventory, a positive unminimised-to-minimised
+  transition, and the same shown source workspace; independent hiding and
+  owned suppression do not qualify. Bare absence, incomplete inventory and
+  off-current omission never originate a request. Survivor reflow is
+  independent of activation or observed focus.
 - Same-report candidates resolve explicit-command, then automatic-admission,
   then positive-close, then focus-follows-cursor: a positive close selecting
   MRU survivor C plus an ordinary newcomer N in one report retains N only.
-- For a new positive-close request, native fallback already at the target
-  satisfies immediately with no setter. A different eligible same-domain tiled survivor in
-  the close report is attributed to close fallback and permits one correction;
-  positively known no-client also permits it. Unknown/foreign foreground does
-  not. That same-report close correction determines the origin of a
-  request, not attribution of a setter. Once issued, close requests use
-  the shared later supersession and pre-setter rules.
+- For a new `positive-close` request, native fallback already at the
+  target satisfies immediately with no setter. A different eligible
+  same-display tiled or ordinary floating fallback, a fallback on another
+  display, or positively known no-client can permit one correction,
+  subject to user-intent and safety guards. Unknown or foreign foreground
+  does not permit it. The same-report correction determines the origin of
+  a request, not attribution of a setter. Once issued, the request uses
+  the shared later supersession and pre-setter rules. If the issuing
+  report still named the minimised window as foreground, a later proven
+  restore of that same, still-foreground window can supersede the pending
+  correction when eligible and when focus adjudication has no decisive
+  result or evidence gap.
 - Only evidence after the issuing report can supersede. Before running
   segment commands, adjudicate the cut's ordered interval against the older
   request and core-retained state. Resolve each implicit subject after prior

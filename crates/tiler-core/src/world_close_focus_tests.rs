@@ -2911,6 +2911,373 @@ fn clear_capable_engine() -> WorldEngine {
     .expect("generation")
 }
 
+#[test]
+fn minimise_sole_window_clears_cross_display_fallback_and_yields_to_restore() {
+    for fullscreen in [false, true] {
+        for capable in [false, true] {
+            let mut engine = if capable {
+                clear_capable_engine()
+            } else {
+                WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation")
+            };
+            let mut windows = vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)];
+            windows[1].fullscreen = Some(fullscreen);
+            let before = accepted(
+                &mut engine,
+                &report(1, windows.clone(), vec![], "win-a", true, None, None),
+            );
+            windows[0].minimized = Some(true);
+            let minimized = accepted(
+                &mut engine,
+                &report(2, windows.clone(), vec![], "win-x", true, None, None),
+            );
+            assert_eq!(view_of(&minimized, "out-a"), view_of(&before, "out-a"));
+            assert_eq!(
+                minimized
+                    .focus_request
+                    .as_ref()
+                    .map(|request| &request.target),
+                capable.then_some(&crate::world_report::FocusTarget::Clear)
+            );
+            windows[0].minimized = Some(false);
+            let restored = accepted(
+                &mut engine,
+                &report(3, windows, vec![], "win-a", true, None, None),
+            );
+            assert_eq!(restored.focus_request, None);
+        }
+    }
+}
+
+#[test]
+fn minimise_stale_foreground_then_restore_retires_survivor_focus() {
+    let mut engine = clear_capable_engine();
+    let mut windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    accepted(
+        &mut engine,
+        &report(1, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    windows[0].minimized = Some(true);
+    let minimizing = accepted(
+        &mut engine,
+        &report(2, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    let request = minimizing.focus_request.expect("survivor request");
+    assert_eq!(
+        request.target.window_id(),
+        Some(&WindowId("win-b".to_owned()))
+    );
+
+    windows[0].minimized = Some(false);
+    let restored = accepted(
+        &mut engine,
+        &report(3, windows, vec![], "win-a", true, None, None),
+    );
+    assert_eq!(restored.focus_request, None, "restored foreground wins");
+}
+
+#[test]
+fn minimise_restore_of_ineligible_foreground_keeps_survivor_request() {
+    for (row, foreground) in [(2, "win-c"), (0, "win-a")] {
+        let mut engine = clear_capable_engine();
+        let mut windows = vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            fact("win-c", "out-a", 200),
+        ];
+        windows[2].minimized = Some(true);
+        windows[2].managed = Some(false);
+        accepted(
+            &mut engine,
+            &report(1, windows.clone(), vec![], "win-a", true, None, None),
+        );
+        windows[0].minimized = Some(true);
+        let minimizing = accepted(
+            &mut engine,
+            &report(2, windows.clone(), vec![], "win-a", true, None, None),
+        );
+        let request = minimizing.focus_request.expect("survivor request");
+        assert_eq!(
+            request.target.window_id(),
+            Some(&WindowId("win-b".to_owned()))
+        );
+
+        windows[row].managed = Some(false);
+        let intervening = accepted(
+            &mut engine,
+            &report(3, windows.clone(), vec![], foreground, true, None, None),
+        );
+        assert_eq!(intervening.focus_request.as_ref(), Some(&request));
+
+        windows[row].minimized = Some(false);
+        let restored = accepted(
+            &mut engine,
+            &report(4, windows, vec![], foreground, true, None, None),
+        );
+        assert_eq!(restored.focus_request, Some(request), "{foreground}");
+    }
+}
+
+#[test]
+fn minimise_restore_after_empty_focus_interval_retires_survivor_request() {
+    let mut engine = clear_capable_engine();
+    let mut windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    accepted(
+        &mut engine,
+        &report(1, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    windows[0].minimized = Some(true);
+    let minimizing = accepted(
+        &mut engine,
+        &report(2, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    assert!(minimizing.focus_request.is_some());
+    windows[0].minimized = Some(false);
+    let mut restoring = report(3, windows, vec![], "win-a", true, None, None);
+    restoring.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(2),
+        events: Some(vec![]),
+    });
+    assert_eq!(accepted(&mut engine, &restoring).focus_request, None);
+}
+
+#[test]
+fn minimise_accepts_frameless_windows_report_row() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-x", "out-b", 800),
+    ];
+    accepted(
+        &mut engine,
+        &report(1, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    windows[0].minimized = Some(true);
+    windows[0].host_hidden = None;
+    windows[0].fullscreen = None;
+    windows[0].maximized = None;
+    windows[0].rect = None;
+    windows[0].visibility.visible = None;
+    let minimizing = accepted(
+        &mut engine,
+        &report(2, windows, vec![], "win-x", true, None, None),
+    );
+    let request = minimizing.focus_request.expect("same-display survivor");
+    assert_eq!(
+        request.target.window_id(),
+        Some(&WindowId("win-b".to_owned()))
+    );
+}
+
+#[test]
+fn minimise_does_not_correct_same_display_fullscreen_fallback() {
+    let mut engine = clear_capable_engine();
+    let mut windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-fs", "out-a", 200),
+    ];
+    windows[2].fullscreen = Some(true);
+    accepted(
+        &mut engine,
+        &report(1, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    windows[0].minimized = Some(true);
+    let minimizing = accepted(
+        &mut engine,
+        &report(2, windows, vec![], "win-fs", true, None, None),
+    );
+    assert_eq!(minimizing.focus_request, None);
+}
+
+#[test]
+fn minimise_with_visible_source_sticky_window_withholds_clear() {
+    let mut engine = clear_capable_engine();
+    let mut windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-sticky", "out-a", 100),
+        fact("win-x", "out-b", 800),
+    ];
+    windows[1].sticky = Some(true);
+    accepted(
+        &mut engine,
+        &report(1, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    windows[0].minimized = Some(true);
+    let minimizing = accepted(
+        &mut engine,
+        &report(2, windows, vec![], "win-x", true, None, None),
+    );
+    assert_eq!(minimizing.focus_request, None);
+}
+
+#[test]
+fn minimise_multi_window_cohort_uses_tiled_and_float_recency() {
+    for (older, newer) in [("win-a", "win-f"), ("win-f", "win-a")] {
+        let mut engine = clear_capable_engine();
+        let mut windows = vec![
+            fact("win-a", "out-a", 0),
+            float_fact("win-f", "out-a", 100),
+            fact("win-b", "out-a", 200),
+            fact("win-c", "out-a", 300),
+        ];
+        focus_sequence(&mut engine, 1, &windows, &[older, newer, "win-b", "win-c"]);
+        windows[2].minimized = Some(true);
+        windows[3].minimized = Some(true);
+        let minimized = accepted(
+            &mut engine,
+            &report(5, windows, vec![], older, true, None, None),
+        );
+        let request = minimized.focus_request.expect("minimise survivor");
+        assert_eq!(
+            request.target.window_id(),
+            Some(&WindowId(newer.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn minimise_focused_dialog_returns_to_parent_if_mru() {
+    let mut engine = clear_capable_engine();
+    let mut dialog = float_fact("dialog", "out-a", 200);
+    dialog.window_type = Some(crate::world_report::WindowType::Dialog);
+    dialog.owner = Some(WindowId("parent".to_owned()));
+    dialog.modal = Some(true);
+    let mut windows = vec![
+        fact("older", "out-a", 0),
+        fact("parent", "out-a", 100),
+        dialog,
+        fact("other-output", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["older", "parent", "dialog"]);
+    windows[2].minimized = Some(true);
+    let minimized = accepted(
+        &mut engine,
+        &report(4, windows, vec![], "other-output", true, None, None),
+    );
+    let request = minimized.focus_request.expect("MRU parent");
+    assert_eq!(
+        request.target.window_id(),
+        Some(&WindowId("parent".to_owned()))
+    );
+}
+
+#[test]
+fn minimise_same_report_user_choice_wins() {
+    let mut engine = clear_capable_engine();
+    let mut windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-b", "win-c"]);
+    windows[2].minimized = Some(true);
+    let mut minimizing = report(4, windows, vec![], "win-a", true, None, None);
+    minimizing.focus_changes = Some(crate::world_report::FocusChanges {
+        after: Some(3),
+        events: Some(vec![
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-b".to_owned())),
+            },
+            crate::world_report::FocusChange::Foreground {
+                win: Some(WindowId("win-a".to_owned())),
+            },
+        ]),
+    });
+    assert_eq!(accepted(&mut engine, &minimizing).focus_request, None);
+}
+
+#[test]
+fn minimise_ignores_unfocused_hidden_suppressed_and_incomplete_reports() {
+    for case in [
+        "unfocused",
+        "host-hidden",
+        "workspace-hidden",
+        "suppressed",
+        "incomplete",
+    ] {
+        let mut engine = clear_capable_engine();
+        let mut windows = vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)];
+        if case == "workspace-hidden" {
+            windows[0].visibility.visible = Some(false);
+        }
+        accepted(
+            &mut engine,
+            &report(1, windows.clone(), vec![], "win-a", true, None, None),
+        );
+        let (minimized, focus) = if case == "unfocused" {
+            (1, "win-a")
+        } else {
+            (0, "win-x")
+        };
+        windows[minimized].minimized = Some(true);
+        if case == "host-hidden" {
+            windows[minimized].host_hidden = Some(true);
+        }
+        if case == "suppressed" {
+            windows[minimized].visibility.suppression_owned = Some(true);
+        }
+        let mut minimizing = report(2, windows, vec![], focus, true, None, None);
+        minimizing.inventory_complete = case != "incomplete";
+        assert_eq!(
+            accepted(&mut engine, &minimizing).focus_request,
+            None,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn minimise_does_not_correct_native_workspace_switch() {
+    for current in ["n0", "n1"] {
+        let mut engine =
+            WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+        let mut windows = host_owned_windows();
+        accepted(
+            &mut engine,
+            &host_owned_report(1, windows.clone(), vec![], "win-c", "n0", "m0"),
+        );
+        windows[2].0.minimized = Some(true);
+        let minimized = accepted(
+            &mut engine,
+            &host_owned_report(2, windows, vec![], "win-x", current, "m0"),
+        );
+        assert_eq!(minimized.focus_request.is_some(), current == "n0");
+    }
+}
+
+#[test]
+fn minimise_then_close_does_not_issue_a_second_correction() {
+    let mut engine = clear_capable_engine();
+    let mut windows = vec![fact("win-a", "out-a", 0), fact("win-x", "out-b", 800)];
+    accepted(
+        &mut engine,
+        &report(1, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    windows[0].minimized = Some(true);
+    let minimized = accepted(
+        &mut engine,
+        &report(2, windows.clone(), vec![], "win-a", true, None, None),
+    );
+    let clear = minimized
+        .focus_request
+        .expect("clear even with stale foreground");
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![windows.remove(1)],
+            vec!["win-a"],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(closed.focus_request.expect("retained clear").id, clear.id);
+}
+
 fn clear_feedback(id: &str, revision: u64, refused: bool, pre: &str) -> FocusFeedback {
     FocusFeedback {
         id: id.to_owned(),
@@ -4957,6 +5324,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
         feedback: None,
         recorded_fallback: None,
         recorded_fallback_via_other_output: false,
+        stale_minimized_foreground: None,
     });
     let mut row = fact("win-a", "out-a", 8);
     row.rect = Some(frame);
@@ -4976,7 +5344,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
     staged_observation.inventory_complete = source_report.inventory_complete;
     staged_observation.observation_seq = source_report.observation_seq;
     engine.tx(|tx| {
-        tx.freeze_close_focus(&source_report, 4, None);
+        tx.freeze_departure_focus(&source_report, 4, None, None);
         tx.settle_selection_switch(Some(&source_report), None);
     });
     assert!(
@@ -4994,7 +5362,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
     std::sync::Arc::make_mut(&mut engine.world.staged.observation).observation_seq =
         arrival_report.observation_seq;
     engine.tx(|tx| {
-        tx.freeze_close_focus(&arrival_report, 5, None);
+        tx.freeze_departure_focus(&arrival_report, 5, None, None);
         tx.settle_selection_switch(Some(&arrival_report), None);
     });
     assert!(

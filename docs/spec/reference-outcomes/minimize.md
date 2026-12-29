@@ -26,7 +26,11 @@ claims. Ours KDE and Ours Windows cite separate adapter keys.
 - Observe: tiling allocation (leaves vs stays) plus restore path; refocus.
 - Then COSMIC: B unmaps from the tiling tree (siblings reflow) into
   `MinimizedWindow::Tiling` restore state; focus falls to MRU
-  unminimized (C). `S(S-cos-minimize)` + `S(S-cos-focusfix)`.
+  unminimized (C). COSMIC epoch-1.11.0 runs focus repair on the focused
+  output, or the active output if none is focused, and reads that
+  output's shown workspace only (`src/shell/seats.rs:279-282`;
+  `src/shell/focus/mod.rs:127-138,639-645,699-705,850-879`).
+  `S(S-cos-minimize)` + `S(S-cos-focusfix)`.
 - Then Hyprland/Dwindle: no-counterpart (native minimize requests are
   consumed and dropped with no tiling effect: the sole `stateRequest`
   listener `onUpdateState` handles fullscreen/maximize only and no layout
@@ -147,7 +151,12 @@ claims. Ours KDE and Ours Windows cite separate adapter keys.
   cleaned up (`is_empty` is false while any minimized entry exists, and
   only trailing-empty handling applies). Keyboard focus resolves to none:
   the minimized filter leaves no unminimized MRU target and no mapped or
-  fullscreen fallback exists. `S(S-cos-minimize)` + `S(S-cos-focusfix)`.
+  fullscreen fallback exists on the shown workspace. An occupied
+  second output isn't searched: COSMIC epoch-1.11.0 reads only the
+  focused (or if unset, active) output's shown workspace for the MRU,
+  mapped and fullscreen fallbacks (`src/shell/seats.rs:279-282`;
+  `src/shell/focus/mod.rs:639-645,699-705,850-879`).
+  `S(S-cos-minimize)` + `S(S-cos-focusfix)`.
 - Then Hyprland/Dwindle: no-counterpart (request dropped as in R-MNZ-01;
   WS1 never empties this way). `S(S-hyp-mininv)`.
 - Then bspwm: no-counterpart (same missing request path and verb).

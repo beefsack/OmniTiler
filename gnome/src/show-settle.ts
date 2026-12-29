@@ -16,9 +16,9 @@
 // CALC_SHOWING in the same before-update pass; see compat.ts
 // scheduleBeforeRedraw):
 //
-//   1. The activation gate (noteShowSettleActivated), armed
-//      synchronously from "active-workspace-changed" before the
-//      structural fence. Capture entry and the pre-observe loop
+//   1. The pending gate (noteShowSettlePending), armed synchronously
+//      by workspace activation or minimization of the foreground
+//      before the structural fence. Capture entry and the pre-observe loop
 //      guard are pending-only checks against it. It covers
 //      windows whose facts are unreadable too, so it stays even
 //      where gate 2 proves the same transition.
@@ -139,13 +139,10 @@ export function armShowSettleWait(state: RuntimeState, release: ShowSettleReleas
     state.pendingShowSettleCancel = cancel;
 }
 
-// Activation note, entered synchronously from the manager's
-// "active-workspace-changed" signal (native and core-driven
-// activations both emit it). Arming here - before the structural
-// fence schedules any capture - gates observation until the
-// queued calc-showing pass settles. The presentation hide and
-// structural counter stay in that synchronous fence, unchanged.
-export function noteShowSettleActivated(state: RuntimeState, release: ShowSettleRelease): void {
+// Gate observation until the queued calc-showing pass settles. On
+// minimization, in particular, the notification can still name the
+// departing foreground before calc-showing chooses a native fallback.
+export function noteShowSettlePending(state: RuntimeState, release: ShowSettleRelease): void {
     if (state.disposed) {
         return;
     }
