@@ -4708,6 +4708,7 @@ describe("deferred-commit Wayland resize through the real broker", () => {
             current: () => null,
             liveHome: () => null,
             outputPaintable: () => false,
+            borderPaintable: () => false,
             activeGrab: () => null,
             focusedWindow: () => null,
             invalidWatermark: () => "0",

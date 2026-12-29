@@ -419,6 +419,7 @@ interface Harness {
     overlay(kind: GnomeOverlayKind): FakeOverlayActor;
     canPaint(out: string): void;
     setCanPaint(out: string, value: boolean): void;
+    setCanPaintBorder(out: string, value: boolean): void;
 }
 
 function makeHarness(options: HarnessOptions = {}): Harness {
@@ -427,6 +428,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     const tokens = new Map<string, WindowEntry>();
     const created: Record<GnomeOverlayKind, FakeOverlayActor[]> = { border: [], underlay: [], preview: [] };
     const paintGate = new Map<string, boolean>();
+    const borderPaintGate = new Map<string, boolean>();
     const borderStyles: Array<{ width: number | null; radius: number | null; scaleFactor: number | null }> = [];
     const state = {
         borderScale: 1,
@@ -468,6 +470,12 @@ function makeHarness(options: HarnessOptions = {}): Harness {
                 return false;
             }
             return paintGate.get(out) !== false;
+        },
+        canPaintBorder: (out: string): boolean => {
+            if (state.overview) {
+                return false;
+            }
+            return borderPaintGate.get(out) !== false;
         },
         ...(mode === "omit"
             ? {}
@@ -578,6 +586,9 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         },
         setCanPaint(out: string, value: boolean): void {
             paintGate.set(out, value);
+        },
+        setCanPaintBorder(out: string, value: boolean): void {
+            borderPaintGate.set(out, value);
         },
     };
     void harness.canPaint;
@@ -1392,6 +1403,18 @@ describe("GnomeOverlayRenderer underlay", () => {
         assert.deepEqual(actor.size, [900, 700]);
     });
 
+    it("stays hidden under the monitor-wide gate while the border uses the border gate", () => {
+        const harness = underlayHarness();
+        harness.underlayAccepted = true;
+        harness.setCanPaint("out-1", false);
+        harness.setCanPaintBorder("out-1", true);
+        const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
+        const result = harness.renderer.accept(acceptInput(projection({ underlay: found })));
+        assert.equal(result.borderShown, true);
+        assert.equal(result.underlayShown, false);
+        assert.equal(harness.created.underlay.length, 0);
+    });
+
     it("degrades to unrepresentable under the explicit failed-live-proof host gate, without latching", () => {
         const omitted = underlayHarness("omit");
         const found = foundUnderlay(["win-a", "win-b"], [90, 90, 900, 700]);
@@ -1584,6 +1607,26 @@ describe("GnomeOverlayRenderer preview and restack", () => {
         harness.setCanPaint("out-2", false);
         assert.equal(harness.renderer.restack().previewShown, false);
         assert.equal(preview.visibleFlag, false);
+    });
+
+    it("stays hidden on a fullscreen monitor under the monitor-wide gate, same- and cross-output, while the border paints", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A, { index: 0 });
+        harness.addWindow("win-b", "out-1", { x: 300, y: 300, width: 400, height: 300 }, { index: 1 });
+        harness.setCanPaint("out-1", false);
+        harness.setCanPaintBorder("out-1", true);
+        const same = harness.renderer.accept(acceptInput(projection({}), validPreview()));
+        assert.equal(same.previewShown, false);
+        assert.equal(same.borderShown, true);
+        // Cross-output: source paintable, domain on the fullscreen
+        // monitor (border gate open there too) still hides it.
+        harness.setCanPaint("out-1", true);
+        harness.setCanPaint("out-2", false);
+        harness.setCanPaintBorder("out-2", true);
+        const cross = harness.renderer.accept(acceptInput(projection({}), validPreview({ domainOut: "out-2" })));
+        assert.equal(cross.previewShown, false);
+        assert.equal(cross.borderShown, true);
+        assert.equal(harness.created.preview.length, 0);
     });
 
     it("pins the preview above preview.win when the foreground join is unavailable", () => {

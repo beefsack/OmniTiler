@@ -26,7 +26,7 @@ import { createPresentationPort } from "../src/shell-host";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
-import { __resetMain, layoutManager } from "./gjs/main";
+import { __resetMain, layoutManager, overview } from "./gjs/main";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow } from "./support/shell-fakes";
 import { cleanGlobal, completeDisplayConfig, drainPlannerToBroker, fireMonitorsChanged, flushMicrotasks, installFakeGlobal, lastCaptureReply, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
 
@@ -433,6 +433,98 @@ describe("monitor hotplug quieting", () => {
             assert.equal(port.outputPaintable("o-HDMI-1"), true);
             assert.deepEqual(calls, [0]);
         } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("border paint gate: live focused window's own fullscreen state, not the monitor-wide veto", () => {
+        gjsFake.reset();
+        __resetMain();
+        const manager = new FakeManager(1);
+        const ws0 = manager.workspaces[0] as InstanceType<typeof FakeManager>["workspaces"][number];
+        const ordinary = new FakeWindow(501, "Calc", { x: 10, y: 10, width: 200, height: 150 }, ws0);
+        ordinary.monitor = 0;
+        const game = new FakeWindow(502, "Game", { x: 0, y: 0, width: 1920, height: 1080 }, ws0);
+        game.monitor = 0;
+        game.fullscreen = true;
+        const display = new FakeDisplay(manager, [ordinary, game], ordinary);
+        display.monitorGeometries = [{ x: 0, y: 0, width: 1920, height: 1080 }, { x: 1920, y: 0, width: 1920, height: 1080 }];
+        // An unfocused fullscreen window occupies monitor 0.
+        display.monitorFullscreen = true;
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const state = {
+                outputs: [
+                    { out: "o-HDMI-1", monitorIndex: 0 },
+                    { out: "o-DP-1", monitorIndex: 1 },
+                ],
+                scope: [],
+                unmanagedWindows: new WeakSet(),
+                log: silentLogger,
+            } as unknown as RuntimeState;
+            const port = createPresentationPort(state);
+            // Ordinary focused window above the fullscreen one: the
+            // border gate opens while the monitor-wide (preview) gate
+            // stays shut on that monitor.
+            assert.equal(port.borderPaintable("o-HDMI-1"), true);
+            assert.equal(port.outputPaintable("o-HDMI-1"), false);
+            // The fullscreen window takes focus back: same live read,
+            // no cached verdict, the next call already fails closed.
+            display.focus = game;
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            display.focus = ordinary;
+            assert.equal(port.borderPaintable("o-HDMI-1"), true);
+            // The focused window itself transitions into fullscreen:
+            // the very next read hides, without any new focus event.
+            ordinary.make_fullscreen();
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            ordinary.unmake_fullscreen();
+            assert.equal(port.borderPaintable("o-HDMI-1"), true);
+            // Focus on another monitor proves nothing for this
+            // monitor while it has a fullscreen window: fail
+            // closed there, and on the focused window's own output.
+            game.monitor = 1;
+            display.focus = game;
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            assert.equal(port.borderPaintable("o-DP-1"), false);
+            display.focus = ordinary;
+            // Null or throwing focus proves nothing over a
+            // fullscreen monitor, but with no fullscreen on the
+            // monitor the gate matches HEAD (paints).
+            display.focus = null;
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            display.monitorFullscreen = false;
+            assert.equal(port.borderPaintable("o-HDMI-1"), true);
+            display.monitorFullscreen = true;
+            const origFocusWindow = display.get_focus_window.bind(display);
+            display.get_focus_window = (): never => { throw new Error("unreadable"); };
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            display.get_focus_window = origFocusWindow;
+            display.focus = ordinary;
+            // Overview visible or unproven fails closed everywhere.
+            overview.visible = true;
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            Reflect.set(overview, "visible", "yes");
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            overview.visible = false;
+            // Unknown focused-window state fails closed: unreadable
+            // fullscreen flag, then unreadable monitor.
+            const origFullscreen = ordinary.is_fullscreen.bind(ordinary);
+            ordinary.is_fullscreen = (): boolean => { throw new Error("unreadable"); };
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            Reflect.set(ordinary, "is_fullscreen", undefined);
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            Reflect.set(ordinary, "is_fullscreen", "yes");
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            ordinary.is_fullscreen = origFullscreen;
+            const origMonitor = ordinary.get_monitor.bind(ordinary);
+            ordinary.get_monitor = (): number => { throw new Error("unreadable"); };
+            assert.equal(port.borderPaintable("o-HDMI-1"), false);
+            ordinary.get_monitor = origMonitor;
+            // Unproved/unknown output rows fail closed too.
+            assert.equal(port.borderPaintable("o-missing"), false);
+        } finally {
+            overview.visible = false;
             cleanGlobal(scope);
         }
     });

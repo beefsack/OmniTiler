@@ -170,6 +170,9 @@ export interface GnomeOverlayHost {
     readonly createWidget: (kind: GnomeOverlayKind) => NativeOverlayActorLike;
     readonly current: (win: string) => LiveWindowJoin | null;
     readonly canPaint: (out: string) => boolean;
+    // Border-only gate: an ordinary focused window may keep its
+    // border over an unfocused fullscreen window on its output.
+    readonly canPaintBorder: (out: string) => boolean;
     // Underlay live-proof verdict (Overview/scanout proof owned by
     // integration). Omitted means unproven: fail closed.
     readonly acceptUnderlay?: boolean | ((underlay: FoundUnderlay) => boolean);
@@ -668,6 +671,18 @@ export class GnomeOverlayRenderer {
         }
         try {
             return this.host.canPaint(out) === true;
+        } catch (error) {
+            void error;
+            return false;
+        }
+    }
+
+    private canPaintBorder(out: string): boolean {
+        if (out.length === 0) {
+            return false;
+        }
+        try {
+            return this.host.canPaintBorder(out) === true;
         } catch (error) {
             void error;
             return false;
@@ -1210,7 +1225,7 @@ export class GnomeOverlayRenderer {
             this.windowFullscreen(subjectJoin.window) ||
             input.suspendedOutput === subjectJoin.out ||
             this.actorVisibilityState(subjectJoin.actor) === "invisible" ||
-            !this.canPaint(subjectJoin.out)
+            !this.canPaintBorder(subjectJoin.out)
         ) {
             fail();
             return;
@@ -1289,7 +1304,7 @@ export class GnomeOverlayRenderer {
             || this.actorVisibilityState(subjectJoin.actor) === "invisible"
             || this.windowFullscreen(subjectJoin.window)
             || input.suspendedOutput === subjectJoin.out
-            || !this.canPaint(subjectJoin.out)) {
+            || !this.canPaintBorder(subjectJoin.out)) {
             return fail();
         }
         // The live anchor, if it already names this exact join.

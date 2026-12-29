@@ -173,10 +173,14 @@ export interface PresentationAdapterPort {
     readonly current: (win: string) => LiveWindowJoin | null;
     // Live {out, ws} home for one wire token, or null when unproven.
     readonly liveHome: (win: string) => { readonly out: string; readonly ws: string } | null;
-    // Native paint permission per output: false while the Overview
-    // is visible or unproven, or any window (managed or not) is
-    // fullscreen on that monitor; unknown reads fail closed.
+    // Monitor-wide paint permission (underlay + drop preview):
+    // false while the Overview is visible/unproven or any window
+    // is fullscreen on that monitor; unknown reads fail closed.
     readonly outputPaintable: (out: string) => boolean;
+    // Border-only permission: as above, but an ordinary live
+    // focused window on that output also proves paint over an
+    // unfocused fullscreen window there. Unknown focus fails closed.
+    readonly borderPaintable: (out: string) => boolean;
     // The input tracker's exact in-flight grab facts, or null.
     readonly activeGrab: () => ActiveGrabFacts | null;
     // Live foreground token right now ("" for known-none, null for
@@ -228,10 +232,47 @@ export interface PresentationPortHost {
     readonly log: OmnitilerLogger;
 }
 
+// Tri-state fullscreen read: only a boolean proves state;
+// missing/throwing/non-boolean is unknown (null). The renderer's
+// boolean probe maps missing to not-fullscreen, which would fail open.
+function liveFullscreenState(win: object): boolean | null {
+    const rec = win as { is_fullscreen?: unknown };
+    if (typeof rec.is_fullscreen !== "function") {
+        return null;
+    }
+    try {
+        const value: unknown = (rec.is_fullscreen as () => unknown).call(win);
+        return value === true ? true : value === false ? false : null;
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
 // Native PresentationAdapterPort over opaque live Meta objects:
 // exact live joins (never retained objects), O(1) unmanaging fence
 // via the host WeakSet mark, scope fence, per-output paint gate.
 export function createNativePresentationPort(host: PresentationPortHost): PresentationAdapterPort {
+    // Shared foundation: only a proved-hidden Overview and a
+    // proved output row may paint; unknown/throwing reads fail closed.
+    const provedMonitorIndex = (out: string): number | null => {
+        try {
+            if (host.overviewVisible() !== false) {
+                return null;
+            }
+        } catch (error) {
+            void error;
+            return null;
+        }
+        let row: { readonly out: string; readonly monitorIndex: number | null } | undefined;
+        try {
+            row = host.outputs().find((o) => o.out === out);
+        } catch (error) {
+            void error;
+            return null;
+        }
+        return row?.monitorIndex ?? null;
+    };
     type WindowArg = Parameters<typeof stableSequenceId>[0];
     return {
         windowGroup: (): unknown => {
@@ -326,36 +367,64 @@ export function createNativePresentationPort(host: PresentationPortHost): Presen
             }
         },
         outputPaintable: (out: string): boolean => {
-            try {
-                // Only a proved-hidden Overview (`=== false`) may
-                // paint; visible, unknown, and throwing reads fail
-                // closed.
-                if (host.overviewVisible() !== false) {
-                    return false;
-                }
-            } catch (error) {
-                void error;
-                return false;
-            }
-            let row: { readonly out: string; readonly monitorIndex: number | null } | undefined;
-            try {
-                row = host.outputs().find((o) => o.out === out);
-            } catch (error) {
-                void error;
-                return false;
-            }
-            if (row === undefined || row.monitorIndex === null) {
+            const monitorIndex = provedMonitorIndex(out);
+            if (monitorIndex === null) {
                 return false;
             }
             try {
                 // Native per-monitor proof (covers background and
                 // unmanaged fullscreen windows identically); any
                 // non-false read fails closed.
-                return host.monitorFullscreen(row.monitorIndex) === false;
+                return host.monitorFullscreen(monitorIndex) === false;
             } catch (error) {
                 void error;
                 return false;
             }
+        },
+        borderPaintable: (out: string): boolean => {
+            const monitorIndex = provedMonitorIndex(out);
+            if (monitorIndex === null) {
+                return false;
+            }
+            // No fullscreen anywhere on the monitor: paint as on
+            // HEAD, whatever the focus state.
+            let monitorFullscreen: boolean | null = null;
+            try {
+                monitorFullscreen = host.monitorFullscreen(monitorIndex);
+            } catch (error) {
+                void error;
+            }
+            if (monitorFullscreen === false) {
+                return true;
+            }
+            // Otherwise only a live ordinary focused window on
+            // this monitor proves paint; null/throwing focus,
+            // another monitor, or unreadable state fail closed.
+            let focus: unknown;
+            try {
+                focus = host.focusedWindowObject();
+            } catch (error) {
+                void error;
+                return false;
+            }
+            if (focus === null || focus === undefined || typeof focus !== "object") {
+                return false;
+            }
+            const focusRec = focus as { get_monitor?: unknown };
+            if (typeof focusRec.get_monitor !== "function") {
+                return false;
+            }
+            let monitor: unknown;
+            try {
+                monitor = (focusRec.get_monitor as () => unknown).call(focus);
+            } catch (error) {
+                void error;
+                return false;
+            }
+            if (monitor !== monitorIndex) {
+                return false;
+            }
+            return liveFullscreenState(focus) === false;
         },
         activeGrab: (): ActiveGrabFacts | null => host.activeGrab(),
         focusedWindow: (): string | null => {
@@ -654,6 +723,24 @@ export class GnomePresentationAdapter {
         this.port = port;
         this.pager = pager;
         this.strip = options.strip ?? null;
+        // Both host gates share the disposed/suspended safeguards;
+        // only the port read differs (monitor-wide vs border-only).
+        const paintGate = (read: (out: string) => boolean): ((out: string) => boolean) => {
+            return (out: string): boolean => {
+                if (this.disposed || out.length === 0) {
+                    return false;
+                }
+                if (this.suspendedOutput !== null && out === this.suspendedOutput) {
+                    return false;
+                }
+                try {
+                    return read(out) === true;
+                } catch (error) {
+                    void error;
+                    return false;
+                }
+            };
+        };
         const host: GnomeOverlayHost = {
             get windowGroup(): NativeWindowGroupLike {
                 // Boundary cast: the port returns the live Shell
@@ -674,20 +761,8 @@ export class GnomePresentationAdapter {
                     return null;
                 }
             },
-            canPaint: (out: string): boolean => {
-                if (this.disposed || out.length === 0) {
-                    return false;
-                }
-                if (this.suspendedOutput !== null && out === this.suspendedOutput) {
-                    return false;
-                }
-                try {
-                    return port.outputPaintable(out) === true;
-                } catch (error) {
-                    void error;
-                    return false;
-                }
-            },
+            canPaint: paintGate((out: string): boolean => port.outputPaintable(out)),
+            canPaintBorder: paintGate((out: string): boolean => port.borderPaintable(out)),
             acceptUnderlay: (): boolean => UNDERLAY_LIVE_TRIAL_ENABLED,
             borderStyleScale: (): number => {
                 let stage: unknown = null;
@@ -965,22 +1040,28 @@ export class GnomePresentationAdapter {
         }
         const retained = this.lastPresentation;
         const shown = this.lastResult;
-        const paintableCache = new Map<string, boolean>();
-        const paintable = (out: string): boolean => {
-            const cached = paintableCache.get(out);
-            if (cached !== undefined) {
-                return cached;
-            }
-            let value = false;
-            try {
-                value = this.port.outputPaintable(out) === true;
-            } catch (error) {
-                void error;
-                value = false;
-            }
-            paintableCache.set(out, value);
-            return value;
+        // Cached per output, fail-closed on throw. Border reads
+        // the focused-window gate; underlay/preview stay monitor-wide.
+        const cachedGate = (read: (out: string) => boolean): ((out: string) => boolean) => {
+            const cache = new Map<string, boolean>();
+            return (out: string): boolean => {
+                const cached = cache.get(out);
+                if (cached !== undefined) {
+                    return cached;
+                }
+                let value = false;
+                try {
+                    value = read(out) === true;
+                } catch (error) {
+                    void error;
+                    value = false;
+                }
+                cache.set(out, value);
+                return value;
+            };
         };
+        const paintable = cachedGate((out: string): boolean => this.port.outputPaintable(out));
+        const borderPaintable = cachedGate((out: string): boolean => this.port.borderPaintable(out));
         let borderOut: string | null = null;
         if (retained.border.subject !== null) {
             try {
@@ -997,7 +1078,7 @@ export class GnomePresentationAdapter {
         // joined (unjoined, throwing, or subjectless) has no
         // provable output coverage, so it retires exactly like an
         // unpaintable one instead of staying up on stale state.
-        const borderLoss = retained.border.visible && (borderOut === null || !paintable(borderOut));
+        const borderLoss = retained.border.visible && (borderOut === null || !borderPaintable(borderOut));
         const previewLoss = previewRow !== undefined
             && (!paintable(previewRow.domainOut) || !paintable(previewRow.sourceOut));
         const underlayLoss = retained.underlay.status === "found"
@@ -1320,10 +1401,8 @@ export class GnomePresentationAdapter {
         if (targetRow === undefined || !targetRow.order.includes(domainBind)) {
             return null;
         }
-        // The renderer gates paint on the source output; the
-        // preview rect paints on the domain output, so integration
-        // must gate that one too (fullscreen/overview there hides
-        // the preview even when the source stays paintable).
+        // The preview rect paints on the domain output, so
+        // integration gates that output (monitor-wide veto).
         let domainPaintable = false;
         try {
             domainPaintable = this.port.outputPaintable(preview.domainOut) === true;

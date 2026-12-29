@@ -62,6 +62,7 @@ function makePreviewHarness(): {
         current: (win: string): LiveWindowJoin | null => state.joins.get(win) ?? null,
         liveHome: (win: string): { out: string; ws: string } | null => state.homes.get(win) ?? null,
         outputPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
+        borderPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
         activeGrab: (): ActiveGrabFacts | null => state.grab,
         focusedWindow: (): string | null => state.focused,
         invalidWatermark: (): string => "1",
@@ -141,6 +142,7 @@ function makeStagefulAdapter(): {
         current: (): LiveWindowJoin | null => null,
         liveHome: (): { out: string; ws: string } | null => null,
         outputPaintable: (): boolean => true,
+        borderPaintable: (): boolean => true,
         activeGrab: (): ActiveGrabFacts | null => null,
         focusedWindow: (): string | null => "71",
         invalidWatermark: (): string => "1",
@@ -660,6 +662,74 @@ describe("extension enable/disable sequencing", () => {
         second.adapter.handleFullscreenChanged();
         assert.equal(second.renderer.accepts.length, 1);
         assert.equal(second.renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+    });
+
+    it("M3: fullscreen change retires the border on the focused-window gate, not the monitor-wide one", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: "o-HDMI-1",
+        });
+        renderer.result = { ...renderer.result, borderShown: true };
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        const acceptsAfterShow = renderer.accepts.length;
+        // An unfocused fullscreen window on the same monitor (the
+        // monitor-wide gate shut, the focused-window gate open)
+        // must not retire the border of the ordinary focused win.
+        state.paintable = (): boolean => false;
+        state.borderPaintable = (): boolean => true;
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsAfterShow);
+        assert.equal(renderer.hideRetiredCalls.length, 0);
+        // The focused window itself becomes fullscreen (or focus
+        // returns to a fullscreen window): the focused gate shuts
+        // and the very same signal retires the border at once,
+        // even though the monitor-wide gate reopened.
+        state.paintable = (): boolean => true;
+        state.borderPaintable = (): boolean => false;
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsAfterShow);
+        assert.equal(renderer.hideRetiredCalls.length, 1);
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["border"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+    });
+
+    it("M3: fullscreen change retires the underlay on the monitor-wide gate while the border stays", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: "o-HDMI-1",
+        });
+        const found: WorldReply["presentation"]["underlay"] = {
+            status: "found", reason: "", baseRev: "r1", homeOut: "o-HDMI-1", homeWs: "w0",
+            group: "g", leaf: "l", win: "71", union: [0, 0, 10, 10], outer: [0, 0, 10, 10], members: [],
+        };
+        renderer.result = { ...renderer.result, borderShown: true, underlayShown: true };
+        adapter.acceptReply(replyShell([], {
+            presentation: { ...visibleBorderPresentation(material.witness), underlay: found },
+        }));
+        const acceptsBefore = renderer.accepts.length;
+        // Unfocused fullscreen on the monitor: monitor-wide gate
+        // shut, border gate open. Only the underlay retires.
+        state.paintable = (): boolean => false;
+        state.borderPaintable = (): boolean => true;
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsBefore);
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["underlay"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, true);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.underlay.status, "hidden");
     });
 
     it("appearance: theme token wins only when readable; malformed falls to configured", () => {
@@ -1249,9 +1319,28 @@ describe("extension enable/disable sequencing", () => {
             });
             await flushMicrotasks();
             assert.equal(border.visible, true);
-            // Fullscreen on the output hides via the live gate; exit
-            // never rearms without a fresh covering reply.
+            // A fullscreen window elsewhere on the output does not
+            // hide the ordinary focused window's border.
             display.monitorFullscreen = true;
+            display.fire("in-fullscreen-changed", display as never);
+            assert.equal(border.visible, true);
+            // The loss-side signal also schedules a capture here;
+            // settle it with a fresh covering reply (which paints:
+            // the focused window itself is ordinary) so no stale
+            // reply intervenes later.
+            const bodyElsewhere = await m3WakeAndCapture(ext);
+            await acceptCapture({
+                presentation: {
+                    ...base, foreground: "71",
+                    border: { visible: true, reason: "", subject: "71", outsets: [0, 0, 0, 0], width: 2, radius: 6, witness: m3ReportWitness(bodyElsewhere) },
+                },
+            });
+            await flushMicrotasks();
+            assert.equal(border.visible, true);
+            // The focused window itself going fullscreen hides via
+            // the live gate; exit never rearms without a fresh
+            // covering reply.
+            win.make_fullscreen();
             display.fire("in-fullscreen-changed", display as never);
             assert.equal(border.visible, false);
             // The loss signal also schedules a capture; settle it
@@ -1260,6 +1349,7 @@ describe("extension enable/disable sequencing", () => {
             await acceptCapture();
             await flushMicrotasks();
             assert.equal(border.visible, false);
+            win.unmake_fullscreen();
             display.monitorFullscreen = false;
             display.fire("in-fullscreen-changed", display as never);
             assert.equal(border.visible, false);

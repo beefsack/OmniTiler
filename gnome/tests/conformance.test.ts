@@ -1677,6 +1677,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 current: (): null => null,
                 liveHome: (win: string): { out: string; ws: string } | null => homes.get(win) ?? null,
                 outputPaintable: (): boolean => true,
+                borderPaintable: (): boolean => true,
                 activeGrab: (): ActiveGrabFacts | null => ({ id: "1", token: "win-c", kind: "move", keyboard: false, stale: false }),
                 focusedWindow: (): string | null => "win-c",
                 invalidWatermark: (): string => "1",

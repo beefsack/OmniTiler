@@ -642,6 +642,7 @@ export interface AdapterHarnessState {
     focused: string | null;
     home: { out: string; ws: string } | null;
     paintable: ((out: string) => boolean) | null;
+    borderPaintable: ((out: string) => boolean) | null;
     joins: Map<string, LiveWindowJoin>;
     currentThrows: boolean;
     tokens: Map<unknown, string>;
@@ -704,6 +705,7 @@ export function makeAdapterHarness(): {
         focused: "71",
         home: { out: "o-HDMI-1", ws: "w0" },
         paintable: null,
+        borderPaintable: null,
         joins: new Map(),
         currentThrows: false,
         tokens: new Map(),
@@ -727,6 +729,9 @@ export function makeAdapterHarness(): {
         },
         liveHome: (): { out: string; ws: string } | null => state.home,
         outputPaintable: (out: string): boolean => state.paintable === null ? true : state.paintable(out),
+        borderPaintable: (out: string): boolean => state.borderPaintable !== null
+            ? state.borderPaintable(out)
+            : state.paintable === null ? true : state.paintable(out),
         activeGrab: (): ActiveGrabFacts | null => state.grab,
         focusedWindow: (): string | null => state.focused,
         invalidWatermark: (): string => state.watermark,
