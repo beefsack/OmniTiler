@@ -38,6 +38,15 @@
 - Attribution boundary (active, User 2026-12-05): require the matching scoped view call and native readback of the fallback on that output and destination. Unknown causality does not qualify; newer independent eligible foreground intent still supersedes. The request keeps its identity and existing spend-once and readiness rules.
 - Evidence: [v4 contract](../porting/world-contract.md#one-retained-focus-request) and [fixture replay](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/focus-intent-supersession.md#real-kde-selection-passed-after-the-qv4-fix).
 
+### Refused moves after the source display is unplugged
+- Decision (User 2026-12-29): drop a pending focus request, on every host, when the window's move was refused, or its outcome is unclear and core won't retry it, the display it came from has been unplugged, and the window is readable somewhere other than its source or the move's destination. While the move is still in progress, keep the request, because the window may still arrive.
+- Focus effect: this applies to windows being picked and to already focused windows being moved and followed. Dropping the request doesn't take focus away; core goes back to the focus the desktop reports.
+- Why: core has no remaining way to complete the move, so the request names a destination the window isn't expected to reach. This is a limit, not a preferred outcome: handle these cases gracefully wherever the host gives enough evidence, and drop the request only when it doesn't.
+- Rejected: dropping it only on hosts with `levelTriggeredVisibility`, because visibility support doesn't change whether the window can arrive.
+- Assumes / revisit if: a refused or unclear move can still reach its original destination without a new user action, users see surprising focus after unplugging a display, or a more graceful outcome becomes possible.
+- Tier 1: not compared; this is internal bookkeeping.
+- Status: active, 2026-12-29; offline core test for the refused case only, unclear outcomes untested, no live verification.
+
 ### Workspace active-window memory
 - Decision: core remembers lifetime-bound floating, sticky and tiled identities in one workspace slot. Restore eligible remembered target first without float/tile preference, then existing tiled MRU/layout fallback. Accepted focus choices, including admission newcomers, record before native effects; exception observations use tiled-observation safeguards. Sticky focus records only in workspace selected/observed focused, not every view where visible. A focus choice while tiling is off records no slot (recency only), so workspace return after re-tiling still restores the tiled-era slot.
 - Positive-close selection freezes the cross-kind recency order before ingesting host fallback; accepted logical selection never fabricates observed/native foreground. Workspace-return memory remains the single-slot restore preference and does not itself supply close candidates: close uses the recency order recorded at the same canonical recordings (User 2026-12-25).

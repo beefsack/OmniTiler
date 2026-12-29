@@ -4959,6 +4959,201 @@ fn legacy_disconnected_source_unheld_member_third_place_keeps_pending() {
     );
 }
 
+// Legacy-host send-with-follow inverse: the mover is observed
+// natively focused, then sent follow to another output's current
+// view, freezing the pending at that scope. The source output
+// is then unplugged (absent from shown and held screens) and the
+// transfer is refused, while the mover is readable at a third
+// place - neither the flight source nor the frozen target - and
+// still natively focused. Even without level-triggered visibility
+// the held window flight gets no displacement shelter there: the
+// pending retires unpublished, the logical cursor stays on the
+// mover, and a later observed focus change pulls nothing back.
+#[test]
+fn legacy_disconnected_source_held_send_follow_third_place_retires_pending() {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    assert!(
+        !engine.connection.level_triggered_visibility(),
+        "setup: legacy host without level-triggered visibility"
+    );
+    let first = accepted(&mut engine, &host3_report(1, "win-a", None, None));
+    let current_a = click_view(&first, "out-a").expect("view a");
+    let current_b = click_view(&first, "out-b").expect("view b");
+    let dest_a = current_a.clone();
+    // The mover is observed natively focused before the send.
+    accepted(&mut engine, &host3_report(2, "win-b2", None, None));
+    accepted(&mut engine, &host3_report(3, "win-a", None, None));
+    let sent = accepted(
+        &mut engine,
+        &host3_report(
+            4,
+            "win-b2",
+            Some(30),
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("win-b2".to_owned())),
+                direction: crate::directional::Direction::Left,
+                follow: true,
+            }),
+        ),
+    );
+    let pending = engine
+        .world
+        .focus
+        .pending_focus
+        .clone()
+        .expect("cross-output send-follow freezes the mover pending");
+    assert_eq!(pending.target.0, "win-b2");
+    assert_eq!(pending.output.0, "out-a");
+    assert_eq!(pending.workspace, dest_a);
+    assert_eq!(
+        sent.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "setup: send-follow publishes the mover request"
+    );
+    let calm = accepted(&mut engine, &host3_report(5, "win-b2", None, None));
+    assert_eq!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .map(|p| p.target.0.as_str()),
+        Some("win-b2"),
+        "setup: the live in-flight request is kept at the source"
+    );
+    assert_eq!(
+        calm.focus_request.as_ref().map(|r| r.target.0.as_str()),
+        Some("win-b2"),
+        "setup: the live in-flight request is kept at the source"
+    );
+
+    // Unplug the source, refuse the transfer with an unchanged
+    // source preimage, and read the mover at a third place (a hidden
+    // workspace on out-a) while it remains natively focused.
+    let mut third = host3_report(6, "win-b2", None, None);
+    third.screens = vec![screen("out-a", 0)];
+    third.native = vec![host_native_obs(
+        "out-a",
+        &["native-a1", "native-a2", "native-a3"],
+        "native-a1",
+    )];
+    third.member_attempts = vec![native_attempt(
+        "op-30",
+        "win-b2",
+        "out-a",
+        &dest_a,
+        crate::world_report::FrameSetter::Refused,
+    )];
+    third.windows = vec![
+        host_fact_for("win-a", "out-a", "native-a1", 0),
+        host_fact_for("win-b1", "out-a", "native-a1", 800),
+        host_fact_for("win-b2", "out-a", "native-a2", 900),
+    ];
+    let reply = accepted(&mut engine, &third);
+    assert!(
+        !engine
+            .world
+            .staged
+            .screens
+            .iter()
+            .any(|s| s.output.0 == "out-b")
+            && !engine
+                .world
+                .staged
+                .held_screens
+                .iter()
+                .any(|held| held.output.0 == "out-b"),
+        "setup: the source output is disconnected, absent from both lanes"
+    );
+    assert!(
+        engine.world.settlement.retained.iter().any(|flight| {
+            flight.target.held
+                && matches!(
+                    &flight.target.kind,
+                    crate::world_report::TransferKind::Window(subject)
+                        if subject.0 == "win-b2"
+                )
+        }),
+        "setup: the refusal holds the window flight: retained {:?}",
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .map(|flight| (flight.target.operation_id.clone(), flight.target.held))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        engine
+            .world
+            .staged
+            .homing
+            .get(&WindowId("win-b2".to_owned()))
+            .is_some_and(|home| {
+                home.output.0 == "out-a"
+                    && home.workspace.0 != dest_a
+                    && !(home.output.0 == "out-b" && home.workspace.0 == current_b)
+            }),
+        "setup: the mover's home is a third place, neither source nor frozen target: {:?}",
+        engine
+            .world
+            .staged
+            .homing
+            .get(&WindowId("win-b2".to_owned()))
+    );
+    assert_pending_retired(
+        &engine,
+        &reply,
+        "legacy host: held send-follow mover at a third place retires the pending",
+    );
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-b2".to_owned())),
+        "legacy host: the logical cursor names the still-focused mover"
+    );
+
+    // The next calm report at the same third place publishes no
+    // other focus request and keeps the cursor on the mover.
+    let mut calm_third = host3_report(7, "win-b2", None, None);
+    calm_third.screens = vec![screen("out-a", 0)];
+    calm_third.native = vec![host_native_obs(
+        "out-a",
+        &["native-a1", "native-a2", "native-a3"],
+        "native-a1",
+    )];
+    calm_third.windows = third.windows.clone();
+    let calm_reply = accepted(&mut engine, &calm_third);
+    assert_eq!(
+        calm_reply.focus_request, None,
+        "no pull-back on the calm report"
+    );
+    assert_eq!(engine.world.focus.pending_focus, None);
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-b2".to_owned())),
+        "legacy host: the logical cursor still names the mover"
+    );
+
+    // Observed focus moving to another window is accepted as-is:
+    // nothing pulls focus back to the mover.
+    let mut moved = host3_report(8, "win-a", None, None);
+    moved.screens = vec![screen("out-a", 0)];
+    moved.native = vec![host_native_obs(
+        "out-a",
+        &["native-a1", "native-a2", "native-a3"],
+        "native-a1",
+    )];
+    moved.windows = third.windows.clone();
+    let moved_reply = accepted(&mut engine, &moved);
+    assert_eq!(moved_reply.focus_request, None, "no pull-back to the mover");
+    assert_eq!(engine.world.focus.pending_focus, None);
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-a".to_owned())),
+        "legacy host: the logical cursor follows the new observed focus"
+    );
+}
+
 // Sticky mid-flight discriminator: a send-follow mover becomes
 // sticky while its window flight is retained and its fact reports
 // a third workspace. Sticky is output-local visibility (D7:
