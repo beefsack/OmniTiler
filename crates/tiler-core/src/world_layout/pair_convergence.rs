@@ -134,6 +134,8 @@ impl WorldLayout {
         for id in observed_by_id.keys() {
             restore_suppressed_exception(&mut candidate.source, id);
             restore_suppressed_exception(&mut candidate.target, id);
+            candidate.source.suppressed_leaves.remove(*id);
+            candidate.target.suppressed_leaves.remove(*id);
         }
         let mut global_retained = orig_retained.clone();
         let mut global_automatic = orig_automatic.clone();
@@ -175,6 +177,8 @@ impl WorldLayout {
             // their lifetime.
             if pair.source.suppressed_exceptions.contains_key(id)
                 || pair.target.suppressed_exceptions.contains_key(id)
+                || candidate.source.suppressed_leaves.contains(id)
+                || candidate.target.suppressed_leaves.contains(id)
             {
                 continue;
             }

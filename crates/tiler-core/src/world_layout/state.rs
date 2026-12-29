@@ -78,6 +78,11 @@ pub(super) struct DomainLayout {
     /// while project-owned suppression hides them. Non-visible membership
     /// only: never published as visible exceptions or used as minimize slots.
     pub(super) suppressed_exceptions: BTreeMap<WindowId, DomainException>,
+    /// Tiled leaves project-owned suppression hides this report. They stay
+    /// in `tree`/`leaves` (the workspace layout is the tiling tree); only
+    /// publication and visible-only queries treat them as non-visible.
+    /// Subset of `leaves`, disjoint from exceptions and restore slots.
+    pub(super) suppressed_leaves: BTreeSet<WindowId>,
     pub(super) retained_float_geometry: BTreeMap<WindowId, Rect>,
     /// Classifier-created automatic fixed floats.
     pub(super) automatic_fixed: BTreeSet<WindowId>,
@@ -129,6 +134,7 @@ impl DomainLayout {
             last_active: None,
             exceptions: BTreeMap::new(),
             suppressed_exceptions: BTreeMap::new(),
+            suppressed_leaves: BTreeSet::new(),
             retained_float_geometry: BTreeMap::new(),
             automatic_fixed: BTreeSet::new(),
             fixed_tile_override: BTreeSet::new(),
@@ -147,6 +153,13 @@ impl DomainLayout {
         self.leaves.contains_key(window)
             || self.exceptions.contains_key(window)
             || self.suppressed_exceptions.contains_key(window)
+    }
+
+    /// Visible (non-suppressed) tiled leaves in this domain.
+    pub(super) fn visible_leaves(&self) -> impl Iterator<Item = &WindowId> + '_ {
+        self.leaves
+            .keys()
+            .filter(|id| !self.suppressed_leaves.contains(*id))
     }
 }
 

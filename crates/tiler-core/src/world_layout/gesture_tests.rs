@@ -12,14 +12,14 @@ use super::pair::PairAssemblyFailure;
 use super::pair_operation::PairOperationContext;
 use super::state::{DomainException, DomainLayout, WorldLayout};
 
-fn ws_key(output: &str, workspace: &str) -> DomainKey {
+pub(super) fn ws_key(output: &str, workspace: &str) -> DomainKey {
     DomainKey {
         output: OutputId(output.to_owned()),
         workspace: WorkspaceId(workspace.to_owned()),
     }
 }
 
-fn domain_desc(key: &DomainKey, bounds: Rect, gap: i32) -> OutputDomain {
+pub(super) fn domain_desc(key: &DomainKey, bounds: Rect, gap: i32) -> OutputDomain {
     OutputDomain {
         id: key.output.clone(),
         workspace: key.workspace.clone(),
@@ -29,11 +29,11 @@ fn domain_desc(key: &DomainKey, bounds: Rect, gap: i32) -> OutputDomain {
     }
 }
 
-fn win(id: &str) -> WindowId {
+pub(super) fn win(id: &str) -> WindowId {
     WindowId(id.to_owned())
 }
 
-fn nid(id: &str) -> NodeId {
+pub(super) fn nid(id: &str) -> NodeId {
     NodeId(id.to_owned())
 }
 
@@ -41,7 +41,7 @@ fn leaf(id: &str) -> Node {
     Node::Leaf { id: nid(id) }
 }
 
-fn eng(window: &str, key: &DomainKey, x: i32, w: i32) -> EngineWindow {
+pub(super) fn eng(window: &str, key: &DomainKey, x: i32, w: i32) -> EngineWindow {
     EngineWindow {
         window: win(window),
         output: key.output.clone(),
@@ -58,7 +58,7 @@ fn eng(window: &str, key: &DomainKey, x: i32, w: i32) -> EngineWindow {
     }
 }
 
-fn two_tile_domain(
+pub(super) fn two_tile_domain(
     bounds: Rect,
     outer_gap: i32,
     group: &str,
@@ -1436,6 +1436,7 @@ fn local_drag_insertion_index_sixty_five_succeeds_without_count_cap() {
             outer_gap: 0,
             exceptions: BTreeMap::new(),
             suppressed_exceptions: BTreeMap::new(),
+            suppressed_leaves: std::collections::BTreeSet::new(),
             focused_leaf: Some(nid("leaf-0")),
             focus_stack,
             focus_history: Vec::new(),
@@ -2143,7 +2144,7 @@ fn drag_bounded_invariant_loop_preserves_domain_isolation() {
     assert!(refused > 0);
 }
 
-fn gap_nested_layout() -> (WorldLayout, OutputDomain, DomainKey, Vec<EngineWindow>) {
+pub(super) fn gap_nested_layout() -> (WorldLayout, OutputDomain, DomainKey, Vec<EngineWindow>) {
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -2183,7 +2184,10 @@ fn gap_nested_layout() -> (WorldLayout, OutputDomain, DomainKey, Vec<EngineWindo
     (layout, desc, key, obs)
 }
 
-fn inner_v_group_geom(layout: &WorldLayout, key: &DomainKey) -> (Rect, Vec<i64>, Vec<Rect>) {
+pub(super) fn inner_v_group_geom(
+    layout: &WorldLayout,
+    key: &DomainKey,
+) -> (Rect, Vec<i64>, Vec<Rect>) {
     let geom = layout
         .project_domain_geometry(key, &BTreeMap::new())
         .expect("project");
@@ -2207,7 +2211,7 @@ fn inner_v_group_geom(layout: &WorldLayout, key: &DomainKey) -> (Rect, Vec<i64>,
     )
 }
 
-fn rect_contains(r: &Rect, x: i32, y: i32) -> bool {
+pub(super) fn rect_contains(r: &Rect, x: i32, y: i32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 

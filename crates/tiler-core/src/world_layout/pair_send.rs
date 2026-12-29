@@ -84,9 +84,9 @@ impl WorldLayout {
             .observed
             .iter()
             .any(|w| w.output == target_key.output && w.workspace == target_key.workspace)
-            || self
-                .domain(&target_key)
-                .is_some_and(|domain| !domain.suppressed_exceptions.is_empty());
+            || self.domain(&target_key).is_some_and(|domain| {
+                !domain.suppressed_exceptions.is_empty() || !domain.suppressed_leaves.is_empty()
+            });
         let mut pair = self.assemble_send_pair_with_target(
             ctx.source_domain,
             ctx.target_domain,
@@ -100,7 +100,7 @@ impl WorldLayout {
         let hidden = BTreeSet::new();
         let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
         for window in ctx.closed {
-            pair.forget_suppressed_exception(window);
+            pair.forget_suppressed(window);
         }
         self.converge_pair(&mut pair, &observed, focus, &hidden)?;
         self.install_pair(&pair, ctx.source_outer_gap, None)

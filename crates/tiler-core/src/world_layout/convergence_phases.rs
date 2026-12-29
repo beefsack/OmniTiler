@@ -205,6 +205,7 @@ pub(super) fn remove_missing_known_window(
     id: &WindowId,
     policy: &dyn LayoutPolicy,
 ) -> Result<(), LayoutFailure> {
+    domain.suppressed_leaves.remove(id);
     if let Some(leaf) = domain.leaves.remove(id) {
         let current = domain.tree.clone();
         let stored = current.clone();
@@ -231,6 +232,7 @@ pub(super) fn demote_tiled_to_floating(
     retained_geometry: Option<&BTreeMap<WindowId, Rect>>,
     policy: &dyn LayoutPolicy,
 ) {
+    domain.suppressed_leaves.remove(id);
     let leaf = domain.leaves.remove(id).expect("checked by caller");
     let current = domain.tree.clone();
     domain.tree = remove_leaf_from_tree(policy, current, &leaf);

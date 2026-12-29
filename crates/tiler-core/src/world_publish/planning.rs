@@ -278,7 +278,9 @@ impl WorldTransaction<'_> {
                 visibility_authority: ScopeAuthority::Untouched,
                 state: Vec::new(),
             });
-            if let Some(desire) = windows.last_mut() {
+            if !layout.has_suppressed_leaf(key, window)
+                && let Some(desire) = windows.last_mut()
+            {
                 self.decorate_automatic_clear_target(
                     desire,
                     crate::world_maximize::AutomaticClearRoute::HeldBorn { born_paused },

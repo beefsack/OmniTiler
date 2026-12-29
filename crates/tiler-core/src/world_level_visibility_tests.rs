@@ -7186,3 +7186,7 @@ mod suppressed_visibility_tests;
 #[cfg(test)]
 #[path = "world_admission_reveal_tests.rs"]
 mod admission_reveal_tests;
+
+#[cfg(test)]
+#[path = "world_hidden_tiled_geometry_tests.rs"]
+mod hidden_tiled_geometry_tests;

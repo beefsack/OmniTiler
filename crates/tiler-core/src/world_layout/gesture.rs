@@ -134,6 +134,7 @@ impl WorldLayout {
                 domain,
                 leaves: &working.leaves,
                 exceptions: &working.exceptions,
+                suppressed_leaves: &working.suppressed_leaves,
                 work_area: working.bounds,
                 source_leaf: &source_leaf,
                 source_window: mover,
@@ -297,6 +298,7 @@ impl WorldLayout {
                 domain,
                 leaves: &working.leaves,
                 exceptions: &working.exceptions,
+                suppressed_leaves: &working.suppressed_leaves,
                 work_area: working.bounds,
                 source_leaf: &source_leaf,
                 source_window: mover,
@@ -422,6 +424,7 @@ impl WorldLayout {
                 domain: ctx.target_domain,
                 leaves: &pair.target.leaves,
                 exceptions: &pair.target.exceptions,
+                suppressed_leaves: &pair.target.suppressed_leaves,
                 work_area: pair.target.bounds,
                 source_leaf: &source_leaf,
                 source_window: mover,
@@ -519,7 +522,7 @@ impl WorldLayout {
         let hidden = hidden_for_pair(&pair, &observed, ctx.closed);
         let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
         for window in ctx.closed {
-            pair.forget_suppressed_exception(window);
+            pair.forget_suppressed(window);
         }
         self.converge_pair(&mut pair, &observed, focus, &hidden)?;
         for window in ctx.closed {
@@ -656,6 +659,7 @@ impl WorldLayout {
                 domain: ctx.target_domain,
                 leaves: &pair.target.leaves,
                 exceptions: &pair.target.exceptions,
+                suppressed_leaves: &pair.target.suppressed_leaves,
                 work_area: pair.target.bounds,
                 source_leaf: &source_leaf,
                 source_window: mover,
@@ -801,8 +805,7 @@ fn begin_local_drag_validated(
         }
     }
     let known: BTreeSet<&WindowId> = domain
-        .leaves
-        .keys()
+        .visible_leaves()
         .chain(domain.exceptions.keys())
         .collect();
     let observed_ids: BTreeSet<&WindowId> = observed.iter().map(|w| &w.window).collect();
@@ -812,6 +815,9 @@ fn begin_local_drag_validated(
     }
     if domain.exceptions.contains_key(mover) {
         return Err(refuse(RefusalKind::NotTiled));
+    }
+    if domain.suppressed_leaves.contains(mover) {
+        return Err(refuse(RefusalKind::UnknownWindow));
     }
     let Some(source_leaf) = domain.leaves.get(mover).cloned() else {
         return Err(refuse(RefusalKind::UnknownWindow));
@@ -869,6 +875,9 @@ fn begin_pair_drag_validated(
     }
     if pair.source.exceptions.contains_key(mover) || pair.target.exceptions.contains_key(mover) {
         return Err(refuse(RefusalKind::NotTiled));
+    }
+    if pair.source.suppressed_leaves.contains(mover) {
+        return Err(refuse(RefusalKind::UnknownWindow));
     }
     let Some(source_leaf) = pair.source.leaves.get(mover).cloned() else {
         return Err(refuse(RefusalKind::UnknownWindow));

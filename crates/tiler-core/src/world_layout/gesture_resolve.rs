@@ -49,6 +49,7 @@ pub(super) struct DragResolveInput<'a> {
     pub(super) domain: &'a OutputDomain,
     pub(super) leaves: &'a BTreeMap<WindowId, NodeId>,
     pub(super) exceptions: &'a BTreeMap<WindowId, DomainException>,
+    pub(super) suppressed_leaves: &'a BTreeSet<WindowId>,
     pub(super) work_area: Rect,
     pub(super) source_leaf: &'a NodeId,
     pub(super) source_window: &'a WindowId,
@@ -129,6 +130,9 @@ pub(super) fn resolve_drag_shared(
                 if input.exceptions.contains_key(&rep) {
                     return Err(RefusalKind::MalformedTopology);
                 }
+                if input.suppressed_leaves.contains(&rep) {
+                    return Err(RefusalKind::MalformedTopology);
+                }
                 if edge.axis().is_none() || edge.before().is_none() {
                     return Err(RefusalKind::UnsupportedCapability);
                 }
@@ -160,6 +164,9 @@ pub(super) fn resolve_drag_shared(
             let rep = group_rep_window(input.tree, &layout.id, input.leaves, input.source_window)
                 .ok_or(RefusalKind::MalformedTopology)?;
             if input.exceptions.contains_key(&rep) {
+                return Err(RefusalKind::MalformedTopology);
+            }
+            if input.suppressed_leaves.contains(&rep) {
                 return Err(RefusalKind::MalformedTopology);
             }
             let placement = apply_group_interior_placement(
@@ -204,6 +211,9 @@ pub(super) fn resolve_drag_shared(
                 .find_map(|(window, leaf)| (leaf == id).then(|| window.clone()))
                 .ok_or(RefusalKind::MalformedTopology)?;
             if input.exceptions.contains_key(&target_window) {
+                return Err(RefusalKind::MalformedTopology);
+            }
+            if input.suppressed_leaves.contains(&target_window) {
                 return Err(RefusalKind::MalformedTopology);
             }
             if side.axis().is_none() || side.before().is_none() {

@@ -121,6 +121,7 @@ impl WorldLayout {
             for window in closed_windows {
                 domain.minimized_slots.remove(window);
                 domain.suppressed_exceptions.remove(window);
+                domain.suppressed_leaves.remove(window);
             }
         }
         Ok(Some(counts))
@@ -237,11 +238,15 @@ impl WorldLayout {
         // by default; an explicit suppressed set drops those outside it.
         for id in observed_by_id.keys() {
             restore_suppressed_exception(&mut candidate, id);
+            candidate.suppressed_leaves.remove(*id);
         }
         if let Some(suppressed) = suppressed {
             candidate
                 .suppressed_exceptions
                 .retain(|id, _| suppressed.contains(id));
+            candidate
+                .suppressed_leaves
+                .retain(|id| suppressed.contains(id));
         }
 
         // Missing known tiled/exception windows first, in chain iteration
@@ -255,6 +260,10 @@ impl WorldLayout {
             }
             if suppressed.is_some_and(|set| set.contains(id)) && park_exception(&mut candidate, id)
             {
+                continue;
+            }
+            if suppressed.is_some_and(|set| set.contains(id)) && candidate.leaves.contains_key(id) {
+                candidate.suppressed_leaves.insert(id.clone());
                 continue;
             }
             remove_missing_known_window(&mut candidate, id, policy)?;

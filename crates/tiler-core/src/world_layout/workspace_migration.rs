@@ -81,10 +81,11 @@ impl WorldLayout {
         }
         // Suppressed (non-visible) floats are not in the carried observed
         // slice by definition; they are not part of this exact-set fence
-        // and carry to the target below.
+        // and carry to the target below. Suppressed leaves are a subset
+        // of `leaves` and likewise absent from `observed`: excluded
+        // here, they ride `suppressed_ids` into the moved candidate.
         let all_retained_observed = original
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(original.exceptions.keys())
             .all(|id| observed.iter().any(|entry| &entry.window == id));
         if !all_retained_observed {
@@ -126,8 +127,12 @@ impl WorldLayout {
         let stay_focus = stay_has_active.then_some(focused_window);
 
         let empty_hidden = BTreeSet::new();
-        let suppressed_ids: BTreeSet<WindowId> =
-            original.suppressed_exceptions.keys().cloned().collect();
+        let suppressed_ids: BTreeSet<WindowId> = original
+            .suppressed_exceptions
+            .keys()
+            .chain(original.suppressed_leaves.iter())
+            .cloned()
+            .collect();
         let (moved_converged, moved_counter, _) = self.converge_candidate_with_config(
             &source_key,
             &original,

@@ -339,6 +339,7 @@ fn split_sticky_stay(
     }
 
     let mut stay = source.clone();
+    stay.suppressed_leaves.clear();
     stay.leaves.clear();
     stay.tree = None;
     stay.minimized_slots.clear();

@@ -261,6 +261,9 @@ fn pair_local_focus(
     if pair.source.exceptions.contains_key(&target_window) {
         return Err(refuse(RefusalKind::MalformedTopology));
     }
+    if pair.source.suppressed_leaves.contains(&target_window) {
+        return Err(refuse(RefusalKind::Unchanged));
+    }
     if target_leaf == *focused_leaf {
         return Err(refuse(RefusalKind::Unchanged));
     }
@@ -481,6 +484,9 @@ fn pair_cross_output_focus(
     };
     if pair.target.exceptions.contains_key(&target_window) {
         return Err(refuse(RefusalKind::NotTiled));
+    }
+    if pair.target.suppressed_leaves.contains(&target_window) {
+        return Err(refuse(RefusalKind::Unchanged));
     }
 
     Ok(PlannedPairFocus {

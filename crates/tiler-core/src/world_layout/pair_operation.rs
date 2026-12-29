@@ -69,7 +69,7 @@ impl WorldLayout {
         let focus = (!ctx.observed_focus.0.is_empty()).then_some(ctx.observed_focus);
 
         for window in ctx.closed {
-            pair.forget_suppressed_exception(window);
+            pair.forget_suppressed(window);
         }
         self.converge_pair(&mut pair, &observed, focus, &hidden)?;
 
@@ -131,10 +131,9 @@ pub(super) fn opposite_direction(direction: Direction) -> Direction {
 
 pub(super) fn pair_known_windows(pair: &PairCandidate) -> BTreeSet<&WindowId> {
     pair.source
-        .leaves
-        .keys()
+        .visible_leaves()
         .chain(pair.source.exceptions.keys())
-        .chain(pair.target.leaves.keys())
+        .chain(pair.target.visible_leaves())
         .chain(pair.target.exceptions.keys())
         .collect()
 }

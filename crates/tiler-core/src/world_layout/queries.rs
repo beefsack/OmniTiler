@@ -57,6 +57,25 @@ impl WorldLayout {
         })
     }
 
+    /// Whether `window` is a suppressed (project-owned hidden) tiled leaf
+    /// in this domain: retained in the tree, non-visible for publication
+    /// and visible-only queries.
+    #[must_use]
+    pub(crate) fn has_suppressed_leaf(&self, key: &DomainKey, window: &WindowId) -> bool {
+        self.domain(key)
+            .is_some_and(|domain| domain.suppressed_leaves.contains(window))
+    }
+
+    /// Suppressed tiled leaves retained in one domain, in window-id order.
+    pub(crate) fn suppressed_leaf_windows(
+        &self,
+        key: &DomainKey,
+    ) -> impl Iterator<Item = &WindowId> {
+        self.domain(key)
+            .into_iter()
+            .flat_map(|domain| domain.suppressed_leaves.iter())
+    }
+
     /// Whether a window has a retained minimize restore slot in this domain.
     #[must_use]
     pub(crate) fn has_minimized_slot(&self, key: &DomainKey, window: &WindowId) -> bool {

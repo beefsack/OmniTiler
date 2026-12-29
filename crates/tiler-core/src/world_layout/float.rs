@@ -229,8 +229,7 @@ impl WorldLayout {
         };
 
         let known: BTreeSet<&WindowId> = original
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(original.exceptions.keys())
             .collect();
         let observed_ids: BTreeSet<&WindowId> = observed.iter().map(|w| &w.window).collect();

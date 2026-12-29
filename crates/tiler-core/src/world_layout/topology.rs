@@ -155,6 +155,17 @@ pub(super) fn validate_domain_topology_with_focus(
     {
         return false;
     }
+    // Suppressed leaves are a subset of the tiled leaves, disjoint from
+    // exceptions, suppressed exceptions and restore slots.
+    if domain.suppressed_leaves.iter().any(|window| {
+        window.0.is_empty()
+            || !domain.leaves.contains_key(window)
+            || domain.exceptions.contains_key(window)
+            || domain.suppressed_exceptions.contains_key(window)
+            || domain.minimized_slots.contains_key(window)
+    }) {
+        return false;
+    }
     match focused_leaf {
         None => true,
         Some(leaf) => valid_leaves.contains(leaf) && bound_leaves.contains(leaf),

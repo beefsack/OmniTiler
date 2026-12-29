@@ -2330,6 +2330,12 @@ includes independent rosters, the API-present/setting-off control, and partial
 apply. The 2026-11-10 matrix above is historical evidence, not a slot-route
 oracle.
 
+## Hidden workspace tiling (source-only)
+
+| Discriminator | Minimal action sequence | COSMIC | Hyprland/Dwindle | i3 | sway |
+|---|---|---|---|---|---|
+| Hidden workspace keeps its tiled tree | On WS1 arrange ordinary non-sticky tiles in a nested split and resize it. Switch to WS2 and back without moving or closing any WS1 tile. | Keeps the workspace's own tiling layer; switching changes the active workspace without rebuilding the tree. `epoch-1.11.0`: [workspace layer](https://github.com/pop-os/cosmic-comp/blob/epoch-1.11.0/src/shell/workspace.rs#L104-L110), [activation](https://github.com/pop-os/cosmic-comp/blob/epoch-1.11.0/src/shell/mod.rs#L557-L569). | Keeps the workspace's layout space separate from its visibility flag. `v0.57.2`: [workspace state](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/workspace/HLWorkspace.hpp#L83-L87), [visibility switch](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/output/Monitor.cpp#L1352-L1360). | Keeps the container subtree attached when X11 frames are unmapped. `4.25.1`: [switch](https://github.com/i3/i3/blob/4.25.1/src/workspace.c#L438-L457), [frame unmap](https://github.com/i3/i3/blob/4.25.1/src/x.c#L1215-L1243). | Keeps the workspace's tiling list and disables its scene layer when inactive. `1.12`: [workspace state](https://github.com/swaywm/sway/blob/1.12/include/sway/tree/workspace.h#L48-L50), [scene update](https://github.com/swaywm/sway/blob/1.12/sway/desktop/transaction.c#L622-L626). |
+
 ### R-WS-28: select a workspace already shown on another output
 
 - Given (all profiles): L shows WS1 and is focused; R shows WS2.

@@ -80,19 +80,27 @@ pub(super) fn repair_domain_candidate(
         if let Some(rect) = frame {
             domain.retained_float_geometry.insert(victim.clone(), rect);
         }
-        domain.exceptions.insert(
-            victim.clone(),
-            DomainException {
-                flags: ExceptionFlags {
-                    floating: true,
-                    fullscreen: false,
-                    maximized: false,
-                    sticky: false,
-                },
-                floating_geometry: frame,
-                born_fullscreen_hold: false,
+        // A suppressed (hidden) victim parks in the suppressed map with
+        // its capacity provenance, never the visible exceptions: it has
+        // no visible float to publish until it is revealed.
+        let was_suppressed = domain.suppressed_leaves.remove(victim);
+        let exception = DomainException {
+            flags: ExceptionFlags {
+                floating: true,
+                fullscreen: false,
+                maximized: false,
+                sticky: false,
             },
-        );
+            floating_geometry: frame,
+            born_fullscreen_hold: false,
+        };
+        if was_suppressed {
+            domain
+                .suppressed_exceptions
+                .insert(victim.clone(), exception);
+        } else {
+            domain.exceptions.insert(victim.clone(), exception);
+        }
         domain.capacity_floats.insert(victim.clone());
         let projects = match domain.tree.as_ref() {
             None => true,
@@ -134,4 +142,140 @@ fn sort_victims_newest_first(members: &mut [(Option<u64>, WindowId)]) {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => b.1.0.cmp(&a.1.0),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::directional::{Axis, Node, OutputId, WorkspaceId};
+    use crate::policy::default_policy;
+
+    use super::super::topology::validate_domain_topology;
+    use super::*;
+
+    fn win(id: &str) -> WindowId {
+        WindowId(id.to_owned())
+    }
+
+    fn leaf(id: &str) -> NodeId {
+        NodeId(id.to_owned())
+    }
+
+    #[test]
+    fn repair_parks_suppressed_victim_in_suppressed_exceptions() {
+        let key = DomainKey {
+            output: OutputId("out".to_owned()),
+            workspace: WorkspaceId("ws".to_owned()),
+        };
+        // Three tiles on a 16x16 extent with gap 8 cannot project
+        // ((16 - 2*8) / 3 <= 0); evicting the newest leaf leaves two
+        // tiles at 4px each, which project.
+        let mut domain = DomainLayout::new(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+            },
+            8,
+            0,
+        );
+        domain.tree = Some(Node::Group {
+            id: leaf("root"),
+            axis: Axis::Horizontal,
+            children: vec![
+                Node::Leaf { id: leaf("leaf-a") },
+                Node::Leaf { id: leaf("leaf-b") },
+                Node::Leaf { id: leaf("leaf-c") },
+            ],
+            shares: vec![1, 1, 1],
+        });
+        for (id, node) in [
+            ("win-a", "leaf-a"),
+            ("win-b", "leaf-b"),
+            ("win-c", "leaf-c"),
+        ] {
+            domain.leaves.insert(win(id), leaf(node));
+        }
+        domain.focused_leaf = Some(leaf("leaf-a"));
+        domain.suppressed_leaves.insert(win("win-b"));
+        domain.suppressed_leaves.insert(win("win-c"));
+        domain.admission_order.insert(win("win-a"), 1);
+        domain.admission_order.insert(win("win-b"), 2);
+        domain.admission_order.insert(win("win-c"), 3);
+        let live_frame = Rect {
+            x: 100,
+            y: 100,
+            w: 40,
+            h: 90,
+        };
+        let live_frames = BTreeMap::from([(win("win-c"), live_frame)]);
+        let focus_stack = vec![leaf("leaf-a"), leaf("leaf-b"), leaf("leaf-c")];
+        let policy = default_policy();
+
+        let repaired = repair_domain_candidate(
+            &mut domain,
+            policy.as_ref(),
+            &key,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &live_frames,
+            &focus_stack,
+            Some(&leaf("leaf-a")),
+        );
+
+        assert_eq!(repaired, Some(Some(leaf("leaf-a"))));
+        // Newest victim win-c is evicted; win-a/win-b remain tiled and
+        // the contracted tree keeps only their leaves, in order.
+        let remaining: Vec<WindowId> = domain.leaves.keys().cloned().collect();
+        assert_eq!(remaining, vec![win("win-a"), win("win-b")]);
+        assert_eq!(
+            domain.tree,
+            Some(Node::Group {
+                id: leaf("root"),
+                axis: Axis::Horizontal,
+                children: vec![
+                    Node::Leaf { id: leaf("leaf-a") },
+                    Node::Leaf { id: leaf("leaf-b") },
+                ],
+                shares: vec![1, 1],
+            })
+        );
+        // The suppressed victim parks in suppressed_exceptions with its
+        // exact live geometry and floating-only flags; nothing lands in
+        // the visible exceptions map.
+        assert!(
+            domain.exceptions.is_empty(),
+            "victim must not enter visible exceptions: {:?}",
+            domain.exceptions.keys().collect::<Vec<_>>()
+        );
+        let parked = domain
+            .suppressed_exceptions
+            .get(&win("win-c"))
+            .expect("win-c parked");
+        assert_eq!(
+            parked.flags,
+            ExceptionFlags {
+                floating: true,
+                fullscreen: false,
+                maximized: false,
+                sticky: false
+            }
+        );
+        assert_eq!(parked.floating_geometry, Some(live_frame));
+        assert!(!parked.born_fullscreen_hold);
+        assert_eq!(
+            domain.retained_float_geometry.get(&win("win-c")),
+            Some(&live_frame)
+        );
+        // Its suppressed-leaf mark is spent; the still-hidden survivor
+        // win-b keeps its mark. Capacity provenance and admission
+        // order ride along exactly for the victim only.
+        assert_eq!(domain.suppressed_leaves, BTreeSet::from([win("win-b")]));
+        assert_eq!(domain.capacity_floats, BTreeSet::from([win("win-c")]));
+        assert_eq!(domain.admission_order.get(&win("win-c")), Some(&3));
+        assert!(
+            validate_domain_topology(&key, &domain),
+            "repaired domain must validate without any caller-side mark stripping"
+        );
+    }
 }

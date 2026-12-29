@@ -297,8 +297,7 @@ fn reconcile_selected(
     // the exact-set fence against tiled links plus exceptions (not slots).
     if relocated {
         let known: BTreeSet<WindowId> = original
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(original.exceptions.keys())
             .cloned()
             .collect();

@@ -95,8 +95,7 @@ impl WorldLayout {
         let mut candidate = original.clone();
 
         let known: BTreeSet<&WindowId> = candidate
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(candidate.exceptions.keys())
             .collect();
         let observed_ids: BTreeSet<&WindowId> = observed.iter().map(|w| &w.window).collect();
@@ -112,6 +111,9 @@ impl WorldLayout {
         }
         if candidate.exceptions.contains_key(subject) {
             return Err(refuse(RefusalKind::NotTiled));
+        }
+        if candidate.suppressed_leaves.contains(subject) {
+            return Err(refuse(RefusalKind::UnknownWindow));
         }
 
         let focus_leaf = sync_domain_focus_from_window(&mut candidate, observed_focus)
@@ -293,8 +295,7 @@ impl WorldLayout {
         let mut candidate = original.clone();
 
         let known: BTreeSet<&WindowId> = candidate
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(candidate.exceptions.keys())
             .collect();
         let observed_ids: BTreeSet<&WindowId> = observed.iter().map(|w| &w.window).collect();
@@ -310,6 +311,9 @@ impl WorldLayout {
         }
         if candidate.exceptions.contains_key(subject) {
             return Err(refuse(RefusalKind::NotTiled));
+        }
+        if candidate.suppressed_leaves.contains(subject) {
+            return Err(refuse(RefusalKind::UnknownWindow));
         }
 
         let focus_leaf = sync_domain_focus_from_window(&mut candidate, observed_focus)
@@ -539,8 +543,7 @@ impl WorldLayout {
         let mut candidate = original.clone();
 
         let known: BTreeSet<&WindowId> = candidate
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(candidate.exceptions.keys())
             .collect();
         let observed_ids: BTreeSet<&WindowId> = observed.iter().map(|w| &w.window).collect();
@@ -556,6 +559,9 @@ impl WorldLayout {
         }
         if candidate.exceptions.contains_key(subject) {
             return Err(refuse(RefusalKind::NotTiled));
+        }
+        if candidate.suppressed_leaves.contains(subject) {
+            return Err(refuse(RefusalKind::UnknownWindow));
         }
 
         let focus_leaf = sync_domain_focus_from_window(&mut candidate, observed_focus)

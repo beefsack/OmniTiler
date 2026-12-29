@@ -751,6 +751,10 @@ impl WorldTransaction<'_> {
                     continue;
                 }
                 let fullscreen = fullscreen_windows.contains(geometry.window.0.as_str());
+                let suppressed_leaf = self
+                    .world
+                    .layout()
+                    .has_suppressed_leaf(&key, &geometry.window);
                 emitted.insert(geometry.window.0.clone());
                 // `maximized: null` with unsupported caps is the
                 // contract-valid absent value (macOS provisional
@@ -816,31 +820,41 @@ impl WorldTransaction<'_> {
                     .facts
                     .get(&geometry.window)
                     .and_then(|fact| fact.rect);
-                if observed == Some(desired) {
+                if !suppressed_leaf && observed == Some(desired) {
                     self.world.settlement.frames.remove(&geometry.window);
                 }
-                let frame_suppressed = observed.is_some_and(|current| {
-                    self.frame_suppressed(
+                let frame_suppressed = !suppressed_leaf
+                    && observed.is_some_and(|current| {
+                        self.frame_suppressed(
+                            &geometry.window,
+                            &desired,
+                            Some(current),
+                            self.world.staged.observation.monotonic_ms,
+                        )
+                    });
+                let burst_held = !suppressed_leaf
+                    && Self::frame_burst_gate(
+                        &mut self.world.settlement.frame_bursts,
                         &geometry.window,
                         &desired,
-                        Some(current),
+                        observed,
                         self.world.staged.observation.monotonic_ms,
-                    )
-                });
-                let burst_held = Self::frame_burst_gate(
-                    &mut self.world.settlement.frame_bursts,
-                    &geometry.window,
-                    &desired,
-                    observed,
-                    self.world.staged.observation.monotonic_ms,
-                );
+                    );
                 windows.push(WindowDesire {
                     lifetime: geometry.window.clone(),
                     output: geometry.output.clone(),
                     workspace: geometry.workspace.0.clone(),
-                    allocation: Some(geometry.rect),
-                    effective_frame: if fullscreen { None } else { Some(desired) },
-                    frame_authority: if fullscreen {
+                    allocation: if suppressed_leaf {
+                        None
+                    } else {
+                        Some(geometry.rect)
+                    },
+                    effective_frame: if suppressed_leaf || fullscreen {
+                        None
+                    } else {
+                        Some(desired)
+                    },
+                    frame_authority: if suppressed_leaf || fullscreen {
                         ScopeAuthority::Untouched
                     } else if composed_gated {
                         ScopeAuthority::Hold(HoldReason::ConstraintClamp)
@@ -871,7 +885,7 @@ impl WorldTransaction<'_> {
                     floating: false,
                     float_origin: None,
                 });
-                if let Some(desire) = windows.last_mut() {
+                if !suppressed_leaf && let Some(desire) = windows.last_mut() {
                     self.decorate_automatic_clear_target(
                         desire,
                         crate::world_maximize::AutomaticClearRoute::ControlledTile { born_paused },

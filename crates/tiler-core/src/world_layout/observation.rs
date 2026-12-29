@@ -92,6 +92,9 @@ pub(super) fn domain_observed_known_match(
     let by_id: BTreeMap<&WindowId, &ObservedWindow> =
         observed.iter().map(|w| (&w.window, w)).collect();
     for id in domain.leaves.keys() {
+        if domain.suppressed_leaves.contains(id) {
+            continue;
+        }
         let Some(entry) = by_id.get(id) else {
             return false;
         };
@@ -134,6 +137,9 @@ pub(super) fn domain_pointer_observation_matches(
     let by_id: BTreeMap<&WindowId, &ObservedWindow> =
         observed.iter().map(|w| (&w.window, w)).collect();
     for id in domain.leaves.keys() {
+        if domain.suppressed_leaves.contains(id) {
+            continue;
+        }
         let Some(entry) = by_id.get(id) else {
             return false;
         };

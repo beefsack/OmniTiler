@@ -159,8 +159,7 @@ impl WorldLayout {
         }
 
         let mut known: BTreeSet<&WindowId> = original
-            .leaves
-            .keys()
+            .visible_leaves()
             .chain(original.exceptions.keys())
             .collect();
         known.insert(window);

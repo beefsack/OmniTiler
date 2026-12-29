@@ -152,9 +152,9 @@ impl WorldTransaction<'_> {
             .is_some_and(|fact| fact.minimized == Some(true) || fact.host_hidden == Some(true))
     }
 
-    /// Parkable exceptions in `key` this report keeps off the visible
-    /// map. The union of the two former lanes, with closed, rehomed,
-    /// and excluded windows excluded by both:
+    /// Parkable exceptions and tiled leaves in `key` this report keeps
+    /// off the visible map. The union of the former lanes, with
+    /// closed, rehomed, and excluded windows excluded by all:
     ///
     /// - Positive proof (visible exceptions, and already-parked
     ///   records alike): the state-neutral level-triggered path is on,
@@ -174,45 +174,80 @@ impl WorldTransaction<'_> {
         let mut suppressed = BTreeSet::new();
         let positive_proof = self.connection.level_triggered_visibility()
             && self.connection.state_neutral_suppression();
-        for window in self
-            .world
-            .layout
-            .exception_windows(key)
-            .chain(self.world.layout.suppressed_exception_windows(key))
-        {
-            if closed_windows.contains(window) || self.world.staged.homing.get(window) != Some(key)
-            {
-                continue;
+        let inventory_complete = self.world.staged.observation.inventory_complete;
+        // Stream the already-disjoint lanes (topology-validated):
+        // visible exceptions, suppressed exceptions, then tiled
+        // leaves. Suppressed leaves are a subset of the tiled leaves,
+        // so they ride the tiled stream when positive proof can park
+        // a visible leaf; with the capability off there is no ordinary
+        // tile scan, and already-suppressed leaves stream alone so
+        // retention survives. No candidate set is built.
+        let mut consider = |window: &WindowId, already_suppressed: bool| {
+            if closed_windows.contains(window) {
+                return;
             }
-            let parked = self.world.layout.has_suppressed_exception(key, window);
+            // Homing normally comes from this report's facts. A parked
+            // record with no fact at all under an incomplete inventory
+            // is a narrow hold: its retained home stands in for the
+            // missing homing entry, so absence retains instead of
+            // dropping into the minimise lane. A complete inventory
+            // proves the departure and keeps the staged gate.
+            let homed = self.world.staged.homing.get(window) == Some(key)
+                || (!inventory_complete
+                    && already_suppressed
+                    && !self.world.staged.facts.contains_key(window)
+                    && self.core_homing(window).as_ref() == Some(key));
+            if !homed {
+                return;
+            }
             let Some(fact) = self.world.staged.facts.get(window) else {
                 // Unknown this report: only an already-parked record
-                // retains; a visible exception never parks on absence.
-                if parked {
+                // retains; a visible leaf/exception never parks on absence.
+                if already_suppressed {
                     suppressed.insert(window.clone());
                 }
-                continue;
+                return;
             };
             if fact.minimized == Some(true) {
                 // Known minimise leaves parked storage for the minimise lane.
-                continue;
+                return;
             }
             let derived = self.derived_for(window);
             if derived.excluded || derived.own_excluded {
-                continue;
+                return;
             }
             if positive_proof
                 && fact.visibility.suppression_owned == Some(true)
                 && fact.minimized == Some(false)
                 && derived.hidden
                 && !derived.hold
-                && (parked || self.world.layout.has_parkable_exception(key, window))
+                && (already_suppressed
+                    || self.world.layout.has_parkable_exception(key, window)
+                    || self.world.layout.is_tiled_window(key, window))
             {
                 suppressed.insert(window.clone());
-                continue;
+                return;
             }
-            if parked && (derived.hold || fact.visibility.suppression_owned != Some(false)) {
+            if already_suppressed
+                && (derived.hold || fact.visibility.suppression_owned != Some(false))
+            {
                 suppressed.insert(window.clone());
+            }
+        };
+        for window in self.world.layout.exception_windows(key) {
+            consider(window, false);
+        }
+        for window in self.world.layout.suppressed_exception_windows(key) {
+            consider(window, true);
+        }
+        if positive_proof {
+            for window in self.world.layout.tiled_windows(key) {
+                let already_suppressed = self.world.layout.has_suppressed_leaf(key, window);
+                consider(window, already_suppressed);
+            }
+        } else {
+            for window in self.world.layout.suppressed_leaf_windows(key) {
+                consider(window, true);
             }
         }
         suppressed

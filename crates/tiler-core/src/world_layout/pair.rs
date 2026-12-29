@@ -74,11 +74,12 @@ impl PairCandidate {
     pub(super) fn forget_minimized_slot(&mut self, window: &WindowId) {
         self.source.minimized_slots.remove(window);
         self.target.minimized_slots.remove(window);
-        self.forget_suppressed_exception(window);
+        self.forget_suppressed(window);
     }
 
-    pub(super) fn forget_suppressed_exception(&mut self, window: &WindowId) {
+    pub(super) fn forget_suppressed(&mut self, window: &WindowId) {
         for domain in [&mut self.source, &mut self.target] {
+            domain.suppressed_leaves.remove(window);
             if domain.suppressed_exceptions.remove(window).is_none() {
                 continue;
             }
@@ -228,6 +229,7 @@ impl PairCandidate {
         source.last_active = self.source.last_active.clone();
         source.exceptions = self.source.exceptions.clone();
         source.suppressed_exceptions = self.source.suppressed_exceptions.clone();
+        source.suppressed_leaves = self.source.suppressed_leaves.clone();
         source.minimized_slots = self.source.minimized_slots.clone();
         source.accepted_revision = self.pair_revision;
 
@@ -244,6 +246,7 @@ impl PairCandidate {
         target.last_active = target_last_active;
         target.exceptions = self.target.exceptions.clone();
         target.suppressed_exceptions = self.target.suppressed_exceptions.clone();
+        target.suppressed_leaves = self.target.suppressed_leaves.clone();
         target.minimized_slots = target_minimized;
         target.accepted_revision = self.pair_revision;
 
