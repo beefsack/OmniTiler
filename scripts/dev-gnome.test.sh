@@ -29,6 +29,8 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 AUTOSTART_NAME=omnitiler-gnome-shortcuts-recover.desktop
 OWNER_TAG='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh --live'
+SETTINGS_NAME=com.omnitiler.Settings.desktop
+SETTINGS_OWNER_TAG='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh'
 UUID=omnitiler@omnitiler.com
 export UUID
 INSTALL_OWNER='X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh'
@@ -79,7 +81,13 @@ cat > "$FAKE_BIN/gnome-shell" <<'EOF'
 case "${1:-}" in
   --version) printf 'GNOME Shell 51.1\n' ;;
   --help) printf '%s\n' 'Usage:' '  --nested   run a nested instance' '  --devkit   run a devkit instance' ;;
-  *) if [[ -n "${DEV_GNOME_TEST_SHELL_ENV_LOG:-}" ]]; then printf 'owned=%s\n' "${OMNITILER_DEV_OWNED_MODE:-unset}" >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"; fi ;;
+  *) if [[ -n "${DEV_GNOME_TEST_SHELL_ENV_LOG:-}" ]]; then
+       printf 'owned=%s\n' "${OMNITILER_DEV_OWNED_MODE:-unset}" >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"
+       printf 'backend=%s config=%s data=%s bus=%s\n' "${GSETTINGS_BACKEND:-}" "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"
+       settings_desktop="${XDG_DATA_HOME:-}/applications/com.omnitiler.Settings.desktop"
+       printf 'settings-desktop=%s\n' "$settings_desktop" >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"
+       if [[ -f "$settings_desktop" ]]; then grep '^Exec=' -- "$settings_desktop" >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"; grep -Fxq -- 'X-OmniTiler-Staged-Owner=scripts/dev-gnome.sh' "$settings_desktop" && printf 'settings-owned=1\n' >> "$DEV_GNOME_TEST_SHELL_ENV_LOG"; fi
+     fi ;;
 esac
 EOF
 cat > "$FAKE_BIN/gnome-extensions" <<'EOF'
@@ -123,13 +131,16 @@ exit 0
 EOF
 cat > "$FAKE_BIN/cargo" <<'EOF'
 #!/usr/bin/env bash
-if [[ -n "${DEV_GNOME_TEST_CARGO_FAIL:-}" ]]; then
-  printf 'fake cargo must not run in this case\n' >&2
-  exit 1
-fi
 case "${1:-}" in
   build)
+    [[ -n "${DEV_GNOME_TEST_CARGO_LOG:-}" ]] && printf '%s\n' "$*" >> "$DEV_GNOME_TEST_CARGO_LOG"
     mkdir -p -- "__FAKE_TARGET__/debug"
+    cat > "__FAKE_TARGET__/debug/omnitiler-settings" <<'SETTINGS_EOF'
+#!/usr/bin/env bash
+log="${DEV_GNOME_TEST_SETTINGS_LOG:-/dev/null}"
+{ printf 'argv0=%s\n' "$0"; for a in "$@"; do printf 'arg=[%s]\n' "$a"; done; printf 'PATH=%s\n' "$PATH"; printf 'LD_LIBRARY_PATH=%s\n' "${LD_LIBRARY_PATH:-}"; } >> "$log"
+SETTINGS_EOF
+    chmod +x "__FAKE_TARGET__/debug/omnitiler-settings"
     if [[ -n "${DEV_GNOME_TEST_STATE:-}" ]]; then
       cat > "__FAKE_TARGET__/debug/omnitiler" <<'BROKER_EOF'
 #!/usr/bin/env bash
@@ -327,7 +338,8 @@ run_script() {
     XDG_SESSION_TYPE=wayland \
     WAYLAND_DISPLAY="$display" \
     DEV_GNOME_TEST_RACE="${DEV_GNOME_TEST_RACE:-}" \
-    DEV_GNOME_TEST_CARGO_FAIL="${DEV_GNOME_TEST_CARGO_FAIL:-}" \
+    DEV_GNOME_TEST_CARGO_LOG="${DEV_GNOME_TEST_CARGO_LOG:-$WORK/cargo.log}" \
+    DEV_GNOME_TEST_SETTINGS_LOG="${DEV_GNOME_TEST_SETTINGS_LOG:-$WORK/settings-exec.log}" \
     DEV_GNOME_TEST_BUNDLE_FAIL="${DEV_GNOME_TEST_BUNDLE_FAIL:-}" \
     DEV_GNOME_TEST_JQ_FAIL="${DEV_GNOME_TEST_JQ_FAIL:-}" \
     DEV_GNOME_TEST_MV_RACE="${DEV_GNOME_TEST_MV_RACE:-}" \
@@ -359,7 +371,7 @@ make_isolated_bin() {
     [[ -n "$path" ]] || fail "isolated bin: host tool missing: $tool"
     ln -s -- "$path" "$dir/$tool"
   done
-  for tool in gnome-shell gnome-extensions npm glib-compile-schemas; do
+  for tool in gnome-shell gnome-extensions npm glib-compile-schemas cargo; do
     ln -s -- "$FAKE_BIN/$tool" "$dir/$tool"
   done
   if [[ "$omit" != jq ]]; then
@@ -383,6 +395,7 @@ fresh_case() {
   CONFIG="$CASE/config"
   RUNTIME="$CASE/runtime"
   DEST="$CONFIG/autostart/$AUTOSTART_NAME"
+  SETTINGS_DEST="$DATA/applications/$SETTINGS_NAME"
   INSTALL="$DATA/gnome-shell/extensions/$UUID"
   mkdir -p -- "$DATA" "$CONFIG" "$RUNTIME"
 }
@@ -396,31 +409,220 @@ assert_file_line "$TEMPLATE" 'Exec=omnitiler gnome-shortcuts-recover'
 assert_not_contains "$TEMPLATE" 'X-OmniTiler-Staged-Owner='
 ok 'checked-in template is GNOME-only with generic Exec and no staging owner'
 
-# Ordinary --live stages no autostart entry and never builds the
-# planner (the fake cargo fails the run if it is invoked at all).
+# Ordinary --live stages no autostart entry, builds the broker and
+# Settings UI, and stages the owned Settings desktop entry pointing
+# at the persistent worktree Settings binary.
 fresh_case live-ordinary
-DEV_GNOME_TEST_CARGO_FAIL=1
+: > "$WORK/cargo.log"
 invoke --live
-DEV_GNOME_TEST_CARGO_FAIL=
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "ordinary live exited $CODE"; }
 assert_contains "$OUT" 'Installed omnitiler@omnitiler.com (not enabled)'
 assert_not_contains "$OUT" 'Staged GNOME autostart shortcut recovery'
 [[ -f "$INSTALL/metadata.json" ]] || fail 'ordinary live did not install the extension'
 [[ ! -e "$CONFIG/autostart" ]] || fail 'ordinary live created the autostart area'
-ok 'ordinary live stages no autostart entry and never builds the planner'
+grep -Fq -- '-p tiler-settings-ui' "$WORK/cargo.log" || fail 'ordinary live did not build tiler-settings-ui with the broker'
+assert_file_line "$SETTINGS_DEST" "$SETTINGS_OWNER_TAG"
+assert_file_line "$SETTINGS_DEST" 'OnlyShowIn=GNOME;'
+assert_file_line "$SETTINGS_DEST" 'StartupWMClass=com.omnitiler.Settings'
+assert_file_line "$SETTINGS_DEST" "Exec=$FAKE_TARGET/debug/omnitiler-settings-launch"
+if grep -Fq -- 'OMNITILER_GNOME_SCHEMADIR=' "$SETTINGS_DEST"; then fail 'staged entry pins a schemadir instead of inheriting XDG discovery'; fi
+if grep -Fq -- 'LD_LIBRARY_PATH=' "$SETTINGS_DEST"; then fail 'staged entry pins LD_LIBRARY_PATH instead of the wrapper supplying it'; fi
+if grep -Fq -- 'env ' "$SETTINGS_DEST"; then fail 'staged entry pins an env binary'; fi
+ok 'ordinary live builds broker+settings and stages the owned Settings entry'
 
 # Ordinary --live does not even look at the autostart area: a foreign
 # entry there neither blocks the staging nor is modified.
 fresh_case live-ordinary-foreign
 mkdir -p -- "$(dirname -- "$DEST")"
 printf 'foreign entry\n' > "$DEST"
-DEV_GNOME_TEST_CARGO_FAIL=1
 invoke --live
-DEV_GNOME_TEST_CARGO_FAIL=
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "ordinary live with foreign entry exited $CODE"; }
 [[ -f "$INSTALL/metadata.json" ]] || fail 'ordinary live did not install the extension beside a foreign entry'
 [[ "$(cat "$DEST")" == 'foreign entry' ]] || fail 'ordinary live modified a foreign autostart entry'
 ok 'ordinary live ignores a foreign autostart entry'
+
+# Settings desktop entry: reinstall refreshes only an owned entry,
+# a foreign entry is left intact with a warning, a packaged entry
+# in XDG_DATA_DIRS is warned about before it is shadowed, paths
+# with spaces are quoted in Exec, and removal touches only the
+# owned regular file.
+fresh_case settings-reinstall
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "settings reinstall setup live exited $CODE"; }
+sed -i 's|/debug/omnitiler-settings|/stale/omnitiler-settings|' -- "$SETTINGS_DEST"
+invoke --live-restage
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "settings reinstall restage exited $CODE"; }
+assert_file_line "$SETTINGS_DEST" "$SETTINGS_OWNER_TAG"
+assert_file_line "$SETTINGS_DEST" "Exec=$FAKE_TARGET/debug/omnitiler-settings-launch"
+if grep -Fq -- '/stale/omnitiler-settings' "$SETTINGS_DEST"; then fail 'restage did not refresh the stale owned Exec'; fi
+ok 'restage refreshes an owned Settings entry'
+
+fresh_case settings-remove
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "settings remove setup live exited $CODE"; }
+invoke --live-remove-settings-desktop
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "settings removal exited $CODE"; }
+assert_contains "$OUT" "Removed staged Settings desktop entry $SETTINGS_DEST"
+[[ ! -e "$SETTINGS_DEST" && ! -L "$SETTINGS_DEST" ]] || fail 'settings removal did not remove the owned entry'
+invoke --live-remove-settings-desktop
+[[ "$CODE" -eq 0 ]] || fail "second settings removal exited $CODE"
+assert_contains "$OUT" 'nothing removed'
+ok 'settings removal removes only the owned entry and then is a no-op'
+
+fresh_case settings-remove-foreign
+mkdir -p -- "$(dirname -- "$SETTINGS_DEST")"
+printf 'foreign packaged entry\n' > "$SETTINGS_DEST"
+invoke --live-remove-settings-desktop
+[[ "$CODE" -eq 1 ]] || fail "foreign settings removal exited $CODE, expected 1"
+[[ "$(cat "$SETTINGS_DEST")" == 'foreign packaged entry' ]] || fail 'settings removal touched a foreign entry'
+ok 'settings removal leaves a foreign entry alone'
+
+fresh_case settings-remove-symlink
+mkdir -p -- "$(dirname -- "$SETTINGS_DEST")"
+printf '%s\n' "$SETTINGS_OWNER_TAG" > "$CASE/elsewhere.desktop"
+ln -s -- "$CASE/elsewhere.desktop" "$SETTINGS_DEST"
+invoke --live-remove-settings-desktop
+[[ "$CODE" -eq 1 ]] || fail "symlink settings removal exited $CODE, expected 1"
+[[ -L "$SETTINGS_DEST" && -f "$CASE/elsewhere.desktop" ]] || fail 'settings removal touched a symlink or its target'
+ok 'settings removal leaves a symlink to a tagged file alone'
+
+fresh_case settings-remove-scope
+mkdir -p -- "$(dirname -- "$SETTINGS_DEST")"
+printf '%s\n' "$SETTINGS_OWNER_TAG" > "$SETTINGS_DEST"
+invoke --live-remove-settings-desktop --scope-class OmniTilerTestWindow
+[[ "$CODE" -eq 1 ]] || fail "scoped settings removal exited $CODE, expected 1"
+assert_contains "$OUT" '--scope-class cannot be combined with --live-remove-settings-desktop'
+[[ -f "$SETTINGS_DEST" ]] || fail 'scoped settings removal removed the entry'
+ok 'settings removal refuses --scope-class without touching the entry'
+
+fresh_case settings-foreign
+mkdir -p -- "$(dirname -- "$SETTINGS_DEST")"
+printf 'foreign entry\n' > "$SETTINGS_DEST"
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live with foreign settings entry exited $CODE"; }
+assert_contains "$OUT" 'leaving it alone'
+[[ "$(cat "$SETTINGS_DEST")" == 'foreign entry' ]] || fail 'live overwrote a foreign Settings entry'
+[[ -f "$INSTALL/metadata.json" ]] || fail 'live did not install the extension beside a foreign Settings entry'
+ok 'live leaves a foreign Settings entry intact with a warning'
+
+fresh_case settings-shadow
+mkdir -p -- "$CASE/pkgsys/applications"
+printf 'packaged entry\n' > "$CASE/pkgsys/applications/$SETTINGS_NAME"
+export XDG_DATA_DIRS="$CASE/pkgsys"
+invoke --live
+unset XDG_DATA_DIRS
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live shadowing packaged entry exited $CODE"; }
+assert_contains "$OUT" "will shadow the packaged entry at $CASE/pkgsys/applications/$SETTINGS_NAME"
+ok 'live warns before a packaged Settings entry is shadowed'
+
+# Space in the fake cargo target: Exec is the wrapper path, double-quoted.
+fresh_case settings-wrapper-space
+odd_target="$CASE/space target"
+mkdir -p -- "$odd_target/debug"
+sed -i "s|$FAKE_TARGET|$odd_target|g" -- "$FAKE_BIN/cargo"
+invoke --live
+sed -i "s|$odd_target|$FAKE_TARGET|g" -- "$FAKE_BIN/cargo"
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live with space in wrapper path exited $CODE"; }
+assert_file_line "$SETTINGS_DEST" "Exec=\"$odd_target/debug/omnitiler-settings-launch\""
+ok 'a wrapper path with spaces is quoted without other escaping'
+
+# Odd wrapper path: warn and skip the Settings entry, never block staging.
+fresh_case settings-odd-skip
+odd_target="$CASE/odd#target"
+mkdir -p -- "$odd_target/debug"
+sed -i "s|$FAKE_TARGET|$odd_target|g" -- "$FAKE_BIN/cargo"
+invoke --live
+sed -i "s|$odd_target|$FAKE_TARGET|g" -- "$FAKE_BIN/cargo"
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live with odd wrapper path exited $CODE"; }
+assert_contains "$OUT" 'cannot be represented safely in a desktop entry; skipping the Settings entry'
+[[ ! -e "$SETTINGS_DEST" ]] || fail 'odd-path skip still staged a Settings entry'
+[[ -f "$INSTALL/metadata.json" ]] || fail 'odd-path skip blocked the extension staging'
+ok 'an odd wrapper path warns and skips without blocking dev staging'
+
+# Execute the wrapper against the fake Settings binary: argv passes
+# through, staging LD_LIBRARY_PATH is prepended to the inherited one,
+# and only the gsettings/xdg-open dirs are suffixed to inherited PATH.
+fresh_case settings-ldpath
+helper_dir="$CASE/helper dir"
+mkdir -p -- "$helper_dir"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$helper_dir/gsettings"
+chmod +x -- "$helper_dir/gsettings"
+mv -- "$FAKE_BIN/gsettings" "$CASE/gsettings.fake"
+export LD_LIBRARY_PATH=/fake/display-libs
+export PATH="$helper_dir:$PATH"
+invoke --live
+mv -- "$CASE/gsettings.fake" "$FAKE_BIN/gsettings"
+unset LD_LIBRARY_PATH
+export PATH="${PATH#"$helper_dir:"}"
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live with LD_LIBRARY_PATH exited $CODE"; }
+wrapper="$FAKE_TARGET/debug/omnitiler-settings-launch"
+assert_file_line "$SETTINGS_DEST" "Exec=$FAKE_TARGET/debug/omnitiler-settings-launch"
+if grep -Fq -- 'LD_LIBRARY_PATH=' "$SETTINGS_DEST"; then fail 'staged entry pins LD_LIBRARY_PATH instead of the wrapper'; fi
+settings_log="$CASE/settings-exec.log"
+xdg_dir=""
+xdg_path="$(type -P xdg-open 2>/dev/null || true)"
+[[ -z "$xdg_path" ]] || xdg_dir="$(dirname -- "$xdg_path")"
+helper_suffix="$helper_dir${xdg_dir:+:$xdg_dir}"
+inherited_path="$CASE/inherited-bin:$(dirname -- "$REAL_BASH"):/usr/bin:/bin"
+env PATH="$inherited_path" LD_LIBRARY_PATH=/inherited/libs DEV_GNOME_TEST_SETTINGS_LOG="$settings_log" "$REAL_BASH" "$wrapper" one "two words"
+exec_argv0="$(sed -n 's/^argv0=//p' "$settings_log")"
+[[ "$exec_argv0" == "$FAKE_TARGET/debug/omnitiler-settings" ]] || fail "wrapper did not exec the sibling Settings binary: $exec_argv0"
+grep -Fxq -- 'arg=[one]' "$settings_log" || fail 'wrapper did not pass argv[1]'
+grep -Fxq -- 'arg=[two words]' "$settings_log" || fail 'wrapper did not pass argv[2] intact'
+exec_path="$(sed -n 's/^PATH=//p' "$settings_log")"
+[[ "$exec_path" == "$inherited_path:$helper_suffix" ]] \
+  || fail "wrapper PATH is '$exec_path', expected inherited PATH suffixed with '$helper_suffix'"
+exec_ld="$(sed -n 's/^LD_LIBRARY_PATH=//p' "$settings_log")"
+[[ "$exec_ld" == '/fake/display-libs:/inherited/libs' ]] \
+  || fail "wrapper LD_LIBRARY_PATH is '$exec_ld', expected staging libs prepended to inherited"
+: > "$settings_log"
+env -u PATH DEV_GNOME_TEST_SETTINGS_LOG="$settings_log" "$REAL_BASH" "$wrapper"
+unset_path="$(sed -n 's/^PATH=//p' "$settings_log")"
+case "$unset_path" in
+  *::*|*:) fail "wrapper PATH with unset inherited PATH has an empty element: '$unset_path'" ;;
+  *"$helper_suffix") ;;
+  *) fail "wrapper PATH with unset inherited PATH is '$unset_path', expected to end with '$helper_suffix'" ;;
+esac
+ok 'wrapper exec passes argv, prepends libs and suffixes helper dirs to inherited PATH'
+
+# The shadow warning fires only when staging will actually
+# proceed: a foreign entry at the destination is left alone
+# without a (false) shadow warning about the packaged entry.
+fresh_case settings-shadow-foreign
+mkdir -p -- "$CASE/pkgsys/applications" "$(dirname -- "$SETTINGS_DEST")"
+printf 'packaged entry\n' > "$CASE/pkgsys/applications/$SETTINGS_NAME"
+printf 'foreign entry\n' > "$SETTINGS_DEST"
+export XDG_DATA_DIRS="$CASE/pkgsys"
+invoke --live
+unset XDG_DATA_DIRS
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live with foreign entry and packaged shadow exited $CODE"; }
+if grep -Fq -- 'will shadow' "$OUT"; then fail 'shadow warning fired although staging was skipped for a foreign entry'; fi
+[[ "$(cat "$SETTINGS_DEST")" == 'foreign entry' ]] || fail 'foreign Settings entry was modified'
+ok 'no shadow warning when a foreign entry blocks staging'
+
+# A data dir that is the destination's own root (self-alias), and
+# relative data dir entries, produce no shadow warning.
+fresh_case settings-shadow-self
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "shadow-self setup live exited $CODE"; }
+export XDG_DATA_DIRS="$DATA"
+invoke --live-restage
+unset XDG_DATA_DIRS
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "shadow-self restage exited $CODE"; }
+if grep -Fq -- 'will shadow' "$OUT"; then fail 'shadow warning fired for the destination itself'; fi
+assert_file_line "$SETTINGS_DEST" "$SETTINGS_OWNER_TAG"
+mkdir -p -- "$CASE/relative-pkgsys/applications"
+printf 'packaged entry\n' > "$CASE/relative-pkgsys/applications/$SETTINGS_NAME"
+rm -rf -- "$INSTALL"
+saved_pwd="$PWD"
+cd -- "$CASE"
+export XDG_DATA_DIRS=relative-pkgsys
+invoke --live
+unset XDG_DATA_DIRS
+cd -- "$saved_pwd"
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "relative-dirs live exited $CODE"; }
+if grep -Fq -- 'will shadow' "$OUT"; then fail 'shadow warning fired for a relative XDG_DATA_DIRS entry'; fi
+ok 'no shadow warning for a self-alias or a relative data dir'
 
 # Opted-in --live stages the extension and the tagged autostart entry
 # whose Exec is the owned worktree binary, not a bare
@@ -498,6 +700,7 @@ assert_contains "$OUT" "a GNOME autostart entry already exists at $DEST; refusin
 [[ -z "$(find "$(dirname -- "$DEST")" -maxdepth 1 -type f -print -quit)" ]] \
   || fail 'staging left a temporary file in the autostart directory after the race refusal'
 [[ ! -e "$INSTALL" ]] || fail 'extension install was not rolled back after the race refusal'
+[[ ! -e "$SETTINGS_DEST" ]] || fail 'Settings entry was left behind after the late autostart failure'
 ok 'live refuses a race-created destination directory and rolls back the install'
 
 # Same race, but the destination appears as a symlink to a directory:
@@ -564,7 +767,7 @@ ok 'teardown refuses --scope-class without touching the entry'
 fresh_case mode-conflict
 invoke --live --live-remove-autostart
 [[ "$CODE" -eq 1 ]] || fail "conflicting modes exited $CODE, expected 1"
-assert_contains "$OUT" 'choose only one of --live, --live-restage, --nested, --devkit and --live-remove-autostart'
+assert_contains "$OUT" 'choose only one of --live, --live-restage, --nested, --devkit, --live-remove-autostart and --live-remove-settings-desktop'
 ok 'conflicting modes are refused'
 
 # The recovery opt-in is refused with every mode except --live,
@@ -619,6 +822,27 @@ DISPLAY_VALUE=fake-display invoke --devkit
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "devkit exited $CODE"; }
 [[ ! -e "$DEST" && ! -e "$CONFIG/autostart" ]] || fail 'devkit touched the autostart area'
 ok 'devkit does not touch the autostart area'
+
+# Nested: entry only in the private run data home, private env inherited not embedded.
+fresh_case settings-nested
+export DEV_GNOME_TEST_SHELL_ENV_LOG="$CASE/shell-env.log"
+: > "$WORK/cargo.log"
+DISPLAY_VALUE=fake-display invoke --nested
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "nested settings exited $CODE"; }
+grep -Fq -- '-p tiler-settings-ui' "$WORK/cargo.log" || fail 'nested did not build tiler-settings-ui with the broker'
+grep -Eq -- "^settings-desktop=$RUNTIME/omnitiler-gnome-[^/]+/data/applications/com\.omnitiler\.Settings\.desktop$" "$CASE/shell-env.log" || { cat "$CASE/shell-env.log" >&2; fail 'nested Settings entry is not in the private run data home'; }
+grep -Fq -- 'settings-owned=1' "$CASE/shell-env.log" || fail 'nested Settings entry is not owned'
+nested_exec="$(grep '^Exec=' -- "$CASE/shell-env.log")"
+[[ "$nested_exec" == "Exec=$FAKE_TARGET/debug/omnitiler-settings-launch" ]] || fail "nested Settings Exec is not only the wrapper path: $nested_exec"
+case "$nested_exec" in
+  *GSETTINGS_BACKEND*|*XDG_*|*DBUS_SESSION_BUS_ADDRESS*|*LD_LIBRARY_PATH*|*OMNITILER_GNOME_SCHEMADIR*) fail 'nested Settings entry embeds private environment instead of inheriting it' ;;
+esac
+grep -Fq -- 'backend=keyfile' "$CASE/shell-env.log" || fail 'nested Shell does not inherit the private keyfile backend'
+grep -Fq -- "data=$RUNTIME/omnitiler-gnome-" "$CASE/shell-env.log" || fail 'nested Shell does not inherit the private XDG data home'
+grep -Fq -- 'bus=unix:' "$CASE/shell-env.log" || fail 'nested Shell does not inherit the private bus'
+[[ ! -e "$SETTINGS_DEST" ]] || fail 'nested staged a Settings entry in the real data home'
+ok 'nested stages the Settings entry privately with keyfile, XDG and bus inherited'
+unset DEV_GNOME_TEST_SHELL_ENV_LOG
 
 # --owned-dev is a private-devkit-only developer switch: with
 # --devkit it exports OMNITILER_DEV_OWNED_MODE=1 to the spawned
@@ -713,9 +937,7 @@ unset DEV_GNOME_TEST_SHELL_ENV_LOG
 # expected UUID in non-symlink metadata, and stays non-overwriting:
 # a rerun still refuses any existing install.
 fresh_case live-marker
-DEV_GNOME_TEST_CARGO_FAIL=1
 invoke --live
-DEV_GNOME_TEST_CARGO_FAIL=
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live marker staging exited $CODE"; }
 assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
 assert_file_line "$INSTALL/metadata.json" '  "uuid": "omnitiler@omnitiler.com",'
@@ -732,18 +954,22 @@ verify_live() {
 verify_live 'fresh live'
 ok 'live stamps the install marker and still refuses to overwrite it'
 
-# Fresh --live must not require jq: the bundle is trusted repo
-# content and is only stamped with the exact marker line.
+# Fresh --live now builds the broker and Settings binaries, so it
+# requires cargo and jq at preflight and refuses before staging
+# anything when either is missing.
 fresh_case live-no-jq
 no_jq_bin="$WORK/live-no-jq-bin"
 make_isolated_bin "$no_jq_bin" jq
 DEV_GNOME_TEST_ISOLATED_BIN="$no_jq_bin" DEV_GNOME_TEST_EXPECT_MISSING=jq invoke --live
-[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "live without jq exited $CODE"; }
-assert_file_line "$INSTALL/$INSTALL_OWNER_FILE" "$INSTALL_OWNER"
-ok 'fresh live stages the marked install without jq'
+[[ "$CODE" -eq 1 ]] || fail "live without jq exited $CODE, expected 1"
+assert_contains "$OUT" 'required tool is missing: jq'
+[[ ! -e "$INSTALL" && ! -e "$SETTINGS_DEST" ]] || fail 'live without jq staged an install or a Settings entry'
+ok 'fresh live without jq refuses at preflight and stages nothing'
 
 # --live-restage replaces a marked staged install, keeps the marker,
 # and never commands the running Shell (no gnome-extensions call).
+invoke --live
+[[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "restage setup live exited $CODE"; }
 printf 'user edit\n' > "$INSTALL/extension.js"
 rm -f -- "$WORK/extensions.log"
 invoke --live-restage
@@ -1070,7 +1296,7 @@ ok 'restage refuses on the post-staging identity recheck and cleanup leaves the 
 fresh_case restage-conflict
 invoke --live --live-restage
 [[ "$CODE" -eq 1 ]] || fail "conflicting live modes exited $CODE, expected 1"
-assert_contains "$OUT" 'choose only one of --live, --live-restage, --nested, --devkit and --live-remove-autostart'
+assert_contains "$OUT" 'choose only one of --live, --live-restage, --nested, --devkit, --live-remove-autostart and --live-remove-settings-desktop'
 invoke --live-restage
 [[ "$CODE" -eq 1 ]] || fail "restage with no install exited $CODE, expected 1"
 assert_contains "$OUT" 'refusing to restage'
@@ -1120,9 +1346,19 @@ start_fake_shell; invoke verbose
 [[ "$CODE" -eq 0 ]] || { cat "$OUT" >&2; fail "first stage exited $CODE"; }
 assert_contains "$OUT" 'Log out and back in, then run the same command again.'
 [[ -f "$INSTALL/metadata.json" && -f "$INSTALL/$INSTALL_OWNER_FILE" && ! -e "$FG_STATE/broker.log" ]] || fail 'first run did not stage only the marked install'
+assert_file_line "$SETTINGS_DEST" "$SETTINGS_OWNER_TAG"
+# Migration: an unchanged-bundle pending rerun restages the Settings
+# entry even though the extension bundle needs no restage.
+rm -f -- "$SETTINGS_DEST"
 invoke verbose; assert_contains "$OUT" 'Log out and back in, then run the same command again.'
 [[ ! -e "$FG_STATE/broker.log" ]] || fail 'pending rerun started a broker in the staging Shell'
+assert_file_line "$SETTINGS_DEST" "$SETTINGS_OWNER_TAG"
+assert_file_line "$SETTINGS_DEST" "Exec=$FAKE_TARGET/debug/omnitiler-settings-launch"
+# Migration likewise on a proven-fresh unchanged-bundle session start.
+rm -f -- "$SETTINGS_DEST"
 stop_fake_shell; start_fake_shell; fg_up verbose
+assert_file_line "$SETTINGS_DEST" "$SETTINGS_OWNER_TAG"
+assert_file_line "$SETTINGS_DEST" "Exec=$FAKE_TARGET/debug/omnitiler-settings-launch"
 COMBINED="$(combined_log_path)"; [[ -n "$COMBINED" && -f "$COMBINED" ]] || fail 'no combined log path was printed'
 assert_contains "$FG_STATE/journalctl.log" '--show-cursor'; assert_contains "$FG_STATE/journalctl.log" '--after-cursor'
 assert_contains "$FG_STATE/journalctl.log" 's=test;42'

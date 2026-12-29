@@ -190,8 +190,9 @@ just dev-gnome --devkit --owned-dev --scope-class OmniTilerTestWindow
 ```
 
 Combine it with the `--add-monitor` wrapper above for two outputs. The flag
-is refused with `--live`, `--live-restage`, `--nested`, `--live-remove-autostart`
-and the bare foreground mode (plain `just dev`), before anything is staged or
+is refused with `--live`, `--live-restage`, `--nested`, `--live-remove-autostart`,
+`--live-remove-settings-desktop` and the bare foreground mode (plain `just
+dev`), before anything is staged or
 spawned. The launcher sets `OMNITILER_DEV_OWNED_MODE=1` only for this devkit
 launch, where it reaches the spawned Shell through `dbus-run-session`
 inheritance; in every other mode it strips any inherited value from its own
@@ -230,6 +231,13 @@ A disable/enable cycle is not proof new code loaded.
    ```
    This stages the compiled extension and schema in the user extension
    directory; it does not enable the extension or start the broker.
+   It also builds the Settings UI with the broker and stages an owned
+   `com.omnitiler.Settings.desktop` in the user applications directory
+   (left alone, with a warning, if a foreign entry is already there);
+   remove it with `just dev-gnome --live-remove-settings-desktop`.
+   After a Nix garbage collection or devenv refresh, rerun the staging
+   command so the launcher wrapper beside the cargo binaries is regenerated
+   with current library and helper paths.
 
    To replace a build previously staged and marked by this script, use
    `just dev-gnome --live-restage --scope-class OmniTilerTestWindow`.
@@ -720,7 +728,8 @@ vendor overrides, not necessarily the schema default. Verify by comparing
    and remove only the run directory and any extension install this run
    created. A pre-existing install stays. Run
    `just dev-gnome --live-remove-autostart` to remove the owned recovery
-   entry before deleting the staged build. If ownership cannot be verified,
+   entry and `just dev-gnome --live-remove-settings-desktop` for the owned
+   Settings entry before deleting the staged build. If ownership cannot be verified,
    leave the entry alone and report it. If the build was already removed,
    the stale entry cannot recover anything; it still needs teardown.
 5. Restore targeted settings as above and verify the restored
