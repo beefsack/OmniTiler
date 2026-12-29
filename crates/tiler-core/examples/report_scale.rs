@@ -521,7 +521,10 @@ fn converge(
             }
         }
         if let Some(request) = &reply.focus_request {
-            next.focused_global = request.target.0.clone();
+            next.focused_global = request
+                .target
+                .feedback_target()
+                .map_or_else(String::new, |id| id.0);
             next.foreground_known = true;
         }
         prev = Some(alloc);

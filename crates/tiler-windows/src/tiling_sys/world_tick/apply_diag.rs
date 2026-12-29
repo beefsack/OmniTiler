@@ -922,7 +922,7 @@ pub(super) fn apply_diag_value(
             serde_json::Value::Null,
             |request| serde_json::json!({
                 "id": request.id.clone(),
-                "target": request.target.feedback_target().map(|w| w.0).unwrap_or_default(),
+                "target": request.target.0.clone(),
                 "rev": request.revision,
                 "out": request.output.0.clone(),
                 "ws": request.workspace.0.clone(),
