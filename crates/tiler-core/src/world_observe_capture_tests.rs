@@ -1558,7 +1558,6 @@ fn seed_lifetime_ledgers(engine: &mut WorldEngine, window: &str, output: &str) {
             members: vec![FrozenArrivalMember {
                 window: id.clone(),
                 home: home.clone(),
-                frame: None,
             }],
             switch_members: vec![SwitchMember {
                 window: id.clone(),
@@ -2844,7 +2843,6 @@ fn seed_selection_binding(
                 vec![FrozenArrivalMember {
                     window: id.clone(),
                     home: home_key("out-a"),
-                    frame: None,
                 }]
             } else {
                 Vec::new()

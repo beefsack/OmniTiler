@@ -13,9 +13,8 @@ use super::types::{
 
 impl WorldTransaction<'_> {
     /// Host-owned focus-bearing arrival snapshot: every managed member
-    /// homed to the selected focus home, frozen with its final published
-    /// desire frame (carried for the wire projection; arrival readiness
-    /// never compares a readable live frame to it), independent of
+    /// homed to the selected focus home, frozen at grant (arrival
+    /// readiness still requires a readable live frame), independent of
     /// suppression targets (this lane
     /// mints none). Gates, precisely: staged homing must equal the frozen
     /// selected home (departing homes never arrive); the published row must
@@ -57,9 +56,9 @@ impl WorldTransaction<'_> {
             {
                 continue;
             }
-            // No frame gate: every eligible required member freezes,
-            // frameless rows included (null desired waives equality,
-            // never the need for a readable live frame).
+            // No frame gate: every eligible required member freezes
+            // regardless of any published frame; arrival still needs a
+            // readable live frame.
             if !migrating && self.staged_homing(&row.lifetime).as_ref() != Some(&pending.focus_home)
             {
                 continue;
@@ -83,7 +82,6 @@ impl WorldTransaction<'_> {
             members.push(FrozenArrivalMember {
                 window: row.lifetime.clone(),
                 home: pending.focus_home.clone(),
-                frame: row.effective_frame,
             });
         }
         // The minted effect target always freezes with its ACTUAL staged
@@ -96,7 +94,7 @@ impl WorldTransaction<'_> {
             && !members.iter().any(|member| member.window == focus)
         {
             if pending.follow_mover {
-                if let Some(member) = self.follow_mover_member(pending, windows) {
+                if let Some(member) = self.follow_mover_member(pending) {
                     members.push(member);
                 }
             } else if let Some(home) = self.staged_homing(&focus)
@@ -113,14 +111,9 @@ impl WorldTransaction<'_> {
                     .get(&focus)
                     .is_none_or(|fact| fact.minimized == Some(true));
                 if !blocked && !minimized {
-                    let frame = windows
-                        .iter()
-                        .find(|row| row.lifetime == focus)
-                        .and_then(|row| row.effective_frame);
                     members.push(FrozenArrivalMember {
                         window: focus,
                         home,
-                        frame,
                     });
                 }
             }
@@ -130,17 +123,13 @@ impl WorldTransaction<'_> {
 
     /// Frozen arrival row for a follow mover (the minted focus target
     /// relocating to `pending.focus_home`): the retained destination
-    /// home, never the pre-move staged home, with the published row's
-    /// frame if any. Same fail-closed gates as the host snapshot's main
-    /// loop - held, excluded (including own-process), derived
+    /// home, never the pre-move staged home. Same fail-closed gates as
+    /// the host snapshot's main loop - held, excluded (including
+    /// own-process), derived
     /// excluded/own-excluded/hold/hidden, and a missing fact or a
     /// minimized window never freeze; an unfrozen mover simply holds
     /// the binding incomplete, never completes it.
-    fn follow_mover_member(
-        &self,
-        pending: &PendingSelection,
-        windows: &[WindowDesire],
-    ) -> Option<FrozenArrivalMember> {
+    fn follow_mover_member(&self, pending: &PendingSelection) -> Option<FrozenArrivalMember> {
         let focus = pending.focus.clone()?;
         if self.is_held_window(&focus) || self.is_excluded_window(&focus) {
             return None;
@@ -158,14 +147,9 @@ impl WorldTransaction<'_> {
         {
             return None;
         }
-        let frame = windows
-            .iter()
-            .find(|row| row.lifetime == focus)
-            .and_then(|row| row.effective_frame);
         Some(FrozenArrivalMember {
             window: focus,
             home: pending.focus_home.clone(),
-            frame,
         })
     }
 
@@ -174,9 +158,9 @@ impl WorldTransaction<'_> {
     /// controlled desired-shown member on the focus effect output (the
     /// composed sticky producer keeps precedence but its controlled shown
     /// rows still count: arrival needs every controlled shown member on
-    /// the output) with its retained logical home and final published
-    /// frame, and one active scope per affected output that late
-    /// admissions register against. Later admissions never join the frozen
+    /// the output) with its retained logical home, and one active scope
+    /// per affected output that late admissions register against. Later
+    /// admissions never join the frozen
     /// set and later layout changes never update it. The parent view
     /// operation identity is recorded for the follow-on switch dependency;
     /// no new wire id is minted. Consumes the command pending plus every
@@ -310,8 +294,8 @@ impl WorldTransaction<'_> {
                 members = self.host_arrival_snapshot(&pending, windows);
             } else {
                 // Committed whole-workspace migration members freeze at
-                // the TARGET with their final published frame even while
-                // the pre-arrival target domain still decorates Hold
+                // the TARGET even while the pre-arrival target domain
+                // still decorates Hold
                 // (the commit grant names a DomainKey absent from the
                 // pre-command staged domains, so domain_readable is
                 // false): the Migration flight plus arrival brackets
@@ -425,7 +409,6 @@ impl WorldTransaction<'_> {
                         members.push(FrozenArrivalMember {
                             window: row.lifetime.clone(),
                             home: entry.home.clone(),
-                            frame: row.effective_frame,
                         });
                     } else {
                         if row.visibility_authority != ScopeAuthority::Controlled {
@@ -437,7 +420,6 @@ impl WorldTransaction<'_> {
                         members.push(FrozenArrivalMember {
                             window: row.lifetime.clone(),
                             home,
-                            frame: row.effective_frame,
                         });
                     }
                 }
@@ -450,7 +432,7 @@ impl WorldTransaction<'_> {
                     && !withhold_focus
                     && let Some(focus) = pending.focus.as_ref()
                     && !members.iter().any(|member| member.window == *focus)
-                    && let Some(member) = self.follow_mover_member(&pending, windows)
+                    && let Some(member) = self.follow_mover_member(&pending)
                 {
                     members.push(member);
                 }

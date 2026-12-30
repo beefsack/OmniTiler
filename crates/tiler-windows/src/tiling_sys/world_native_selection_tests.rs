@@ -87,7 +87,6 @@ fn selection_return_past_desktop_foreground_dispatches_setter() {
                 win: WindowId("w6".to_owned()),
                 out: CoreOutputId(out.clone()),
                 ws: ws.clone(),
-                frame: Some(rect(0, 0, 800, 600)),
             }],
             views: vec![AfterShownScope {
                 out: CoreOutputId(out.clone()),

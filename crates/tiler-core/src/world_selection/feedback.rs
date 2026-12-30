@@ -674,9 +674,8 @@ impl WorldTransaction<'_> {
         self.observed_selection_arrival_ready(binding, effect)
     }
 
-    /// DC.1 observed arrival: every frozen focus-output member is readably
-    /// visible at its frozen home with a readable live frame (its value
-    /// need not equal the frozen desired frame; no clamp pair is needed).
+    /// DC.1 observed arrival: every frozen focus-output member is visibly
+    /// present at its frozen home with a readable live frame.
     fn observed_selection_arrival_ready(
         &self,
         binding: &RetainedSelection,

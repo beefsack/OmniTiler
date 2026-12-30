@@ -429,7 +429,7 @@ pub(crate) fn decode_after_shown(value: &serde_json::Value) -> Result<Option<Aft
             let mut seen_members = std::collections::BTreeSet::new();
             for item in member_items {
                 let row = as_object(item)?;
-                check_keys(row, &["win", "out", "ws", "frame"])?;
+                check_keys(row, &["win", "out", "ws"])?;
                 let win = req_id(row, "win")?;
                 if !seen_members.insert(win.clone()) {
                     return Err(reply_snapshot("focus-duplicate-member"));
@@ -438,7 +438,6 @@ pub(crate) fn decode_after_shown(value: &serde_json::Value) -> Result<Option<Aft
                     win: WindowId(win),
                     out: OutputId(req_id(row, "out")?),
                     ws: req_id(row, "ws")?,
-                    frame: opt_rect_or_null(row, "frame")?,
                 });
             }
             let mut views = Vec::new();

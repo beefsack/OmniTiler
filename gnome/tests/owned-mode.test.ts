@@ -531,7 +531,7 @@ function ownedArrivalReply(overrides: { obs?: string; afterObs?: string } = {}):
         focusRequest: { kind: "window", id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b2", cmdSeq: "9",
             afterShown: {
                 op: "op-9", obs: overrides.afterObs ?? "1762",
-                members: [{ win: "50", out: "o-B", ws: "ws-b2", frame: null }],
+                members: [{ win: "50", out: "o-B", ws: "ws-b2" }],
                 views: [{ out: "o-B", ws: "ws-b2" }],
                 selected: [{ out: "o-B", ws: "ws-b2" }],
                 departing: [],

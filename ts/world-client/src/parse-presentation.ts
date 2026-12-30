@@ -127,15 +127,11 @@ function parseAfterShown(value: unknown): WorldAfterShown | null {
             throw new Error("focus-member");
         }
         const m = item as Record<string, unknown>;
-        if (!hasExactKeys(m, ["win", "out", "ws", "frame"])) {
+        if (!hasExactKeys(m, ["win", "out", "ws"])) {
             throw new Error("focus-member-keys");
         }
         if (!isOpaqueId(m["win"]) || !isOpaqueId(m["out"]) || !isOpaqueId(m["ws"])) {
             throw new Error("focus-member-shape");
-        }
-        const frame = m["frame"];
-        if (frame !== null && !isCarriedRect(frame)) {
-            throw new Error("focus-member-frame");
         }
         const win = m["win"] as string;
         if (seenMembers.has(win)) {
@@ -144,7 +140,6 @@ function parseAfterShown(value: unknown): WorldAfterShown | null {
         seenMembers.add(win);
         return {
             win, out: m["out"] as string, ws: m["ws"] as string,
-            frame: (frame ?? null) as [number, number, number, number] | null,
         };
     });
     const parseScopeList = (

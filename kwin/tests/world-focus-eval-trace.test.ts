@@ -46,7 +46,7 @@ const focusRow = (id: string, target: string, rev: string, opts?: {
 
 const afterShownFor = (target: string, obs = "1"): Record<string, unknown> => ({
     op: "op-1", obs,
-    members: [{ win: target, out: "out", ws: "ws1", frame: null }],
+    members: [{ win: target, out: "out", ws: "ws1" }],
     views: [{ out: "out", ws: "ws1" }],
     selected: [{ out: "out", ws: "ws1" }],
     departing: [],

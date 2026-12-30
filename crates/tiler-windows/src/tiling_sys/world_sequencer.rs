@@ -1593,7 +1593,6 @@ mod tests {
                     win: WindowId(TARGET.to_owned()),
                     out: OutputId(OUT.to_owned()),
                     ws: WS.to_owned(),
-                    frame: None,
                 }],
                 views: vec![home.clone()],
                 selected: vec![home],

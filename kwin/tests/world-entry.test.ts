@@ -1355,7 +1355,7 @@ describe("world entry discovery and observation", () => {
             out: "out", ws: "wl-2", cmdSeq: "1",
             afterShown: {
                 op: "op-view-1", obs: "1",
-                members: [b, c].map((win) => ({ win, out: "out", ws: "wl-2", frame: [0, 0, 200, 200] })),
+                members: [b, c].map((win) => ({ win, out: "out", ws: "wl-2" })),
                 views: [{ out: "out", ws: "wl-2" }],
                 selected: [{ out: "out", ws: "wl-2" }],
                 departing: [{ out: "out", ws: "wl-1" }],
@@ -1426,7 +1426,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-2", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-2", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-2", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-2", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-2", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "mismatched view echo stops the focus setter");
             h.runTimers();
@@ -1481,7 +1481,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-3", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-3", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-3", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-3", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-3", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "unlisted activation stops focus");
             h.runTimers();
@@ -1517,7 +1517,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-6", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-6", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-6", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-6", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-6", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.currentDesktop.id, "ws2", "view switch actuates");
             assert.deepEqual(h.world.focused, ["win-b"], "exactly one core-target focus setter");
@@ -1549,7 +1549,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-7", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-7", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-7", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-7", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-7", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "rejected view echo stops the focus setter");
             h.runTimers();
@@ -1576,7 +1576,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-8", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-8", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-8", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-8", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-8", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "wrong-output echo stops the focus setter");
             h.runTimers();
@@ -1603,7 +1603,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-9", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-9", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-9", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-9", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-9", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "foreign activation stops the focus setter");
             h.runTimers();
@@ -1630,7 +1630,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-10", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-10", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-10", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-10", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-10", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "activation naming a non-foreground member stops the focus setter");
             h.runTimers();
@@ -1657,7 +1657,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-11", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-11", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-11", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-11", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-11", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "stale-lifetime activation stops the focus setter");
             h.runTimers();
@@ -1684,7 +1684,7 @@ describe("world entry discovery and observation", () => {
                 ],
                 outputs: [{ out: "out", view: "ws1", mode: "tiled", hold: "" }],
                 transfers: [{ op: "op-view-12", kind: "view", win: "", out: "out", ws: "wl-2", follow: false, held: false, cmdSeq: null, parent: null, detachedDestination: null }],
-                focusRequest: { kind: "window", id: "focus-view-12", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-12", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2", frame: [0, 0, 200, 200] }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
+                focusRequest: { kind: "window", id: "focus-view-12", target: "win-b", rev: "1", cause: "explicit-command", out: "out", ws: "wl-2", cmdSeq: "1", afterShown: { op: "op-view-12", obs: "1", members: [{ win: "win-b", out: "out", ws: "wl-2" }], views: [{ out: "out", ws: "wl-2" }], selected: [{ out: "out", ws: "wl-2" }], departing: [{ out: "out", ws: "wl-1" }] } },
             }));
             assert.equal(h.world.focused.length, 0, "post-echo home drift stops the focus setter");
             h.runTimers();

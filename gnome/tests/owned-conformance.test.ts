@@ -923,7 +923,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(mover?.out, "out-b");
             assert.equal(mover?.ws, flight.ws);
             const moverRow = reply1.windows.find((row) => row.win === "win-a");
-            assert.deepEqual(mover?.frame ?? null, moverRow?.frame ?? null, "frozen frame is the published destination frame");
+            assert.ok(moverRow?.frame != null, "published destination frame rides the window row");
             const liveWin = new FakeWindow(1, "App", { x: 0, y: 0, width: 800, height: 600 }, null);
             const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
             assert.equal(liveWin.monitor, 1);
@@ -941,14 +941,13 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             // Proven foreground at the destination completes the
             // binding: the request is spent exactly then, not
             // before. The fresh live rects still mismatch the
-            // frozen desired frames here (and remain mismatched);
+            // published destination frames here (and remain mismatched);
             // a readable live frame is the arrival requirement.
             const frozenFrames = new Map(
-                (request1?.afterShown?.members ?? []).flatMap((member) =>
-                    member.frame !== null && member.frame !== undefined
-                        ? [[member.win, member.frame] as const]
-                        : [],
-                ),
+                (request1?.afterShown?.members ?? []).flatMap((member) => {
+                    const row = reply1.windows.find((entry) => entry.win === member.win);
+                    return row?.frame != null ? [[member.win, row.frame] as const] : [];
+                }),
             );
             const arrivedBase = sendSnapshot("out-b", false, "win-a");
             assert.ok(
@@ -961,7 +960,7 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.notDeepEqual(
                 [moverFact.rect.x, moverFact.rect.y, moverFact.rect.w, moverFact.rect.h],
                 frozenMoverFrame,
-                "live rect still mismatches the frozen desired frame",
+                "live rect still mismatches the published destination frame",
             );
             const reply3 = await captureWith(client, arrivedBase, []);
             assert.equal(reply3.focusRequest ?? null, null, `request spent on proven destination foreground: ${JSON.stringify(reply3.focusRequest)}`);

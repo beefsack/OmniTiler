@@ -553,7 +553,6 @@ pub fn valid_reply_cases() -> Vec<(&'static str, DecodedReplyV4)> {
                             win: WindowId("win-a".to_owned()),
                             out: OutputId("out-a".to_owned()),
                             ws: "ws-a".to_owned(),
-                            frame: Some(rect(8, 8, 800, 600)),
                         }],
                         views: vec![AfterShownScope {
                             out: OutputId("out-a".to_owned()),

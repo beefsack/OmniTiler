@@ -220,7 +220,7 @@ function crossReply(rig: Rig, op: string, extra: Partial<WorldReply> = {}): Part
 
 // The envelope core actually emits for a same-output follow send
 // (real-broker probe): target at the destination, the mover as
-// the sole frozen member at its destination frame, no views, the
+// the sole frozen member at its destination scope, no views, the
 // source scope departing.
 function sameFollowRequest(rig: Rig, op: string): NonNullable<WorldReply["focusRequest"]> {
     const obs = String(rig.obsSeq);
@@ -228,7 +228,7 @@ function sameFollowRequest(rig: Rig, op: string): NonNullable<WorldReply["focusR
         kind: "window", id: "focus-send", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.outA, ws: WS_A2, cmdSeq: "7",
         afterShown: {
             op, obs,
-            members: [{ win: "71", out: rig.outA, ws: WS_A2, frame: liveFrame(rig.winP) }],
+            members: [{ win: "71", out: rig.outA, ws: WS_A2 }],
             views: [],
             selected: [{ out: rig.outA, ws: WS_A2 }],
             departing: [{ out: rig.outA, ws: WS_A }],
@@ -849,8 +849,8 @@ describe("owned send settlement", () => {
                 afterShown: {
                     op: "op-send-10", obs: String(rig.obsSeq),
                     members: [
-                        { win: "71", out: rig.outB, ws: WS_B, frame: CROSS_FRAME },
-                        { win: "73", out: rig.outB, ws: WS_B, frame: liveFrame(rig.winSolo) },
+                        { win: "71", out: rig.outB, ws: WS_B },
+                        { win: "73", out: rig.outB, ws: WS_B },
                     ],
                     views: [],
                     selected: [{ out: rig.outB, ws: WS_B }],

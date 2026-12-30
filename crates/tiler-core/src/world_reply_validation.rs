@@ -274,9 +274,6 @@ fn validate_after_shown_shapes(shown: &AfterShown) -> Result<()> {
         check_id(&member.win.0)?;
         check_id(&member.out.0)?;
         check_id(&member.ws)?;
-        if let Some(frame) = member.frame.as_ref() {
-            check_rect(frame)?;
-        }
     }
     for scope in &shown.views {
         check_id(&scope.out.0)?;

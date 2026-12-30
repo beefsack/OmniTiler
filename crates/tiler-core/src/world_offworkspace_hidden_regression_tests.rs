@@ -240,7 +240,12 @@ fn report_follow_arrival(
             .iter_mut()
             .find(|row| row.window == member.win)
             .unwrap_or_else(|| panic!("{} has an observed arrival fact", member.win.0));
-        if let Some(frame) = member.frame {
+        if let Some(frame) = issued
+            .windows
+            .iter()
+            .find(|row| row.lifetime == member.win)
+            .and_then(|row| row.effective_frame)
+        {
             window.rect = Some(frame);
         }
         let native = window

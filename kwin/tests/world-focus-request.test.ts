@@ -46,7 +46,7 @@ const focusRow = (id: string, target: string, rev: string, opts?: {
 // affected scopes. Views must sit inside selected.
 const afterShownFor = (target: string): Record<string, unknown> => ({
     op: "op-1", obs: "1",
-    members: [{ win: target, out: "out", ws: "ws1", frame: null }],
+    members: [{ win: target, out: "out", ws: "ws1" }],
     views: [{ out: "out", ws: "ws1" }],
     selected: [{ out: "out", ws: "ws1" }],
     departing: [],
@@ -507,6 +507,37 @@ describe("world retained focus request", () => {
         // The current record is untouched and unspent.
         assert.ok(state.isCurrentFocusRequest(reqA, "gen-1"));
         assert.equal(state.spendFocus("focus-a"), true);
+    });
+
+    it("layout-only reply (new rev, changed window frames, same envelope) accepts and stays current", () => {
+        const state = setupState();
+        const focus = focusRow("focus-lay", "win-c", "7", {
+            cause: "explicit-command", cmdSeq: "5", afterShown: afterShownFor("win-c"),
+        });
+        const windows = (frame: [number, number, number, number]): Record<string, unknown>[] => [
+            { ...winRow("win-a", "ws1"), frame },
+            winRow("win-c", "ws1"),
+        ];
+        const replyA = acceptParsed(replyText({ focusRequest: focus, windows: windows([0, 0, 100, 100]), rev: "7" }));
+        assert.deepEqual(state.acceptReply(replyA, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
+        const reqA = replyA.focusRequest;
+        assert.ok(reqA !== null);
+        assert.equal(state.observeFocusEnvelope(reqA, "gen-1"), "fresh");
+        assert.equal(state.spendFocus("focus-lay"), true);
+        // Layout-only change: the reply revision and a window frame
+        // target move; the retained focus envelope (and its frozen
+        // afterShown) is verbatim. The whole-envelope compare must
+        // not stale it, and the rev fence must admit the new reply.
+        assert.ok(state.beginCapture("req-1", null) !== null);
+        const replyB = acceptParsed(replyText({ focusRequest: focus, windows: windows([10, 10, 200, 200]), rev: "8" }));
+        assert.deepEqual(state.acceptReply(replyB, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
+        assert.equal(state.lastAcceptedRev, "8");
+        assert.deepEqual(replyB.windows.find((row) => row.win === "win-a")?.frame, [10, 10, 200, 200]);
+        const reqB = replyB.focusRequest;
+        assert.ok(reqB !== null);
+        assert.deepEqual(reqB.afterShown, reqA.afterShown);
+        assert.equal(state.observeFocusEnvelope(reqB, "gen-1"), "duplicate-spent");
+        assert.ok(state.isCurrentFocusRequest(reqB, "gen-1"));
     });
 
     it("foreign-generation envelopes refuse as stale", () => {

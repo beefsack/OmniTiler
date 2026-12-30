@@ -232,13 +232,12 @@ export type WorldInlineResult =
     | { outcome: "not-run" };
 export type WorldFocusCause =
     | "explicit-command" | "automatic-admission" | "focus-follows-cursor" | "positive-close";
-// One frozen afterShown member row: the required window lifetime, its
-// frozen logical home, and the required nullable final desire frame.
+// One frozen afterShown member row: the required window lifetime and
+// its frozen logical home.
 export interface WorldAfterShownMember {
     win: string;
     out: string;
     ws: string;
-    frame: [number, number, number, number] | null;
 }
 // One frozen afterShown scope row: the frozen logical home.
 export interface WorldAfterShownScope {

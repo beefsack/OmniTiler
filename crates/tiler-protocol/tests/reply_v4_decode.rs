@@ -2181,13 +2181,11 @@ fn v4_reply_writer_after_shown_duplicate_and_later_error_precedence() {
                     win: WindowId("win-a".to_owned()),
                     out: OutputId("out-a".to_owned()),
                     ws: "ws-a".to_owned(),
-                    frame: None,
                 },
                 AfterShownMember {
                     win: WindowId("win-a".to_owned()),
                     out: OutputId("out-a".to_owned()),
                     ws: "ws-a".to_owned(),
-                    frame: None,
                 },
             ],
             views: Vec::new(),

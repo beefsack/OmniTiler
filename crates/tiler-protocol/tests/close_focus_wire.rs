@@ -4,7 +4,8 @@
 
 use tiler_core::directional::{OutputId, WindowId};
 use tiler_core::world_report::{
-    AfterShown, AfterShownMember, AfterShownScope, FocusRequest, FocusRequestCause,
+    AfterShown, AfterShownMember, AfterShownScope, AuthorityScope, FocusRequest, FocusRequestCause,
+    RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
 };
 use tiler_core::world_report_v4_checks::{report_digest_v4, validate_report_v4_reason};
 use tiler_protocol::world_admission_sizing::{reply_upper_bound_v4, report_estimate_v4};
@@ -336,8 +337,7 @@ fn focus_request_aftershown_shape_uniqueness_and_bounds() {
     fn valid_value() -> serde_json::Value {
         serde_json::from_str(&reply_text("messages/reply-effect-focus.json")).expect("valid")
     }
-    // Required keys: every object key participates; only `afterShown`
-    // itself and member `frame` may be null.
+    // Every object key participates; only `afterShown` itself may be null.
     for key in ["op", "obs", "members", "views", "selected", "departing"] {
         let mut value = valid_value();
         value["focusRequest"]["afterShown"]
@@ -384,10 +384,11 @@ fn focus_request_aftershown_shape_uniqueness_and_bounds() {
         "unknown-field"
     );
     let mut value = valid_value();
-    value["focusRequest"]["afterShown"]["members"][0]["extra"] = serde_json::Value::Bool(true);
+    value["focusRequest"]["afterShown"]["members"][0]["frame"] =
+        serde_json::json!([8, 8, 800, 600]);
     assert_eq!(
         decode_reply_v4(&value.to_string())
-            .expect_err("unknown member key")
+            .expect_err("retired frame key is unknown")
             .kind,
         "unknown-field"
     );
@@ -438,22 +439,7 @@ fn focus_request_aftershown_shape_uniqueness_and_bounds() {
     let error = decode_reply_v4(&value.to_string()).expect_err("view needs selected");
     assert_eq!(error.kind, "snapshot-invalid");
     assert_eq!(error.message, "focus-view-not-selected");
-    // Null member frames waive equality and stay valid; empty arrays stay
-    // valid for ordinary explicit focus.
-    let mut value = valid_value();
-    value["focusRequest"]["afterShown"]["members"][0]["frame"] = serde_json::Value::Null;
-    let decoded = decode_reply_v4(&value.to_string()).expect("null frame decodes");
-    assert!(
-        decoded
-            .reply
-            .focus_request
-            .expect("lane")
-            .after_shown
-            .expect("shown")
-            .members[0]
-            .frame
-            .is_none()
-    );
+    // Empty arrays stay valid for ordinary explicit focus.
     let mut value = valid_value();
     value["focusRequest"]["afterShown"]["members"] = serde_json::json!([]);
     value["focusRequest"]["afterShown"]["views"] = serde_json::json!([]);
@@ -562,8 +548,7 @@ fn core_digest_and_sizing_cover_new_lanes() {
         "exact matches max-width pending bytes"
     );
     // An explicit request with frozen dependencies is exact too: one member
-    // with a null frame plus one view/selected scope and no departing
-    // scopes.
+    // plus one view/selected scope and no departing scopes.
     let mut projected = null_reply.clone();
     projected.reply.focus_request = Some(FocusRequest {
         id: "focus-1".to_owned(),
@@ -580,7 +565,6 @@ fn core_digest_and_sizing_cover_new_lanes() {
                 win: WindowId("win-a".to_owned()),
                 out: OutputId("out-a".to_owned()),
                 ws: "ws-a".to_owned(),
-                frame: None,
             }],
             views: vec![AfterShownScope {
                 out: OutputId("out-a".to_owned()),
@@ -629,7 +613,7 @@ fn focus_request_aftershown_member_cap_refuses_both_directions() {
     }
     let mut value = valid_value();
     let rows: Vec<serde_json::Value> = (0..10_001)
-        .map(|i| serde_json::json!({"win": format!("w-{i}"), "out": "o", "ws": "s", "frame": null}))
+        .map(|i| serde_json::json!({"win": format!("w-{i}"), "out": "o", "ws": "s"}))
         .collect();
     value["focusRequest"]["afterShown"]["members"] = serde_json::Value::Array(rows);
     let error = decode_reply_v4(&value.to_string()).expect_err("members over cap refuses");
@@ -650,7 +634,6 @@ fn focus_request_aftershown_member_cap_refuses_both_directions() {
             win: WindowId(format!("w-{i}")),
             out: OutputId("o".to_owned()),
             ws: "s".to_owned(),
-            frame: None,
         })
         .collect();
     let error = encode_reply_v4(&decoded).expect_err("writer caps members");
@@ -659,10 +642,7 @@ fn focus_request_aftershown_member_cap_refuses_both_directions() {
 }
 
 #[test]
-fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
-    // At-cap scope lanes stay valid with the exact/estimate/upper contrast;
-    // a within-cap max-width member projection exceeds the 4 MiB transport
-    // budget and refuses on encode even though every section cap passes.
+fn focus_request_aftershown_at_cap_round_trips_with_exact_size() {
     let base = decode_reply_v4(&reply_text("messages/reply-bootstrap.json")).expect("decodes");
     let report = decode_report_v4(&fixture_text("messages/report-foreground-known-bound.json"))
         .expect("report decodes")
@@ -695,7 +675,6 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
                 win: WindowId("win-a".to_owned()),
                 out: OutputId("out-a".to_owned()),
                 ws: "ws-a".to_owned(),
-                frame: None,
             }],
             views: scopes.clone(),
             selected: scopes.clone(),
@@ -714,7 +693,7 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
         reply_upper_bound_v4(&report, 0, 0, 0, 0, 0) >= wire.len(),
         "upper bound covers at-cap bytes"
     );
-    // Within-cap but over-bytes: 10_000 max-width members exceed 4 MiB.
+    // The maximum-width member set fits the reply budget.
     let long_out = "o".repeat(128);
     let long_ws = "s".repeat(128);
     let mut heavy = base.clone();
@@ -734,7 +713,6 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
                     win: WindowId(format!("w{i:0127}")),
                     out: OutputId(long_out.clone()),
                     ws: long_ws.clone(),
-                    frame: None,
                 })
                 .collect(),
             views: Vec::new(),
@@ -743,10 +721,28 @@ fn focus_request_aftershown_at_cap_exact_and_oversize_contrast() {
         }),
     });
     let exact = count_reply_v4(&heavy.reply).expect("protocol count succeeds");
-    assert!(
-        exact > WORLD_MAX_REPLY_BYTES,
-        "max-width capped projection exceeds the byte budget (exact {exact})"
+    let wire = encode_reply_v4(&heavy).expect("max-width capped projection encodes");
+    assert_eq!(wire.len(), exact);
+    assert_eq!(
+        decode_reply_v4(&wire).expect("max-width projection decodes"),
+        heavy
     );
-    let error = encode_reply_v4(&heavy).expect_err("over-byte projection refuses");
+    let padding_row = |i| RowDiagnostic {
+        scope: AuthorityScope::Output(OutputId(long_out.clone())),
+        row: RowDiagnosticLane::Window,
+        id: Some(format!("d{i:0127}")),
+        kind: RowDiagnosticKind::Unreadable,
+    };
+    heavy.reply.diagnostics.push(padding_row(0));
+    let padded = count_reply_v4(&heavy.reply).expect("protocol count succeeds");
+    // Each additional row costs as much as the first, plus its comma.
+    let extra = (WORLD_MAX_REPLY_BYTES + 1 - padded).div_ceil(padded - exact + 1);
+    heavy.reply.diagnostics.extend((1..=extra).map(padding_row));
+    assert!(
+        count_reply_v4(&heavy.reply).expect("protocol count succeeds") > WORLD_MAX_REPLY_BYTES,
+        "padded reply crosses the bound"
+    );
+    let error = encode_reply_v4(&heavy).expect_err("over-bound reply refuses");
     assert_eq!(error.kind, "snapshot-invalid");
+    assert_eq!(error.message, "encode-mismatch");
 }

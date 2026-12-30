@@ -53,16 +53,13 @@ impl FocusRequestCause {
     }
 }
 
-/// One frozen `afterShown` member row: the required window lifetime, its
-/// frozen logical home, and the required nullable final published desire
-/// frame (`None` waives frame equality, never the need for a readable
-/// live frame).
+/// One frozen `afterShown` member row: the required window lifetime and
+/// its frozen logical home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AfterShownMember {
     pub win: WindowId,
     pub out: OutputId,
     pub ws: String,
-    pub frame: Option<Rect>,
 }
 
 /// One frozen `afterShown` scope row: the frozen logical home.
@@ -74,7 +71,7 @@ pub struct AfterShownScope {
 
 /// Frozen selection dependencies for a selection-backed explicit focus
 /// request: the existing parent operation id, the quoted issuing
-/// observation counter, the required members with lifetime/home/frame,
+/// observation counter, the required members with lifetime/home,
 /// the native-view targets and the affected selected/departing scopes.
 /// A projection of existing selection state, not a new work id or a new
 /// selection policy. `None` on the request replaces `awaitShown:false`;

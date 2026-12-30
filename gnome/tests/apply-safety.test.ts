@@ -76,7 +76,7 @@ it("an unspent owned selection holds all departures, including the focused windo
         focusRequest: { kind: "window", id: "fx-owned", target: "310", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
             afterShown: {
                 op: "op-owned", obs: "1",
-                members: [{ win: "310", out: "o0", ws: "ws-a", frame: null }],
+                members: [{ win: "310", out: "o0", ws: "ws-a" }],
                 views: [{ out: "o0", ws: "ws-a" }],
                 selected: [{ out: "o0", ws: "ws-a" }],
                 departing: [{ out: "o0", ws: "ws-old" }],
@@ -150,7 +150,7 @@ function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection, early = tru
                 out: dir.targetOut, ws: dir.targetWs, cmdSeq: "1",
                 afterShown: {
                     op: `op-follow-${dir.seq}`, obs: "1",
-                    members: [{ win: String(dir.seq), out: "o-wrong", ws: dir.targetWs, frame: [RECT.x, RECT.y, RECT.w, RECT.h] }],
+                    members: [{ win: String(dir.seq), out: "o-wrong", ws: dir.targetWs }],
                     views: [{ out: dir.targetOut, ws: dir.targetWs }],
                     selected: [{ out: dir.targetOut, ws: dir.targetWs }],
                     departing: [{ out: dir.sourceOut, ws: dir.sourceWs }],
@@ -321,12 +321,12 @@ describe("guard 5: minimized hold rows never write frames", () => {
 });
 
 describe("guard 2 / F5: afterShown raw proof and deferred-resize settle", () => {
-    const afterShownReply = (seq: number, row: WorldReply["windows"][number], memberFrame: [number, number, number, number] | null): WorldReply =>
+    const afterShownReply = (seq: number, row: WorldReply["windows"][number]): WorldReply =>
         replyShell([row], {
             focusRequest: { kind: "window", id: "fx-arr", target: String(seq), rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
                 afterShown: {
                     op: "op-arr", obs: "1",
-                    members: [{ win: String(seq), out: "o0", ws: "ws-a", frame: memberFrame }],
+                    members: [{ win: String(seq), out: "o0", ws: "ws-a" }],
                     views: [{ out: "o0", ws: "ws-a" }],
                     selected: [{ out: "o0", ws: "ws-a" }],
                     departing: [],
@@ -337,7 +337,7 @@ describe("guard 2 / F5: afterShown raw proof and deferred-resize settle", () => 
     it("defers resize until shown, then focuses once the wrong-output arrival clears", () => {
         const { win, windows } = rig(140);
         const host = showingHost(windows);
-        const reply = afterShownReply(140, tileRow("140"), TARGET);
+        const reply = afterShownReply(140, tileRow("140"));
         const before = new Map([["140", observedFact("140", RECT)]]);
         let hidden = true;
         win.is_hidden = () => hidden;
@@ -384,7 +384,7 @@ describe("guard 2 / F5: afterShown raw proof and deferred-resize settle", () => 
     it("defers on a raw-hidden member even when the observed fact is not hidden", () => {
         const { win, windows } = rig(141);
         win.is_hidden = (): boolean => true;
-        const reply = afterShownReply(141, tileRow("141", { frame: null, frame_auth: "untouched" }), [RECT.x, RECT.y, RECT.w, RECT.h]);
+        const reply = afterShownReply(141, tileRow("141", { frame: null, frame_auth: "untouched" }));
         const outcome = applyWorldReply(showingHost(windows), reply, new Map([["141", observedFact("141", RECT)]]), false);
         assert.equal(outcome.focusFeedback, null);
         assert.equal(win.activated, false);
@@ -393,7 +393,7 @@ describe("guard 2 / F5: afterShown raw proof and deferred-resize settle", () => 
     it("settles a fullscreen resident on a readable frame with no fullscreen or frame writes", () => {
         const { win, windows } = rig(142);
         win.fullscreen = true;
-        const reply = afterShownReply(142, tileRow("142", { frame: null, frame_auth: "untouched" }), null);
+        const reply = afterShownReply(142, tileRow("142", { frame: null, frame_auth: "untouched" }));
         const outcome = applyWorldReply(showingHost(windows), reply, new Map([["142", observedFact("142", RECT, true)]]), false);
         assert.equal(win.activated, true);
         assert.equal(win.fullscreen, true);

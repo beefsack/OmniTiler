@@ -484,7 +484,6 @@ mod tests {
                 win: WindowId(format!("w-{i}")),
                 out: OutputId("o".to_owned()),
                 ws: "w".to_owned(),
-                frame: None,
             })
             .collect();
         reply.focus_request = Some(FocusRequest {

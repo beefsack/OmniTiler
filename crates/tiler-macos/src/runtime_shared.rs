@@ -525,7 +525,7 @@ pub(crate) struct DeferredSelectionFocus {
     pub workspace: String,
     /// Full frozen selection dependencies (projection of existing
     /// selection state: parent op, issuing observation, required
-    /// members with lifetime/home/frame, native-view targets and
+    /// members with lifetime/home, native-view targets and
     /// affected selected/departing scopes). Never reconstructed.
     pub after_shown: tiler_core::world_report::AfterShown,
     pub route: crate::focus_route::FocusRoute,

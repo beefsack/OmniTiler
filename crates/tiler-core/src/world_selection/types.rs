@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::{OutputId, WindowId};
-use crate::geometry::Rect;
 use crate::session::DomainKey;
 use crate::world_attempts::PropertyAttempt;
 use crate::world_report::{
@@ -103,15 +102,13 @@ pub(crate) struct SwitchMember {
     pub rev: u64,
 }
 /// One frozen arrival member: a controlled desired-shown window on the
-/// focus effect output with its retained logical home and final published
-/// desire frame, carried for the `afterShown` wire projection only;
-/// arrival readiness requires a readable live frame but never compares
-/// its value to this frame.
+/// focus effect output with its retained logical home, carried for the
+/// `afterShown` wire projection only; arrival readiness requires a
+/// readable live frame, never a frozen requested frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrozenArrivalMember {
     pub window: WindowId,
     pub home: DomainKey,
-    pub frame: Option<Rect>,
 }
 
 /// One retained active selection scope for one output: the selected and
@@ -287,7 +284,7 @@ impl RetainedSelection {
 impl RetainedSelection {
     /// Exact `afterShown` projection of this frozen binding: the existing
     /// parent operation and issuing observation, the frozen arrival members
-    /// with lifetime/home/frame, the frozen native view targets (host-owned
+    /// with lifetime/home, the frozen native view targets (host-owned
     /// only; native-free bindings carry empty `views`), and the frozen
     /// selected/departing scopes. No caps, no truncation, no row
     /// re-derivation: the frozen state is already exact. Departing scopes
@@ -303,7 +300,6 @@ impl RetainedSelection {
                 win: member.window.clone(),
                 out: member.home.output.clone(),
                 ws: member.home.workspace.0.clone(),
-                frame: member.frame,
             })
             .collect();
         // Native-free bindings obligate no native view: empty views.

@@ -257,9 +257,9 @@ impl StackingStorageDriver {
 /// state, bounded by the modeled watermark. Selection-backed requests
 /// (non-null `afterShown`) bracket the frozen member dependencies, never
 /// later reply rows; bare requests expand the current shown controlled
-/// members on the request output. Desired output/frame equality is checked
-/// against the reply row before dispatch, and frozen member output/frame
-/// equality against the frozen dependency; mismatch panics.
+/// members on the request output. Before dispatch, check desired outputs
+/// and frames against reply rows and frozen member outputs against their
+/// dependencies; mismatch panics.
 /// Synchronous accepted focus updates the modeled foreground first and
 /// the equality read decides the proof bit, never setter success alone.
 ///
@@ -1456,14 +1456,6 @@ impl VisibilityHostDriver {
                         "{sid} mismatched frozen member output for {}",
                         member.win.0
                     );
-                    if let Some(frame) = &member.frame {
-                        assert_eq!(
-                            member_native.frame,
-                            [frame.x, frame.y, frame.w, frame.h],
-                            "{sid} mismatched frozen member frame for {}",
-                            member.win.0
-                        );
-                    }
                     let before = post_show
                         .get(&member.win.0)
                         .expect("post-show snapshot")

@@ -411,8 +411,7 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
                     return notReady;
                 }
             }
-            // A readable live frame is necessary; it need not equal
-            // the frozen requested frame (a client may clamp it).
+            // A readable live frame is necessary.
             if (bracket.frame === null) {
                 return notReady;
             }

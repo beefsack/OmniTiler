@@ -2180,7 +2180,7 @@ describe("apply fences", () => {
             focusRequest: { kind: "window", id: "fx-2", target: "39", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
                 afterShown: {
                     op: "op-9", obs: "1",
-                    members: [{ win: "39", out: "o0", ws: "ws-a", frame: null }],
+                    members: [{ win: "39", out: "o0", ws: "ws-a" }],
                     views: [], selected: [], departing: [],
                 },
             },
@@ -2709,7 +2709,6 @@ describe("follow send view actuation", () => {
         homed?: boolean;
         outputsView?: string;
         activateThrows?: boolean;
-        memberFrame?: [number, number, number, number] | null;
         overview?: boolean;
         transferHeld?: boolean;
         transferRetired?: boolean;
@@ -2840,7 +2839,7 @@ describe("follow send view actuation", () => {
             focusRequest: { kind: "window", id: "focus-1745", target: "50", rev: "1745", cause: "explicit-command", out: "o-A", ws: "ws-a2", cmdSeq: "20",
                 afterShown: {
                     op: "op-20", obs: "1762",
-                    members: opts.afterShownMembers ?? [{ win: "50", out: "o-A", ws: "ws-a2", frame: opts.memberFrame === undefined ? null : opts.memberFrame }],
+                    members: opts.afterShownMembers ?? [{ win: "50", out: "o-A", ws: "ws-a2" }],
                     views: [{ out: "o-A", ws: "ws-a2" }],
                     selected: [{ out: "o-A", ws: "ws-a2" }],
                     departing: [{ out: "o-A", ws: "ws-a1" }],
@@ -2948,7 +2947,7 @@ describe("follow send view actuation", () => {
         const rig = followRig({ viewAlreadyThere: true, secondHomed: true });
         const after = rig.reply.focusRequest?.afterShown;
         assert.ok(after !== null && after !== undefined);
-        after.members = [{ win: "51", out: "o-A", ws: "ws-a2", frame: null }];
+        after.members = [{ win: "51", out: "o-A", ws: "ws-a2" }];
         const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(outcome.focusFeedback, null);
         assert.equal(rig.win.activated, false);
@@ -3042,8 +3041,8 @@ describe("follow send view actuation", () => {
             transferRetired: true,
             secondHomed: true,
             afterShownMembers: [
-                { win: "50", out: "o-A", ws: "ws-a2", frame: null },
-                { win: "51", out: "o-A", ws: "ws-a2", frame: null },
+                { win: "50", out: "o-A", ws: "ws-a2" },
+                { win: "51", out: "o-A", ws: "ws-a2" },
             ],
         });
         const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
@@ -3059,8 +3058,8 @@ describe("follow send view actuation", () => {
             transferRetired: true,
             secondHomed: false,
             afterShownMembers: [
-                { win: "50", out: "o-A", ws: "ws-a2", frame: null },
-                { win: "51", out: "o-A", ws: "ws-a2", frame: null },
+                { win: "50", out: "o-A", ws: "ws-a2" },
+                { win: "51", out: "o-A", ws: "ws-a2" },
             ],
         });
         const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
@@ -3439,7 +3438,7 @@ describe("follow send view actuation", () => {
             focusRequest: { kind: "window", id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b1", cmdSeq: "9",
                 afterShown: {
                     op: "op-9", obs: "1762",
-                    members: [{ win: "50", out: "o-B", ws: "ws-b1", frame: null }],
+                    members: [{ win: "50", out: "o-B", ws: "ws-b1" }],
                     views: [{ out: "o-B", ws: "ws-b1" }],
                     selected: [{ out: "o-B", ws: "ws-b1" }],
                     departing: [],
@@ -3487,7 +3486,7 @@ describe("follow send view actuation", () => {
             focusRequest: { kind: "window", id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b1", cmdSeq: "9",
                 afterShown: {
                     op: "op-9", obs: "1762",
-                    members: [{ win: "50", out: "o-B", ws: "ws-b1", frame: null }],
+                    members: [{ win: "50", out: "o-B", ws: "ws-b1" }],
                     views: [{ out: "o-B", ws: "ws-b1" }],
                     selected: [{ out: "o-B", ws: "ws-b1" }],
                     departing: [],
@@ -3623,7 +3622,7 @@ describe("follow send view actuation", () => {
             focusRequest: { kind: "window", id: "focus-9", target: "50", rev: "9", cause: "explicit-command", out: "o-B", ws: "ws-b2", cmdSeq: "9",
                 afterShown: {
                     op: "op-9", obs: "1762",
-                    members: [{ win: "50", out: "o-B", ws: "ws-b2", frame: null }],
+                    members: [{ win: "50", out: "o-B", ws: "ws-b2" }],
                     views: [{ out: "o-B", ws: "ws-b2" }],
                     selected: [{ out: "o-B", ws: "ws-b2" }],
                     departing: [],

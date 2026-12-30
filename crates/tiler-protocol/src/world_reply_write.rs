@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use tiler_core::bounds::{is_opaque_id, valid_carried_rect};
+use tiler_core::bounds::is_opaque_id;
 use tiler_core::geometry::Rect;
 use tiler_core::gesture::GestureSettled;
 use tiler_core::intent_data::encode_intent_data;
@@ -351,8 +351,7 @@ fn write_after_shown_v4<S: ReplySink>(shown: &Option<AfterShown>, sink: &mut S) 
             s.write_object(|m| {
                 m.field_str("win", &member.win.0)?;
                 m.field_str("out", &member.out.0)?;
-                m.field_str("ws", &member.ws)?;
-                m.field("frame", |s| write_opt_rect(s, &member.frame))
+                m.field_str("ws", &member.ws)
             })
         })?;
         obj.field_array("views", &shown.views, write_after_shown_scope_v4)?;
@@ -402,11 +401,6 @@ pub(crate) fn validate_focus_request_v4(request: &FocusRequest) -> Result<()> {
             check_reply_id(&member.win.0)?;
             check_reply_id(&member.out.0)?;
             check_reply_id(&member.ws)?;
-            if let Some(rect) = member.frame.as_ref()
-                && !valid_carried_rect(rect.x, rect.y, rect.w, rect.h)
-            {
-                return Err(unknown_value());
-            }
         }
         for scope in shown
             .views

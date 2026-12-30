@@ -746,7 +746,6 @@ fn staged_shapes() -> (Rig, FreshHost, FakeNative, StagedRig) {
             win: WindowId("w2".to_owned()),
             out: OutputId(rig.out.clone()),
             ws: ws2.clone(),
-            frame: Some(rect(0, 0, 800, 600)),
         }],
         views: Vec::new(),
         selected: vec![AfterShownScope {

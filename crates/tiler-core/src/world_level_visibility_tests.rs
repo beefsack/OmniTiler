@@ -5025,10 +5025,9 @@ fn cross_output_follow_freezes_mover_at_destination_and_spends_there() {
         .expect("mover frozen in the arrival snapshot");
     assert_eq!(mover.out.0, "out-b");
     assert_eq!(mover.ws, dest);
-    assert_eq!(
-        mover.frame,
-        row(&sent, "w1").effective_frame,
-        "frozen frame is the published destination frame"
+    assert!(
+        row(&sent, "w1").effective_frame.is_some(),
+        "mover publishes its destination frame"
     );
     // Arrival settles membership; the request survives while a
     // frozen arrival member is not yet shown.
@@ -5067,12 +5066,14 @@ fn cross_output_follow_freezes_mover_at_destination_and_spends_there() {
     );
     assert_eq!(pending.output.0, "out-b");
     assert_eq!(pending.workspace, dest);
-    // Proven foreground at the destination at the frozen frames
+    // Proven foreground at the destination at the published frames
     // spends the request.
     let mut w1 = sfact("w1", "out-b", 800);
     let mut w3 = sfact("w3", "out-b", 900);
     for member in &after.members {
-        let frame = member.frame.expect("frozen member frame");
+        let frame = row(&sent, &member.win.0)
+            .effective_frame
+            .expect("published member frame");
         match member.win.0.as_str() {
             "w1" => w1.rect = Some(frame),
             "w3" => w3.rect = Some(frame),

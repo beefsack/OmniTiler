@@ -1860,16 +1860,15 @@ v2 presentation relay are unchanged.
 | Record | Required keys | Types / nullability |
 | --- | --- | --- |
 | `AfterShown` | `op,obs,members,views,selected,departing` | Parent operation Id; issuing observation Counter; four non-null arrays. |
-| `members[]` | `win,out,ws,frame` | WindowId lifetime, OutputId, WorkspaceId, required nullable Rect. |
+| `members[]` | `win,out,ws` | WindowId lifetime, OutputId, WorkspaceId. |
 | `views[]`, `selected[]`, `departing[]` | `out,ws` | OutputId, WorkspaceId; non-null. |
 
 - All keys are required unless explicitly omitted, and objects are closed.
   Reject duplicate keys, member lifetimes, scope pairs and native-view outputs.
   View targets must occur in `selected`; the view target output is its own `out`.
-  Arrays may be empty. Existing Id, quoted-decimal Counter and Rect grammars apply.
-  Only `afterShown` itself and member `frame` may be null; whether or not member
-  `frame` is null, arrival requires a readable live frame, which need not equal
-  it. A non-null dependency requires
+  Arrays may be empty. Existing Id and quoted-decimal Counter grammars apply.
+  Only `afterShown` itself may be null. Arrival requires a readable live frame,
+  which need not match the layout. A non-null dependency requires
   `explicit-command`, and `cmdSeq` is non-null exactly for that cause.
 - `members` has at most 10,000 rows (the existing window-inventory cap);
   `views`, `selected` and `departing` each have at most 16 rows (the output cap).
@@ -2039,7 +2038,7 @@ v2 presentation relay are unchanged.
 - `afterShown:null` replaces ordinary `awaitShown:false`. Explicit selections
   and eligible follow/migration requests carry the existing parent operation
   and frozen application dependencies instead of `awaitShown:true`: issuing
-  observation, required members with lifetime/home/frame, native-view targets
+  observation, required members with their lifetimes and homes, native-view targets
   and affected selected/departing scopes. This is a projection of existing
   selection state, using the focus prerequisites in the Normative apply rule,
   not a new work id or wire field; a later snapshot

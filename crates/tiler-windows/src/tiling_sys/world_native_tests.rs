@@ -1597,7 +1597,6 @@ fn fx_reply(out: &str, ws: &str, id: &str, target: &str) -> tiler_core::world_re
                 win: WindowId(target.to_owned()),
                 out: OutputId(out.to_owned()),
                 ws: ws.to_owned(),
-                frame: None,
             }],
             views: vec![AfterShownScope {
                 out: OutputId(out.to_owned()),

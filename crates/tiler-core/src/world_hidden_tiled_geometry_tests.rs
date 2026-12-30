@@ -291,19 +291,11 @@ fn owned_follow_freezes_the_tile_for_known_hidden_destination_peers() {
             .as_ref()
             .expect("send-follow issues focus");
         let members = &focus.after_shown.as_ref().expect("frozen arrival").members;
-        let mover = members
-            .iter()
-            .find(|m| m.win.0 == "mover")
-            .expect("mover frozen");
+        assert!(members.iter().any(|m| m.win.0 == "mover"), "mover frozen");
         assert_eq!(
-            mover.frame,
             row(&issue, "mover").effective_frame,
-            "issuing reply agrees with itself"
-        );
-        assert_eq!(
-            mover.frame,
             row(&reveal, "mover").effective_frame,
-            "settled={settled}: reveal of known tiled peers alone must not invalidate the mover's frozen tile",
+            "settled={settled}: reveal of known tiled peers alone must not invalidate the mover's tile",
         );
     }
 }
@@ -434,23 +426,15 @@ fn hidden_workspace_preserves_order_nested_shape_and_ratios_across_send() {
                 .focus_request
                 .as_ref()
                 .expect("send-follow issues focus");
-            let frozen = focus
-                .after_shown
-                .as_ref()
-                .expect("frozen arrival")
-                .members
-                .iter()
-                .find(|m| m.win.0 == "mover")
-                .expect("mover frozen");
-            assert_eq!(
-                frozen.frame,
-                row(&issue, "mover").effective_frame,
-                "follow: frozen mover tile matches issuing reply"
+            let frozen_members = &focus.after_shown.as_ref().expect("frozen arrival").members;
+            assert!(
+                frozen_members.iter().any(|m| m.win.0 == "mover"),
+                "mover frozen"
             );
             assert_eq!(
-                frozen.frame,
+                row(&issue, "mover").effective_frame,
                 row(&reveal, "mover").effective_frame,
-                "follow: frozen mover tile survives reveal unchanged"
+                "follow: mover tile survives reveal unchanged"
             );
         }
         // Untouched leaves keep their exact pre-hide tiles despite the
@@ -516,8 +500,8 @@ fn suppressed_tiled_leaves_publish_no_frame_and_freeze_null_on_select() {
         "hidden-tiled-only workspace is not retired while suppressed"
     );
 
-    // Plain select of the hidden destination: frozen arrival frames
-    // for suppressed peers are null (waived), never a stale tile.
+    // Plain select of the hidden destination: suppressed peers still
+    // freeze in the arrival snapshot, never with a stale tile.
     let select = accepted(
         &mut h.engine,
         &report(
@@ -539,14 +523,11 @@ fn suppressed_tiled_leaves_publish_no_frame_and_freeze_null_on_select() {
         .after_shown
         .as_ref()
         .expect("frozen arrival present");
-    for member in &shown.members {
-        if ["peer1", "peer2", "peer3"].contains(&member.win.0.as_str()) {
-            assert_eq!(
-                member.frame, None,
-                "{} freezes null while suppressed",
-                member.win.0
-            );
-        }
+    for peer in ["peer1", "peer2", "peer3"] {
+        assert!(
+            shown.members.iter().any(|member| member.win.0 == peer),
+            "{peer} freezes while suppressed"
+        );
     }
     // Wake on reveal: frames publish immediately as Controlled (no
     // burst/clamp pollution carried from the suppressed period) and
@@ -831,10 +812,11 @@ fn partial_reveal_visible_only_consumers_ignore_still_hidden_tiles() {
         .after_shown
         .as_ref()
         .expect("frozen arrival present");
-    for member in &shown.members {
-        if ["peer2", "peer3"].contains(&member.win.0.as_str()) {
-            assert_eq!(member.frame, None, "{} still freezes null", member.win.0);
-        }
+    for peer in ["peer2", "peer3"] {
+        assert!(
+            shown.members.iter().any(|member| member.win.0 == peer),
+            "{peer} still freezes while suppressed"
+        );
     }
     // Directional focus from the revealed tile must not land on a
     // still-hidden tile, and a directional command naming a hidden
@@ -2277,21 +2259,22 @@ fn assert_matched_exact(
         "follow={follow}: no capacity float at issue"
     );
     if follow {
-        let frozen = issue
+        let frozen_members = &issue
             .focus_request
             .as_ref()
             .expect("follow focus")
             .after_shown
             .as_ref()
             .expect("frozen arrival")
-            .members
-            .iter()
-            .find(|m| m.win.0 == "cal")
-            .expect("cal frozen");
+            .members;
+        assert!(
+            frozen_members.iter().any(|m| m.win.0 == "cal"),
+            "cal frozen"
+        );
         assert_eq!(
-            frozen.frame,
+            row(issue, "cal").effective_frame,
             Some(cal_frame),
-            "follow: frozen cal tile matches issuing reply"
+            "follow: cal tile matches issuing reply"
         );
     }
     // Visible-tree oracle: exact live reveal frames for every tile.

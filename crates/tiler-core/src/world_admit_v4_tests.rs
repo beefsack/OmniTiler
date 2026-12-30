@@ -1359,7 +1359,6 @@ fn after_shown_members(count: usize) -> Vec<AfterShownMember> {
             win: WindowId(format!("win-{i}")),
             out: OutputId("out-a".to_owned()),
             ws: "ws-a".to_owned(),
-            frame: None,
         })
         .collect()
 }

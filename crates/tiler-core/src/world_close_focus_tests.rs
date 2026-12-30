@@ -5286,7 +5286,6 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
             members: vec![FrozenArrivalMember {
                 window: target.clone(),
                 home: destination.clone(),
-                frame: Some(frame),
             }],
             switch_members: Vec::new(),
             switch_evidence: std::collections::BTreeMap::new(),
@@ -5315,7 +5314,6 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
                 win: target.clone(),
                 out: output.clone(),
                 ws: "ws-2".to_owned(),
-                frame: Some(frame),
             }],
             views: Vec::new(),
             selected: Vec::new(),

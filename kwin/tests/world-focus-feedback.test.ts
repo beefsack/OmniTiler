@@ -42,14 +42,14 @@ const focusReqRow = (id: string, target: string, opts?: {
 // Frozen selection dependencies for one explicit-command request: the
 // existing parent operation, the issuing observation counter, and the
 // affected scopes. Views must sit inside selected.
-const afterShownFor = (members: Array<{ win: string; frame: [number, number, number, number] | null }>, opts?: {
+const afterShownFor = (members: Array<{ win: string }>, opts?: {
     op?: string; obs?: string; views?: Array<{ out: string; ws: string }>;
     selected?: Array<{ out: string; ws: string }>; departing?: Array<{ out: string; ws: string }>;
 }): Record<string, unknown> => {
     const selected = opts?.selected ?? [{ out: "out", ws: "ws1" }];
     return {
         op: opts?.op ?? "op-1", obs: opts?.obs ?? "1",
-        members: members.map((m) => ({ win: m.win, out: "out", ws: "ws1", frame: m.frame })),
+        members: members.map((m) => ({ win: m.win, out: "out", ws: "ws1" })),
         views: opts?.views ?? [{ out: "out", ws: "ws1" }],
         selected,
         departing: opts?.departing ?? [],
@@ -381,7 +381,7 @@ describe("world focus feedback rows", () => {
         const state = setupState();
         const reply = acceptParsed(state, replyText({
             focusRequest: focusReqRow("focus-1", "win-b", {
-                cause: "explicit-command", afterShown: afterShownFor([{ win: "win-b", frame: null }]),
+                cause: "explicit-command", afterShown: afterShownFor([{ win: "win-b" }]),
             }),
         }));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
@@ -410,7 +410,7 @@ describe("world focus feedback rows", () => {
         const state = setupState();
         const reply = acceptParsed(state, replyText({
             focusRequest: focusReqRow("focus-1", "win-b", {
-                cause: "explicit-command", afterShown: afterShownFor([{ win: "win-b", frame: null }]),
+                cause: "explicit-command", afterShown: afterShownFor([{ win: "win-b" }]),
             }),
             workspaces: [wsBindRow("ws1")],
         }));
@@ -506,7 +506,7 @@ describe("world focus feedback rows", () => {
         // current local watermark, the clock the broker epoch.
         const reply = acceptParsed(state, replyText({
             focusRequest: focusReqRow("focus-1", "win-b", {
-                cause: "explicit-command", afterShown: afterShownFor([{ win: "win-b", frame: null }]),
+                cause: "explicit-command", afterShown: afterShownFor([{ win: "win-b" }]),
             }),
             workspaces: [wsBindRow("ws1")],
             obs: "100",
@@ -976,8 +976,8 @@ describe("world selection readiness", () => {
         // is not a frozen member, so it never samples.
         const state = setupState();
         const reply = acceptParsed(state, readyReply(afterShownFor([
-            { win: "win-b", frame: null },
-            { win: "win-extra", frame: null },
+            { win: "win-b" },
+            { win: "win-extra" },
         ])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
@@ -1000,7 +1000,7 @@ describe("world selection readiness", () => {
             const destination = { out: "out", ws: "ws2" };
             const frozen = {
                 ...afterShownFor([], { views: [destination], selected: [destination] }),
-                members: [{ ...destination, win: "win-b", frame: null }],
+                members: [{ ...destination, win: "win-b" }],
             };
             const reply = acceptParsed(state, replyText({
                 focusRequest: {
@@ -1046,16 +1046,16 @@ describe("world selection readiness", () => {
         });
     }
 
-    it("withholds on an unreadable live frame for a null frozen frame, resumes once readable", () => {
+    it("withholds on an unreadable live frame, resumes once readable", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
         const fg: FgModel = { current: "win-a" };
         const calls: string[] = [];
-        // A null frozen frame waives equality but still requires a
-        // readable live frame: no observed rect at all defers unspent.
+        // Readiness requires a readable live frame: no observed rect
+        // at all defers unspent.
         const dark = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls, { rect: null }));
         assert.equal(dark.effects, 0);
         assert.deepEqual(calls, []);
@@ -1067,22 +1067,21 @@ describe("world selection readiness", () => {
         assert.equal(state.focusFeedbacksForReport().length, 1);
     });
 
-    it("releases on a mismatched frozen frame, still withholding on an independent unshown view", () => {
+    it("releases on a readable live frame, still withholding on an independent unshown view", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: [10, 10, 200, 200] }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
         const fg: FgModel = { current: "win-a" };
         const calls: string[] = [];
-        // The live frame (0,0,100,100) never equals the frozen frame, but
-        // that alone must not withhold: an independent necessary
-        // condition (the frozen view not live) still defers unspent.
+        // An independent necessary condition (the frozen view not
+        // live) still defers unspent even with a readable live frame.
         const hidden = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls, { view: null }));
         assert.equal(hidden.effects, 0, "unshown frozen view defers, never refuses");
         assert.deepEqual(calls, []);
         assert.deepEqual(state.focusFeedbacksForReport(), []);
-        // Once the view shows, the mismatched frozen frame releases.
+        // Once the view shows, the readable live frame releases.
         const shown = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls));
         assert.equal(shown.effects, 1);
         assert.deepEqual(calls, ["win-b"]);
@@ -1093,7 +1092,7 @@ describe("world selection readiness", () => {
 
     it("withholds while a frozen view is not live, resumes once it shows", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
@@ -1112,7 +1111,7 @@ describe("world selection readiness", () => {
     it("withholds while a frozen member sits in a departing scope", () => {
         const state = setupState();
         const reply = acceptParsed(state, readyReply(afterShownFor(
-            [{ win: "win-b", frame: null }],
+            [{ win: "win-b" }],
             { departing: [{ out: "out", ws: "ws1" }] },
         )));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
@@ -1128,7 +1127,7 @@ describe("world selection readiness", () => {
 
     it("withholds on an unbound frozen scope, resumes once the binding lands", () => {
         const state = setupState();
-        const frozen = afterShownFor([{ win: "win-b", frame: null }]);
+        const frozen = afterShownFor([{ win: "win-b" }]);
         const reply = acceptParsed(state, readyReply(frozen, "1", []));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
@@ -1156,7 +1155,7 @@ describe("world selection readiness", () => {
 
     it("withholds on a minimized frozen member, resumes once shown", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
@@ -1176,7 +1175,7 @@ describe("world selection readiness", () => {
 
     it("withholds on a host-hidden frozen member, resumes once shown", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
@@ -1196,7 +1195,7 @@ describe("world selection readiness", () => {
 
     it("withholds on visible-false without minimized or host-hidden flags", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
@@ -1218,7 +1217,7 @@ describe("world selection readiness", () => {
 
     it("withholds on an unreadable shown witness, resumes once proven", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
@@ -1239,8 +1238,8 @@ describe("world selection readiness", () => {
     it("withholds when a frozen member is absent from the native inventory", () => {
         const state = setupState();
         const reply = acceptParsed(state, readyReply(afterShownFor([
-            { win: "win-b", frame: null },
-            { win: "win-extra", frame: null },
+            { win: "win-b" },
+            { win: "win-extra" },
         ])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
@@ -1266,7 +1265,7 @@ describe("world selection readiness", () => {
     it("defers below the issuing watermark", () => {
         const state = setupState();
         const reply = acceptParsed(state, readyReply(
-            afterShownFor([{ win: "win-b", frame: null }], { obs: "5" }),
+            afterShownFor([{ win: "win-b" }], { obs: "5" }),
         ));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
@@ -1283,7 +1282,7 @@ describe("world selection readiness", () => {
 
     it("null envelope cancels unstarted readiness; a newer id then adopts once", () => {
         const state = setupState();
-        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: null }])));
+        const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b" }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
         const refMap = readyRefs();
         const observation = readyObs(refMap, ["win-b"]);
@@ -1304,7 +1303,7 @@ describe("world selection readiness", () => {
         const newer = acceptParsed(state, replyText({
             focusRequest: focusReqRow("focus-9", "win-b", {
                 cause: "explicit-command", rev: "9", cmdSeq: "9",
-                afterShown: afterShownFor([{ win: "win-b", frame: null }]),
+                afterShown: afterShownFor([{ win: "win-b" }]),
             }),
             workspaces: [wsBindRow("ws1")],
             rev: "3",

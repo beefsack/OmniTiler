@@ -843,7 +843,7 @@ describe("world retained focus requests genuine producer", () => {
                 expectArrival: true,
                 extraFocusChecks: (issued, latest) => {
                     const after = issued.afterShown as {
-                        members: Array<{ win: string; out: string; ws: string; frame: [number, number, number, number] | null }>;
+                        members: Array<{ win: string; out: string; ws: string }>;
                         views: Array<{ out: string; ws: string }>;
                         selected: Array<{ out: string; ws: string }>;
                         departing: Array<{ out: string; ws: string }>;

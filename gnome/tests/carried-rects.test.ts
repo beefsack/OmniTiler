@@ -131,7 +131,7 @@ describe("F6 carried rects: GNOME producer lanes", () => {
             focusRequest: { kind: "window", id: "fx-f6", target: "605", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
                 afterShown: {
                     op: "op-f6-arr", obs: "1",
-                    members: [{ win: "605", out: "o0", ws: "ws-a", frame: null }],
+                    members: [{ win: "605", out: "o0", ws: "ws-a" }],
                     views: [{ out: "o0", ws: "ws-a" }],
                     selected: [{ out: "o0", ws: "ws-a" }],
                     departing: [],
@@ -149,7 +149,7 @@ describe("F6 carried rects: GNOME producer lanes", () => {
             restore();
         }
         assert.equal(feedback, null,
-            "a null frozen frame proves only on a carried live frame; zero must defer, never ride");
+            "readiness proves only on a carried live frame; zero must defer, never ride");
     });
 
     it("offers no gesture ingress row for an uncarried grab-start frame", () => {

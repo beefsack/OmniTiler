@@ -6736,6 +6736,46 @@ mod trailing_join_tests {
             hints: WindowSizeHints::none(),
         }
     }
+    /// Produced-layout frame first, else the retained observed frame.
+    fn desired_or_observed_frame(
+        by_window: &BTreeMap<String, (i32, i32, i32, i32)>,
+        retained: &RetainedCore,
+        pid: u32,
+        wid: u32,
+        window: &str,
+    ) -> Option<(i32, i32, i32, i32)> {
+        by_window.get(window).copied().or_else(|| {
+            retained
+                .apps
+                .get(&pid)
+                .and_then(|app| app.roster.get(&wid))
+                .and_then(|entry| entry.observed)
+                .map(|live| (live.x, live.y, live.w, live.h))
+        })
+    }
+
+    /// Retained observed frame first, else the latest desired frame.
+    fn observed_or_desired_frame(
+        shared: &Mutex<Shared>,
+        retained: &RetainedCore,
+        pid: u32,
+        wid: u32,
+        window: &str,
+    ) -> Option<(i32, i32, i32, i32)> {
+        retained
+            .apps
+            .get(&pid)
+            .and_then(|app| app.roster.get(&wid))
+            .and_then(|entry| entry.observed)
+            .map(|live| (live.x, live.y, live.w, live.h))
+            .or_else(|| {
+                lock_shared(shared)
+                    .last_desired
+                    .iter()
+                    .find(|row| row.window == window)
+                    .map(|row| (row.x, row.y, row.w, row.h))
+            })
+    }
 
     /// Retained truth with window B homed to space-277 (occupied
     /// trailing) so the core mints a pending token on the trailing
@@ -8337,11 +8377,9 @@ mod trailing_join_tests {
                         crate::workspace_select::parse_native_binding(binding.as_str())
                     })
                     .expect("latest publishes the live member binding");
-                let (x, y, w, h) = by_window
-                    .get(&member.win.0)
-                    .copied()
-                    .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
-                    .expect("produced layout carries the frozen geometry");
+                let (x, y, w, h) =
+                    desired_or_observed_frame(&by_window, &retained, mpid, mwid, &member.win.0)
+                        .expect("produced layout carries the frozen geometry");
                 per_pid
                     .entry(mpid)
                     .or_default()
@@ -8465,13 +8503,7 @@ mod trailing_join_tests {
                 .and_then(|ws| ws.native_binding.clone())
                 .and_then(|binding| crate::workspace_select::parse_native_binding(binding.as_str()))
                 .expect("latest publishes the live member binding");
-            let frame = retained
-                .apps
-                .get(&mpid)
-                .and_then(|app| app.roster.get(&mwid))
-                .and_then(|entry| entry.observed)
-                .map(|live| (live.x, live.y, live.w, live.h))
-                .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
+            let frame = observed_or_desired_frame(&shared, &retained, mpid, mwid, &member.win.0)
                 .expect("frozen member has readable live geometry");
             reads.push(crate::runtime_types::BracketRead {
                 wid: mwid,
@@ -8748,11 +8780,9 @@ mod trailing_join_tests {
                         crate::workspace_select::parse_native_binding(binding.as_str())
                     })
                     .expect("latest publishes the live member binding");
-                let (x, y, w, h) = by_window
-                    .get(&member.win.0)
-                    .copied()
-                    .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
-                    .expect("frozen member has readable live geometry");
+                let (x, y, w, h) =
+                    desired_or_observed_frame(&by_window, &retained, mpid, mwid, &member.win.0)
+                        .expect("frozen member has readable live geometry");
                 windows.push(crate::runtime::ObservedWindow {
                     wid: mwid,
                     x,
@@ -9163,11 +9193,9 @@ mod trailing_join_tests {
                         crate::workspace_select::parse_native_binding(binding.as_str())
                     })
                     .expect("latest publishes the live member binding");
-                let (x, y, w, h) = by_window
-                    .get(&member.win.0)
-                    .copied()
-                    .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
-                    .expect("produced layout carries the frozen geometry");
+                let (x, y, w, h) =
+                    desired_or_observed_frame(&by_window, &retained, mpid, mwid, &member.win.0)
+                        .expect("produced layout carries the frozen geometry");
                 per_pid
                     .entry(mpid)
                     .or_default()
@@ -9295,13 +9323,7 @@ mod trailing_join_tests {
                 .and_then(|ws| ws.native_binding.clone())
                 .and_then(|binding| crate::workspace_select::parse_native_binding(binding.as_str()))
                 .expect("latest publishes the live member binding");
-            let frame = retained
-                .apps
-                .get(&mpid)
-                .and_then(|app| app.roster.get(&mwid))
-                .and_then(|entry| entry.observed)
-                .map(|live| (live.x, live.y, live.w, live.h))
-                .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
+            let frame = observed_or_desired_frame(&shared, &retained, mpid, mwid, &member.win.0)
                 .expect("converged roster carries the frozen geometry");
             reads.push(crate::runtime_types::BracketRead {
                 wid: mwid,
@@ -9564,11 +9586,9 @@ mod trailing_join_tests {
                         crate::workspace_select::parse_native_binding(binding.as_str())
                     })
                     .expect("latest publishes the live member binding");
-                let (x, y, w, h) = by_window
-                    .get(&member.win.0)
-                    .copied()
-                    .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
-                    .expect("frozen member has readable live geometry");
+                let (x, y, w, h) =
+                    desired_or_observed_frame(&by_window, &retained, mpid, mwid, &member.win.0)
+                        .expect("frozen member has readable live geometry");
                 windows.push(crate::runtime::ObservedWindow {
                     wid: mwid,
                     x,
@@ -9755,11 +9775,9 @@ mod trailing_join_tests {
                         crate::workspace_select::parse_native_binding(binding.as_str())
                     })
                     .expect("latest publishes the live member binding");
-                let (x, y, w, h) = by_window
-                    .get(&member.win.0)
-                    .copied()
-                    .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
-                    .expect("produced layout carries the frozen geometry");
+                let (x, y, w, h) =
+                    desired_or_observed_frame(&by_window, &retained, mpid, mwid, &member.win.0)
+                        .expect("produced layout carries the frozen geometry");
                 per_pid
                     .entry(mpid)
                     .or_default()
@@ -10123,13 +10141,7 @@ mod trailing_join_tests {
                 .and_then(|ws| ws.native_binding.clone())
                 .and_then(|binding| crate::workspace_select::parse_native_binding(binding.as_str()))
                 .expect("latest publishes the live member binding");
-            let frame = retained
-                .apps
-                .get(&mpid)
-                .and_then(|app| app.roster.get(&mwid))
-                .and_then(|entry| entry.observed)
-                .map(|live| (live.x, live.y, live.w, live.h))
-                .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
+            let frame = observed_or_desired_frame(&shared, &retained, mpid, mwid, &member.win.0)
                 .expect("frozen member has readable live geometry");
             reads.push(crate::runtime_types::BracketRead {
                 wid: mwid,
@@ -10391,11 +10403,9 @@ mod trailing_join_tests {
                         crate::workspace_select::parse_native_binding(binding.as_str())
                     })
                     .expect("latest publishes the live member binding");
-                let (x, y, w, h) = by_window
-                    .get(&member.win.0)
-                    .copied()
-                    .or_else(|| member.frame.map(|rect| (rect.x, rect.y, rect.w, rect.h)))
-                    .expect("frozen member has readable live geometry");
+                let (x, y, w, h) =
+                    desired_or_observed_frame(&by_window, &retained, mpid, mwid, &member.win.0)
+                        .expect("frozen member has readable live geometry");
                 windows.push(crate::runtime::ObservedWindow {
                     wid: mwid,
                     x,

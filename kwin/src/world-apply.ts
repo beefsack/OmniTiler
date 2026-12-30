@@ -2781,9 +2781,8 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
     // member proves nothing and defers), bracket with a live home still
     // naming the frozen scope (translated through the reply's live
     // workspace bindings; an unbound scope never proves, never a
-    // literal fallback) and a readable live frame (its geometry need
-    // not equal the frozen member frame: no observed rect at all
-    // defers). Both bracket visibility
+    // literal fallback) and a readable live frame (no observed rect
+    // at all defers). Both bracket visibility
     // samples must prove the frozen shown state: a bound lifetime, no
     // minimized/hostHidden flag, and a positive shown witness (an
     // invisible, minimized, host-hidden, or unreadable member, or a

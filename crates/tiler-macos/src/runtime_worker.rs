@@ -899,7 +899,7 @@ pub(crate) fn close_arrival_brackets(
             continue;
         }
         // A readable live frame is necessary; its value need not equal
-        // the frozen requested frame (a client may clamp it).
+        // a requested frame (a client may clamp it).
         if cap.frame.is_none() {
             continue;
         }
@@ -2680,7 +2680,6 @@ mod arrival_capture_dedupe_tests {
             win: WindowId("4242_7".to_owned()),
             out: out.clone(),
             ws: "ws-a".to_owned(),
-            frame: None,
         };
         let scope = AfterShownScope {
             out: out.clone(),

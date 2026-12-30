@@ -1952,7 +1952,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             const winA = emptyReport.windows[0];
             assert.ok(winA !== undefined);
             const landedFrame: [number, number, number, number] =
-                member.frame ?? [SECONDARY_FULL.x, SECONDARY_FULL.y, winA.rectV4.w, winA.rectV4.h];
+                [SECONDARY_FULL.x, SECONDARY_FULL.y, winA.rectV4.w, winA.rectV4.h];
             const landedWindow = {
                 ...winA,
                 out: "out-b",
@@ -2042,7 +2042,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 hostHidden: false,
             };
             const bracketFrame: [number, number, number, number] =
-                landedRow?.frame ?? member.frame ?? landedFrame;
+                landedRow?.frame ?? landedFrame;
             const arrived = twoOutputReport(landedNative, {
                 windows: [landedWindow],
                 focusedGlobal: "",

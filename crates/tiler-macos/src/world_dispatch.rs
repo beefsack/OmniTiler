@@ -4457,8 +4457,8 @@ pub(crate) fn proven_stamp_live(guard: &Shared, stamp: &ProvenArrivalStamp) -> b
 /// Frozen arrival-set proof for one bound selection intent: every frozen
 /// member must still home to its frozen scope, stay live/rostered/
 /// unhidden/unexcluded, sit under a non-held workspace row, and carry a
-/// readable latest roster-observed live frame (its value need not equal
-/// the frozen requested frame; no observed rect at all still defers). The
+/// readable latest roster-observed live frame (its value is never
+/// compared to a requested frame; no observed rect at all still defers). The
 /// roster observed rect is the identity-bound live frame source — never
 /// the reply's desired rows (no `WindowDesire` output/workspace/frame
 /// reads: later rows are never validity requirements) — but readability
@@ -4543,7 +4543,7 @@ fn frozen_members_proof(
         if entry.observed.is_none() {
             // No readable live rect only proves not-ready (a stale
             // capture may resolve later), never refusal; a readable
-            // frame need not equal the frozen requested frame.
+            // frame's value is never compared to a requested frame.
             not_ready = true;
         }
         let held = reply
@@ -4558,7 +4558,7 @@ fn frozen_members_proof(
         // current capture (exact tuple, watermark, revision, lifetime, no
         // invalidation) with shown before/after legs, a singleton home
         // matching this member's live binding SID, and a readable live
-        // frame (its value need not equal the frozen requested frame).
+        // frame (its value is never compared to a requested frame).
         // One missing or stale capture defers, never refuses.
         {
             let guard = lock_shared(shared);
@@ -9349,13 +9349,11 @@ mod tests {
                     win: close_target(7),
                     out: output(),
                     ws: "ws-a".to_owned(),
-                    frame: None,
                 },
                 tiler_core::world_report::AfterShownMember {
                     win: tiler_core::directional::WindowId(format!("{PEER_PID}_{PEER_WID}")),
                     out: output(),
                     ws: "ws-a".to_owned(),
-                    frame: None,
                 },
             ],
             views: vec![tiler_core::world_report::AfterShownScope {
@@ -9637,9 +9635,9 @@ mod tests {
     }
 
     #[test]
-    fn null_frozen_frame_unreadable_defers_then_readable_recovers_same_request() {
-        // Null frozen frame waives equality but never readability: a null
-        // live frame defers with no setter and no feedback. A newer
+    fn unreadable_live_frame_defers_then_readable_recovers_same_request() {
+        // Readability is never waived: an unreadable live frame defers
+        // with no setter and no feedback. A newer
         // observation then permits one fresh readable capture under the same
         // immutable request tuple, which recovers and releases exactly once.
         let (mut session, mut retained, shared, focus_queue, mut reply) =
@@ -9750,9 +9748,7 @@ mod tests {
 
     #[test]
     fn mismatched_readable_live_frame_releases_same_request() {
-        // The frozen frame is exact but the live frame disagrees: a readable
-        // live frame need not equal the frozen requested frame, so the
-        // proven capture releases the same request exactly once.
+        // A readable live frame proves arrival and releases the request once.
         let (mut session, mut retained, shared, focus_queue, mut reply) =
             strict_bind_parts_for("focus-3", 3, 3, "op-3");
         let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
@@ -9761,14 +9757,6 @@ mod tests {
             lock_shared(&shared).native_context = Some(Arc::clone(&ctx));
             lock_shared(&shared).native_cell.store(Some(ctx));
         }
-        let req = reply.focus_request.as_mut().expect("request");
-        let after = req.after_shown.as_mut().expect("after");
-        after.members[0].frame = Some(tiler_core::geometry::Rect {
-            x: 10,
-            y: 10,
-            w: 50,
-            h: 50,
-        });
         for _ in 0..3 {
             lock_shared(&shared).clock.invalidate();
             session.sequencer().invalidate();
@@ -9835,20 +9823,11 @@ mod tests {
     }
 
     #[test]
-    fn frozen_frame_mismatch_with_wrong_output_defers_never_refuses() {
-        // The roster live frame disagrees with the frozen desire frame, but
-        // that alone must not withhold: the independent wrong-output leg
-        // defers (no live binding for the frozen member scope), and the
-        // bind never spends into a refusal no-call.
+    fn readable_frame_with_wrong_output_defers_never_refuses() {
+        // A readable frame on the wrong output defers without spending the request.
         let (mut session, mut retained, shared, focus_queue, mut reply) = strict_bind_parts();
         let req = reply.focus_request.as_mut().expect("request");
         let after = req.after_shown.as_mut().expect("after");
-        after.members[0].frame = Some(Rect {
-            x: 10,
-            y: 10,
-            w: 50,
-            h: 50,
-        });
         after.members[0].out = OutputId("macos-display-wrong".to_owned());
         consume_close(
             &mut session,
@@ -9872,8 +9851,7 @@ mod tests {
 
     #[test]
     fn frozen_unobserved_member_defers() {
-        // No readable live rect for the frozen member: null waives equality
-        // but never readability — defer, never refuse.
+        // An unreadable live frame defers without refusing the request.
         let (mut session, mut retained, shared, focus_queue, reply) = strict_bind_parts();
         retained
             .apps
@@ -13299,7 +13277,6 @@ mod tests {
                 win: close_target(7),
                 out: output(),
                 ws: "ws-a".to_owned(),
-                frame: None,
             }],
             views: vec![tiler_core::world_report::AfterShownScope {
                 out: output(),

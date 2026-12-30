@@ -338,8 +338,13 @@ describe("world-reply-v4", () => {
         assert.equal(explicit.focusRequest?.cause, "explicit-command");
         assert.ok(explicit.focusRequest?.afterShown !== null, "explicit selection carries frozen afterShown");
         assert.deepEqual(explicit.focusRequest?.afterShown?.members, [
-            { win: "win-a", out: "out-a", ws: "ws-a", frame: [8, 8, 800, 600] },
+            { win: "win-a", out: "out-a", ws: "ws-a" },
         ]);
+        // The retired member `frame` key refuses on the closed decoder.
+        const retiredFrame = doc("reply-effect-focus.json");
+        const retiredMembers = (retiredFrame["focusRequest"] as Record<string, unknown>)["afterShown"] as Record<string, unknown>;
+        ((retiredMembers["members"] as Array<Record<string, unknown>>)[0] as Record<string, unknown>)["frame"] = [8, 8, 800, 600];
+        assert.equal(parseWorldReply(boundText(retiredFrame)), null, "member frame key refuses");
         const idle = parseWorldReply(boundText(doc("reply-observe.json")));
         assert.ok(isCoreWorldReply(idle));
         assert.equal(idle.focusRequest, null);

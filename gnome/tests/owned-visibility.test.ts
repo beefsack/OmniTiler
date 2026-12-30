@@ -159,7 +159,6 @@ async function answerTwoPhase(
         intent?: WorldIntentDesire[];
         frame?: [number, number, number, number];
         obs?: string;
-        memberFrame?: [number, number, number, number] | null;
     } = {},
 ): Promise<void> {
     const { out, ws } = rig;
@@ -181,7 +180,7 @@ async function answerTwoPhase(
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out, ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
-                        members: [{ win: "71", out, ws, frame: opts.memberFrame ?? null }],
+                        members: [{ win: "71", out, ws }],
                         views: [{ out, ws }],
                         selected: [{ out, ws }],
                         departing: [],
@@ -801,7 +800,6 @@ describe("owned release and supersede fences (review B1/B2)", () => {
                 focus: true,
                 frame: [20, 20, 310, 310],
                 obs: "8",
-                memberFrame: [20, 20, 310, 310],
             });
             rig.order.length = 0;
             rig.display.modelShowPass();
@@ -914,7 +912,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "7", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs: "7",
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1061,7 +1059,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "7", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs: "7",
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1101,7 +1099,7 @@ describe("owned step 4 stale focus and core evidence items", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: "8", cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "8",
                     afterShown: {
                         op: "op-71", obs: "8",
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1297,7 +1295,7 @@ describe("owned quiescence with full level-triggered rows", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1410,7 +1408,7 @@ describe("owned quiescence with full level-triggered rows", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: focusObs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs: focusObs,
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [30, 30, 320, 320] }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1537,7 +1535,7 @@ describe("owned quiescence with full level-triggered rows", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: [10, 10, 300, 300] }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1627,7 +1625,7 @@ describe("owned quiescence with full level-triggered rows", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -1701,7 +1699,7 @@ describe("owned quiescence with full level-triggered rows", () => {
                 focusRequest: { kind: "window" as const, id: "focus-71", target: "71", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: "7",
                     afterShown: {
                         op: "op-71", obs,
-                        members: [{ win: "71", out: rig.out, ws: rig.ws, frame: null }],
+                        members: [{ win: "71", out: rig.out, ws: rig.ws }],
                         views: [{ out: rig.out, ws: rig.ws }],
                         selected: [{ out: rig.out, ws: rig.ws }],
                         departing: [],
@@ -3293,8 +3291,8 @@ describe("owned hidden-window activation (section 6)", () => {
             kind: "window" as const, id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
             afterShown: {
                 op: "op-73", obs,
-                members: [{ win: "73", out: rig.out, ws: rig.ws, frame: null },
-                    ...(includeDialog ? [{ win: "74", out: rig.out, ws: rig.ws, frame: null }] : [])],
+                members: [{ win: "73", out: rig.out, ws: rig.ws },
+                    ...(includeDialog ? [{ win: "74", out: rig.out, ws: rig.ws }] : [])],
                 views: [{ out: rig.out, ws: rig.ws }],
                 selected: [{ out: rig.out, ws: rig.ws }],
                 departing: [],
@@ -3541,7 +3539,7 @@ describe("owned hidden-window activation (section 6)", () => {
     });
 
     // A client-constrained target (live height pinned at 180 while the
-    // frozen desired frame is 200 high) picked while unfocused: the
+    // desired frame is 200 high) picked while unfocused: the
     // Alt+Tab flavour raises it through Mutter first, the switch flavour
     // arrives straight from a core workspace switch. Both must still
     // land the pick once the clamped frame is the best achievable proof.
@@ -3566,7 +3564,7 @@ describe("owned hidden-window activation (section 6)", () => {
                 kind: "window", id: "focus-73", target: "73", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: obs,
                 afterShown: {
                     op: "op-73", obs,
-                    members: [{ win: "73", out: rig.out, ws: rig.ws, frame: [0, 300, 200, 200] }],
+                    members: [{ win: "73", out: rig.out, ws: rig.ws }],
                     views: [{ out: rig.out, ws: rig.ws }],
                     selected: [{ out: rig.out, ws: rig.ws }],
                     departing: [],

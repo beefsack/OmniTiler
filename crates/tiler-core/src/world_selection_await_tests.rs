@@ -482,7 +482,6 @@ fn selection_grants_await_shown_with_show_and_hide_targets() {
         "only the shown member: {binding:?}"
     );
     assert_eq!(binding.members[0].window.0, "w2");
-    assert_eq!(binding.members[0].frame, shown.effective_frame);
 }
 
 #[test]
@@ -719,9 +718,8 @@ fn single_target_grant(resolve_send: bool) -> (WorldEngine, crate::world_report:
 
 #[test]
 fn selection_target_mismatched_readable_frame_settles_via_feedback() {
-    // The focus target itself (unfocused at issue) proves arrival by
-    // correlated feedback with a readable live frame differing from the
-    // frozen desired frame, and the switch settles Complete/Proven.
+    // The unfocused target's readable live frame differs from its layout
+    // frame, but the feedback still settles the switch as Complete/Proven.
     let (mut engine, granted) = single_target_grant(false);
     let (effect, target) = grant_target(&granted);
     assert_ne!(Some(rect(1, 2, 3, 4)), row(&granted, "w2").effective_frame);
@@ -1421,7 +1419,6 @@ fn selection_late_admission_registers_fresh_revision_outside_frozen_set() {
     );
     let rev = granted.state_revision;
     assert!(row(&granted, "w2").visibility.is_some(), "grant shows w2");
-    let frozen_frame = row(&granted, "w2").effective_frame;
     // A new member sent into the selected home after the grant registers
     // its own fresh revision; existing targets keep theirs and the frozen
     // set is untouched: late members never join old frozen arrivals.
@@ -1445,10 +1442,6 @@ fn selection_late_admission_registers_fresh_revision_outside_frozen_set() {
         .expect("binding");
     assert_eq!(binding.members.len(), 1, "frozen set untouched");
     assert_eq!(binding.members[0].window.0, "w2");
-    assert_eq!(
-        binding.members[0].frame, frozen_frame,
-        "frozen frame immutable"
-    );
     // Arrival proves on the frozen member alone: the late member is not
     // required and cannot silently extend the old snapshot.
     let effect = granted
@@ -1461,7 +1454,12 @@ fn selection_late_admission_registers_fresh_revision_outside_frozen_set() {
         effect.issued_revision,
         true,
         Some("w2"),
-        vec![bracket("w2", "out-a", 5, frozen_frame)],
+        vec![bracket(
+            "w2",
+            "out-a",
+            5,
+            row(&granted, "w2").effective_frame,
+        )],
     );
     let _ = accepted(
         &mut engine,
@@ -4007,9 +4005,8 @@ fn host_owned_follow_binds_native_obligation_and_settles_window_first() {
             .as_ref()
             .is_some_and(|effect| effect.await_shown)
     );
-    // The follow mover freezes at the retained destination with the
-    // destination frame (ordinary sticky selections keep the actual
-    // staged home instead).
+    // The follow mover freezes at the retained destination (ordinary
+    // sticky selections keep the actual staged home instead).
     let mover = binding
         .members
         .iter()
@@ -4018,11 +4015,6 @@ fn host_owned_follow_binds_native_obligation_and_settles_window_first() {
     assert_eq!(
         mover.home.workspace.0, away,
         "follow mover frozen at destination: {binding:?}"
-    );
-    let destination_frame = row(&followed, "w0").effective_frame;
-    assert_eq!(
-        mover.frame, destination_frame,
-        "frozen frame is the published destination frame"
     );
     // Intermediate report with the native echo still home and no member
     // attempt: the scope and binding survive the departing echo with no
@@ -4094,8 +4086,8 @@ fn host_owned_follow_binds_native_obligation_and_settles_window_first() {
         arrived.transfers
     );
     // Post-move observed frame for the mover: the grant row is frameless
-    // while the flight is outstanding (frozen frame waives equality), so
-    // the proof bracket carries the first published destination frame.
+    // while the flight is outstanding, so the proof bracket carries the
+    // first published destination frame.
     let arrived_w0_frame = row(&arrived, "w0").effective_frame;
     assert!(
         engine
@@ -4896,15 +4888,11 @@ fn selection_held_screen_preserves_grant_and_recovery_rehomes_with_fresh_target(
     );
     assert_eq!(held_binding.members.len(), 1, "frozen set is w4 alone");
     assert_eq!(held_binding.members[0].window.0, "w4");
-    assert_eq!(
-        held_binding.members[0].frame, frozen_w4_frame,
-        "frozen frame is the published layout frame"
-    );
     // Recovery re-admits `w3` at the selected view through the pre-existing
     // logical-homing path: same lifetime, genuinely changed home and polarity
     // with fresh authorization. Every other target, scope, and the frozen
-    // snapshot keeps its revision; the frozen frame is never silently
-    // updated to the new half-width layout.
+    // snapshot keeps its revision; the new half-width layout simply
+    // replaces the grant-time layout in later rows.
     let recovered = accepted(
         &mut engine,
         &report_multi(
@@ -5025,14 +5013,10 @@ fn selection_held_screen_preserves_grant_and_recovery_rehomes_with_fresh_target(
     assert_eq!(binding.rev, rev_b, "grant keeps its revision");
     assert_eq!(binding.members.len(), 1, "frozen set still w4 alone");
     assert_eq!(binding.members[0].window.0, "w4");
-    assert_eq!(
-        binding.members[0].frame, frozen_w4_frame,
-        "frozen frame immutable across recovery"
-    );
     assert_ne!(
         row(&recovered, "w4").effective_frame,
         frozen_w4_frame,
-        "new half-width layout must not silently rewrite the frozen full-width frame"
+        "new half-width layout replaces the grant-time full-width layout"
     );
     assert!(
         engine
@@ -5151,17 +5135,8 @@ fn selection_composed_sticky_members_join_frozen_arrival_with_precedence() {
     members.sort();
     assert_eq!(members, vec!["w2".to_owned(), "w3".to_owned()]);
     // Tile-origin sticky-on takes intentional-float placement (the
-    // centered 60% fallback here): the frozen arrival carries the
-    // published desire frame for the floated sticky member.
-    assert_eq!(
-        binding
-            .members
-            .iter()
-            .find(|member| member.window.0 == "w3")
-            .expect("w3 frozen")
-            .frame,
-        frames["w3"]
-    );
+    // centered 60% fallback here); the floated sticky member still
+    // freezes in the arrival set above.
     assert!(
         !engine
             .world
@@ -7963,13 +7938,6 @@ fn host_owned_focus_bearing_grants_await_shown_with_native_obligations() {
             "only selected-home members: {binding:?}"
         );
         assert_eq!(member.home.workspace.0, away);
-        let published = reply
-            .windows
-            .iter()
-            .find(|row| row.lifetime == member.window)
-            .expect("published row")
-            .effective_frame;
-        assert_eq!(member.frame, published, "frozen final frames");
     }
 }
 
@@ -8842,13 +8810,6 @@ fn host_owned_focus_bearing_shared_needs_every_output_proof() {
         vec!["wA".to_owned()],
         "only the focus-output selected home freezes: {binding:?}"
     );
-    let frame = reply
-        .windows
-        .iter()
-        .find(|row| row.lifetime.0 == "wA")
-        .expect("published row")
-        .effective_frame;
-    assert_eq!(binding.members[0].frame, frame);
     // Proving one output alone never completes: unanimity is required.
     let partial = accepted(
         &mut engine,
@@ -8879,7 +8840,7 @@ fn host_owned_focus_bearing_shared_needs_every_output_proof() {
     );
     // Both outputs on target plus proven foreground/arrival complete.
     let arrival = vec![{
-        let mut bracket = native_bracket("wA", "n1", 3, frame);
+        let mut bracket = native_bracket("wA", "n1", 3, row(&reply, "wA").effective_frame);
         bracket.location = ArrivalLocation::Native {
             home: Some(WorkspaceRef::Native {
                 output: OutputId("out-a".to_owned()),
@@ -11604,10 +11565,9 @@ fn host_owned_focus_bearing_fullscreen_focus_freezes_frameless_and_proves() {
         .members
         .iter()
         .find(|member| member.window.0 == "w2")
-        .expect("frameless fullscreen focus freezes: {binding:?}");
-    assert_eq!(frozen.frame, None);
+        .expect("fullscreen focus freezes: {binding:?}");
     assert_eq!(frozen.home.workspace.0, away);
-    // Any readable live frame proves: null desired waives equality only.
+    // Any readable live frame proves arrival.
     let effect = reply.focus_request.clone().expect("retained focus request");
     let frames = host_member_frames(&reply);
     let arrival = vec![
@@ -11689,8 +11649,7 @@ fn host_owned_focus_bearing_float_focus_freezes_frameless_and_proves() {
         .members
         .iter()
         .find(|member| member.window.0 == "w2")
-        .expect("frameless float focus freezes: {binding:?}");
-    assert_eq!(frozen.frame, None);
+        .expect("float focus freezes: {binding:?}");
     assert_eq!(frozen.home.workspace.0, away);
     let effect = reply.focus_request.clone().expect("retained focus request");
     let frames = host_member_frames(&reply);
@@ -11963,8 +11922,7 @@ fn host_owned_focus_bearing_freezes_frameless_fullscreen_nonfocus_member() {
         .members
         .iter()
         .find(|member| member.window.0 == "w1")
-        .expect("frameless required member freezes: {binding:?}");
-    assert_eq!(frozen.frame, None, "frame equality waived, never dropped");
+        .expect("required member freezes: {binding:?}");
     assert_eq!(frozen.home.workspace.0, away);
     assert!(
         binding.members.iter().any(|member| member.window.0 == "w2"),
@@ -12024,8 +11982,8 @@ fn host_owned_focus_bearing_null_live_frame_never_proves() {
     let (mut engine, _away, grant) = host_focus_grant_fullscreen_nonfocus();
     let effect = grant.focus_request.clone().expect("retained focus request");
     let frames = host_member_frames(&grant);
-    // A null live frame for the frameless member never proves: waived
-    // equality still needs a readable live frame.
+    // A null live frame for the member with no published frame never
+    // proves: arrival still needs a readable live frame.
     let arrival = vec![
         native_bracket("w1", "n1", 3, None),
         native_bracket("w2", "n1", 3, frames[&WindowId("w2".to_owned())]),
@@ -12068,8 +12026,7 @@ fn host_owned_focus_bearing_frameless_member_proves_on_readable_frame() {
     let (mut engine, away, grant) = host_focus_grant_fullscreen_nonfocus();
     let effect = grant.focus_request.clone().expect("retained focus request");
     let frames = host_member_frames(&grant);
-    // Any readable live frame proves the frameless member: null desired
-    // waives equality only.
+    // Any readable live frame proves the member with no published frame.
     let arrival = vec![
         native_bracket("w1", "n1", 3, Some(rect(100, 0, 40, 90))),
         native_bracket("w2", "n1", 3, frames[&WindowId("w2".to_owned())]),
@@ -12360,8 +12317,8 @@ fn migration_focused_producer_binds_both_outputs_and_settles_terminal() {
             .after_shown
             .is_some()
     );
-    // B1 pin: the mover freezes at the TARGET with its final published
-    // frame even though the pre-arrival target domain decorates Hold.
+    // B1 pin: the mover freezes at the TARGET even though the
+    // pre-arrival target domain decorates Hold.
     let w2_row = row(&granted, "w2");
     let w2_target = w2_row.visibility.expect("mover granted show");
     assert!(w2_target.shown, "mover shows at the target");
@@ -12377,7 +12334,6 @@ fn migration_focused_producer_binds_both_outputs_and_settles_terminal() {
     );
     assert_eq!(binding.members[0].window.0, "w2");
     assert_eq!(binding.members[0].home.workspace.0, home);
-    assert_eq!(binding.members[0].frame, w2_row.effective_frame);
     assert!(w2_row.effective_frame.is_some(), "mover publishes a frame");
     // Both-output obligations, membership separation: the arrival set is
     // the focus-output mover alone; the switch set also obligates the
@@ -12463,7 +12419,7 @@ fn migration_focused_producer_binds_both_outputs_and_settles_terminal() {
         arrived.switch_settled.is_empty(),
         "no terminal without verdicts"
     );
-    // Real producer arrival proof: the frozen frame with an Output arm.
+    // Real producer arrival proof: the live frame with an Output arm.
     let ready = |obs| {
         feedback_row(
             &effect.id,
