@@ -179,6 +179,8 @@ export function shellHost(state: RuntimeState): ShellHost {
         // unchanged.
         isSuppressedByUs: (win: WindowLike): boolean =>
             state.visibility?.isLedgered(win) === true,
+        isWindowClosed: (win: WindowLike): boolean =>
+            state.unmanagedWindows.has(win),
         // First-start seed gate (section 4): only windows that
         // existed when owned mode armed may seed a home.
         homeSeedEligible: (win: WindowLike): boolean => isHomeSeedEligible(state, win),

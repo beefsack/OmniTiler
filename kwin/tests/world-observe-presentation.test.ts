@@ -383,25 +383,32 @@ describe("world observation presentation ingress", () => {
         const parentA = win("win-parent-a");
         const parentB = win("win-parent-b");
         const child = win("win-child", { transient: true, transientFor: parentA });
-        const wins = [parentA, parentB, child];
+        const modalChild = win("win-modal-child", { transient: true, transientFor: parentA, modal: true });
+        const wins = [parentA, parentB, child, modalChild];
         const { surface } = makeSurface({ wins, active: child });
-        const row = (): { transient: boolean; transientFor: unknown; complete: boolean } => {
+        const row = (id: string): { transient: boolean; transientFor: unknown; modal: boolean; complete: boolean } => {
             const obs = observe(surface, STYLE);
             assert.ok(obs !== null);
-            const fact = obs.windowFacts.find((f) => f.win === "win-child");
+            const fact = obs.windowFacts.find((f) => f.win === id);
             assert.ok(fact !== undefined);
-            return { transient: fact.transient, transientFor: fact.transientFor, complete: obs.complete };
+            return { transient: fact.transient, transientFor: fact.transientFor, modal: fact.modal, complete: obs.complete };
         };
-        assert.deepEqual(row(), { transient: true, transientFor: "win-parent-a", complete: true });
-        // Retargeted owner is read live on the next capture, never cached.
+        assert.deepEqual(row("win-child"), { transient: true, transientFor: "win-parent-a", modal: false, complete: true });
+        assert.deepEqual(row("win-modal-child"), { transient: true, transientFor: "win-parent-a", modal: true, complete: true });
+        // Retargeted owners are read live on the next capture, never cached.
         child.transientFor = parentB;
-        assert.deepEqual(row(), { transient: true, transientFor: "win-parent-b", complete: true });
-        // Parent B closes: roster drops it and the owner clears to an
-        // explicit readable null, so the child captures as independent.
+        modalChild.transientFor = parentB;
+        assert.deepEqual(row("win-child"), { transient: true, transientFor: "win-parent-b", modal: false, complete: true });
+        assert.deepEqual(row("win-modal-child"), { transient: true, transientFor: "win-parent-b", modal: true, complete: true });
+        // Parent B closes: KWin teardown clears each child's transientFor
+        // to an explicit readable null while the native transient flag
+        // stays true (and modal stays independent), so both children
+        // capture complete with a null owner, never a dangling parent id.
         wins.splice(wins.indexOf(parentB), 1);
         child.transientFor = null;
-        child.transient = false;
-        assert.deepEqual(row(), { transient: false, transientFor: null, complete: true });
+        modalChild.transientFor = null;
+        assert.deepEqual(row("win-child"), { transient: true, transientFor: null, modal: false, complete: true });
+        assert.deepEqual(row("win-modal-child"), { transient: true, transientFor: null, modal: true, complete: true });
     });
 
     it("orders the pager top-to-bottom from the native stacking snapshot", () => {

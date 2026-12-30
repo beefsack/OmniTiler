@@ -9,7 +9,7 @@
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import { isOpaqueId } from "../../ts/world-client/src/index";
-import { carriedRectOf, readFrameRect, readMaximizedFlags, readRawHidden, readWindowHints } from "./compat";
+import { carriedRectOf, readFrameRect, readMaximizedFlags, readRawHidden, readTransientFor, TRANSIENT_OWNER_CLOSED, readWindowHints } from "./compat";
 import type { OmnitilerLogger } from "./log";
 
 // Compile-time scope baked by the dev launcher build (esbuild define
@@ -174,6 +174,10 @@ export interface ShellHost {
     // deferred-show collector. Absent reads as never suppressed
     // (native mode, offline hosts), keeping native facts identical.
     readonly isSuppressedByUs?: (win: WindowLike) => boolean;
+    // Positive closed-owner proof (production: unmanagedWindows).
+    // A closed transient owner encodes transientFor null with the
+    // raw transient/modal facts unchanged; absent = never closed.
+    readonly isWindowClosed?: (win: WindowLike) => boolean;
     // First-start homeSeed eligibility (owned mode, design
     // section 4): true only for window objects that already
     // existed when owned mode was armed. Windows created later
@@ -893,10 +897,10 @@ export function captureObservation(
         let transient = false;
         let transientFor: string | null = null;
         try {
-            const owner = win.get_transient_for();
+            const owner = readTransientFor(win, host.isWindowClosed);
             transient = owner !== null && owner !== undefined;
-            if (transient && owner !== null) {
-                transientFor = stableSequenceId(owner);
+            if (transient && owner !== TRANSIENT_OWNER_CLOSED) {
+                transientFor = stableSequenceId(owner as WindowLike);
             }
         } catch (error) {
             void error;

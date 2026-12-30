@@ -605,6 +605,113 @@ fn transient_unreadable_root_is_not_homed_from_it_and_stays_shown() {
     );
 }
 
+fn as_ownerless_modal(fact: &mut WindowFact) {
+    // The shape a correct producer emits for a surviving modal
+    // dialog whose native parent closed: transient/modal facts
+    // preserved, owner identity null (owner is a known-live
+    // relationship, so a dead parent is never named).
+    fact.transient = Some(true);
+    fact.modal = Some(true);
+    fact.owner = None;
+}
+
+fn as_ghost_owner_modal(fact: &mut WindowFact) {
+    // A positively named owner that is absent from the staged
+    // facts (unknown/held/excluded identity): the chain is broken.
+    transient(fact, "ghost-owner");
+}
+
+#[test]
+fn ownerless_modal_hides_independently_but_missing_owner_stays_shown() {
+    // Same boot and switch cycle for both shapes; only the owner
+    // identity differs. The ownerless modal homes/hides on its own
+    // home across the cycle; the named-but-absent owner is a broken
+    // chain and never receives a controlled target at any step.
+    for (name, mutate, controlled) in [
+        ("ownerless", as_ownerless_modal as fn(&mut WindowFact), true),
+        (
+            "missing-owner",
+            as_ghost_owner_modal as fn(&mut WindowFact),
+            false,
+        ),
+    ] {
+        let mut engine = engine_with_caps(caps_both());
+        let facts = |seq_facts: &mut Vec<WindowFact>| {
+            mutate(&mut seq_facts[1]);
+        };
+        let mut boot_facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)];
+        facts(&mut boot_facts);
+        let boot = accepted(&mut engine, &report(1, boot_facts, None, None, ""));
+        let ring = ring_ids(&boot, "out-a");
+        let (home, away) = (ring[0].clone(), ring[1].clone());
+        assert_eq!(
+            row(&boot, "w2").workspace,
+            home,
+            "{name}: w2 homed on its own home"
+        );
+        let select = |engine: &mut WorldEngine, seq: u64, ws: &str| {
+            let mut fs = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)];
+            mutate(&mut fs[1]);
+            accepted(
+                engine,
+                &report(
+                    seq,
+                    fs,
+                    Some(seq),
+                    Some(WorldCommand::SelectWorkspace {
+                        output: OutputId("out-a".to_owned()),
+                        workspace: WorkspaceId(ws.to_owned()),
+                    }),
+                    "",
+                ),
+            )
+        };
+        // Switch off w2's home: the ownerless modal takes an actual
+        // controlled hide; the missing-owner chain publishes no
+        // target and stays shown across the switch.
+        let away_reply = select(&mut engine, 2, &away);
+        let away_row = row(&away_reply, "w2");
+        if controlled {
+            let hidden = away_row
+                .visibility
+                .expect("ownerless modal hides when switched off its home");
+            assert!(!hidden.shown, "ownerless modal is hidden on the away view");
+            assert_eq!(
+                away_row.visibility_authority,
+                ScopeAuthority::Controlled,
+                "ownerless modal hide is controlled"
+            );
+        } else {
+            assert!(
+                away_row.visibility.is_none(),
+                "missing-owner modal publishes no hide and stays shown away; got {:?}",
+                away_row.visibility
+            );
+        }
+        // Switch back home: the ownerless modal shows again under
+        // control; the missing-owner chain still publishes nothing.
+        let home_reply = select(&mut engine, 3, &home);
+        let home_row = row(&home_reply, "w2");
+        if controlled {
+            let shown = home_row
+                .visibility
+                .expect("ownerless modal shows again on return home");
+            assert!(shown.shown, "ownerless modal is shown on return home");
+            assert_eq!(
+                home_row.visibility_authority,
+                ScopeAuthority::Controlled,
+                "ownerless modal show on return is controlled"
+            );
+        } else {
+            assert!(
+                home_row.visibility.is_none(),
+                "missing-owner modal still publishes no target on return; got {:?}",
+                home_row.visibility
+            );
+        }
+    }
+}
+
 fn selection_reply(
     caps: HostCapabilities,
     mutate: fn(&mut WindowFact),

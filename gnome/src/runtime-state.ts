@@ -817,28 +817,59 @@ export function createState(): RuntimeState {
 // Arm the visibility ledger for owned mode (section 7): the
 // arm lands before the enable sweep and never follows the
 // owned verdict anywhere else silently. Native mode stays
-// disarmed, so its hide/sweep/release paths stay inert.
+// disarmed, so its hide/sweep/release paths stay inert. The
+// arm runs unconditionally on enable, before any sweep or
+// observation, and reads the raw roster once: both modes seed
+// positively-closed transient owners (a native parent object
+// absent from that successful roster closed before this
+// enable and was never observed unmanaging), while only owned
+// mode takes the roster as its first-start homeSeed snapshot.
 export function armOwnedVisibility(state: RuntimeState): void {
     state.visibilityArmed = state.ownedMode === true;
-    if (state.ownedMode === true) {
-        snapshotHomeSeedWindows(state);
-    }
+    snapshotArmWindows(state);
 }
 
-// Snapshot the windows present right now as the first-start
-// seed set, re-armed on every entry into owned mode so windows
-// created during a native interval seed into the next cycle.
-// A failed or non-array read leaves that arm's additions empty.
-function snapshotHomeSeedWindows(state: RuntimeState): void {
-    state.homeSeedSnapshotTaken = true;
+// Snapshot the windows present right now, re-armed on every
+// entry into owned mode so windows created during a native
+// interval seed into the next cycle. A failed or non-array
+// read leaves that arm's additions empty in both modes (no
+// home seeds, nothing marked closed). Raw roster membership
+// is the absence witness for closed parents: bounded to this
+// one read, never the scope-filtered capture roster or the
+// actor-liveness-filtered live set, so a roster-present
+// parent stays a live owner however unreadable it later is.
+function snapshotArmWindows(state: RuntimeState): void {
+    if (state.ownedMode === true) {
+        state.homeSeedSnapshotTaken = true;
+    }
     try {
         const wins = global.display.list_all_windows();
         if (!Array.isArray(wins)) {
             return;
         }
+        const present = new Set<WindowLike>();
         for (const win of wins) {
             if (win !== null && typeof win === "object") {
-                state.homeSeedWindows.add(win);
+                present.add(win);
+                if (state.ownedMode === true) {
+                    state.homeSeedWindows.add(win);
+                }
+            }
+        }
+        for (const win of wins) {
+            if (win === null || typeof win !== "object") {
+                continue;
+            }
+            // Malformed or throwing parent getters prove
+            // nothing: only an object owner this successful
+            // roster omits is positively closed.
+            try {
+                const owner: unknown = win.get_transient_for();
+                if (owner !== null && typeof owner === "object" && !present.has(owner as WindowLike)) {
+                    state.unmanagedWindows.add(owner as WindowLike);
+                }
+            } catch (error) {
+                void error;
             }
         }
     } catch (error) {

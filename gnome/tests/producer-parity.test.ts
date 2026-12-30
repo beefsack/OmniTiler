@@ -17,6 +17,11 @@ import type { WorldReply } from "../../ts/world-client/src/index";
 
 const EMPTY_RETAINED = { frames: [], members: [], views: [], states: [], creations: [], focus: [] };
 
+// Positive closed-owner set for the fake host hook, mirroring
+// production state.unmanagedWindows: populated at the start of
+// the modelled "unmanaging" dispatch, before roster removal.
+const closedFakeWindows = new WeakSet<object>();
+
 class FakeWindow implements WindowLike {
     stableSequence: number;
     windowType: number;
@@ -143,8 +148,26 @@ class FakeWindow implements WindowLike {
             height: client.height === 2147483647 ? client.height : client.height + this.framePadH,
         };
     }
-    connect(_s: string, _cb: (...a: never[]) => void): number { return 1; }
+    signalHandlers = new Map<string, Array<(...a: never[]) => void>>();
+    connect(s: string, cb: (...a: never[]) => void): number {
+        const handlers = this.signalHandlers.get(s) ?? [];
+        handlers.push(cb);
+        this.signalHandlers.set(s, handlers);
+        return handlers.length;
+    }
     disconnect(_id: number): void { /* fake */ }
+    // Mutter unmanage sequence for this fixture: the "unmanaging"
+    // signal fires first, then the window leaves the roster. Only
+    // the closing window's own transient-for pointer is cleared
+    // (51.2); a surviving child's pointer to it is retained (51.1).
+    emitUnmanaging(): void {
+        closedFakeWindows.add(this);
+        for (const cb of this.signalHandlers.get("unmanaging") ?? []) {
+            cb();
+        }
+        this.destroyed = true;
+        this.transientForWin = null;
+    }
 }
 
 // Absence modelled by deleting the own property so the prototype
@@ -234,6 +257,7 @@ function makeHost(display: FakeDisplay, primaryOnly = false, ownedMode = false):
         monitorForConnector: (): number => -1,
         currentWorkspaces: (): ReadonlyArray<WorkspaceLike> | null => listWorkspaces(display.manager),
         workspaceIdOf: (ws: WorkspaceLike): string => ids.idFor(ws),
+        isWindowClosed: (win: WindowLike): boolean => closedFakeWindows.has(win),
         workspacesOnlyOnPrimary: primaryOnly,
         ...(ownedMode ? { ownedMode: true } : {}),
     };
@@ -426,26 +450,86 @@ describe("producer parity: every MetaWindowType encodes", () => {
         const manager = new FakeManager();
         const parentA = new FakeWindow(400, 0, manager.workspace);
         const parentB = new FakeWindow(401, 0, manager.workspace);
-        const child = new FakeWindow(402, 3, manager.workspace);
+        // MODAL_DIALOG (4): modal stays true across the close below.
+        const child = new FakeWindow(402, 4, manager.workspace);
         const wins: WindowLike[] = [parentA, parentB, child];
         const display = new FakeDisplay(manager, wins, 1, child);
         child.transientForWin = parentA;
-        const row = (): { transient: boolean; transientFor: string | null; complete: boolean } => {
+        const row = (): { transient: boolean; transientFor: string | null; modal: boolean; complete: boolean } => {
             const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
             assert.ok(snap !== null);
             const found = snap.windows.find((w) => w.win === "402");
             assert.ok(found !== undefined);
-            return { transient: found.transient, transientFor: found.transientFor, complete: snap.complete };
+            return { transient: found.transient, transientFor: found.transientFor, modal: found.modal, complete: snap.complete };
         };
-        assert.deepEqual(row(), { transient: true, transientFor: "400", complete: true });
-        // Parent A closes: it leaves the roster and Mutter clears the
-        // child's transient-for, so the next capture is independent.
+        assert.deepEqual(row(), { transient: true, transientFor: "400", modal: true, complete: true });
+        // Parent A closes: "unmanaging" fires, A leaves the roster,
+        // and only A's own transient-for pointer is cleared (51.2).
+        // The surviving child's native pointer to A is retained
+        // (51.1), so get_transient_for() still returns the closed A.
+        // The world contract's owner is a known-live relationship:
+        // a closed parent must encode owner null (modal/transient
+        // facts preserved), never the dead window's identity.
+        let unmanagingFired = false;
+        parentA.connect("unmanaging", () => { unmanagingFired = true; });
+        parentA.emitUnmanaging();
+        assert.equal(unmanagingFired, true, "parent unmanaging signal fired");
         wins.splice(wins.indexOf(parentA), 1);
-        child.transientForWin = null;
-        assert.deepEqual(row(), { transient: false, transientFor: null, complete: true });
+        assert.equal(child.transientForWin, parentA, "fixture: child retains its closed-parent pointer");
+        assert.deepEqual(row(), { transient: true, transientFor: null, modal: true, complete: true });
         // A later retarget to a live parent is read live, never cached.
         child.transientForWin = parentB;
-        assert.deepEqual(row(), { transient: true, transientFor: "401", complete: true });
+        assert.deepEqual(row(), { transient: true, transientFor: "401", modal: true, complete: true });
+    });
+
+    it("drops owner identity when the middle of a nested modal chain closes", () => {
+        const manager = new FakeManager();
+        const root = new FakeWindow(410, 0, manager.workspace);
+        const middle = new FakeWindow(411, 4, manager.workspace);
+        const leaf = new FakeWindow(412, 4, manager.workspace);
+        const wins: WindowLike[] = [root, middle, leaf];
+        const display = new FakeDisplay(manager, wins, 1, leaf);
+        middle.transientForWin = root;
+        leaf.transientForWin = middle;
+        const row = (win: string): { transient: boolean; transientFor: string | null; modal: boolean; complete: boolean } => {
+            const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+            assert.ok(snap !== null);
+            const found = snap.windows.find((w) => w.win === win);
+            assert.ok(found !== undefined, `window ${win} captured`);
+            return { transient: found.transient, transientFor: found.transientFor, modal: found.modal, complete: snap.complete };
+        };
+        assert.deepEqual(row("411"), { transient: true, transientFor: "410", modal: true, complete: true });
+        assert.deepEqual(row("412"), { transient: true, transientFor: "411", modal: true, complete: true });
+        // Middle closes: unmanaging fires, only middle's own pointer
+        // (to root) is cleared, and leaf's pointer to middle is
+        // retained. Middle leaves the roster, so leaf has no live
+        // owner to encode: owner null, transient/modal preserved.
+        middle.emitUnmanaging();
+        wins.splice(wins.indexOf(middle), 1);
+        assert.equal(middle.transientForWin, null, "fixture: unmanage cleared only middle's own pointer");
+        assert.equal(leaf.transientForWin, middle, "fixture: leaf retains its pointer to closed middle");
+        assert.deepEqual(row("412"), { transient: true, transientFor: null, modal: true, complete: true });
+        assert.deepEqual(row("410"), { transient: false, transientFor: null, modal: false, complete: true });
+    });
+
+    it("keeps a live parent identity even when the parent is outside the roster", () => {
+        const manager = new FakeManager();
+        // Live but never admitted to this capture's roster: roster
+        // absence is not closed knowledge, so the owner identity
+        // must still encode.
+        const outsideLive = new FakeWindow(403, 0, manager.workspace);
+        const child = new FakeWindow(404, 4, manager.workspace);
+        const wins: WindowLike[] = [child];
+        const display = new FakeDisplay(manager, wins, 1, child);
+        child.transientForWin = outsideLive;
+        const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+        assert.ok(snap !== null);
+        const found = snap.windows.find((w) => w.win === "404");
+        assert.ok(found !== undefined);
+        assert.equal(found.transient, true);
+        assert.equal(found.transientFor, "403");
+        assert.equal(found.modal, true);
+        assert.equal(snap.complete, true);
     });
 
 });

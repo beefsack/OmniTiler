@@ -18,7 +18,7 @@ import GLib from "gi://GLib";
 import { cancelOwnedFocusDeadline } from "./owned-focus-deadline";
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowLike } from "gi://Meta";
-import { compatUnsetInputFocus, hasFunction, readRawHidden, scheduleBeforeRedraw } from "./compat";
+import { compatUnsetInputFocus, hasFunction, readRawHidden, readTransientFor, TRANSIENT_OWNER_CLOSED, scheduleBeforeRedraw } from "./compat";
 import type { OmnitilerLogger } from "./log";
 import { nativeStickyOf, windowMatchesScope, windowTypeFor } from "./observe";
 import { advanceCounter, constNumber, displayTimeNow, type RuntimeState } from "./runtime-state";
@@ -46,6 +46,9 @@ export interface VisibilityHost {
     // grabbed window is rejected by the hold path itself).
     // Absent reads as in scope (offline hosts).
     readonly isNewWindowHoldable?: (win: WindowLike) => boolean;
+    // Positive closed-owner proof (production: unmanagedWindows);
+    // absent = never closed, roster absence stays unknown.
+    readonly isWindowClosed?: (win: WindowLike) => boolean;
     isArmed(): boolean;
     capabilityTarget(): object | null;
     primaryOnly(): boolean;
@@ -149,6 +152,14 @@ export class GnomeVisibility {
 
     private isArmed(): boolean {
         try { return this.host.isArmed() === true; } catch (error) { void error; return false; }
+    }
+
+    // One transient read for every caller: native throws and
+    // malformed results keep each caller's disposition; a
+    // positively closed owner reads as no parent.
+    private transientForOf(win: WindowLike): WindowLike | null {
+        const read = readTransientFor(win, this.host.isWindowClosed);
+        return read === TRANSIENT_OWNER_CLOSED ? null : read as WindowLike | null;
     }
 
     // Ledger membership read for observe/arrival separation of
@@ -547,7 +558,7 @@ export class GnomeVisibility {
             }
             let parent: WindowLike | null;
             try {
-                const read = current.get_transient_for();
+                const read = this.transientForOf(current);
                 parent = read === null || read === undefined ? null : read;
             } catch (error) { void error; return "unknown"; }
             if (parent === null) {
@@ -744,7 +755,7 @@ export class GnomeVisibility {
             }
             let transientFor: WindowLike | null | undefined;
             try {
-                const parent = win.get_transient_for();
+                const parent = this.transientForOf(win);
                 transientFor = parent === null || parent === undefined
                     ? null
                     : (typeof parent === "object" ? parent : undefined);
@@ -758,7 +769,7 @@ export class GnomeVisibility {
         for (const win of roster.list) {
             let parent: WindowLike | null = null;
             try {
-                const read = win.get_transient_for();
+                const read = this.transientForOf(win);
                 parent = read !== null && read !== undefined && typeof read === "object" ? read : null;
             } catch (error) {
                 void error;
@@ -1046,7 +1057,7 @@ export class GnomeVisibility {
         for (;;) {
             let parent: WindowLike | null;
             try {
-                parent = current.get_transient_for() ?? null;
+                parent = this.transientForOf(current) ?? null;
             } catch (error) { void error; return { depth: ancestors.length, unreadable: true, ancestors }; }
             if (parent === null || typeof parent !== "object" || seen.has(parent)) {
                 return { depth: ancestors.length, unreadable: false, ancestors };
@@ -1090,7 +1101,7 @@ export class GnomeVisibility {
         for (const win of nodes) {
             let parent: WindowLike | null = null;
             try {
-                const read = win.get_transient_for();
+                const read = this.transientForOf(win);
                 parent = read !== null && read !== undefined && typeof read === "object" ? read : null;
             } catch (error) { void error; unreadable.add(win); }
             parentOf.set(win, parent);
@@ -1185,7 +1196,7 @@ export class GnomeVisibility {
             } catch (error) { void error; }
             let transientFor: WindowLike | null | undefined;
             try {
-                const parent = win.get_transient_for();
+                const parent = this.transientForOf(win);
                 transientFor = parent === null || parent === undefined
                     ? null
                     : (typeof parent === "object" ? parent : undefined);
@@ -1418,6 +1429,7 @@ export function createStateVisibility(state: RuntimeState): GnomeVisibility {
                     && (state.scope.length === 0 || windowMatchesScope(win, state.scope));
             } catch (error) { void error; return false; }
         },
+        isWindowClosed: (win: WindowLike): boolean => state.unmanagedWindows.has(win),
         isNewWindowHoldable: (win: WindowLike): boolean => {
             try {
                 // Just-created windows are not in liveSet yet, so

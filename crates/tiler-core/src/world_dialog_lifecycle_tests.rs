@@ -296,6 +296,15 @@ fn mutated(ws: &[WindowFact], w: &str, f: impl Fn(&mut WindowFact)) -> Vec<Windo
     }
     v
 }
+
+// Clear only the closed parent's identity, not the native transient/modal facts.
+fn owner_cleared(mut ws: Vec<WindowFact>, w: &str) -> Vec<WindowFact> {
+    ws.iter_mut()
+        .find(|f| f.window.0 == w)
+        .expect("surviving dialog")
+        .owner = None;
+    ws
+}
 fn minimised(w: &mut WindowFact) {
     w.minimized = Some(true);
     w.visibility = VisibilityFact {
@@ -310,7 +319,7 @@ fn dialog_parent_close_dialog_stays_then_dialog_closes() {
         for same in [true, false] {
             let ctx = format!("case1 {} same={same}", p.name);
             let mut s = boot(p, false, &["win-n", "win-p", "win-d"]);
-            let after_p = without(&roster(p, false), &["win-p"]);
+            let after_p = owner_cleared(without(&roster(p, false), &["win-p"]), "win-d");
             let r = s.d.send(
                 after_p.clone(),
                 if same { "win-d" } else { "" },
@@ -467,8 +476,8 @@ fn dialog_nested_lifecycle() {
     for p in PROFILES {
         let mut s = boot(p, true, &["win-n", "win-p", "win-d1", "win-d2"]);
         let base = roster(p, true);
-        let r =
-            s.d.send(without(&base, &["win-d1"]), "win-d2", &["win-d1"], None);
+        let after_d1 = owner_cleared(without(&base, &["win-d1"]), "win-d2");
+        let r = s.d.send(after_d1, "win-d2", &["win-d1"], None);
         assert_no_dead(&r, &["win-d1"], "case5a");
         expect_tile(&r, "win-p", s.p_frame, "case5a");
         expect_tile(&r, "win-n", s.n_frame, "case5a");
@@ -476,7 +485,9 @@ fn dialog_nested_lifecycle() {
         assert!(row(&r, "win-d2").is_some(), "case5a: D2 remains");
 
         let mut s = boot(p, true, &["win-n", "win-p", "win-d1", "win-d2"]);
-        let after_p = without(&base, &["win-p"]);
+        // Parent closed: d1's owner identity is cleared; d2's
+        // owner (d1, still live) is unchanged in every later report.
+        let after_p = owner_cleared(without(&base, &["win-p"]), "win-d1");
         let r = s.d.send(after_p.clone(), "win-d2", &["win-p"], None);
         assert_no_dead(&r, &["win-p"], "case5b");
         expect_tile(&r, "win-n", SOLE_A, "case5b");

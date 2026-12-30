@@ -920,12 +920,23 @@ export function buildLiveIndex(state: RuntimeState): readonly WindowLike[] | nul
         // the absence witness: a roster-present window whose actor is
         // temporarily unreadable is retained, never positively closed.
         state.liveRosterIds.add(id);
+        // Wire before the actor filter (raw roster only): a
+        // roster-present window whose actor is unreadable can
+        // never enter the index below, but its later close must
+        // still be recorded for owners captured in this fresh
+        // runtime. Wiring is not admission: index/set membership
+        // stays behind windowLivenessOk, and the handlers only
+        // fence/schedule (coalesced; a covering capture rebuilds
+        // this index and still refuses admission, and observation
+        // plus every write lane draw from the index, never the
+        // wired-but-unindexed window), so its signals can neither
+        // admit it nor self-perpetuate a capture.
+        wireWindow(state, win);
         if (!windowLivenessOk(win)) {
             continue;
         }
         state.liveIndex.set(id, win);
         state.liveSet.add(win);
-        wireWindow(state, win);
         // Refused-newcomer rejudge on the next capture
         // (section 5): a no-op map read for every window that
         // is not a refused held newcomer.
@@ -3249,6 +3260,9 @@ function carryOwnedFamilies(
                 break;
             }
             try {
+                // Throwability probe only (result unused): the
+                // affected set is native-exact, so a closed or
+                // live parent identity changes nothing here.
                 member.get_transient_for();
             } catch (error) {
                 void error;

@@ -18,8 +18,10 @@ import { __flushGlue, __pendingGlue } from "./gjs/GLib";
 import { __fireOverview, __pressWmAction, __resetMain, __setSessionLocked, __setSessionLockUnreadable, layoutManager, overview } from "./gjs/main";
 import { retireAuthority, unwireWindow, wireWindow } from "../src/capture-loop";
 import { wireSignals } from "../src/signal-wiring";
+import { captureObservation } from "../src/observe";
+import { shellHost as productionShellHost } from "../src/shell-host";
 import { cancelShowSettleWait, createState, type RuntimeState } from "../src/runtime-state";
-import { BrokerEvalTransport, FakeDisplay, FakeLaters, FakeManager, FakeStage, FakeWindow, FakeWindowGroup, type FakeWorkspace } from "./support/shell-fakes";
+import { BrokerEvalTransport, FakeDisplay, FakeLaters, FakeManager, FakeStage, FakeWindow, FakeWindowGroup, readyConfig, type FakeWorkspace } from "./support/shell-fakes";
 import { Widget as FakeStWidget } from "./gjs/St";
 import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootOwnedParked, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, firePointerInvalidated, omitCursorTrackerAccess, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, waitForPendingPlannerBody, type BrokerReplyRecord } from "./support/shell-harness";
 
@@ -442,6 +444,50 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(plain.structuralCounter, 0);
         } finally {
             unwireWindow(plain, other);
+        }
+    });
+
+    it("production wireWindow marks an out-of-scope parent closed for the observe read", () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const manager = new FakeManager(1);
+        const rect = { x: 0, y: 0, width: 200, height: 200 };
+        const ws = manager.workspaces[0] as WorkspaceLike;
+        const parent = new FakeWindow(961, "ForeignParent", rect, ws);
+        const child = new FakeWindow(962, "App", rect, ws);
+        child.windowType = 4;
+        child.transientForWin = parent;
+        const wins = [parent, child];
+        const display = new FakeDisplay(manager, wins, child);
+        const scopeG = installFakeGlobal(display, manager);
+        const state = createState();
+        state.scope = ["App"];
+        try {
+            // window-created wiring (wireWindow) is scope-blind:
+            // the parent is wired (and so observed unmanaging)
+            // even though it is never admitted to scope.
+            wireWindow(state, parent);
+            wireWindow(state, child);
+            const host = productionShellHost(state);
+            const row = (): { transient: boolean; transientFor: string | null; modal: boolean } => {
+                const snap = captureObservation(host, [], readyConfig());
+                assert.ok(snap !== null);
+                const found = snap.windows.find((w) => w.win === "962");
+                assert.ok(found !== undefined, "child captured");
+                return { transient: found.transient, transientFor: found.transientFor, modal: found.modal };
+            };
+            assert.deepEqual(row(), { transient: true, transientFor: "961", modal: true });
+            parent.fire("unmanaging", parent as never);
+            assert.equal(state.unmanagedWindows.has(parent), true, "production wiring recorded the close");
+            parent.destroyed = true;
+            wins.splice(wins.indexOf(parent), 1);
+            assert.equal(child.transientForWin, parent, "fixture: child retains its closed-parent pointer");
+            assert.deepEqual(row(), { transient: true, transientFor: null, modal: true });
+        } finally {
+            unwireWindow(state, parent);
+            unwireWindow(state, child);
+            cleanGlobal(scopeG);
         }
     });
 

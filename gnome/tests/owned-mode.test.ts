@@ -18,7 +18,7 @@ import {
 } from "../../ts/world-client/src/index";
 import { applyWorldReply } from "../src/apply";
 import OmnitilerExtension from "../src/extension";
-import { requestBind, runCapture } from "../src/capture-loop";
+import { buildLiveIndex, requestBind, runCapture, unwireWindow } from "../src/capture-loop";
 import { IntentApplyGate } from "../src/intent-apply-gate";
 import { silentLogger } from "../src/log";
 import { captureObservation } from "../src/observe";
@@ -401,6 +401,290 @@ describe("observe seeds and suppression readback", () => {
             assert.equal(snapshot.windows.find((w) => w.win === "75")?.homeSeed, null, "failed arm-time snapshot seeds nothing once the roster is readable again");
             assert.equal(snapshot.windows.find((w) => w.win === "76")?.homeSeed, null, "window created after the failed arm rides no seed");
         } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    // Arm-time closed-owner seeding: a fresh runtime (every
+    // enable, e.g. after lock/unlock re-enables the extension)
+    // starts with an empty unmanagedWindows, so a parent that
+    // closed before the arm was never observed "unmanaging".
+    // The arm-time proof is raw Mutter roster membership
+    // (display.list_all_windows() at arm, the same read
+    // snapshotHomeSeedWindows already makes): a transient owner
+    // the raw roster omits is positively closed, so the child
+    // encodes owner null with its raw transient/modal facts.
+    // Roster membership here is the RAW list, never liveSet or
+    // the scope-filtered capture roster.
+    const armFreshState = (ownedMode = true, beforeArm?: (state: RuntimeState) => void): { state: RuntimeState } => {
+        const state = createState();
+        state.ownedMode = ownedMode;
+        state.workspaceGates = [false, true];
+        beforeArm?.(state);
+        armOwnedVisibility(state);
+        return { state };
+    };
+    const childRow = (state: RuntimeState, seq: string): { transient: boolean; transientFor: string | null; modal: boolean } => {
+        layoutManager.monitors = [{}];
+        const snap = captureObservation(stateShellHost(state), [], readyConfig());
+        assert.ok(snap !== null);
+        const found = snap.windows.find((w) => w.win === seq);
+        assert.ok(found !== undefined, `window ${seq} captured`);
+        return { transient: found.transient, transientFor: found.transientFor, modal: found.modal };
+    };
+
+    it("marks an already-closed parent closed at arm time when the raw roster omits it", () => {
+        const manager = new FakeManager(2);
+        const rect = { x: 0, y: 0, width: 400, height: 300 };
+        const ws = manager.workspaces[1] as WorkspaceLike;
+        // Stale native owner object: closed before this enable,
+        // retained only as the child's transient-for pointer.
+        const parent = new FakeWindow(781, "App", rect, ws);
+        const child = new FakeWindow(782, "App", rect, ws);
+        child.windowType = 4;
+        child.transientForWin = parent;
+        // Raw roster lists the child only: the parent is omitted.
+        const display = new FakeDisplay(manager, [child], child);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const { state } = armFreshState();
+            assert.equal(state.unmanagedWindows.has(parent), true, "arm-time raw roster absence positively marks the stale owner closed");
+            assert.deepEqual(childRow(state, "782"), { transient: true, transientFor: null, modal: true });
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("seeds a closed parent at arm in native mode too, without home seeds", () => {
+        const manager = new FakeManager(2);
+        const rect = { x: 0, y: 0, width: 400, height: 300 };
+        const ws = manager.workspaces[1] as WorkspaceLike;
+        const parent = new FakeWindow(793, "App", rect, ws);
+        const child = new FakeWindow(794, "App", rect, ws);
+        child.windowType = 4;
+        child.transientForWin = parent;
+        const display = new FakeDisplay(manager, [child], child);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const { state } = armFreshState(false);
+            assert.equal(state.visibilityArmed, false, "native mode stays disarmed for visibility");
+            assert.equal(state.unmanagedWindows.has(parent), true, "native arm-time raw roster absence positively marks the stale owner closed");
+            assert.equal(isHomeSeedEligible(state, child), false, "native mode takes no homeSeed snapshot");
+            assert.deepEqual(childRow(state, "794"), { transient: true, transientFor: null, modal: true });
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("does not treat throwing or malformed parent getters as closed at arm", () => {
+        const manager = new FakeManager(2);
+        const rect = { x: 0, y: 0, width: 400, height: 300 };
+        const ws = manager.workspaces[1] as WorkspaceLike;
+        const absentParent = new FakeWindow(795, "App", rect, ws);
+        const throwingChild = new FakeWindow(796, "App", rect, ws);
+        throwingChild.get_transient_for = (): WindowLike | null => { throw new Error("parent unreadable at arm"); };
+        const malformedChild = new FakeWindow(797, "App", rect, ws);
+        malformedChild.get_transient_for = (): WindowLike | null => 42 as unknown as WindowLike;
+        const goodChild = new FakeWindow(798, "App", rect, ws);
+        goodChild.windowType = 4;
+        goodChild.transientForWin = absentParent;
+        const display = new FakeDisplay(manager, [throwingChild, malformedChild, goodChild], goodChild);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            const { state } = armFreshState();
+            assert.equal(state.unmanagedWindows.has(throwingChild), false, "a throwing getter marks nothing closed");
+            assert.equal(state.unmanagedWindows.has(malformedChild), false, "a malformed getter marks nothing closed");
+            assert.equal(state.unmanagedWindows.has(absentParent), true, "a readable absent object owner still seeds closed");
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("marks an already-closed parent closed again after a disable/re-enable (fresh state)", () => {
+        const manager = new FakeManager(2);
+        const rect = { x: 0, y: 0, width: 400, height: 300 };
+        const ws = manager.workspaces[1] as WorkspaceLike;
+        const parent = new FakeWindow(783, "App", rect, ws);
+        const child = new FakeWindow(784, "App", rect, ws);
+        child.windowType = 4;
+        child.transientForWin = parent;
+        const display = new FakeDisplay(manager, [child], child);
+        const scope = installFakeGlobal(display, manager);
+        try {
+            // First enable arms a fresh state; disable discards
+            // it (Extension.enable always createState()s anew),
+            // closure knowledge included.
+            const first = armFreshState().state;
+            assert.equal(first.unmanagedWindows.has(parent), true, "first arm marks the closed parent");
+            // Re-enable: brand-new RuntimeState, same display.
+            const second = armFreshState().state;
+            assert.notEqual(second, first);
+            assert.equal(second.unmanagedWindows.has(parent), true, "re-enable arm re-derives the closure from raw roster absence");
+            assert.deepEqual(childRow(second, "784"), { transient: true, transientFor: null, modal: true });
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
+    it("keeps a raw-roster-present parent as owner when it is held, excluded, or actor-unreadable", () => {
+        const variants: Array<{
+            name: string;
+            parentSeq: number;
+            childSeq: number;
+            setup: (parent: FakeWindow, state: RuntimeState) => void;
+        }> = [
+            {
+                // Parent in the raw list but held out of the
+                // capture row set (its frame rect is unreadable,
+                // so its row is held incomplete).
+                name: "held",
+                parentSeq: 785,
+                childSeq: 786,
+                setup: (parent) => {
+                    parent.get_frame_rect = () => { throw new Error("rect unreadable at arm"); };
+                },
+            },
+            {
+                // Parent in the raw list but excluded by scope.
+                name: "scope-excluded",
+                parentSeq: 787,
+                childSeq: 788,
+                setup: (_parent, state) => { state.scope = ["App"]; },
+            },
+            {
+                // Parent in the raw list but its actor is
+                // unreadable, so it never enters liveSet.
+                name: "actor-unreadable",
+                parentSeq: 789,
+                childSeq: 790,
+                setup: (parent) => {
+                    parent.get_compositor_private = () => { throw new Error("actor unreadable at arm"); };
+                },
+            },
+        ];
+        for (const variant of variants) {
+            const manager = new FakeManager(2);
+            const rect = { x: 0, y: 0, width: 400, height: 300 };
+            const ws = manager.workspaces[1] as WorkspaceLike;
+            const parent = new FakeWindow(variant.parentSeq, variant.name === "scope-excluded" ? "Foreign" : "App", rect, ws);
+            const child = new FakeWindow(variant.childSeq, "App", rect, ws);
+            child.windowType = 4;
+            child.transientForWin = parent;
+            // The parent IS in the raw Mutter roster in every
+            // variant: raw membership, not capture/liveSet
+            // membership, is the absence witness.
+            const display = new FakeDisplay(manager, [parent, child], child);
+            const scope = installFakeGlobal(display, manager);
+            try {
+                // Setup must land before the arm: the arm is what
+                // reads state.scope and the parent's liveness, so
+                // applying it afterwards would leave the arm-time
+                // assertion below vacuous for every variant.
+                const { state } = armFreshState(true, (s) => variant.setup(parent, s));
+                assert.equal(state.unmanagedWindows.has(parent), false, `${variant.name}: raw-roster-present parent must not be marked closed at arm`);
+                assert.deepEqual(
+                    childRow(state, String(variant.childSeq)),
+                    { transient: true, transientFor: String(variant.parentSeq), modal: true },
+                    `${variant.name}: live owner identity stays encoded`,
+                );
+            } finally {
+                cleanGlobal(scope);
+            }
+        }
+    });
+
+    it("marks nothing closed at arm when the raw roster read fails or is not an array", () => {
+        const variants: Array<{ name: string; fail: (display: FakeDisplay) => void }> = [
+            {
+                name: "throwing roster",
+                fail: (display) => {
+                    display.list_all_windows = (): WindowLike[] => { throw new Error("roster unreadable at arm"); };
+                },
+            },
+            {
+                name: "non-array roster",
+                fail: (display) => {
+                    display.list_all_windows = (): WindowLike[] => null as unknown as WindowLike[];
+                },
+            },
+        ];
+        for (const variant of variants) {
+            const manager = new FakeManager(2);
+            const rect = { x: 0, y: 0, width: 400, height: 300 };
+            const ws = manager.workspaces[1] as WorkspaceLike;
+            const parent = new FakeWindow(791, "App", rect, ws);
+            const child = new FakeWindow(792, "App", rect, ws);
+            child.windowType = 4;
+            child.transientForWin = parent;
+            const display = new FakeDisplay(manager, [parent, child], child);
+            const scope = installFakeGlobal(display, manager);
+            try {
+                const realListAllWindows = display.list_all_windows.bind(display);
+                variant.fail(display);
+                const { state } = armFreshState();
+                display.list_all_windows = realListAllWindows;
+                assert.equal(state.unmanagedWindows.has(parent), false, `${variant.name}: a failed arm-time read marks nothing closed`);
+                assert.equal(state.unmanagedWindows.has(child), false, `${variant.name}: a failed arm-time read marks nothing closed`);
+                assert.deepEqual(
+                    childRow(state, "792"),
+                    { transient: true, transientFor: "791", modal: true },
+                    `${variant.name}: owner identity survives an unreadable arm-time roster`,
+                );
+            } finally {
+                cleanGlobal(scope);
+            }
+        }
+    });
+
+    it("wires a raw-listed actor-unreadable parent in buildLiveIndex so its close is recorded, without admitting it", async () => {
+        const manager = new FakeManager(2);
+        const rect = { x: 0, y: 0, width: 400, height: 300 };
+        const ws = manager.workspaces[1] as WorkspaceLike;
+        const parent = new FakeWindow(801, "App", rect, ws);
+        const child = new FakeWindow(802, "App", rect, ws);
+        child.windowType = 4;
+        child.transientForWin = parent;
+        // Actor unreadable: the parent is in the raw roster but
+        // can never pass windowLivenessOk, so it is never
+        // indexable. It must still be wired (wireWindow above
+        // the liveness filter) or its later close is invisible
+        // to a fresh runtime.
+        parent.get_compositor_private = () => { throw new Error("actor unreadable"); };
+        const display = new FakeDisplay(manager, [parent, child], child);
+        const scope = installFakeGlobal(display, manager);
+        const state = createState();
+        state.ownedMode = true;
+        state.workspaceGates = [false, true];
+        try {
+            const roster = buildLiveIndex(state);
+            assert.ok(roster !== null);
+            assert.equal(state.liveRosterIds.has("801"), true, "raw roster membership is recorded before the liveness filter");
+            assert.equal(state.liveSet.has(parent), false, "unreadable parent is not admitted to liveSet");
+            assert.equal(state.liveIndex.has("801"), false, "unreadable parent is not admitted to liveIndex");
+            assert.equal(state.liveSet.has(child), true, "readable child is admitted as before");
+            // Signals on the wired-but-unadmitted parent must
+            // neither admit it nor leave a capture wake/flight
+            // running (handlers may noteInvalid, but with no
+            // client and a pending config runCapture must not
+            // spin up).
+            parent.fire("size-changed", parent as never);
+            parent.fire("notify::wm-class", parent as never);
+            await flushMicrotasks();
+            assert.equal(state.liveSet.has(parent), false, "parent signals do not admit the unreadable parent");
+            assert.equal(state.liveIndex.has("801"), false, "parent signals do not index the unreadable parent");
+            assert.equal(state.captureWakeId, null, "parent signals start no capture wake");
+            assert.equal(state.captureInFlight, false, "parent signals start no capture flight");
+            // The parent closes before ever becoming indexable:
+            // "unmanaging" is mark-only in wireWindow, so this
+            // records the closure without any capture here.
+            parent.fire("unmanaging", parent as never);
+            assert.equal(state.unmanagedWindows.has(parent), true, "wiring recorded the never-indexable parent's close");
+            parent.destroyed = true;
+            display.windows.splice(display.windows.indexOf(parent), 1);
+            assert.deepEqual(childRow(state, "802"), { transient: true, transientFor: null, modal: true });
+        } finally {
+            unwireWindow(state, parent);
+            unwireWindow(state, child);
             cleanGlobal(scope);
         }
     });

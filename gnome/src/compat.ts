@@ -441,6 +441,34 @@ export function compatChangeWindowWorkspace(win: WindowLike, ws: WorkspaceLike):
     return true;
 }
 
+// Transient-parent read: returns the raw native result, except a
+// positively closed owner (caller's proof, populated on the
+// unmanaging/unmanaged signals and at arm time from raw-roster
+// absence) reads as TRANSIENT_OWNER_CLOSED, so callers can drop
+// the dead identity without losing the raw present fact. No
+// allocation; native throws propagate and malformed results
+// ride through for each caller's own checks.
+export const TRANSIENT_OWNER_CLOSED: unique symbol = Symbol("transientOwnerClosed");
+
+export function readTransientFor(
+    win: WindowLike,
+    isWindowClosed?: (candidate: WindowLike) => boolean,
+): unknown {
+    const owner: unknown = win.get_transient_for();
+    if (owner !== null && typeof owner === "object" && isWindowClosed !== undefined) {
+        let closed = false;
+        try {
+            closed = isWindowClosed(owner as WindowLike) === true;
+        } catch (error) {
+            void error;
+        }
+        if (closed) {
+            return TRANSIENT_OWNER_CLOSED;
+        }
+    }
+    return owner;
+}
+
 // Exact native root (Meta 51 GIR meta_window_find_root_ancestor):
 // follows Mutter's C transient chain, independent of the GJS
 // get_transient_for wrapper. Absent, throwing, or non-object

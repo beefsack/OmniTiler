@@ -1571,6 +1571,36 @@ describe("visibility release paths through real callers", () => {
         cleanGlobal(scope);
     });
 
+    it("state factory: modal with known-closed absent parent hides, shows, and lists as its own family", () => {
+        const { display } = fixture();
+        const closedParent = visWin(display);
+        const modal = visWin(display, { type: MODAL_DIALOG, parent: closedParent });
+        const unprovedParent = visWin(display);
+        const unproved = visWin(display, { type: MODAL_DIALOG, parent: unprovedParent });
+        display.removeWindow(closedParent);
+        display.removeWindow(unprovedParent);
+        const state = createState();
+        state.visibilityArmed = true;
+        state.liveSet.add(modal);
+        state.liveSet.add(unproved);
+        state.unmanagedWindows.add(closedParent);
+        const scope = installFakeGlobal(display, new FakeManager(1));
+        try {
+            const vis = createStateVisibility(state);
+            state.visibility = vis;
+            assert.deepEqual(vis.familyMembersOf(modal), [modal]);
+            assert.equal(vis.hideFamilyContaining(modal), true);
+            assert.equal(modal.mappedInhibitCount, 1);
+            assert.equal(vis.showFamilyContaining(modal), true);
+            assert.equal(modal.mappedInhibitCount, 0);
+            assert.equal(vis.familyMembersOf(unproved), null, "unproved off-roster parent fails closed");
+            assert.equal(vis.hideFamilyContaining(unproved), false, "unproved off-roster parent fails closed");
+            assert.equal(unproved.mappedInhibitCount, 0);
+        } finally {
+            cleanGlobal(scope);
+        }
+    });
+
     it("disarmed empty ledger returns before listing windows (module and fence)", () => {
         const { display } = fixture();
         const p = visWin(display);
