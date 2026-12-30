@@ -43,7 +43,7 @@ import {
 } from "../src/runtime-state";
 import { GnomeVisibility, type VisibilityHost } from "../src/visibility";
 import { createGnomeIntentGate, createGnomeIntentStore } from "../src/world-intent";
-import { __flushGlue, __pendingGlue, __setTimeoutFailure } from "./gjs/GLib";
+import { __flushGlue, __pendingGlue, __setMonotonicMs, __setTimeoutFailure } from "./gjs/GLib";
 import { __appearPlanner, __fireMutterChanged } from "./gjs/Gio";
 import { __fireSessionUpdated, __resetMain, __setSessionLocked, layoutManager } from "./gjs/main";
 import MetaFake from "./gjs/Meta";
@@ -1713,6 +1713,90 @@ describe("developer switch through enable()", () => {
             const row = report.windows?.find((entry) => entry.win === "71");
             assert.equal(row?.homeSeed, 0, "first owned capture seeds the native workspace for the gather");
             await acceptCapture();
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("live toggle-on wires the owned user-time pick onto a pre-existing window and toggle-off unwires it", async () => {
+        const rig = setupEntryKey(null);
+        try {
+            await bootNative(rig);
+            const state = stateOf(rig);
+            const userTimeHandlers = (): number => rig.win.handlers.get("notify::user-time")?.length ?? 0;
+            const flushIdleOnly = (): void => {
+                const due = gjsFake.glueQueue.filter((entry) => entry.kind === "idle");
+                gjsFake.glueQueue = gjsFake.glueQueue.filter((entry) => entry.kind !== "idle");
+                for (const entry of due) {
+                    entry.callback();
+                }
+            };
+            // The window was wired by the native capture above:
+            // plain native signals only, no owned pick lane.
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.windowWiring.get(rig.win as unknown as WindowLike)?.length, 13);
+            assert.equal(userTimeHandlers(), 0, "native wiring carries no user-time subscription");
+            __setMonotonicMs(2000);
+            rig.win.userTime = 1000;
+            rig.win.userTimeSet = true;
+            setKey(rig, true);
+            assert.equal(state.ownedMode, true);
+            assert.equal(userTimeHandlers(), 1, "toggle-on subscribes user-time on the already-wired window");
+            assert.equal(state.windowWiring.get(rig.win as unknown as WindowLike)?.length, 14);
+            assert.equal(rig.win.handlers.get("shown")?.length, 1, "no duplicate plain subscriptions on toggle-on");
+            const hs = await waitForPendingPlannerBody("DiscoverWorld");
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, false);
+            await acceptPlannerBind();
+            await completeIntentSeed();
+            await waitForPendingPlannerBody("DescribeWorld");
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            pendingPlannerBody("WaitWorldWake");
+            assert.equal(userTimeHandlers(), 1, "the owned capture does not double-subscribe user-time");
+            assert.equal(state.windowWiring.get(rig.win as unknown as WindowLike)?.length, 14);
+            // Hide the pre-existing window, then pick it: the
+            // deferred turn submits focus{71}, never in-signal.
+            assert.equal(state.visibility?.hideFamilyContaining(rig.win as unknown as WindowLike), true);
+            assert.equal(rig.win.mappedInhibitCount, 1);
+            __setMonotonicMs(20000);
+            rig.win.userTime = 19000;
+            rig.win.fire("notify::user-time", rig.win as never);
+            assert.equal(state.commandQueue.length, 0, "nothing submitted inside the user-time signal turn");
+            flushIdleOnly();
+            assert.deepEqual(
+                state.commandQueue.map((entry) => entry.command),
+                [{ op: "focus", win: "71" }],
+                "the picked pre-existing window submits focus on the next turn",
+            );
+            // Toggle off again: release, unwire the pick lane,
+            // and keep exactly one plain subscription per signal.
+            setKey(rig, false);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.activation, null);
+            assert.equal(rig.win.mappedInhibitCount, 0, "toggle-off releases the hidden window");
+            assert.equal(userTimeHandlers(), 0, "toggle-off removes the user-time subscription");
+            assert.equal(state.windowWiring.get(rig.win as unknown as WindowLike)?.length, 13);
+            assert.equal(rig.win.handlers.get("shown")?.length, 1, "no leaked or duplicated plain subscriptions on toggle-off");
+            await waitForPendingPlannerBody("DiscoverWorld");
+            await acceptPlannerBind();
+            await waitForPendingPlannerBody("DescribeWorld");
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            pendingPlannerBody("WaitWorldWake");
+            assert.equal(userTimeHandlers(), 0, "the native capture does not resurrect the pick lane");
+            assert.equal(state.windowWiring.get(rig.win as unknown as WindowLike)?.length, 13);
+            __setMonotonicMs(30000);
+            rig.win.userTime = 29000;
+            rig.win.fire("notify::user-time", rig.win as never);
+            flushIdleOnly();
+            assert.equal(
+                state.commandQueue.some((entry) => entry.command.op === "focus"),
+                false,
+                "no owned pick is submitted after toggle-off",
+            );
         } finally {
             rig.ext.disable();
             cleanGlobal(rig.scope);

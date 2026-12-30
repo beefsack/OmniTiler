@@ -142,6 +142,11 @@ function finishOwnedOff(state: RuntimeState): void {
     state.intentGate = null;
     state.intentStore = null;
     state.ownedMode = false;
+    // Drop the owned-only user-time subscription from every
+    // already-wired window now, not at the next capture.
+    for (const win of [...state.windowWiring.keys()]) {
+        wireWindow(state, win);
+    }
     armOwnedVisibility(state);
     state.log.info("event=owned-mode-off");
     clearRetained(state);
@@ -190,6 +195,11 @@ export function notePerDisplayWorkspacesChanged(state: RuntimeState): void {
     }
     cancelLedgerDrain(state);
     state.ownedMode = true;
+    // Pick lane for windows wired before the flip: they carry
+    // only the native subscription set until rewired here.
+    for (const win of [...state.windowWiring.keys()]) {
+        wireWindow(state, win);
+    }
     armOwnedVisibility(state);
     try {
         state.activation = createStateActivation(state);

@@ -505,6 +505,10 @@ export interface RuntimeState {
     unmanagedIds: Set<string>;
     lastEmittedIds: string[];
     windowWiring: Map<WindowLike, Array<() => void>>;
+    // Which wired windows carry the owned-only user-time
+    // subscription, so a mode flip rewires exactly those whose
+    // subscription set no longer matches the current mode.
+    ownedWindowWiring: Set<WindowLike>;
     signalIds: Array<() => void>;
     capturePending: boolean;
     captureInFlight: boolean;
@@ -762,6 +766,7 @@ export function createState(): RuntimeState {
         unmanagedIds: new Set<string>(),
         lastEmittedIds: [],
         windowWiring: new Map<WindowLike, Array<() => void>>(),
+        ownedWindowWiring: new Set<WindowLike>(),
         signalIds: [],
         capturePending: false,
         captureInFlight: false,

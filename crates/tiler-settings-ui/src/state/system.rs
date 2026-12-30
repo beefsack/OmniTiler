@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tiler_settings::diagnostics::{ArchivedFile, BuiltArchive};
-use tiler_settings::host_backend::HealthCheckItem;
+use tiler_settings::host_backend::{HealthCheckItem, PlatformSettingsSection};
 
 /// Facts read with an initial/manual load; carried through
 /// `LoadOutcome` so the runner, not the reducer, touches the backend.
@@ -36,6 +36,9 @@ pub(crate) const DEBUG_LOGGING_FIELD_ID: &str = "debug-logging";
 pub(crate) const TOP_BAR_PAGER_FIELD_ID: &str = "desktop.top-bar-pager";
 /// Platform field id for the replace-Activities-button toggle.
 pub(crate) const REPLACE_ACTIVITIES_BUTTON_FIELD_ID: &str = "desktop.replace-activities-button";
+/// Platform field id for the GNOME 50+ Workspaces-per-display toggle
+/// (rendered on the Workspaces page, written through this lane).
+pub(crate) const PER_DISPLAY_WORKSPACES_FIELD_ID: &str = "workspaces.per-display";
 
 /// Result of one host toggle write sequence. `value` is the verified
 /// readback of the written field (`Ok(Some(v))` verified, `Ok(None)`
@@ -43,10 +46,15 @@ pub(crate) const REPLACE_ACTIVITIES_BUTTON_FIELD_ID: &str = "desktop.replace-act
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum HostOutcome {
     /// Write landed and the settings were reread; adopt the snapshot.
+    /// `workspace_sections` carries the fresh Workspaces descriptors
+    /// fetched by the per-display readback (the only field whose
+    /// read comes from that page), so sibling statuses rendered
+    /// from them never stay stale after the write.
     Adopted {
         loaded: Box<tiler_settings::storage::LoadedSettings>,
         field_id: &'static str,
         value: Result<Option<bool>, String>,
+        workspace_sections: Option<Vec<PlatformSettingsSection>>,
     },
     /// Setter rejected, or write landed but settings reread failed
     /// (`written`).
@@ -128,6 +136,7 @@ pub(crate) struct State {
     debug: Option<Result<Option<bool>, String>>,
     top_bar_pager: Option<Result<Option<bool>, String>>,
     replace_activities_button: Option<Result<Option<bool>, String>>,
+    per_display_workspaces: Option<Result<Option<bool>, String>>,
     host_busy: bool,
     error: Option<String>,
     error_field: Option<&'static str>,
@@ -165,6 +174,19 @@ impl State {
         self.replace_activities_button.as_ref()
     }
 
+    /// Verified per-display-workspaces state, read from the Workspaces
+    /// descriptors at load: `None` before the first load that carried
+    /// Workspaces sections.
+    pub(crate) fn per_display_workspaces(&self) -> Option<&Result<Option<bool>, String>> {
+        self.per_display_workspaces.as_ref()
+    }
+
+    /// Adopt the per-display read from a fresh Workspaces-section
+    /// snapshot (initial/manual loads only, like the sections).
+    pub(crate) fn set_per_display_workspaces(&mut self, value: Result<Option<bool>, String>) {
+        self.per_display_workspaces = Some(value);
+    }
+
     pub(crate) fn host_busy(&self) -> bool {
         self.host_busy
     }
@@ -186,6 +208,7 @@ impl State {
             DEBUG_LOGGING_FIELD_ID => self.debug.as_ref(),
             TOP_BAR_PAGER_FIELD_ID => self.top_bar_pager.as_ref(),
             REPLACE_ACTIVITIES_BUTTON_FIELD_ID => self.replace_activities_button.as_ref(),
+            PER_DISPLAY_WORKSPACES_FIELD_ID => self.per_display_workspaces.as_ref(),
             _ => None,
         }
     }
@@ -216,6 +239,9 @@ impl State {
             TOP_BAR_PAGER_FIELD_ID => self.top_bar_pager = Some(value),
             REPLACE_ACTIVITIES_BUTTON_FIELD_ID => {
                 self.replace_activities_button = Some(value);
+            }
+            PER_DISPLAY_WORKSPACES_FIELD_ID => {
+                self.per_display_workspaces = Some(value);
             }
             _ => {}
         }

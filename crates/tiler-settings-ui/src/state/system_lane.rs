@@ -15,7 +15,8 @@ use tiler_settings::host_backend::{
 
 use super::system;
 use super::system::{
-    DEBUG_LOGGING_FIELD_ID, REPLACE_ACTIVITIES_BUTTON_FIELD_ID, TOP_BAR_PAGER_FIELD_ID,
+    DEBUG_LOGGING_FIELD_ID, PER_DISPLAY_WORKSPACES_FIELD_ID, REPLACE_ACTIVITIES_BUTTON_FIELD_ID,
+    TOP_BAR_PAGER_FIELD_ID,
 };
 use super::{Effect, ErrorState, Message, State};
 
@@ -50,10 +51,18 @@ impl State {
     /// honoured on the System page regardless of ordinary-lane state
     /// (the runner decides host support). Internal completions are
     /// never gated.
-    pub(super) fn apply_system(&mut self, message: system::Message) -> Vec<Effect> {
+    pub(super) fn apply_system(&mut self, mut message: system::Message) -> Vec<Effect> {
         match &message {
-            system::Message::HostToggle(_, _) => {
-                if self.page != SettingsPageId::System || !self.host_toggle_admissible() {
+            system::Message::HostToggle(field_id, _) => {
+                // Each host toggle is admitted only from its one
+                // owning page: per-display from Workspaces, every
+                // other host toggle from System.
+                let page_ok = if *field_id == PER_DISPLAY_WORKSPACES_FIELD_ID {
+                    self.page == SettingsPageId::Workspaces
+                } else {
+                    self.page == SettingsPageId::System
+                };
+                if !page_ok || !self.host_toggle_admissible() {
                     return Vec::new();
                 }
             }
@@ -72,8 +81,15 @@ impl State {
         // landed but could not be reread blocks further writes until
         // a manual reload re-establishes the pair, and cancels any
         // pending close.
-        match &message {
-            system::Message::HostFinished(system::HostOutcome::Adopted { loaded, .. }) => {
+        match &mut message {
+            system::Message::HostFinished(system::HostOutcome::Adopted {
+                loaded,
+                workspace_sections,
+                ..
+            }) => {
+                if let Some(sections) = workspace_sections.take() {
+                    self.workspace_sections = sections;
+                }
                 let authoritative = loaded.settings.ordinary_draft();
                 self.token = Some(loaded.token.clone());
                 self.draft = authoritative.clone();
@@ -207,6 +223,7 @@ fn host_field_label(field_id: &str) -> &str {
         DEBUG_LOGGING_FIELD_ID => "Debug logging",
         TOP_BAR_PAGER_FIELD_ID => "Top-bar pager",
         REPLACE_ACTIVITIES_BUTTON_FIELD_ID => "Replace Activities button",
+        PER_DISPLAY_WORKSPACES_FIELD_ID => "Workspaces per display",
         other => other,
     }
 }
@@ -246,20 +263,46 @@ pub(crate) fn pager_toggles_from_sections(
     )
 }
 
-/// Verified readback of one host toggle field. Debug logging uses
+/// The per-display toggle read for load facts, from one Workspaces
+/// descriptor snapshot (its only honest read, like the pager toggles).
+pub(crate) fn per_display_toggle_from_sections(
+    sections: &[PlatformSettingsSection],
+) -> Result<Option<bool>, String> {
+    descriptor_toggle(sections, PER_DISPLAY_WORKSPACES_FIELD_ID)
+}
+
+/// Verified readback of one host toggle field, with the descriptor
+/// snapshot it came from when those descriptors are the read (the
+/// per-display toggle's Workspaces sections, adopted alongside the
+/// write so sibling statuses refresh too; `None` for the dedicated
+/// debug read and the System-page pager reads). Debug logging uses
 /// its dedicated backend read (preserving the read error); the pager
-/// toggles read from their System descriptors.
+/// toggles read from their System descriptors and the per-display
+/// toggle from its Workspaces descriptors.
 fn read_host_field(
     backend: &dyn SettingsHostBackend,
     field_id: &str,
-) -> Result<Option<bool>, String> {
+) -> (
+    Result<Option<bool>, String>,
+    Option<Vec<PlatformSettingsSection>>,
+) {
     if field_id == DEBUG_LOGGING_FIELD_ID {
-        return backend
-            .debug_logging_enabled()
-            .map_err(|error| error.to_string());
+        return (
+            backend
+                .debug_logging_enabled()
+                .map_err(|error| error.to_string()),
+            None,
+        );
     }
-    let sections = backend.platform_sections(SettingsPageId::System);
-    descriptor_toggle(&sections, field_id)
+    let per_display = field_id == PER_DISPLAY_WORKSPACES_FIELD_ID;
+    let page = if per_display {
+        SettingsPageId::Workspaces
+    } else {
+        SettingsPageId::System
+    };
+    let sections = backend.platform_sections(page);
+    let value = descriptor_toggle(&sections, field_id);
+    (value, per_display.then_some(sections))
 }
 
 /// Write one host toggle field, then reread settings and the field
@@ -284,19 +327,20 @@ fn run_host_write(
     let field_value = tiler_settings::host_backend::PlatformFieldValue::Toggle(value);
     if let Err(error) = backend.set_platform_field(field_id, field_value) {
         let message = error.to_string();
-        let reread = read_host_field(backend, field_id);
+        let (reread, _) = read_host_field(backend, field_id);
         if let Some(outcome) = host_outcome_after_failed_set(field_id, value, message, reread) {
             return outcome;
         }
         // Requested value landed despite the setter error: adopt below.
     }
     let loaded = backend.load_portable();
-    let readback = read_host_field(backend, field_id);
+    let (readback, workspace_sections) = read_host_field(backend, field_id);
     match loaded {
         Ok(loaded) => system::HostOutcome::Adopted {
             loaded: Box::new(loaded),
             field_id,
             value: readback,
+            workspace_sections,
         },
         Err(error) => system::HostOutcome::Failed {
             field_id,

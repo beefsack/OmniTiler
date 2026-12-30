@@ -1020,20 +1020,35 @@ export function unwireWindow(state: RuntimeState, win: WindowLike): void {
         return;
     }
     state.windowWiring.delete(win);
+    state.ownedWindowWiring.delete(win);
     for (const disconnect of [...disconnects].reverse()) {
         disconnect();
     }
 }
 
 export function wireWindow(state: RuntimeState, win: WindowLike): void {
-    if (state.disposed || state.windowWiring.has(win)) {
+    if (state.disposed) {
         return;
+    }
+    const owned = state.ownedMode === true;
+    if (state.windowWiring.has(win)) {
+        // A mode flip changes the subscription set (owned mode
+        // adds notify::user-time): rewire a stale entry in place
+        // instead of skipping it, so pre-existing windows gain
+        // and lose the pick lane with the mode, never twice.
+        if (state.ownedWindowWiring.has(win) === owned) {
+            return;
+        }
+        unwireWindow(state, win);
     }
     const disconnects: Array<() => void> = [];
     state.windowWiring.set(win, disconnects);
+    if (owned) {
+        state.ownedWindowWiring.add(win);
+    }
     for (const signal of WINDOW_SIGNALS) {
         // Native mode never subscribes activation user-time.
-        if (signal === "notify::user-time" && state.ownedMode !== true) {
+        if (signal === "notify::user-time" && !owned) {
             continue;
         }
         connectSafe(win, signal, (): void => {

@@ -433,9 +433,11 @@ impl State {
     }
 
     /// Current Workspaces platform sections (on GNOME: the read-only
-    /// Mutter scope card), as read with the last successful load. Empty
-    /// before the first load. The view renders these read-only; no host
-    /// setter or action is ever invoked for them here.
+    /// Mutter scope status plus, on GNOME 50+, the per-display toggle),
+    /// as read with the last successful load. Empty before the first
+    /// load. The view renders statuses read-only; the per-display
+    /// toggle is the one writable field and goes through the System
+    /// host-write lane.
     #[must_use]
     pub(crate) fn workspace_sections(&self) -> &[PlatformSettingsSection] {
         &self.workspace_sections
@@ -934,6 +936,11 @@ impl State {
         self.excluded_fields = excluded_fields;
         if let Some(sections) = workspace_sections {
             self.workspace_sections = sections;
+            // The per-display toggle's verified read rides these
+            // descriptors; keep the host-write lane's copy in step.
+            let per_display =
+                system_lane::per_display_toggle_from_sections(&self.workspace_sections);
+            self.system.set_per_display_workspaces(per_display);
         }
         if let Some(facts) = system_facts {
             self.system.on_facts(facts);

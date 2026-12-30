@@ -967,6 +967,7 @@ fn own_host_write_flight_shows_no_notice_but_still_gates_edits() {
                 loaded: Box::new(loaded(1, &[])),
                 field_id,
                 value: Ok(Some(true)),
+                workspace_sections: None,
             },
         ))));
         assert!(state.can_edit(), "{field_id} completion re-enables edits");
@@ -1445,6 +1446,125 @@ fn system_ready_state_with_pager(
 }
 
 #[test]
+fn host_toggle_gated_on_its_owning_page() {
+    use tiler_settings::host_backend::{PlatformFieldDescriptor, PlatformFieldKind};
+
+    let section = PlatformSettingsSection {
+        id: "gnome-workspaces".to_owned(),
+        page: SettingsPageId::Workspaces,
+        title: "GNOME workspaces".to_owned(),
+        subtitle: None,
+        fields: vec![PlatformFieldDescriptor {
+            id: system::PER_DISPLAY_WORKSPACES_FIELD_ID.to_owned(),
+            label: "Workspaces per display (GNOME 50+)".to_owned(),
+            description: "Experimental".to_owned(),
+            kind: PlatformFieldKind::Toggle { value: true },
+            mutates_host_os: false,
+            advanced: false,
+        }],
+        actions: Vec::new(),
+    };
+    let mut state = State::default();
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Initial,
+        outcome: LoadOutcome::Ready {
+            loaded: Box::new(loaded(1, &[])),
+            excluded_fields: &[],
+            workspace_sections: Some(vec![section]),
+            system_facts: Some(system::SystemFacts {
+                health: Vec::new(),
+                destination_suggestion: String::new(),
+                debug: Ok(Some(false)),
+                top_bar_pager: Ok(None),
+                replace_activities_button: Ok(None),
+            }),
+        },
+    });
+
+    // Per-display belongs to Workspaces: refused from System even
+    // though the lane is settled and the field verified.
+    state.apply(Message::Navigate(SettingsPageId::System));
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::PER_DISPLAY_WORKSPACES_FIELD_ID,
+        false,
+    ))));
+    assert!(effects.is_empty(), "per-display on System: {effects:?}");
+    assert!(!state.system().host_busy());
+
+    // Debug logging belongs to System: refused from Workspaces.
+    state.apply(Message::Navigate(SettingsPageId::Workspaces));
+    let effects = state.apply(Message::System(Box::new(system::Message::HostToggle(
+        system::DEBUG_LOGGING_FIELD_ID,
+        true,
+    ))));
+    assert!(effects.is_empty(), "debug on Workspaces: {effects:?}");
+    assert!(!state.system().host_busy());
+}
+
+#[test]
+fn per_display_write_adopts_fresh_workspace_sections() {
+    use tiler_settings::host_backend::{
+        HealthSeverity, PlatformFieldDescriptor, PlatformFieldKind,
+    };
+
+    fn section(badge: &str) -> PlatformSettingsSection {
+        PlatformSettingsSection {
+            id: "gnome-workspaces".to_owned(),
+            page: SettingsPageId::Workspaces,
+            title: "GNOME workspaces".to_owned(),
+            subtitle: None,
+            fields: vec![
+                PlatformFieldDescriptor {
+                    id: system::PER_DISPLAY_WORKSPACES_FIELD_ID.to_owned(),
+                    label: "Workspaces per display (GNOME 50+)".to_owned(),
+                    description: "Experimental".to_owned(),
+                    kind: PlatformFieldKind::Toggle { value: false },
+                    mutates_host_os: false,
+                    advanced: false,
+                },
+                PlatformFieldDescriptor {
+                    id: "workspaces.scope".to_owned(),
+                    label: "Workspaces only on primary".to_owned(),
+                    description: "Current scope".to_owned(),
+                    kind: PlatformFieldKind::ReadOnlyStatus {
+                        badge: badge.to_owned(),
+                        severity: HealthSeverity::Healthy,
+                    },
+                    mutates_host_os: false,
+                    advanced: false,
+                },
+            ],
+            actions: Vec::new(),
+        }
+    }
+
+    let mut state = State::default();
+    state.apply(Message::LoadFinished {
+        purpose: LoadPurpose::Initial,
+        outcome: LoadOutcome::Ready {
+            loaded: Box::new(loaded(1, &[])),
+            excluded_fields: &[],
+            workspace_sections: Some(vec![section("Primary only")]),
+            system_facts: None,
+        },
+    });
+    assert_eq!(state.workspace_sections(), &[section("Primary only")]);
+
+    // The write lane reread the Workspaces descriptors; the fresh
+    // sibling status must replace the stale loaded copy.
+    let fresh = vec![section("Per display")];
+    state.apply(Message::System(Box::new(system::Message::HostFinished(
+        system::HostOutcome::Adopted {
+            loaded: Box::new(loaded(2, &[])),
+            field_id: system::PER_DISPLAY_WORKSPACES_FIELD_ID,
+            value: Ok(Some(true)),
+            workspace_sections: Some(fresh.clone()),
+        },
+    ))));
+    assert_eq!(state.workspace_sections(), fresh.as_slice());
+}
+
+#[test]
 fn debug_toggle_refused_while_save_in_flight_draft_preserved() {
     let mut state = system_ready_state();
     let effects = state.apply(Message::Edit("gaps.inner", PortableValue::Int(12)));
@@ -1521,6 +1641,7 @@ fn debug_toggle_admitted_when_clean_and_adopts_readback() {
             loaded: Box::new(loaded(2, &[])),
             field_id: system::DEBUG_LOGGING_FIELD_ID,
             value: Ok(Some(true)),
+            workspace_sections: None,
         },
     ))));
     assert!(effects.is_empty());
@@ -1881,6 +2002,7 @@ fn pager_toggle_admitted_when_clean_and_adopts_readback() {
             loaded: Box::new(loaded(2, &[])),
             field_id: system::TOP_BAR_PAGER_FIELD_ID,
             value: Ok(Some(false)),
+            workspace_sections: None,
         },
     ))));
     assert!(effects.is_empty());

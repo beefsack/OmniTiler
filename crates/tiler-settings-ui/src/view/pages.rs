@@ -5,7 +5,9 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use tiler_core::settings_catalog::{
     self, FIELD_BORDER_WIDTH, FieldDef, FieldType, SettingsPageId, Timing,
 };
-use tiler_settings::host_backend::{HealthSeverity, PlatformFieldKind, PlatformSettingsSection};
+use tiler_settings::host_backend::{
+    HealthSeverity, PlatformFieldDescriptor, PlatformFieldKind, PlatformSettingsSection,
+};
 use tiler_settings::schema_v2::PortableValue;
 
 use super::color::color_row;
@@ -16,7 +18,11 @@ use super::{
     NAV_WIDTH, bold, bool_of, bordered, card_style, float_of, format_number, int_of, label_block,
     muted_text, text_of,
 };
+use crate::state::system;
 use crate::state::{Message, State};
+
+/// Stable focus id for the Workspaces-page per-display toggler.
+const PER_DISPLAY_TOGGLE_ID: &str = "workspaces-per-display";
 
 // ---------------------------------------------------------------------------
 // App shell
@@ -185,7 +191,7 @@ fn page_content(state: &State) -> Element<'_, Message> {
 
             if page == SettingsPageId::Workspaces {
                 for section in state.workspace_sections() {
-                    if let Some(card) = workspace_backend_card(section) {
+                    if let Some(card) = workspace_backend_card(state, section) {
                         content = content.push(card);
                     }
                 }
@@ -526,10 +532,29 @@ fn float_slider_row(state: &State, field: &FieldDef) -> Element<'static, Message
         .into()
 }
 // ---------------------------------------------------------------------------
-// Read-only workspace backend descriptors (no host actions here)
+// Workspace backend descriptors: read-only statuses, plus the one
+// writable GNOME 50+ per-display toggle (host write via the System lane)
 // ---------------------------------------------------------------------------
 
-fn workspace_backend_card(section: &PlatformSettingsSection) -> Option<Element<'_, Message>> {
+/// Label-plus-description column shared by every descriptor row in
+/// a workspace backend card.
+fn descriptor_label(descriptor: &PlatformFieldDescriptor) -> Element<'static, Message> {
+    Column::new()
+        .width(Length::Fill)
+        .spacing(2.0)
+        .push(text(descriptor.label.clone()).size(13.0))
+        .push(
+            text(descriptor.description.clone())
+                .size(12.0)
+                .style(muted_text),
+        )
+        .into()
+}
+
+fn workspace_backend_card<'a>(
+    state: &State,
+    section: &'a PlatformSettingsSection,
+) -> Option<Element<'a, Message>> {
     let mut body = Column::new()
         .width(Length::Fill)
         .spacing(10.0)
@@ -541,26 +566,87 @@ fn workspace_backend_card(section: &PlatformSettingsSection) -> Option<Element<'
 
     let mut rendered = false;
     for descriptor in &section.fields {
-        if let PlatformFieldKind::ReadOnlyStatus { badge, severity } = &descriptor.kind {
-            rendered = true;
-            body = body.push(
-                Row::new()
-                    .width(Length::Fill)
-                    .spacing(12.0)
-                    .align_y(Alignment::Center)
-                    .push(
-                        Column::new()
+        match &descriptor.kind {
+            PlatformFieldKind::ReadOnlyStatus { badge, severity } => {
+                rendered = true;
+                body = body.push(
+                    Row::new()
+                        .width(Length::Fill)
+                        .spacing(12.0)
+                        .align_y(Alignment::Center)
+                        .push(descriptor_label(descriptor))
+                        .push(badge_chip(badge, *severity)),
+                );
+            }
+            PlatformFieldKind::Toggle { value }
+                if descriptor.id == system::PER_DISPLAY_WORKSPACES_FIELD_ID =>
+            {
+                // Verified value from the host-write lane when it has
+                // one (set at load, updated by a landed write); the
+                // descriptor is the fallback before that first read.
+                let verified = state.system().per_display_workspaces();
+                match verified {
+                    Some(Err(_)) => {
+                        rendered = true;
+                        body = body.push(
+                            Row::new()
+                                .width(Length::Fill)
+                                .spacing(12.0)
+                                .align_y(Alignment::Center)
+                                .push(descriptor_label(descriptor))
+                                .push(badge_chip("Unavailable", HealthSeverity::Advisory)),
+                        );
+                    }
+                    Some(Ok(None)) => {}
+                    _ => {
+                        rendered = true;
+                        let on = match verified {
+                            Some(Ok(Some(verified_value))) => *verified_value,
+                            _ => *value,
+                        };
+                        let mut row = Row::new()
                             .width(Length::Fill)
-                            .spacing(2.0)
-                            .push(text(descriptor.label.clone()).size(13.0))
-                            .push(
-                                text(descriptor.description.clone())
-                                    .size(12.0)
-                                    .style(muted_text),
-                            ),
-                    )
-                    .push(badge_chip(badge, *severity)),
-            );
+                            .spacing(10.0)
+                            .align_y(Alignment::Center);
+                        if state.host_toggle_admissible() {
+                            row = row.push(
+                                focusable(toggler(on).on_toggle(|new| {
+                                    Message::System(Box::new(system::Message::HostToggle(
+                                        system::PER_DISPLAY_WORKSPACES_FIELD_ID,
+                                        new,
+                                    )))
+                                }))
+                                .id(PER_DISPLAY_TOGGLE_ID)
+                                .on_activate(Message::System(Box::new(
+                                    system::Message::HostToggle(
+                                        system::PER_DISPLAY_WORKSPACES_FIELD_ID,
+                                        !on,
+                                    ),
+                                ))),
+                            );
+                        } else {
+                            row = row.push(text(if on { "On" } else { "Off" }).size(13.0));
+                        }
+                        row = row.push(descriptor_label(descriptor));
+                        if state.system().host_busy() {
+                            row = row.push(text("Saving...").size(13.0).style(muted_text));
+                        }
+                        body = body.push(row);
+                    }
+                }
+                // Like the debug-logging card, the lane's write
+                // error for this field renders whatever the
+                // verified readback is (failed read or unsupported
+                // included), and alone it keeps the card rendered.
+                if let Some(error) = state
+                    .system()
+                    .error_for(system::PER_DISPLAY_WORKSPACES_FIELD_ID)
+                {
+                    rendered = true;
+                    body = body.push(text(error.to_owned()).size(13.0).style(muted_text));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -660,5 +746,272 @@ mod tests {
         let (down, up) = nav_arrow_messages(SettingsPageId::System);
         assert_eq!(navigate_to(down), SettingsPageId::Tiling);
         assert_eq!(navigate_to(up), SettingsPageId::AppsAndGaming);
+    }
+
+    #[test]
+    fn per_display_toggle_renders_and_exercises_host_write() {
+        use iced::advanced::clipboard::Null;
+        use iced::advanced::layout::{Limits, Node};
+        use iced::advanced::widget::operation::Focusable;
+        use iced::advanced::widget::operation::focusable::focus as focus_by_id;
+        use iced::advanced::widget::{Id, Operation, Tree};
+        use iced::advanced::{Layout, Shell};
+        use iced::keyboard::key::{Code, Named, Physical};
+        use iced::keyboard::{Event as KeyboardEvent, Key, Location, Modifiers};
+        use iced::{Event, Font, Pixels, Rectangle, Size};
+        use tiler_settings::host_backend::{
+            PlatformFieldDescriptor, PlatformFieldKind, PlatformSettingsSection,
+        };
+        use tiler_settings::schema_v2::{PortableSettingsV2, RevisionToken};
+        use tiler_settings::storage::{LoadedSettings, SettingsSource};
+
+        use crate::state::{Effect, LoadOutcome, LoadPurpose, system};
+
+        // Backend contract (GNOME 50+): a writable Toggle, not a status.
+        const FIELD_ID: &str = "workspaces.per-display";
+        const TOGGLE_ID: &str = "workspaces-per-display";
+
+        #[derive(Default)]
+        struct Collect {
+            ids: Vec<Option<Id>>,
+            focused: Vec<Option<Id>>,
+        }
+        impl Operation<()> for Collect {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _bounds: Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                self.ids.push(id.cloned());
+                if state.is_focused() {
+                    self.focused.push(id.cloned());
+                }
+            }
+        }
+
+        let section = PlatformSettingsSection {
+            id: "gnome-workspaces".to_owned(),
+            page: SettingsPageId::Workspaces,
+            title: "GNOME workspaces".to_owned(),
+            subtitle: None,
+            fields: vec![PlatformFieldDescriptor {
+                id: FIELD_ID.to_owned(),
+                label: "Workspaces per display (GNOME 50+)".to_owned(),
+                description: "Experimental: lock and unlock are untested".to_owned(),
+                kind: PlatformFieldKind::Toggle { value: true },
+                mutates_host_os: false,
+                advanced: false,
+            }],
+            actions: Vec::new(),
+        };
+
+        let mut state = State::default();
+        state.apply(Message::LoadFinished {
+            purpose: LoadPurpose::Initial,
+            outcome: LoadOutcome::Ready {
+                loaded: Box::new(LoadedSettings {
+                    settings: PortableSettingsV2::default(),
+                    token: RevisionToken::json_v2(1),
+                    source: SettingsSource::Existing,
+                    refusals: Vec::new(),
+                    backup_path: None,
+                }),
+                excluded_fields: &[],
+                workspace_sections: Some(vec![section]),
+                system_facts: Some(system::SystemFacts {
+                    health: Vec::new(),
+                    destination_suggestion: "/tmp/suggested.zip".to_owned(),
+                    debug: Ok(None),
+                    top_bar_pager: Ok(None),
+                    replace_activities_button: Ok(None),
+                }),
+            },
+        });
+        state.apply(Message::Navigate(SettingsPageId::Workspaces));
+
+        let mut element = view(&state);
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+        let limits = Limits::new(Size::new(0.0, 0.0), Size::new(900.0, 3000.0));
+        let node: Node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        let mut collect = Collect::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+        assert!(
+            collect.ids.contains(&Some(Id::new(TOGGLE_ID))),
+            "per-display toggler must render: ids={:?}",
+            collect.ids
+        );
+
+        let mut focus = focus_by_id::<()>(Id::new(TOGGLE_ID));
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        let event = Event::Keyboard(KeyboardEvent::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: Physical::Code(Code::Enter),
+            location: Location::Standard,
+            modifiers: Modifiers::NONE,
+            text: None,
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            iced::advanced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut Null,
+            &mut Shell::new(&mut messages),
+            &Rectangle::with_size(Size::new(900.0, 3000.0)),
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let Message::System(message) = &messages[0] else {
+            panic!("expected System message: {:?}", messages[0]);
+        };
+        assert!(
+            matches!(&**message, system::Message::HostToggle(id, false) if *id == FIELD_ID),
+            "toggle activation: {message:?}"
+        );
+
+        let message = messages.into_iter().next().expect("one message");
+        drop(element);
+        drop(tree);
+        drop(node);
+        let effects = state.apply(message);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::System(system::Effect::WriteHostField(id, false)) if *id == FIELD_ID
+            )),
+            "host write effect: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_write_error_renders_when_readback_failed_or_unsupported() {
+        use iced::advanced::Layout;
+        use iced::advanced::layout::{Limits, Node};
+        use iced::advanced::widget::{Operation, Tree};
+        use iced::{Font, Pixels, Rectangle, Size};
+        use tiler_settings::host_backend::{
+            PlatformFieldDescriptor, PlatformFieldKind, PlatformSettingsSection,
+        };
+        use tiler_settings::schema_v2::{PortableSettingsV2, RevisionToken};
+        use tiler_settings::storage::{LoadedSettings, SettingsSource};
+
+        use crate::state::{LoadOutcome, LoadPurpose, system};
+
+        #[derive(Default)]
+        struct CollectTexts {
+            texts: Vec<String>,
+        }
+        impl Operation<()> for CollectTexts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+                operate(self);
+            }
+            fn text(
+                &mut self,
+                _id: Option<&iced::advanced::widget::Id>,
+                _bounds: Rectangle,
+                text: &str,
+            ) {
+                self.texts.push(text.to_owned());
+            }
+        }
+
+        fn rendered_texts(state: &State) -> Vec<String> {
+            let mut element = view(state);
+            let mut tree = Tree::new(element.as_widget());
+            let renderer = iced::Renderer::new(Font::DEFAULT, Pixels(16.0));
+            let limits = Limits::new(Size::new(0.0, 0.0), Size::new(900.0, 3000.0));
+            let node: Node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let mut collect = CollectTexts::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+            collect.texts
+        }
+
+        fn state_after_failed_write(value: Result<Option<bool>, String>) -> State {
+            let section = PlatformSettingsSection {
+                id: "gnome-workspaces".to_owned(),
+                page: SettingsPageId::Workspaces,
+                title: "GNOME workspaces".to_owned(),
+                subtitle: None,
+                fields: vec![PlatformFieldDescriptor {
+                    id: system::PER_DISPLAY_WORKSPACES_FIELD_ID.to_owned(),
+                    label: "Workspaces per display (GNOME 50+)".to_owned(),
+                    description: "Experimental: lock and unlock are untested".to_owned(),
+                    kind: PlatformFieldKind::Toggle { value: true },
+                    mutates_host_os: false,
+                    advanced: false,
+                }],
+                actions: Vec::new(),
+            };
+
+            let mut state = State::default();
+            state.apply(Message::LoadFinished {
+                purpose: LoadPurpose::Initial,
+                outcome: LoadOutcome::Ready {
+                    loaded: Box::new(LoadedSettings {
+                        settings: PortableSettingsV2::default(),
+                        token: RevisionToken::json_v2(1),
+                        source: SettingsSource::Existing,
+                        refusals: Vec::new(),
+                        backup_path: None,
+                    }),
+                    excluded_fields: &[],
+                    workspace_sections: Some(vec![section]),
+                    system_facts: Some(system::SystemFacts {
+                        health: Vec::new(),
+                        destination_suggestion: "/tmp/suggested.zip".to_owned(),
+                        debug: Ok(None),
+                        top_bar_pager: Ok(None),
+                        replace_activities_button: Ok(None),
+                    }),
+                },
+            });
+            state.apply(Message::System(Box::new(system::Message::HostFinished(
+                system::HostOutcome::Failed {
+                    field_id: system::PER_DISPLAY_WORKSPACES_FIELD_ID,
+                    message: "per-display write boom".to_owned(),
+                    written: false,
+                    value,
+                },
+            ))));
+            state.apply(Message::Navigate(SettingsPageId::Workspaces));
+            state
+        }
+
+        for value in [Err("read boom".to_owned()), Ok(None)] {
+            let state = state_after_failed_write(value.clone());
+            assert_eq!(
+                state
+                    .system()
+                    .error_for(system::PER_DISPLAY_WORKSPACES_FIELD_ID),
+                Some("per-display write boom"),
+                "lane error recorded for {value:?}"
+            );
+            let texts = rendered_texts(&state);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.contains("per-display write boom")),
+                "write error must render for readback {value:?}: {texts:?}"
+            );
+        }
     }
 }
