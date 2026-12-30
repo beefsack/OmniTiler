@@ -379,6 +379,31 @@ describe("world observation presentation ingress", () => {
         }
     });
 
+    it("re-reads the transient owner live across a retarget and a close", () => {
+        const parentA = win("win-parent-a");
+        const parentB = win("win-parent-b");
+        const child = win("win-child", { transient: true, transientFor: parentA });
+        const wins = [parentA, parentB, child];
+        const { surface } = makeSurface({ wins, active: child });
+        const row = (): { transient: boolean; transientFor: unknown; complete: boolean } => {
+            const obs = observe(surface, STYLE);
+            assert.ok(obs !== null);
+            const fact = obs.windowFacts.find((f) => f.win === "win-child");
+            assert.ok(fact !== undefined);
+            return { transient: fact.transient, transientFor: fact.transientFor, complete: obs.complete };
+        };
+        assert.deepEqual(row(), { transient: true, transientFor: "win-parent-a", complete: true });
+        // Retargeted owner is read live on the next capture, never cached.
+        child.transientFor = parentB;
+        assert.deepEqual(row(), { transient: true, transientFor: "win-parent-b", complete: true });
+        // Parent B closes: roster drops it and the owner clears to an
+        // explicit readable null, so the child captures as independent.
+        wins.splice(wins.indexOf(parentB), 1);
+        child.transientFor = null;
+        child.transient = false;
+        assert.deepEqual(row(), { transient: false, transientFor: null, complete: true });
+    });
+
     it("orders the pager top-to-bottom from the native stacking snapshot", () => {
         const a = win("win-a");
         const b = win("win-b");

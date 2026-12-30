@@ -94,7 +94,8 @@ class FakeWindow implements WindowLike {
     minimized = false;
     above = false;
     skip_taskbar?: boolean;
-    get_transient_for(): WindowLike | null { return null; }
+    transientForWin: WindowLike | null = null;
+    get_transient_for(): WindowLike | null { return this.transientForWin; }
     is_on_all_workspaces(): boolean { return this.onAllWorkspaces; }
     is_always_on_all_workspaces(): boolean { return this.alwaysOnAll; }
     is_above(): boolean { return false; }
@@ -420,6 +421,33 @@ describe("producer parity: every MetaWindowType encodes", () => {
         bare.dropFrameGetter();
         assert.deepEqual(windowTypeFor(bare), { type: "other", wantsInput: null, modal: false, candidate: null });
     });
+
+    it("re-reads the transient parent live across a close and a retarget", () => {
+        const manager = new FakeManager();
+        const parentA = new FakeWindow(400, 0, manager.workspace);
+        const parentB = new FakeWindow(401, 0, manager.workspace);
+        const child = new FakeWindow(402, 3, manager.workspace);
+        const wins: WindowLike[] = [parentA, parentB, child];
+        const display = new FakeDisplay(manager, wins, 1, child);
+        child.transientForWin = parentA;
+        const row = (): { transient: boolean; transientFor: string | null; complete: boolean } => {
+            const snap = captureObservation(makeHost(display), [], readyConfig(["DP-1"]));
+            assert.ok(snap !== null);
+            const found = snap.windows.find((w) => w.win === "402");
+            assert.ok(found !== undefined);
+            return { transient: found.transient, transientFor: found.transientFor, complete: snap.complete };
+        };
+        assert.deepEqual(row(), { transient: true, transientFor: "400", complete: true });
+        // Parent A closes: it leaves the roster and Mutter clears the
+        // child's transient-for, so the next capture is independent.
+        wins.splice(wins.indexOf(parentA), 1);
+        child.transientForWin = null;
+        assert.deepEqual(row(), { transient: false, transientFor: null, complete: true });
+        // A later retarget to a live parent is read live, never cached.
+        child.transientForWin = parentB;
+        assert.deepEqual(row(), { transient: true, transientFor: "401", complete: true });
+    });
+
 });
 
 describe("producer parity: monitor holds", () => {
