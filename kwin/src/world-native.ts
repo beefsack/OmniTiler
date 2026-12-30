@@ -797,6 +797,34 @@ export function createWorldApplyHost(
                 return null;
             }
         },
+        readLivePinnedMembership: (ref) => {
+            // Provable pinned shape only: exact `onAllDesktops: true`
+            // with a decoded EMPTY native desktop list on a named
+            // output. Anything else (non-empty or unreadable desktops,
+            // alias-only pin, missing output) is unproven and rides
+            // null, never a guess. Focus lane only; ordinary live
+            // membership above stays strict.
+            try {
+                if (readProp(ref, "onAllDesktops") !== true) {
+                    return null;
+                }
+                const members = decodeList(readProp(ref, "desktops"), MAX_NATIVE_WINDOW_DESKTOPS);
+                if (members === null || members.length !== 0) {
+                    return null;
+                }
+                const outputRaw = readProp(ref, "output");
+                const out = typeof outputRaw === "object" && outputRaw !== null
+                    ? readProp(outputRaw as object, "name")
+                    : null;
+                if (typeof out !== "string" || out === "") {
+                    return null;
+                }
+                return { out };
+            } catch (error) {
+                void error;
+                return null;
+            }
+        },
         readLiveSafety: (ref) => {
             // Native overlay lifetime at setter time, using the exact KWin
             // property names (`fullScreen`, `maximizeMode`, `onAllDesktops`,

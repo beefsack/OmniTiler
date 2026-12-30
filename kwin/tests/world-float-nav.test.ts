@@ -56,14 +56,15 @@ interface CapturedCall {
 
 const desk = (id: string): FakeDesktop => ({ id });
 
-function stickyWin(id: string, out: string, ws: FakeDesktop, x: number): FakeWindow {
+function stickyWin(id: string, out: string, _ws: FakeDesktop, x: number): FakeWindow {
     const fake: FakeWindow = {
         internalId: id, managed: true, deleted: false, transient: false, transientFor: null, dialog: false, modal: false, wantsInput: true,
         normalWindow: true,
         frameGeometry: { x, y: 100, width: 200, height: 200 },
         clientGeometry: { x, y: 100, width: 200, height: 200 },
         output: { name: out },
-        desktops: [ws],
+        // Realistic KWin pin shape: onAllDesktops true rides desktops [].
+        desktops: [],
         minimized: false,
         hidden: false,
         fullScreen: false,
@@ -88,6 +89,7 @@ function floatWin(id: string, out: string, ws: FakeDesktop, x: number): FakeWind
     const fake = stickyWin(id, out, ws, x);
     fake.onAllDesktops = false;
     fake.sticky = false;
+    fake.desktops = [ws];
     return fake;
 }
 

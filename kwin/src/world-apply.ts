@@ -136,6 +136,14 @@ export interface ApplyEnv {
     readWindowId?: (ref: object) => string | null;
     readLiveRect: (ref: object) => { x: number; y: number; w: number; h: number } | null;
     readLiveMembership: (ref: object) => { out: string; ws: string } | null;
+    // Provable pinned membership for the focus lane only: a window the
+    // host proves `onAllDesktops: true` with a decoded EMPTY native
+    // desktop list, homed on the returned output. Null for every other
+    // shape (non-empty/unreadable desktops, unproven pin, unknown
+    // output). Optional only for offline doubles (unproven, never a
+    // guess); production always provides it. Never a membership grant
+    // for geometry, transfer, or generic arrival proof.
+    readLivePinnedMembership?: (ref: object) => { out: string } | null;
     // Native overlay lifetime recheck immediately before a setter: null
     // (unreadable) fails closed with a narrow hold. Defined booleans must
     // match the observation.
@@ -285,6 +293,7 @@ function preSetterOk(
     needGeometry: boolean,
     expectLive?: { out: string; ws: string },
     needFocus = false,
+    pinnedFocus = false,
 ): boolean {
     const { state, observation } = env;
     if (!replyFresh(env, reply, entryObs)) {
@@ -305,7 +314,22 @@ function preSetterOk(
         return false;
     }
     const want = expectLive ?? { out: observed.out, ws: observed.ws };
-    if (live === null || live.out !== want.out || live.ws !== want.ws) {
+    const usePinned = live === null;
+    if (live === null) {
+        // Focus alone can use the shown desktop of a provably pinned window.
+        if (!pinnedFocus) {
+            return false;
+        }
+        try {
+            if (env.readLivePinnedMembership?.(observed.ref)?.out !== want.out ||
+                env.readLiveView(want.out) !== want.ws) {
+                return false;
+            }
+        } catch (error) {
+            void error;
+            return false;
+        }
+    } else if (live.out !== want.out || live.ws !== want.ws) {
         return false;
     }
     let safety: ReturnType<ApplyEnv["readLiveSafety"]> = null;
@@ -317,6 +341,12 @@ function preSetterOk(
     }
     if (safety === null) {
         return false;
+    }
+    if (usePinned) {
+        return safety.minimized === false && !observed.minimized &&
+            safety.fullscreen === observed.fullscreen &&
+            safety.maximized === observed.maximized &&
+            safety.sticky === true && observed.sticky;
     }
     if (needFocus && safety.minimized !== false) {
         return false;
@@ -2853,7 +2883,18 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
         try {
             const live = env.readLiveMembership(target.ref);
             if (live === null || live.out !== expected.out || live.ws !== expected.ws) {
-                return "focus-identity-stale";
+                // A provably pinned window legitimately has no native
+                // membership row: that mismatch is not a stale identity.
+                // The pinned lane failed on its remaining proof
+                // (safety/view/listing), which rides focus-unreadable.
+                let pinnedOut: string | null = null;
+                try {
+                    pinnedOut = env.readLivePinnedMembership?.(target.ref)?.out ?? null;
+                } catch (error) {
+                    void error;
+                    pinnedOut = null;
+                }
+                return pinnedOut === expected.out ? "focus-unreadable" : "focus-identity-stale";
             }
         } catch (error) {
             void error;
@@ -3075,7 +3116,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             const pre = readFocusPre({ out: focusReq.out, native: view });
             const selfId = readWinIdNow(focusTarget.ref);
             const lifetimeOk = selfId === focusTarget.win || (selfId === null && env.readWindowId === undefined);
-            const safe = preSetterOk(env, reply, entryObs, focusTarget, false, expected, env.readFocusEvidence !== undefined);
+            const safe = preSetterOk(env, reply, entryObs, focusTarget, false, expected, env.readFocusEvidence !== undefined, true);
             const finalView = env.readFocusEvidence === undefined ? view : env.readLiveView(focusReq.out);
             const equal = pre === focusReq.target && selfId === focusTarget.win && safe;
             // Reads above can emit native input synchronously, including

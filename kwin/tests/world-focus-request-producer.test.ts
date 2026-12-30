@@ -923,4 +923,148 @@ describe("world retained focus requests genuine producer", () => {
             await h.stop();
         }
     });
+
+    async function provePinnedDirectionalFocus(h: Harness, direction: "left" | "right", floating: boolean): Promise<void> {
+        const origin = winById(h, "win-a");
+        const target = winById(h, "win-b");
+        const originFrame = { ...origin.frameGeometry };
+        const targetFrame = { ...target.frameGeometry };
+        const settledRows = lastDescribeReply(h)["windows"] as Array<Record<string, unknown>>;
+        for (const win of [origin, target]) {
+            assert.equal(settledRows.find((row) => row["win"] === win.internalId)?.["floating"], floating);
+        }
+        assert.equal(target.onAllDesktops, true);
+        assert.deepEqual(target.desktops, []);
+        assert.equal(direction, targetFrame.x < originFrame.x ? "left" : "right");
+        assert.equal(h.activeRef?.internalId, "win-a");
+        const writes = [h.geometryWrites, h.viewWrites, h.sharedViewWrites, h.outputWrites, h.nativeStateWrites];
+        const counts = writes.map((log) => log.length);
+        const focusCount = h.focused.length;
+        const membershipWrites: string[] = [];
+        for (const win of [origin, target]) {
+            const descriptor = Object.getOwnPropertyDescriptor(win, "desktops");
+            assert.ok(descriptor?.set !== undefined);
+            Object.defineProperty(win, "desktops", {
+                ...descriptor,
+                set(refs: FakeDesktop[]) {
+                    membershipWrites.push(win.internalId);
+                    descriptor.set?.call(win, refs);
+                },
+            });
+        }
+
+        const from = h.calls.length;
+        h.handle.requestFocus(direction);
+        const dispatch = await awaitDispatch(h, from);
+        const issuing = JSON.parse(h.calls[dispatch]?.payload as string) as {
+            inlineCommands?: Array<Record<string, unknown>>;
+            report: { windows: GenuineReportWindow[] };
+        };
+        assert.equal(issuing.inlineCommands?.length, 1);
+        assert.equal(issuing.inlineCommands?.[0]?.["op"], "focus-directional");
+        assert.equal(issuing.inlineCommands?.[0]?.["direction"], direction);
+        const targetRow = issuing.report.windows.find((w) => w.win === "win-b");
+        assert.ok(targetRow !== undefined, "genuine report carries the pinned target");
+        assert.equal(targetRow.nativeWs ?? null, null);
+        assert.equal(targetRow.sticky, true);
+        assert.deepEqual(targetRow.rect, [targetFrame.x, targetFrame.y, targetFrame.width, targetFrame.height]);
+
+        await h.flushAt(dispatch);
+        const reply = parseWorldReply(h.replies.get(dispatch) as string);
+        assert.ok(reply !== null && isCoreWorldReply(reply));
+        const issued = reply.focusRequest;
+        assert.ok(issued?.kind === "window", "core grants focus to an already-pinned window");
+        assert.equal(issued.cause, "explicit-command");
+        assert.equal(issued.target, "win-b");
+        assert.equal(issued.out, "out");
+        assert.equal(issued.afterShown ?? null, null);
+        assert.deepEqual(h.focused.slice(focusCount), ["win-b"], "native focus setter names the pinned target exactly once");
+        assert.equal(h.activeRef?.internalId, "win-b");
+
+        await h.settle();
+        const settled = h.calls.slice(dispatch + 1).flatMap((call) => {
+            if (call.method !== "DescribeWorld") return [];
+            const envelope = JSON.parse(call.payload) as { report?: { focusFeedback?: Array<Record<string, unknown>> } };
+            return envelope.report?.focusFeedback?.filter((row) => row["id"] === issued.id) ?? [];
+        });
+        assert.equal(settled.length, 1);
+        assert.equal(settled[0]?.["target"], "win-b");
+        assert.equal(settled[0]?.["rev"], issued.rev);
+        assert.deepEqual(settled[0]?.["disposition"], { kind: "called", setter: "accepted" });
+        assert.equal(settled[0]?.["pre"], "win-a");
+        assert.equal(settled[0]?.["post"], "win-b");
+        assert.equal(settled[0]?.["foregroundProven"], true);
+        assert.equal(lastDescribeReply(h)["focusRequest"] ?? null, null, "core retires the proven focus request");
+        assert.deepEqual(h.focused.slice(focusCount), ["win-b"]);
+        assert.deepEqual(writes.map((log) => log.length), counts, "focus writes no geometry, view, output or native state");
+        assert.deepEqual(membershipWrites, []);
+        assert.deepEqual(origin.frameGeometry, originFrame);
+        assert.deepEqual(target.frameGeometry, targetFrame);
+    }
+
+    it("settles directional focus to an admitted tile later pinned by KDE", async () => {
+        const h = await makeHarness("win-a", ["win-a", "win-b"], { desktops: ["ws1", "ws2"] });
+        try {
+            await settleSinglePopulatedDesktop(h);
+            const origin = winById(h, "win-a");
+            const target = winById(h, "win-b");
+            const originFrame = { ...origin.frameGeometry };
+            const targetFrame = { ...target.frameGeometry };
+            const geometryCount = h.geometryWrites.length;
+            // Pin outside OmniTiler after core has admitted the tile.
+            target.desktops = [];
+            for (const changed of target.__signals.desktopsChanged.handlers) changed();
+            h.fire("desktopsChanged");
+            h.runTimers();
+            await h.settle();
+            assert.equal(h.geometryWrites.length, geometryCount, "the native pin doesn't reflow the tiles");
+            assert.deepEqual(origin.frameGeometry, originFrame);
+            assert.deepEqual(target.frameGeometry, targetFrame);
+            await provePinnedDirectionalFocus(h, "left", false);
+        } finally {
+            await h.stop();
+        }
+    });
+    it("settles a directional focus command to a lifecycle-pinned float through the production entry", async () => {
+        const h = await makeHarness("win-a", ["win-a", "win-b"], {
+            desktops: ["ws1", "ws2"], withIntentStore: true, withNativePreimage: true,
+        });
+        try {
+            await discover(h);
+            await h.settle();
+            const pinned = winById(h, "win-b");
+            h.activeRef = pinned;
+            h.fire("windowActivated", pinned);
+            h.runTimers();
+            await h.settle();
+            let from = h.calls.length;
+            h.handle.requestSticky();
+            await h.flushAt(await awaitDispatch(h, from));
+            h.runTimers();
+            await h.settle();
+            assert.equal(pinned.onAllDesktops, true, "sticky shortcut pins win-b natively");
+            assert.deepEqual(pinned.desktops, [], "pinned window carries the empty native desktop list");
+            assert.deepEqual(h.nativeStateWrites, ["win-b@onAllDesktops:true"], "sticky-on writes the pin exactly once");
+            assert.deepEqual(h.intentRetained, [
+                { win: "win-b", data: "{\"v\":1,\"float\":true,\"stickyPrior\":false}" },
+            ], "core-minted lifecycle intent row for the pinned float");
+            const origin = winById(h, "win-a");
+            h.activeRef = origin;
+            h.fire("windowActivated", origin);
+            h.runTimers();
+            await h.settle();
+            from = h.calls.length;
+            h.handle.requestFloat();
+            await h.flushAt(await awaitDispatch(h, from));
+            h.runTimers();
+            await h.settle();
+            assert.deepEqual(h.intentRetained, [
+                { win: "win-a", data: "{\"v\":1,\"float\":true,\"stickyPrior\":null}" },
+                { win: "win-b", data: "{\"v\":1,\"float\":true,\"stickyPrior\":false}" },
+            ], "lifecycle intent rows for pinned target and float origin");
+            await provePinnedDirectionalFocus(h, "right", true);
+        } finally {
+            await h.stop();
+        }
+    });
 });
