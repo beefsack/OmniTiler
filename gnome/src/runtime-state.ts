@@ -488,6 +488,13 @@ export interface RuntimeState {
     // executed write never repeats (stage 4b-2). Key separator
     // "/" cannot appear in an opaque id.
     memberAttempted: Set<string>;
+    // Latest sticky spend per window this generation:
+    // win -> `${target}/${cmdSeq}` with null cmdSeq included
+    // (mirrors the shell-host fence wiring). One entry per
+    // window, retained while rows publish the property at any
+    // authority, retired when a row drops it, pruned against
+    // the live roster, and cleared with the generation.
+    stickyAttempted: Map<string, string>;
     // Logical home per window from the last applied reply:
     // the owned member receipt's logical preimage (the current
     // reply already commits the mover to its target).
@@ -781,6 +788,7 @@ export function createState(): RuntimeState {
         viewUnproven: new Map(),
         appliedViewTarget: new Map(),
         memberAttempted: new Set<string>(),
+        stickyAttempted: new Map<string, string>(),
         replyHomes: new Map<string, { readonly out: string; readonly ws: string }>(),
         pendingCreations: [],
         pendingWaylandResizes: new Map<string, PendingWaylandResize>(),
@@ -953,6 +961,7 @@ export function clearRetained(state: RuntimeState): void {
     state.viewUnproven.clear();
     state.appliedViewTarget.clear();
     state.memberAttempted.clear();
+    state.stickyAttempted.clear();
     state.replyHomes.clear();
     state.pendingCreations = [];
     state.pendingWaylandResizes.clear();

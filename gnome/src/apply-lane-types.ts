@@ -94,6 +94,18 @@ export interface ApplyHost {
     // repeats. Absent reads as never attempted.
     readonly memberAttempted?: (op: string, win: string) => boolean;
     readonly markMemberAttempted?: (op: string, win: string) => void;
+    // Latest sticky spend per window, keyed on (value, cmdSeq)
+    // with null cmdSeq included, armed immediately before the
+    // setter so a duplicate Controlled republication never
+    // re-calls - at the already-reached target or after a
+    // throwing/unchanged setter. The entry survives rows that
+    // still publish the property at any authority and retires
+    // when an authoritative row drops it (clearStateAttempted),
+    // when the window leaves the live roster, or with the
+    // generation. Absent reads as never attempted.
+    readonly stateAttempted?: (win: string, property: string, target: boolean, cmdSeq: string | null) => boolean;
+    readonly markStateAttempted?: (win: string, property: string, target: boolean, cmdSeq: string | null) => void;
+    readonly clearStateAttempted?: (win: string, property: string) => void;
     // Logical home from the last applied reply, for the owned
     // member receipt's logical preimage. Absent or null reads
     // as unknown (the receipt rides a null pre).

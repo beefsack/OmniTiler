@@ -2251,6 +2251,197 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
+    it("GN5 native-pinned tile takes tiled directional focus after retained resume", async () => {
+        // Super+Arrow focus sequence on a window pinned natively
+        // (always on all workspaces, never OmniTiler-toggled), after
+        // a genuine retained lock/resume of the same generation:
+        // focus must land on the neighbouring tile through the tiled
+        // leg, not the float lattice.
+        const leg = async (boot: Gn5SuspendedBoot): Promise<{
+            captureNow: () => Promise<void>;
+            press: (action: string) => Promise<void>;
+            inlineOps: () => string[];
+        }> => {
+            const { segment } = await gn5Reenable(boot);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false);
+            assert.equal(boot.winA.onAllWorkspaces, true, "native pin lost across retained resume");
+            return {
+                captureNow: async (): Promise<void> => {
+                    boot.display.fire("notify::focus-window");
+                    await flushMicrotasks();
+                    await drainPlannerToBroker(boot.transport, boot.replies);
+                },
+                press: async (action: string): Promise<void> => {
+                    bindShortcutLane();
+                    assert.equal(__pressWmAction(action), true, `${action} binding never bound`);
+                    __flushGlue();
+                    await flushMicrotasks();
+                    await drainPlannerToBroker(boot.transport, boot.replies);
+                },
+                inlineOps: (): string[] => {
+                    const ops: string[] = [];
+                    for (const call of gjsFake.plannerCalls) {
+                        if (call.method !== "DescribeWorld") continue;
+                        const body = JSON.parse(call.body) as Record<string, unknown>;
+                        const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+                        for (const cmd of inline ?? []) {
+                            if (typeof cmd["op"] === "string") ops.push(cmd["op"] as string);
+                        }
+                    }
+                    return ops;
+                },
+            };
+        };
+
+        // Focus leg: winA (pinned, focused) -> neighbour.
+        const focusBoot = await gn5BootSuspended(true);
+        try {
+            const { captureNow, press, inlineOps } = await leg(focusBoot);
+            bindShortcutLane();
+            focusBoot.display.focus = focusBoot.winA;
+            await captureNow();
+            const aFrame = { ...focusBoot.winA.rect };
+            const bFrame = { ...focusBoot.winB.rect };
+            assert.notDeepEqual(aFrame, bFrame, "tiles were never laid out side by side");
+            const aLeft = aFrame.x < bFrame.x;
+            focusBoot.winB.activated = false;
+            await press(aLeft ? "focus-right" : "focus-left");
+            assert.equal(focusBoot.winB.activated, true, "directional focus never activated the neighbouring tile");
+            assert.ok(inlineOps().includes("focus-directional"), JSON.stringify(inlineOps()));
+        } finally {
+            await gn5Cleanup(focusBoot);
+        }
+    });
+
+    it("GN5 retained pin journey: OmniTiler pin survives lock/resume, native move unpins, toggle settles and next toggle pins", async () => {
+        // Full journey through the real broker: (1) toggle-sticky
+        // pins winA and the pin settles, (2) locked disable +
+        // re-enable resumes the retained generation with the pin
+        // proof intact, (3) a native move-to-workspace unsticks
+        // (modelled Mutter change_workspace clears the pin),
+        // (4) toggle-sticky must really call unstick() and settle
+        // on the already-satisfied receipt instead of wedging,
+        // (5) the next toggle pins again. Settled targets must
+        // never re-call: core publishes spent non-excluded
+        // bindings as Hold(Unreadable) and excluded ones as
+        // Untouched (decorate_native_sticky_state), neither of
+        // which is Controlled, so the host apply lane skips them.
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        // Mutter-truthful setters (conformance precedent): stick
+        // records the on-all-workspaces pin the capture reads.
+        winA.stick = (): void => { winA.stickCalls += 1; winA.onAllWorkspaces = true; };
+        winA.unstick = (): void => { winA.stickCalls -= 1; winA.onAllWorkspaces = false; };
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        const stickyAttemptsInReports = (): Array<Record<string, unknown>> => {
+            const rows: Array<Record<string, unknown>> = [];
+            for (const call of gjsFake.plannerCalls) {
+                if (call.method !== "DescribeWorld") continue;
+                const body = JSON.parse(call.body) as Record<string, unknown>;
+                const report = body["report"] as Record<string, unknown> | undefined;
+                const attempts = report?.["propertyAttempts"] as Array<Record<string, unknown>> | undefined;
+                for (const row of attempts ?? []) {
+                    if (row["kind"] === "state" && row["property"] === "sticky" && row["win"] === "211") rows.push(row);
+                }
+            }
+            return rows;
+        };
+        const captureNow = async (): Promise<void> => {
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            await drainPlannerToBroker(transport, replies);
+        };
+        const pressToggleSticky = async (): Promise<void> => {
+            bindShortcutLane();
+            display.focus = winA;
+            assert.equal(__pressWmAction("toggle-sticky"), true, "toggle-sticky binding never bound");
+            __flushGlue();
+            await drainPlannerToBroker(transport, replies);
+        };
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(lastCaptureReply(replies)["ready"], true);
+
+            // (1) OmniTiler pin, settled by a fresh capture receipt.
+            await pressToggleSticky();
+            assert.equal(winA.onAllWorkspaces, true, "toggle-sticky never stuck the window");
+            assert.equal(winA.stickCalls, 1);
+            await captureNow();
+            assert.ok(
+                stickyAttemptsInReports().some((row) => row["target"] === true && row["pre"] === false && row["post"] === true),
+                JSON.stringify(stickyAttemptsInReports()),
+            );
+
+            // (2) Retained lock/resume: resume-reply, no handshake,
+            // proof/resumed capture still reports the pin.
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            const segmentStart = replies.length;
+            const callsBeforeResume = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false);
+            const proofCall = gjsFake.plannerCalls.slice(callsBeforeResume).find((call) => call.method === "DescribeWorld");
+            assert.ok(proofCall !== undefined, "retained resume never produced a proof capture");
+            const proofReport = (JSON.parse(proofCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
+            const proofWindows = proofReport["windows"] as Array<Record<string, unknown>>;
+            assert.equal(proofWindows.find((row) => row["win"] === "211")?.["sticky"], true, "pin lost across retained resume");
+            assert.equal(lastCaptureReply(replies)["gen"], grant["gen"]);
+
+            // (3) Native move-to-workspace unsticks (Mutter model).
+            winA.change_workspace(manager.workspaces[1] as WorkspaceLike);
+            assert.equal(winA.onAllWorkspaces, false, "native move did not unstick");
+            // The user follows the window to its new workspace.
+            manager.activeIndex = 1;
+            await captureNow();
+
+            // (4) Toggle: unstick() really runs despite the live
+            // value already being false, and its receipt settles.
+            await pressToggleSticky();
+            assert.equal(winA.stickCalls, 0, "toggle after external unpin never called unstick()");
+            await captureNow();
+            const offAttempts = stickyAttemptsInReports().filter((row) => row["target"] === false);
+            assert.ok(
+                offAttempts.some((row) => row["pre"] === false && row["post"] === false),
+                JSON.stringify(offAttempts),
+            );
+            // Settled target never re-calls on further captures.
+            await captureNow();
+            assert.equal(winA.stickCalls, 0, "settled off target re-called unstick()");
+
+            // (5) Next toggle pins again, exactly once.
+            await pressToggleSticky();
+            assert.equal(winA.onAllWorkspaces, true, "next toggle did not pin again");
+            assert.equal(winA.stickCalls, 1);
+            await captureNow();
+            assert.equal(winA.stickCalls, 1, "settled on target re-called stick()");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
     it("GN5 B1: DisplayConfig resolving after resume bind parks the wake wait on proof commit and publishes held settings without a native event", async () => {
         gjsFake.reset();
         __resetMain();

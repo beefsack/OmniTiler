@@ -1085,6 +1085,91 @@ fn native_off_matched_applied_lands_dest_tile() {
 }
 
 #[test]
+fn toggle_after_external_unpin_settles_on_already_satisfied_receipt() {
+    // Pin settles, GNOME native move-to-workspace unsticks
+    // (the fact reads false while core retains pin intent), then
+    // ToggleSticky mints the off target. A genuine setter call
+    // receipt with pre == post == target == false must settle
+    // Applied and run the off followup. Without a receipt, the
+    // off target cannot settle.
+    let mut engine = native_engine();
+    accepted(&mut engine, &bootstrap(vec![fact("win-a", "out-a", 0)]));
+    accepted(
+        &mut engine,
+        &cmd(
+            2,
+            1,
+            vec![fact("win-a", "out-a", 0)],
+            set_sticky("win-a", true),
+        ),
+    );
+    let on_rev = binding_rev(&engine, "win-a");
+    let mut on_proof = observe(3, vec![sticky_fact("win-a", "out-a", 0, Some(true))]);
+    on_proof.state_attempts = vec![sticky_attempt(
+        "win-a",
+        true,
+        on_rev,
+        FrameSetter::Accepted,
+        Some(false),
+        Some(true),
+    )];
+    accepted(&mut engine, &on_proof);
+    // External unpin clears the native fact but not core's pin intent.
+    accepted(
+        &mut engine,
+        &observe(4, vec![sticky_fact("win-a", "out-a", 0, Some(false))]),
+    );
+    assert!(
+        engine
+            .world
+            .intent
+            .restored_sticky
+            .contains_key(&WindowId("win-a".to_owned()))
+    );
+    let toggle = WorldCommand::ToggleSticky {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+    };
+    let off_reply = accepted(
+        &mut engine,
+        &cmd(
+            5,
+            2,
+            vec![sticky_fact("win-a", "out-a", 0, Some(false))],
+            toggle,
+        ),
+    );
+    let (value, authority, seq) = target_row(&off_reply, "win-a").expect("off target");
+    assert_eq!((value, seq), (false, Some(2)));
+    assert_eq!(authority, ScopeAuthority::Controlled);
+    let off_rev = binding_rev(&engine, "win-a");
+    let mut off_proof = observe(6, vec![sticky_fact("win-a", "out-a", 0, Some(false))]);
+    off_proof.state_attempts = vec![sticky_attempt(
+        "win-a",
+        false,
+        off_rev,
+        FrameSetter::Accepted,
+        Some(false),
+        Some(false),
+    )];
+    accepted(&mut engine, &off_proof);
+    let binding = engine
+        .world
+        .settlement
+        .retained_states
+        .get(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
+        .expect("binding");
+    assert_eq!(binding.disposition, AttemptOutcome::Applied);
+    assert!(binding.sticky_meta().expect("meta").followup_done);
+    assert!(
+        !engine
+            .world
+            .intent
+            .restored_sticky
+            .contains_key(&WindowId("win-a".to_owned()))
+    );
+}
+
+#[test]
 fn native_off_prior_true_applied_lands_float() {
     let mut engine = native_engine();
     accepted(

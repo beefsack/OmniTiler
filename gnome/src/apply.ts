@@ -222,6 +222,19 @@ export function applyWorldReply(
 
     const stateSpent = new Set<string>();
     for (const row of reply.windows) {
+        // Sticky fence retirement (KWin world-native-state parity):
+        // a listed row publishing no sticky entry at any authority
+        // ends the episode, so a later republication of the same
+        // (value, cmdSeq) is a fresh spend. Held/Untouched sticky
+        // presence retains the fence; whole-window absence never
+        // reaches this loop.
+        if (!row.state.some((t) => t.property === "sticky" && t.automaticClear !== true)) {
+            try {
+                host.clearStateAttempted?.(row.win, "sticky");
+            } catch (error) {
+                void error;
+            }
+        }
         const observed = observedByWin.get(row.win);
         if (observed === undefined) {
             continue;
@@ -300,8 +313,42 @@ export function applyWorldReply(
                 void error;
                 continue;
             }
-            if (liveNow === stateTarget.value) {
+            // Sticky never skips the FIRST equality call: state
+            // attempts are called-only (no already-at-target arm),
+            // so a skip leaves the core binding unsettled forever
+            // - e.g. a toggle-off after GNOME's native move
+            // unstuck the window, or a retained pin reacquired
+            // already true. stick()/unstick() really run and
+            // receipt honestly; core settles Accepted when
+            // pre/post/current equal the target (classify in
+            // world_state). Other properties keep the equality
+            // skip. The sticky spend is instead fenced on
+            // (value, cmdSeq) - null included - checked and armed
+            // before the setter regardless of live equality, so a
+            // duplicate republication (including one arriving
+            // after a throwing or unchanged setter, before core
+            // settles the receipt) never re-calls. The fence
+            // retires only when a later authoritative row drops
+            // the sticky property (row loop head).
+            if (liveNow === stateTarget.value && stateTarget.property !== "sticky") {
                 continue;
+            }
+            if (stateTarget.property === "sticky") {
+                let alreadySpent = false;
+                try {
+                    alreadySpent = host.stateAttempted?.(row.win, "sticky", stateTarget.value, stateTarget.cmdSeq) === true;
+                } catch (error) {
+                    void error;
+                    alreadySpent = false;
+                }
+                if (alreadySpent) {
+                    continue;
+                }
+                try {
+                    host.markStateAttempted?.(row.win, "sticky", stateTarget.value, stateTarget.cmdSeq);
+                } catch (error) {
+                    void error;
+                }
             }
             let threw = false;
             let ok = false;
@@ -353,7 +400,20 @@ export function applyWorldReply(
                 post,
                 attemptMs: host.nowMs(),
             });
-            stateSpent.add(row.win);
+            // A redundant sticky receipt (accepted call, pre and
+            // post both already at target) changed no native
+            // membership, so it must not void this reply's frame
+            // permission: the post-stick reply republishes the
+            // still-Controlled sticky target beside the retained
+            // float-placement frame, and spending here would
+            // strand that frame. Every other spent write voids.
+            const redundantStickyReceipt = stateTarget.property === "sticky"
+                && ok
+                && liveNow === stateTarget.value
+                && post === stateTarget.value;
+            if (!redundantStickyReceipt) {
+                stateSpent.add(row.win);
+            }
             pending?.delete(row.win);
         }
         if (row.frame !== null && (row.frame_auth === "controlled" || (row.frame_auth === "untouched" && row.frame_op !== "")) && row.frame_hold === "" && !stateSpent.has(row.win)) {

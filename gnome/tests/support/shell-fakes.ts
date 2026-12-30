@@ -1089,12 +1089,14 @@ export function applyHost(opts: {
     hideDepartingFamily?: NonNullable<ApplyHost["hideDepartingFamily"]>;
     grabActive?: () => boolean;
     memberAttemptedSet?: Set<string>;
+    stickyAttemptedByWin?: Map<string, string>;
     previousLogicalHome?: (win: string) => { out: string; ws: string } | null;
     ownedFamilyOf?: (win: WindowLike) => readonly WindowLike[] | null;
 }): ApplyHost {
     let frameSeq = 0;
     const pendingWaylandResizes = new Map<string, PendingWaylandResize>();
     const memberAttemptedSet = opts.memberAttemptedSet ?? new Set<string>();
+    const stickyAttemptedByWin = opts.stickyAttemptedByWin ?? new Map<string, string>();
     const focusClearSpentSet = new Set<string>();
     const ids = opts.workspaceIds ?? new WorkspaceLifetimeIds();
     return {
@@ -1185,6 +1187,19 @@ export function applyHost(opts: {
         ...(opts.grabActive === undefined ? {} : { grabActive: opts.grabActive }),
         memberAttempted: (op: string, win: string): boolean => memberAttemptedSet.has(`${op}/${win}`),
         markMemberAttempted: (op: string, win: string): void => { memberAttemptedSet.add(`${op}/${win}`); },
+        stateAttempted: (win: string, property: string, target: boolean, cmdSeq: string | null): boolean =>
+            property === "sticky"
+            && stickyAttemptedByWin.get(win) === `${target}/${cmdSeq}`,
+        markStateAttempted: (win: string, property: string, target: boolean, cmdSeq: string | null): void => {
+            if (property === "sticky") {
+                stickyAttemptedByWin.set(win, `${target}/${cmdSeq}`);
+            }
+        },
+        clearStateAttempted: (win: string, property: string): void => {
+            if (property === "sticky") {
+                stickyAttemptedByWin.delete(win);
+            }
+        },
         ...(opts.previousLogicalHome === undefined ? {} : { previousLogicalHome: opts.previousLogicalHome }),
         ...(opts.ownedFamilyOf === undefined ? {} : { ownedFamilyOf: opts.ownedFamilyOf }),
         inScope: (winId: string): boolean => {

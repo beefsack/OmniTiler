@@ -297,6 +297,19 @@ export function applyHost(state: RuntimeState): ApplyHost {
         markMemberAttempted: (op: string, win: string): void => {
             state.memberAttempted.add(`${op}/${win}`);
         },
+        stateAttempted: (win: string, property: string, target: boolean, cmdSeq: string | null): boolean =>
+            property === "sticky"
+            && state.stickyAttempted.get(win) === `${target}/${cmdSeq}`,
+        markStateAttempted: (win: string, property: string, target: boolean, cmdSeq: string | null): void => {
+            if (property === "sticky") {
+                state.stickyAttempted.set(win, `${target}/${cmdSeq}`);
+            }
+        },
+        clearStateAttempted: (win: string, property: string): void => {
+            if (property === "sticky") {
+                state.stickyAttempted.delete(win);
+            }
+        },
         previousLogicalHome: (win: string): { out: string; ws: string } | null =>
             state.replyHomes.get(win) ?? null,
         ownedFamilyOf: (win: WindowLike): readonly WindowLike[] | null => {
@@ -455,6 +468,16 @@ export function applyHost(state: RuntimeState): ApplyHost {
             }
         },
         pruneMemberAttempted: (transfers): void => {
+            // Sticky spends ride the same proven-end prune: one
+            // latest entry per window, dropped once the window
+            // leaves the live roster (liveIndex is rebuilt per
+            // capture staging) or its authoritative row drops the
+            // sticky property (retired in the apply row loop).
+            for (const win of state.stickyAttempted.keys()) {
+                if (!state.liveIndex.has(win)) {
+                    state.stickyAttempted.delete(win);
+                }
+            }
             if (state.memberAttempted.size === 0) {
                 return;
             }

@@ -122,7 +122,15 @@ pub fn early_verdict(
     is_move: bool,
 ) -> Option<DirectionalVerdict> {
     let automatic = subject.fixed_auto && !subject.fixed_suppress;
-    let float_subject = subject.floating || subject.sticky;
+    // Focus only: a native pin alone (sticky without a float origin)
+    // keeps the subject a tile; only actual floats take float
+    // routing. Move treats sticky as a float subject. OmniTiler pins classify floating=true
+    // (semantic sticky), so they are floats on both legs.
+    let float_subject = if is_move {
+        subject.floating || subject.sticky
+    } else {
+        subject.floating
+    };
     if automatic && float_subject {
         return Some(DirectionalVerdict::Refused {
             outcome: if is_move {
@@ -169,11 +177,13 @@ pub struct FloatFocusCandidate {
     pub sticky: bool,
 }
 
-/// Float-focus candidates from staged carriers: observed floats/stickies
-/// in encounter order, subject excluded. Sticky candidates qualify
-/// output-wide on the subject's output; ordinary floats keep strict
-/// effective-domain membership. Automatic fixed floats never take focus
-/// writes and never enter. Tiles never enter.
+/// Float-focus candidates from staged carriers: observed floats in
+/// encounter order, subject excluded. Pinned floats (floating +
+/// sticky, including OmniTiler semantic pins) qualify output-wide on
+/// the subject's output; ordinary floats keep strict effective-domain
+/// membership. Automatic fixed floats never take focus writes and
+/// never enter. Tiles never enter - including native-pinned tiles
+/// (sticky alone, floating=false), which stay on the tiled leg.
 pub fn float_focus_candidates(
     staged: &[EngineWindow],
     homing: &BTreeMap<WindowId, DomainKey>,
@@ -186,7 +196,7 @@ pub fn float_focus_candidates(
         if &window.window == subject {
             continue;
         }
-        if !(window.floating || window.sticky) {
+        if !window.floating {
             continue;
         }
         if window.fixed_auto && !window.fixed_suppress {
@@ -200,13 +210,8 @@ pub fn float_focus_candidates(
             if &home.output != output {
                 continue;
             }
-        } else {
-            if &home.output != output || home.workspace.0 != workspace {
-                continue;
-            }
-            if !window.floating {
-                continue;
-            }
+        } else if &home.output != output || home.workspace.0 != workspace {
+            continue;
         }
         out.push(FloatFocusCandidate {
             token: window.window.clone(),
@@ -510,17 +515,20 @@ pub(crate) mod tests {
 
     #[test]
     fn float_candidates_keep_output_wide_sticky_strict_floats_and_drop_automatic() {
-        // Sticky qualifies output-wide; ordinary floats keep strict
-        // domain; automatic floats and tiles never enter; the subject
-        // is excluded.
+        // A pinned float (floating + sticky) qualifies output-wide;
+        // ordinary floats keep strict domain; automatic floats and
+        // tiles never enter - including a native-pinned tile
+        // (sticky alone, floating=false), which stays on the tiled
+        // leg; the subject is excluded.
+        let mut pinned_tile = carrier("tile-a", "out-a", "ws-1", 40, 40);
+        pinned_tile.sticky = true;
         let mut staged = vec![
             float_carrier("sticky-a", "out-a", "ws-9", 10, 10),
             float_carrier("float-a", "out-a", "ws-1", 20, 20),
             float_carrier("float-b", "out-b", "ws-1", 30, 30),
-            carrier("tile-a", "out-a", "ws-1", 40, 40),
+            pinned_tile,
         ];
         staged[0].sticky = true;
-        staged[0].floating = false;
         let mut auto = float_carrier("auto-a", "out-a", "ws-1", 50, 50);
         auto.fixed_auto = true;
         staged.push(auto);
@@ -914,7 +922,6 @@ pub(crate) mod tests {
         maximized_float.maximized = true;
         let mut maximized_sticky = float_carrier("max-sticky", "out-a", "ws-9", 10, 10);
         maximized_sticky.sticky = true;
-        maximized_sticky.floating = false;
         maximized_sticky.maximized = true;
         let fullscreen_float = WindowFact {
             fullscreen: Some(true),
@@ -1027,6 +1034,169 @@ pub(crate) mod tests {
         // v4 has no full-reply canonical encoder in core (wire encoding
         // lives in the protocol crate), so the port rests on the typed
         // outcome/rect/token assertions above.
+    }
+
+    #[test]
+    fn native_pinned_tiled_subject_uses_tiled_focus_path() {
+        // Focus only: a native GNOME pin (sticky fact alone, no float
+        // origin) keeps the window a tile, so directional focus runs
+        // the tiled leg, never the float lattice reserved for actual
+        // floats (including OmniTiler-pinned semantic-sticky floats,
+        // which classify floating=true). Move treats sticky as a float subject.
+        let pinned_fact = || WindowFact {
+            sticky: Some(true),
+            ..fact("win-pin", "out-a", 100)
+        };
+        let plain_fact = || fact("win-b", "out-a", 300);
+
+        // Focus: the neighbouring tile wins through the tiled leg.
+        let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+        accepted_v4(
+            &mut engine,
+            &report_full_v4(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![pinned_fact(), plain_fact()],
+                Vec::new(),
+                "win-pin",
+                None,
+                None,
+            ),
+        );
+        let (reply, result) = accepted_v4_with_result(
+            &mut engine,
+            &report_full_v4(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![pinned_fact(), plain_fact()],
+                Vec::new(),
+                "win-pin",
+                Some(12),
+                Some(WorldCommand::FocusDirectional {
+                    window: crate::world_report::FocusDirectionalSubject::Window(WindowId(
+                        "win-pin".to_owned(),
+                    )),
+                    direction: crate::directional::Direction::Left,
+                }),
+            ),
+        );
+        assert_ne!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-applied")
+        );
+        assert_ne!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("focus-float-retained")
+        );
+        let request = reply
+            .focus_request
+            .as_ref()
+            .expect("tiled focus emits a focus request");
+        assert_eq!(
+            request.target,
+            crate::world_report::FocusTarget::Window(WindowId("win-b".to_owned()))
+        );
+    }
+
+    #[test]
+    fn native_pinned_tile_move_takes_float_half_snap_path() {
+        // Move treats sticky as a float subject, so a native pin alone
+        // takes the float half-snap path instead of swapping tile frames.
+        let mut automatic_pinned = carrier("win-pin", "out-a", "ws-1", 0, 0);
+        automatic_pinned.sticky = true;
+        automatic_pinned.fixed_auto = true;
+        // The automatic float guard refuses move but not focus for this tile.
+        assert_eq!(
+            early_verdict(
+                &automatic_pinned,
+                crate::world_report::TilingMode::Tiled,
+                true
+            ),
+            Some(DirectionalVerdict::Refused {
+                outcome: DirectionalOutcome::MoveRefusedFloating,
+                cause: None,
+            })
+        );
+        assert_eq!(
+            early_verdict(
+                &automatic_pinned,
+                crate::world_report::TilingMode::Tiled,
+                false
+            ),
+            None
+        );
+
+        let pinned_fact = || WindowFact {
+            sticky: Some(true),
+            ..fact("win-pin", "out-a", 100)
+        };
+        let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+        let first = accepted_v4(
+            &mut engine,
+            &report_full_v4(
+                1,
+                1,
+                vec![screen("out-a", 0)],
+                vec![pinned_fact(), fact("win-b", "out-a", 300)],
+                Vec::new(),
+                "win-pin",
+                None,
+                None,
+            ),
+        );
+        let frame_of = |reply: &crate::world_report::WorldReplyV4, id: &str| {
+            reply
+                .windows
+                .iter()
+                .find(|row| row.lifetime.0 == id)
+                .unwrap_or_else(|| panic!("window {id} keeps a row"))
+                .effective_frame
+        };
+        let pin_before = frame_of(&first, "win-pin");
+        let b_before = frame_of(&first, "win-b");
+        assert_ne!(pin_before, b_before, "bootstrap tiles them apart");
+        let (reply, result) = accepted_v4_with_result(
+            &mut engine,
+            &report_full_v4(
+                2,
+                2,
+                vec![screen("out-a", 0)],
+                vec![pinned_fact(), fact("win-b", "out-a", 300)],
+                Vec::new(),
+                "win-pin",
+                Some(12),
+                Some(WorldCommand::MoveDirectional {
+                    window: crate::directional::WindowSubject::Window(WindowId(
+                        "win-pin".to_owned(),
+                    )),
+                    direction: crate::directional::Direction::Right,
+                    same_axis: crate::directional::SameAxisMove::default(),
+                }),
+            ),
+        );
+        assert_eq!(
+            outcome_str(result.as_ref().expect("directional disposition")),
+            Some("move-float-applied")
+        );
+        let half = match &result {
+            Some(CommandDisposition::Executed(Some(CommandResult::Directional {
+                rect, ..
+            }))) => *rect,
+            other => panic!("directional result, got {other:?}"),
+        };
+        assert_eq!(half, Some(rect(404, 8, 388, 544)));
+        let row = reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-pin")
+            .expect("window keeps a row");
+        // The half-snap verdict applies, but the tiled row has no
+        // frame_operation token and both tiles keep their frames.
+        assert_eq!(row.frame_operation, None);
+        assert_eq!(row.effective_frame, pin_before);
+        assert_eq!(frame_of(&reply, "win-b"), b_before);
     }
 
     #[test]

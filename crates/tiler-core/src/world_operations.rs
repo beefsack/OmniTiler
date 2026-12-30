@@ -403,7 +403,10 @@ impl WorldTransaction<'_> {
             .is_some_and(|caps| caps.maximize)
             && self.world.runtime.composed_maximized.contains(window);
         let maximized_subject = !fullscreen_subject && (source_row.maximized || composed_overlay);
-        let float_subject = source_row.floating || source_row.sticky;
+        // Directional focus only: native-pinned tiles (sticky, not
+        // floating) run the tiled legs below; OmniTiler-pinned floats
+        // already carry floating=true. Move treats sticky as a float subject.
+        let float_subject = source_row.floating;
         if float_subject && !fullscreen_subject && !maximized_subject {
             let mut staged: Vec<EngineWindow> = Vec::new();
             for domain in &self.world.staged.domains {
@@ -864,6 +867,7 @@ impl WorldTransaction<'_> {
         let effective = effective_domain(&home, source_row.sticky, view.as_deref());
         let tiling = self.logical_tiling(&effective.output.0, &effective.workspace.0);
         // No half-snap on unreadable hints, before any clear kickoff.
+        // Move treats sticky as a float subject.
         if (source_row.floating || source_row.sticky)
             && self
                 .world

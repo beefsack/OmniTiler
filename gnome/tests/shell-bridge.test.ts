@@ -1604,6 +1604,167 @@ describe("apply fences", () => {
         }
     });
 
+    it("sticky already at target still calls the setter and receipts (externally unpinned toggle-off, retained pin reacquire)", () => {
+        // User sequence: OmniTiler pin settles, GNOME native
+        // move-to-workspace unsticks, then the toggle-off target
+        // (false) is already live. Skipping the setter would emit
+        // no receipt (state attempts are called-only), so the core
+        // binding never settles and every later toggle re-mints the
+        // same dead target. The setter must really run and receipt
+        // honestly; the mirror case is a retained pin reacquired
+        // after restart/lock-resume where the pin already reads true.
+        for (const value of [false, true]) {
+            const manager = new FakeManager(1);
+            const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+            const windows = new Map<string, WindowLike>([["42", win]]);
+            const reply = replyShell([{
+                win: "42", out: "o0", ws: "ws-a", alloc: null, frame: [0, 0, 200, 200],
+                frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
+                state: [{ property: "sticky", value, auth: "controlled", reason: "", cmdSeq: null }],
+            }]);
+            const outcome = applyWorldReply(applyHost({
+                windows, focused: null, scope: [], liveSticky: () => value,
+            }), reply, new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+            assert.equal(outcome.states.length, 1);
+            // The redundant receipt changed no membership, so it
+            // must not void this row's frame permission.
+            assert.equal(outcome.frames.length, 1);
+            assert.deepEqual(outcome.states[0]?.disposition, { kind: "called", setter: "accepted" });
+            assert.equal(outcome.states[0]?.pre, value);
+            assert.equal(outcome.states[0]?.post, value);
+            assert.equal(win.stickCalls, value ? 1 : -1);
+        }
+    });
+
+    it("sticky fence: repeated Controlled (value, cmdSeq incl null) skips before setter; Held/Untouched retain, dropped property retires", () => {
+        // Latest-per-window fence keyed on (value, cmdSeq), null
+        // included: a duplicate Controlled republication never
+        // re-calls. The fence survives intervening Held/Untouched
+        // sticky entries (property still published) and retires
+        // only when an authoritative row drops the sticky entry,
+        // so a genuinely new episode (e.g. commandless reacquire
+        // after settlement) calls and receipts again.
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        const observed = new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const stateReply = (state: WorldReply["windows"][number]["state"]) => replyShell([{
+            win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
+            state,
+        }]);
+        const stickyReply = (cmdSeq: string | null) => stateReply([
+            { property: "sticky", value: true, auth: "controlled", reason: "", cmdSeq },
+        ]);
+        const host = applyHost({ windows, focused: null, scope: [], liveSticky: () => true });
+        const first = applyWorldReply(host, stickyReply("7"), observed, false);
+        assert.equal(first.states.length, 1);
+        assert.equal(win.stickCalls, 1);
+        const dup = applyWorldReply(host, stickyReply("7"), observed, false);
+        assert.equal(dup.states.length, 0, "duplicate explicit republication re-called stick()");
+        assert.equal(win.stickCalls, 1);
+        const reauthorized = applyWorldReply(host, stickyReply("8"), observed, false);
+        assert.equal(reauthorized.states.length, 1, "new explicit command was fenced by the stale latest entry");
+        assert.equal(win.stickCalls, 2);
+        const commandless = applyWorldReply(host, stickyReply(null), observed, false);
+        assert.equal(commandless.states.length, 1, "commandless equality call was fenced");
+        assert.equal(win.stickCalls, 3);
+        const commandlessDup = applyWorldReply(host, stickyReply(null), observed, false);
+        assert.equal(commandlessDup.states.length, 0, "duplicate commandless republication re-called stick()");
+        assert.equal(win.stickCalls, 3);
+        // Held then Untouched sticky presence retains the fence.
+        applyWorldReply(host, stateReply([
+            { property: "sticky", value: true, auth: "hold", reason: "unreadable", cmdSeq: null },
+        ]), observed, false);
+        const afterHeld = applyWorldReply(host, stickyReply(null), observed, false);
+        assert.equal(afterHeld.states.length, 0, "Held sticky entry retired the fence");
+        applyWorldReply(host, stateReply([
+            { property: "sticky", value: true, auth: "untouched", reason: "", cmdSeq: null },
+        ]), observed, false);
+        const afterUntouched = applyWorldReply(host, stickyReply(null), observed, false);
+        assert.equal(afterUntouched.states.length, 0, "Untouched sticky entry retired the fence");
+        assert.equal(win.stickCalls, 3);
+        // Property dropped from the authoritative row: new episode.
+        applyWorldReply(host, stateReply([]), observed, false);
+        const newEpisode = applyWorldReply(host, stickyReply(null), observed, false);
+        assert.equal(newEpisode.states.length, 1, "commandless republication after property drop stayed fenced");
+        assert.equal(win.stickCalls, 4);
+    });
+
+    it("sticky fence: failed/unchanged setter duplicate is fenced; property drop allows refusal recovery", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        const observed = new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const stateReply = (state: WorldReply["windows"][number]["state"]) => replyShell([{
+            win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
+            state,
+        }]);
+        const stickyReply = (cmdSeq: string | null) => stateReply([
+            { property: "sticky", value: true, auth: "controlled", reason: "", cmdSeq },
+        ]);
+        // Live sticky never reaches the target: the setter runs but
+        // changes nothing, so equality never holds to fence on.
+        const host = applyHost({ windows, focused: null, scope: [], liveSticky: () => false });
+        const first = applyWorldReply(host, stickyReply("9"), observed, false);
+        assert.equal(first.states.length, 1);
+        assert.equal(win.stickCalls, 1);
+        const dup = applyWorldReply(host, stickyReply("9"), observed, false);
+        assert.equal(dup.states.length, 0, "duplicate after unchanged setter re-called stick()");
+        assert.equal(win.stickCalls, 1);
+        // Recovery is a new episode: core drops the property, then
+        // republishes the same (value, cmdSeq) Controlled target.
+        applyWorldReply(host, stateReply([]), observed, false);
+        const recovered = applyWorldReply(host, stickyReply("9"), observed, false);
+        assert.equal(recovered.states.length, 1, "republication after property drop stayed fenced");
+        assert.equal(win.stickCalls, 2);
+    });
+
+    it("sticky fence: throwing setter duplicate is fenced; property drop allows retry", () => {
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["42", win]]);
+        const observed = new Map([["42", observedFact("42", { x: 0, y: 0, w: 100, h: 100 })]]);
+        const stateReply = (state: WorldReply["windows"][number]["state"]) => replyShell([{
+            win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
+            state,
+        }]);
+        const stickyReply = () => stateReply([
+            { property: "sticky", value: true, auth: "controlled", reason: "", cmdSeq: null },
+        ]);
+        let shouldThrow = true;
+        win.stick = (): void => {
+            win.stickCalls += 1;
+            if (shouldThrow) {
+                throw new Error("stick boom");
+            }
+        };
+        const host = applyHost({ windows, focused: null, scope: [], liveSticky: () => false });
+        const first = applyWorldReply(host, stickyReply(), observed, false);
+        assert.equal(first.states.length, 1);
+        assert.deepEqual(first.states[0]?.disposition, { kind: "called", setter: "threw" });
+        assert.equal(win.stickCalls, 1);
+        const dup = applyWorldReply(host, stickyReply(), observed, false);
+        assert.equal(dup.states.length, 0, "duplicate after throwing setter re-called stick()");
+        assert.equal(win.stickCalls, 1);
+        shouldThrow = false;
+        applyWorldReply(host, stateReply([]), observed, false);
+        const recovered = applyWorldReply(host, stickyReply(), observed, false);
+        assert.equal(recovered.states.length, 1, "republication after property drop stayed fenced");
+        assert.deepEqual(recovered.states[0]?.disposition, { kind: "called", setter: "accepted" });
+        assert.equal(win.stickCalls, 2);
+    });
+
     it("gaming fence: core-authorised fullscreen clear remains possible", () => {
         const manager = new FakeManager(1);
         const win = new FakeWindow(42, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
