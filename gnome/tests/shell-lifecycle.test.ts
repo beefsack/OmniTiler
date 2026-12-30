@@ -25,7 +25,7 @@ import { GnomePresentationAdapter, type PresentationAdapterPort } from "../src/p
 import { FALLBACK_APPEARANCE } from "../src/appearance";
 import { silentLogger } from "../src/log";
 import type { RuntimeState } from "../src/runtime-state";
-import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, replyShell } from "./support/shell-fakes";
+import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWindowGroup, FakeWorkspace, replyShell } from "./support/shell-fakes";
 import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, fireTrustedShellOwner, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
 
 // GN5 armed boot-to-suspend shared by the resume-refusal and
@@ -62,6 +62,13 @@ async function gn5BootSuspended(pinWinA = false): Promise<Gn5SuspendedBoot> {
     const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[pinWinA ? 0 : 1] as WorkspaceLike);
     const display = new FakeDisplay(manager, [winA, winB], winA);
     const scope = installFakeGlobal(display, manager);
+    // Window group with both window actors, so the overlay renderer
+    // can pin and prove the border above the focused subject
+    // (without it every visible border refuses stacking-failed).
+    const group = new FakeWindowGroup();
+    group.insert_child_above(winA.get_compositor_private(), null);
+    group.insert_child_above(winB.get_compositor_private(), null);
+    scope.window_group = group;
     const ext = new OmnitilerExtension();
     const transport = BrokerEvalTransport.start({ gnome: true });
     const replies: BrokerReplyRecord[] = [];
@@ -2136,6 +2143,72 @@ describe("extension enable/disable sequencing", () => {
             ext.disable();
             cleanGlobal(scope);
             await transport.close();
+        }
+    });
+
+    it("GN5 settled resume owes exactly one ordinary capture after the proof, with no later native event", async () => {
+        const boot = await gn5BootSuspended();
+        try {
+            const movesBefore = boot.winA.moveCalls.length + boot.winB.moveCalls.length;
+            const segmentStart = boot.replies.length;
+            const callsBeforeResume = gjsFake.plannerCalls.length;
+            __setSessionLocked(false);
+            boot.ext.enable();
+            // Capture the presentation refusal from the proof reply:
+            // the proof rides commandless without deriveIngress, so
+            // its accept lands on a null pendingStructural fence.
+            const state = boot.ext["_state"];
+            assert.ok(state !== null && state !== undefined, "resumed state present");
+            const logs: string[] = [];
+            const origDebug = state.log.debug.bind(state.log);
+            const origWarn = state.log.warn.bind(state.log);
+            state.log.debug = (m: string) => { logs.push(m); origDebug(m); };
+            state.log.warn = (m: string) => { logs.push(m); origWarn(m); };
+            completeDisplayConfig();
+            await drainPlannerToBroker(boot.transport, boot.replies);
+            // No native event is fired after the proof: the ordinary
+            // capture must be owed by the committed proof itself.
+            const calls = gjsFake.plannerCalls.slice(callsBeforeResume).filter((call) => call.method === "DescribeWorld");
+            // Border first: at idle after the ordinary follow-up the
+            // focused border really shows - core's ordinary reply
+            // carries a visible border for the focused window, the
+            // adapter accepted it shown, and nothing refused a border
+            // anywhere in the segment.
+            assert.equal(logs.filter((line) => line.startsWith("event=presentation-border-refused")).length, 0,
+                `no border refusal expected once the ordinary capture derives ingress, logs: ${JSON.stringify(logs.filter((l) => l.includes("presentation")))}`);
+            const ordinaryReply = boot.replies.slice(segmentStart).filter((r) => r.method === "DescribeWorld").at(-1)?.reply;
+            const ordinaryBorder = (ordinaryReply?.["presentation"] as Record<string, unknown> | undefined)?.["border"] as Record<string, unknown> | undefined;
+            assert.equal(ordinaryBorder?.["visible"], true, `ordinary reply border not visible: ${JSON.stringify(ordinaryBorder)}`);
+            assert.equal(ordinaryBorder?.["subject"], "211", `ordinary reply border subject is not the focused window: ${JSON.stringify(ordinaryBorder)}`);
+            const resumedPresentation = state.presentation;
+            assert.ok(resumedPresentation !== null && resumedPresentation !== undefined, "presentation adapter present");
+            const lastResult = resumedPresentation["lastResult"] as { borderShown: boolean; borderRefusal?: string | null } | null;
+            assert.equal(lastResult?.borderShown, true, `focused border not shown at idle: ${JSON.stringify(lastResult)}`);
+            assert.equal(calls.length, 2, `expected proof plus exactly one ordinary capture, got ${calls.length}: ${JSON.stringify(calls.map((c) => c.body)).slice(0, 800)}`);
+            const proofReport = (JSON.parse(calls[0]?.body ?? "{}") as Record<string, unknown>)["report"] as Record<string, unknown>;
+            assert.deepEqual(((proofReport["windows"] as Array<Record<string, unknown>>).map((row) => row["win"])).sort(), ["211", "212"]);
+            assert.equal(proofReport["witness"] ?? null, null, "proof must not ride a derived presentation witness");
+            const ordinaryReport = (JSON.parse(calls[1]?.body ?? "{}") as Record<string, unknown>)["report"] as Record<string, unknown>;
+            const ordinaryPresentation = ordinaryReport["presentation"] as Record<string, unknown>;
+            assert.ok(Array.isArray(ordinaryPresentation["pagerFrames"]) && ordinaryPresentation["pagerFrames"].length > 0,
+                "ordinary follow-up must derive presentation ingress (derived pager frames) so its border can show");
+            assert.deepEqual(((ordinaryReport["windows"] as Array<Record<string, unknown>>).map((row) => row["win"])).sort(), ["211", "212"]);
+            // The proof reply has no witness (proofs skip ingress), so
+            // core emits no visible border to refuse; the local fence
+            // is the evidence: acceptReply hides the whole surface
+            // exactly once for the proof.
+            const fenced = logs.filter((line) => line === "event=presentation-structurally-fenced-hidden");
+            assert.equal(fenced.length, 1, `proof structural fence expected exactly once, logs: ${JSON.stringify(logs.filter((l) => l.includes("presentation")))}`);
+            const segment = boot.replies.slice(segmentStart);
+            assert.equal(segment.filter((r) => r.reply["type"] === "settings-reply").length, 1,
+                "resume settings publish exactly once across proof and ordinary captures");
+            assert.equal(boot.winA.moveCalls.length + boot.winB.moveCalls.length, movesBefore,
+                "settled proof plus ordinary follow-up must not write settled windows");
+            const internal = boot.ext["_state"];
+            assert.equal(internal?.capturePending, false, "no second ordinary capture owed after the follow-up");
+            assert.equal(internal?.captureInFlight, false);
+        } finally {
+            await gn5Cleanup(boot);
         }
     });
 

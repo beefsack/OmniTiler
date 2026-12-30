@@ -2506,13 +2506,16 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     // shortcuts) opens from here, never before.
                     state.resumeRoster = null;
                     applyCapturePauseLane(state);
-                    // A settings change that landed while the proof
-                    // was held owes a fresh full publication now:
-                    // queue the follow-up round instead of waiting
-                    // for another native event to carry it.
-                    if (state.settingsDirty) {
-                        state.capturePending = true;
-                    }
+                    // The proof rode commandless with no presentation
+                    // ingress, so its reply could neither derive a
+                    // witness nor show a border: a committed proof
+                    // always owes exactly one ordinary capture,
+                    // spent by the continuation round below (or, at
+                    // the round limit, preserved for the finally
+                    // replay). This also carries any settings change
+                    // that landed while the proof was held, without
+                    // waiting for another native event.
+                    state.capturePending = true;
                     // Re-arm the wake wait the proof gate held off:
                     // parking only ever happened on the bind/native
                     // paths, so a proof committed by a capture those
@@ -2692,7 +2695,11 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     const headPhase = round >= MAX_CAPTURE_ROUNDS - 1
                         ? tracker?.pendingIngress()?.row.phase
                         : undefined;
-                    if (headPhase !== "released" && headPhase !== "cancelled"
+                    // A proof ticket is spent by the caller on the
+                    // continuation below the round limit, never
+                    // here: at the limit this clear would drop it
+                    // before the finally replay could see it.
+                    if (!proofCapture && headPhase !== "released" && headPhase !== "cancelled"
                         && !(seedDue && round >= MAX_CAPTURE_ROUNDS - 1)) {
                         state.capturePending = false;
                     }
@@ -2710,6 +2717,13 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 const committed = commitReadyReply(outcome);
                 if (disposition === "commit") {
                     if (committed === "continue") {
+                        // A committed proof's ticket is spent by
+                        // the continuation round it just bought;
+                        // only the round-limit exit preserves it
+                        // for the finally replay.
+                        if (proofCapture && round < MAX_CAPTURE_ROUNDS - 1) {
+                            state.capturePending = false;
+                        }
                         continue;
                     }
                     break;
