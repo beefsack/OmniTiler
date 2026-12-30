@@ -904,6 +904,26 @@ whose crossing flag is disabled. Physical acceptance remains TBD.
 | sway | W2 | Source-derived; exact runtime TBD (`NF-X-sway`) |
 | OmniTiler (D1/D2 2026-10-28) | W2 | Shared-core regression verified offline; exact native runtime TBD; no universal edge-nearest consensus (refs split 2:2 on the fixture shape). [Evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/cross-output-edge-focus.md) |
 
+Empty destination: ordinary tiled A alone and focused on R, L's shown workspace
+empty; focus left, open ordinary B, focus right. Shipped defaults, no pointer
+motion between steps. Source-derived at each version; no live runs.
+
+| Compositor | Focus left | Open B | Focus right |
+| --- | --- | --- | --- |
+| COSMIC `epoch-1.11.0` | L becomes the active output on its shown workspace; no window focused | Opens on L | Returns to R's focus-stack tail, expected A; exact readback TBD |
+| Hyprland `v0.57.2` | L becomes the focused monitor; no window focused; pointer warps to L | Opens on L | A |
+| i3 `4.25.1` | L's shown workspace takes focus; no window focused | Opens on L; focus on map not traced | A |
+| sway `1.12` | L's shown workspace takes focus; no window focused | Opens on L and takes focus | A |
+| OmniTiler | Refused (`operation-refused`); A keeps focus on R. Follows tentative D4 above; tested in `world_layout/cross_output_tests.rs` | Follows the placement setting: the pointer's output by default | Unchanged from A |
+
+Sources: COSMIC `src/input/actions.rs:535-602,750-791`,
+`src/shell/focus/mod.rs:218-234,295-315`, `src/shell/mod.rs:3048-3081`;
+Hyprland `src/config/shared/actions/ConfigActions.cpp:111-138,449-486`,
+`src/desktop/view/window/Window.cpp:1168-1179`; i3
+`src/tree.c:469-501,580-613`, `src/x.c:1399-1407,1448-1456`,
+`src/manage.c:289-352`; sway `sway/commands/focus.c:81-135,211-221,462-465`,
+`sway/input/seat.c:1143-1195`, `sway/tree/view.c:631-733`.
+
 Relevant knobs and defaults: COSMIC workspace layout Vertical default
 (Horizontal changes Right to `NextWorkspace`), `OutputBound` default;
 Hyprland `binds:window_direction_monitor_fallback=true` and
