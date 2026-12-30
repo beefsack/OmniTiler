@@ -21,7 +21,7 @@ import { wireSignals } from "../src/signal-wiring";
 import { cancelShowSettleWait, createState, type RuntimeState } from "../src/runtime-state";
 import { BrokerEvalTransport, FakeDisplay, FakeLaters, FakeManager, FakeStage, FakeWindow, FakeWindowGroup, type FakeWorkspace } from "./support/shell-fakes";
 import { Widget as FakeStWidget } from "./gjs/St";
-import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootOwnedParked, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, firePointerInvalidated, omitCursorTrackerAccess, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, type BrokerReplyRecord } from "./support/shell-harness";
+import { acceptBaselineSettings, acceptCapture, acceptPlannerBind, acceptPlannerSettings, bootOwnedParked, bootParked, cleanGlobal, completeDisplayConfig, completePendingHandshake, drainPlannerCalls, drainPlannerToBroker, fakeSettings, fireMonitorsChanged, flushMicrotasks, grabEvent, installFakeGlobal, lastCaptureReply, m3PreviewWidget, firePointerInvalidated, omitCursorTrackerAccess, pendingPlannerBody, setMonitorConnectorIndex, shortcutSettings, waitForPendingPlannerBody, type BrokerReplyRecord } from "./support/shell-harness";
 
 describe("extension enable/disable sequencing", () => {
     it("grab lifecycle rides started then released gesture rows", async () => {
@@ -724,6 +724,247 @@ describe("extension enable/disable sequencing", () => {
             if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
                 await acceptCapture();
             }
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("startup with FFC already on seeds point and hit on the first capture, no null round", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": true };
+        gjsFake.settings = shortcutSettings({}, booleans);
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [10, 10];
+        const winActor = { get_meta_window: (): FakeWindow => win, get_parent: (): null => null };
+        scope.stage = { get_actor_at_pos: (): unknown => winActor };
+        const ext = new OmnitilerExtension();
+        try {
+            await bootParked(ext);
+            const first = gjsFake.plannerCalls.find((call) => call.method === "DescribeWorld");
+            assert.ok(first !== undefined, "boot capture recorded");
+            const report = (JSON.parse(first.body) as { report: { cursor?: unknown; cursorHit?: unknown } }).report;
+            assert.deepEqual(report.cursor, [10, 10]);
+            assert.equal(report.cursorHit, "84");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("enable transition: unsent null stays pending, accepted null is followed by exactly one seed capture", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": false };
+        const changeHandlers: Array<() => void> = [];
+        gjsFake.settings = {
+            ...shortcutSettings({}, booleans),
+            connect: (signal, handler) => {
+                if (signal === "changed::focus-follows-cursor") {
+                    changeHandlers.push(() => { handler(); });
+                }
+                return 1;
+            },
+        };
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(85, "App", { x: 200, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        let pointer: [number, number] = [10, 10];
+        scope.get_pointer = (): [number, number] => pointer;
+        const actorFor = (win: FakeWindow): unknown => ({ get_meta_window: (): FakeWindow => win, get_parent: (): null => null });
+        scope.stage = { get_actor_at_pos: (_kind: number, x: number): unknown => actorFor(x < 200 ? winA : winB) };
+        const ext = new OmnitilerExtension();
+        const reportOf = (): { cursor?: readonly [number, number] | null; cursorHit?: string | null } =>
+            pendingPlannerBody("DescribeWorld").report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
+        try {
+            await bootParked(ext);
+            // Off-mode boot captures already rode the point, so
+            // enabling owes the transition null.
+            booleans["focus-follows-cursor"] = true;
+            changeHandlers[0]?.();
+            __flushGlue();
+            await flushMicrotasks();
+            await acceptPlannerSettings(true);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, null, "transition capture rides cursor null");
+            assert.ok(reportOf().cursorHit == null);
+            // Unsent (transport failure): pending survives and the
+            // next event-driven capture still rides null.
+            assert.equal(__completeNextPlannerCall(new Error("Timeout was reached"), "DescribeWorld"), true);
+            await flushMicrotasks();
+            display.fire("notify::focus-window");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, null, "unsent null stays pending");
+            await acceptCapture();
+            // Acknowledged: exactly one follow-up seed capture
+            // follows with no new event, carrying point + hit.
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, [10, 10]);
+            assert.equal(reportOf().cursorHit, "84");
+            await acceptCapture();
+            // One further pre-existing follow-up round (the
+            // settings-landing ticket) may already be queued; it
+            // idempotently re-seeds and then the lane parks.
+            __flushGlue();
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                assert.deepEqual(reportOf().cursor, [10, 10]);
+                assert.equal(reportOf().cursorHit, "84");
+                await acceptCapture();
+            }
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld" && !call.completed).length,
+                0,
+                "no further seed round follows",
+            );
+            // A later genuine entry delivers through the wake lane.
+            pointer = [210, 10];
+            firePointerInvalidated(display);
+            display.modelShowPass();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, [210, 10]);
+            assert.equal(reportOf().cursorHit, "85");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("accepted transition null alone drives the seed follow-up (direct tracker seam)", async () => {
+        // Arms the tracker transition directly, with no settings
+        // flight in the driven capture: the ack ticket is the only
+        // follow-up source that flight can produce.
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings({}, { "focus-follows-cursor": false });
+        const manager = new FakeManager(1);
+        const winA = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA], winA);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [10, 10];
+        const actorFor = (win: FakeWindow): unknown => ({ get_meta_window: (): FakeWindow => win, get_parent: (): null => null });
+        scope.stage = { get_actor_at_pos: (): unknown => actorFor(winA) };
+        const ext = new OmnitilerExtension();
+        const reportOf = (): { cursor?: readonly [number, number] | null; cursorHit?: string | null } =>
+            pendingPlannerBody("DescribeWorld").report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
+        try {
+            await bootParked(ext);
+            const state = (ext as unknown as { _state: RuntimeState })._state;
+            const tracker = state.inputTracker;
+            assert.ok(tracker !== null);
+            tracker.setFocusFollowsCursor(true);
+            state.focusFollowsCursor = true;
+            display.fire("notify::focus-window");
+            await waitForPendingPlannerBody("DescribeWorld");
+            assert.deepEqual(reportOf().cursor, null, "driven capture rides cursor null");
+            await acceptCapture();
+            await waitForPendingPlannerBody("DescribeWorld");
+            assert.deepEqual(reportOf().cursor, [10, 10], "ack ticket alone follows with the seed");
+            assert.equal(reportOf().cursorHit, "84");
+            await acceptCapture();
+            // One further pre-existing follow-up round may already
+            // be queued; it idempotently re-seeds and then parks.
+            __flushGlue();
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                assert.deepEqual(reportOf().cursor, [10, 10]);
+                assert.equal(reportOf().cursorHit, "84");
+                await acceptCapture();
+            }
+            assert.equal(
+                gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld" && !call.completed).length,
+                0,
+                "no further seed round follows",
+            );
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("fullscreen on, FFC off, then exit: off point rides and enable refreshes suspension before the seed", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        const booleans = { "focus-follows-cursor": true };
+        const changeHandlers: Array<() => void> = [];
+        gjsFake.settings = {
+            ...shortcutSettings({}, booleans),
+            connect: (signal, handler) => {
+                if (signal === "changed::focus-follows-cursor") {
+                    changeHandlers.push(() => { handler(); });
+                }
+                return 1;
+            },
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(84, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        win.fullscreen = true;
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        scope.get_pointer = (): [number, number] => [10, 10];
+        const winActor = { get_meta_window: (): FakeWindow => win, get_parent: (): null => null };
+        scope.stage = { get_actor_at_pos: (): unknown => winActor };
+        const ext = new OmnitilerExtension();
+        const reportOf = (): { cursor?: readonly [number, number] | null; cursorHit?: string | null } =>
+            pendingPlannerBody("DescribeWorld").report as { cursor?: readonly [number, number] | null; cursorHit?: string | null };
+        try {
+            await bootParked(ext);
+            assert.equal(display.cursorTracker.subscriberCount(), 0, "fullscreen focus lands suspended");
+            // FFC off under focused fullscreen: the default point
+            // rides (no pick) instead of inheriting the stale
+            // suspension flag forever.
+            booleans["focus-follows-cursor"] = false;
+            changeHandlers[0]?.();
+            __flushGlue();
+            await flushMicrotasks();
+            await acceptPlannerSettings(false);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, [10, 10]);
+            assert.ok(reportOf().cursorHit == null);
+            await acceptCapture();
+            // Exit fullscreen while off, then enable: suspension
+            // refreshes on enable, the transition null rides, and
+            // the acknowledged null is followed by the seed capture.
+            win.fullscreen = false;
+            win.fire("notify::fullscreen", win as never);
+            __flushGlue();
+            await flushMicrotasks();
+            if (gjsFake.plannerCalls.some((call) => call.method === "DescribeWorld" && !call.completed)) {
+                await acceptCapture();
+            }
+            booleans["focus-follows-cursor"] = true;
+            changeHandlers[0]?.();
+            display.fire("notify::focus-window");
+            __flushGlue();
+            await flushMicrotasks();
+            await waitForPendingPlannerBody("DiscoverWorld");
+            await acceptPlannerSettings(true);
+            assert.equal(display.cursorTracker.subscriberCount(), 1, "enable after exit arms tracking");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, null, "transition null after enable");
+            await acceptCapture();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.deepEqual(reportOf().cursor, [10, 10], "follow-up seed capture");
+            assert.equal(reportOf().cursorHit, "84");
+            await acceptCapture();
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -1468,7 +1709,13 @@ describe("extension enable/disable sequencing", () => {
         const display = new FakeDisplay(manager, [win], win);
         const scope = installFakeGlobal(display, manager);
         scope.get_pointer = (): [number, number] => [10, 10];
-        scope.stage = { get_actor_at_pos: (): null => null };
+        let pickCalls = 0;
+        scope.stage = {
+            get_actor_at_pos: (): null => {
+                pickCalls += 1;
+                return null;
+            },
+        };
         const ext = new OmnitilerExtension();
         const ffcSettingsCalls = (): number => gjsFake.plannerCalls
             .filter((call) => call.method === "DiscoverWorld")
@@ -1500,10 +1747,12 @@ describe("extension enable/disable sequencing", () => {
             // The snapshot accepted above (diagnostics keep the
             // sibling values), so capture proceeds in the same
             // bind flight with the tracker disarmed: no tracker
-            // subscription, no cursor facts sampled.
+            // subscription and no pick, but the default cursor
+            // point still rides for core output targeting.
             const refusedReport = pendingPlannerBody("DescribeWorld").report as { cursor?: unknown; cursorHit?: unknown };
-            assert.ok(refusedReport.cursor == null);
+            assert.deepEqual(refusedReport.cursor, [10, 10]);
             assert.ok(refusedReport.cursorHit == null);
+            assert.equal(pickCalls, 0);
             assert.equal(display.cursorTracker.subscriberCount(), 0);
             assert.equal(ffcSettingsCalls(), 1);
             await acceptCapture();
@@ -1519,7 +1768,8 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(__completeNextPlannerCall(new Error("Timeout was reached"), "DiscoverWorld"), true);
             await flushMicrotasks();
             const retryReport = pendingPlannerBody("DescribeWorld").report as { cursor?: unknown };
-            assert.ok(retryReport.cursor == null);
+            assert.deepEqual(retryReport.cursor, [10, 10]);
+            assert.equal(pickCalls, 0);
             assert.equal(display.cursorTracker.subscriberCount(), 0);
             assert.equal(ffcSettingsCalls(), 2);
             await acceptCapture();

@@ -1341,6 +1341,9 @@ export function updateFullscreenSuspension(state: RuntimeState): void {
     if (tracker === null || !state.focusFollowsCursor) {
         return;
     }
+    // The settings handler flips `state.focusFollowsCursor` before
+    // calling this on enable, so the flag refreshes exactly when
+    // arming; while off it may go stale, and off-mode facts ignore it.
     let suspended = true;
     try {
         const focus = global.display.get_focus_window();

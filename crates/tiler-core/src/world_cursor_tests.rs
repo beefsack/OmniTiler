@@ -1655,6 +1655,195 @@ fn focus_follows_seeds_after_unknown_sample_then_enter_another() {
 }
 
 #[test]
+fn focus_follows_enable_transition_seeds_without_entry() {
+    // The actual GNOME sequence: point-only reports while the
+    // setting is off leave the preceding hit unobserved, so on
+    // enable the adapter first rides one null cursor report. The
+    // existing missing-sample reappearance seed then makes the
+    // next picking report seed-only - a 1px move inside the window
+    // under the cursor is not an entry - while a later
+    // leave-and-re-enter mints normally.
+    let mut engine = rig_with_focus_follows(false);
+    let windows = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)];
+    let off = accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            windows(),
+            "win-a",
+            Some((110, 10)),
+            None,
+            false,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(off.focus_request.is_none(), "setting off mints nothing");
+    let generation = engine.core_generation();
+    engine
+        .handle_settings(&crate::connection::SettingsRequest {
+            adapter: "adapter-1".to_owned(),
+            generation: generation.to_owned(),
+            request: "enable-ffc".to_owned(),
+            revision: 1,
+            values: vec![(
+                "focusFollowsCursor".to_owned(),
+                crate::connection::RawSettingValue::Bool(true),
+            )],
+        })
+        .expect("enable accepted");
+    // GNOME transition null report: no point, no hit. Accepted, it
+    // opens the missing-sample gap the reappearance seed keys on.
+    let transition = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            windows(),
+            "win-a",
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        transition.focus_request.is_none(),
+        "null transition mints nothing"
+    );
+    let seeded = accepted(
+        &mut engine,
+        &report(
+            4,
+            4,
+            windows(),
+            "win-a",
+            Some((111, 10)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(
+        seeded.focus_request.is_none(),
+        "first picking report after the null only seeds: {seeded:?}"
+    );
+    let left = accepted(
+        &mut engine,
+        &report(
+            5,
+            5,
+            windows(),
+            "win-a",
+            Some((400, 20)),
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    assert!(left.focus_request.is_none(), "departure mints nothing");
+    let entered = accepted(
+        &mut engine,
+        &report(
+            6,
+            6,
+            windows(),
+            "win-a",
+            Some((115, 20)),
+            Some("win-b"),
+            true,
+            false,
+            true,
+            false,
+        ),
+    );
+    let request = entered.focus_request.as_ref().expect("real entry request");
+    assert_eq!(
+        request
+            .target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone(),
+        "win-b",
+        "real entry after the seed mints"
+    );
+}
+
+#[test]
+fn point_only_cursor_routes_switch_and_fresh_placement() {
+    // Display routing reads the point alone: a hitless point on out-b
+    // routes a numbered switch to out-b and homes a newcomer there
+    // under the default cursor-output placement, with FFC off.
+    let mut engine = cross_rig();
+    let before_b = engine.logical_view("out-b").expect("out-b view");
+    let switched = accepted(
+        &mut engine,
+        &command_report(
+            2,
+            2,
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+            "win-a",
+            Some((900, 10)),
+            None,
+            false,
+            false,
+            true,
+            false,
+            Some(11),
+            Some(WorldCommand::SelectNumbered {
+                output: None,
+                index: 2,
+            }),
+        ),
+    );
+    assert!(
+        switched.focus_request.is_none(),
+        "point-only switch mints no hover focus: {switched:?}"
+    );
+    assert_ne!(
+        engine
+            .logical_view("out-b")
+            .expect("out-b view after switch"),
+        before_b,
+        "numbered switch acted on the cursor output"
+    );
+    let admitted = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-b", 800),
+                fact("win-c", "out-a", 200),
+            ],
+            "win-a",
+            Some((900, 10)),
+            None,
+            false,
+            false,
+            true,
+            false,
+        ),
+    );
+    let row = admitted
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-c")
+        .expect("newcomer row");
+    assert_eq!(row.output.0, "out-b", "newcomer homed on the cursor output");
+}
+
+#[test]
 fn focus_follows_yields_to_fresh_admission() {
     // A newcomer on the same report takes the only focus effect; hover
     // coupling stands down even with a moved cursor over another window.

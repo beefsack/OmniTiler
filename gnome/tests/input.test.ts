@@ -761,7 +761,7 @@ describe("pending ownership", () => {
 });
 
 describe("focus-follows-cursor crossings", () => {
-    it("owns no subscription, never picks, and reports no facts while disabled", () => {
+    it("owns no subscription and never picks while disabled, but reports the point without a hit", () => {
         const harness = makeHarness();
         const win = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
         harness.pickActor = windowActorChain(win);
@@ -770,8 +770,118 @@ describe("focus-follows-cursor crossings", () => {
         assert.equal(harness.wakes, 0);
         assert.equal(harness.scheduleCalls, 0);
         assert.deepEqual(harness.wantedLog, []);
+        // Default cursor point for core output targeting: sampled
+        // fresh, hit stays empty, and the stage is never picked.
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [500, 500], cursorHit: "" });
+        assert.equal(harness.pickCalls, 0);
+
+        // An active grab still suppresses even the point while
+        // disabled; focused-fullscreen suspension does not (the
+        // off-mode point ignores the flag, stale or fresh).
+        assert.equal(harness.tracker.grabBegin(win, 1), true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        harness.tracker.grabEnd(win, null);
+        harness.tracker.setFullscreenSuspended(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [500, 500], cursorHit: "" });
+        harness.tracker.setFullscreenSuspended(false);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [500, 500], cursorHit: "" });
+        assert.equal(harness.pickCalls, 0);
+    });
+
+    it("enable rides one suppressed null until a capture carrying it is acknowledged", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        const winB = addWindow(harness, "win-b", { x: 200, y: 0, width: 200, height: 200 });
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        // Off: point only, never a pick. Built facts alone mark
+        // nothing; the host marks at actual send.
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "" });
+        assert.equal(harness.pickCalls, 0);
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(
+            harness.tracker.captureCursorFacts(),
+            { cursor: [50, 50], cursorHit: "win-a" },
+            "unsent built facts arm no transition null",
+        );
+        harness.tracker.setFocusFollowsCursor(false);
+        harness.tracker.notePointSent([50, 50]);
+        harness.pickCalls = 0;
+
+        // On: transition suppression. Repeated captures (failed or
+        // unsent rounds) stay suppressed without picking or waking
+        // until the host acknowledges a committed capture.
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
         assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
         assert.equal(harness.pickCalls, 0);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+
+        // A grab does not spend the pending suppression.
+        assert.equal(harness.tracker.grabBegin(winA, 1), true);
+        harness.tracker.grabEnd(winA, null);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+
+        // Acknowledged: the next capture samples and picks fresh -
+        // a 1px move still publishes the truthful hit for core.
+        assert.equal(harness.tracker.acknowledgeCursorNull(), true);
+        assert.equal(harness.tracker.acknowledgeCursorNull(), false, "spending is exactly once");
+        harness.pointer = [51, 50];
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [51, 50], cursorHit: "win-a" });
+
+        // Genuine entry after the seed publishes the new window.
+        harness.pointer = [250, 50];
+        harness.pickActor = windowActorChain(winB);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "win-b" });
+
+        // Off again drops any pending suppression (point rides);
+        // on again re-arms it.
+        harness.tracker.setFocusFollowsCursor(false);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "" });
+        harness.tracker.notePointSent([250, 50]);
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        harness.tracker.setFullscreenSuspended(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        harness.tracker.setFullscreenSuspended(false);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.equal(harness.tracker.acknowledgeCursorNull(), true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [250, 50], cursorHit: "win-b" });
+    });
+
+    it("startup with FFC already on sends point and hit without a null round", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        // No off-mode point was ever emitted, so enabling arms no
+        // transition suppression: the first capture seeds directly.
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a" });
+    });
+
+    it("FFC off ignores a stale fullscreen flag; the point rides until enable refreshes", () => {
+        const harness = makeHarness();
+        const winA = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
+        harness.pointer = [50, 50];
+        harness.pickActor = windowActorChain(winA);
+        harness.tracker.setFocusFollowsCursor(true);
+        harness.tracker.setFullscreenSuspended(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        // Turning off leaves the flag stale in the tracker; off-mode
+        // point-only facts ignore it instead of suppressing forever.
+        harness.tracker.setFocusFollowsCursor(false);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "" });
+        assert.equal(harness.pickCalls, 0);
+        harness.tracker.notePointSent([50, 50]);
+        // The host refreshes suspension on enable before arming:
+        // still suspended suppresses, cleared rides the null then seed.
+        harness.tracker.setFocusFollowsCursor(true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        harness.tracker.setFullscreenSuspended(false);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.equal(harness.tracker.acknowledgeCursorNull(), true);
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "win-a" });
     });
 
     it("wakes only on crossings; notes never pick or wake", () => {
@@ -1053,7 +1163,10 @@ describe("focus-follows-cursor crossings", () => {
         assert.deepEqual(harness.wantedLog, [true, false]);
         assert.equal(harness.outstandingCheck, null);
         assert.ok(harness.cancelCalls >= 1);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        // Disarmed: the point still rides, never a pick.
+        const picksAtDisarm = harness.pickCalls;
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [60, 50], cursorHit: "" });
+        assert.equal(harness.pickCalls, picksAtDisarm);
 
         // Re-arm baselines at the current point: a capture here
         // publishes the fresh pick (the core crossing rule mints
@@ -1122,7 +1235,7 @@ describe("focus-follows-cursor crossings", () => {
         assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [70, 50], cursorHit: "win-a" });
     });
 
-    it("turning FFC off disarms the subscription and suppresses facts", () => {
+    it("turning FFC off disarms the subscription and suppresses the pick, not the point", () => {
         const harness = makeHarness();
         const win = addWindow(harness, "win-a", { x: 0, y: 0, width: 200, height: 200 });
         harness.tracker.setFocusFollowsCursor(true);
@@ -1132,7 +1245,7 @@ describe("focus-follows-cursor crossings", () => {
         assert.equal(harness.wakes, 1);
         harness.tracker.setFocusFollowsCursor(false);
         assert.deepEqual(harness.wantedLog, [true, false]);
-        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: null, cursorHit: "" });
+        assert.deepEqual(harness.tracker.captureCursorFacts(), { cursor: [50, 50], cursorHit: "" });
         const picks = harness.pickCalls;
         harness.pointer = [60, 50];
         harness.tracker.notePointerInvalidated();

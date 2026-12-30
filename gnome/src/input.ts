@@ -36,11 +36,10 @@
 //   event; every traced route orders the drag handler
 //   synchronously inside the same dispatch as the end input.
 //
-// Cursor facts: fresh sample + pick per capture (see
-// GnomeInputTracker); the core owns the crossing-only rule.
-// Suppressed (cursor null, hit "") while FFC is off,
-// fullscreen-suspended, a grab is active, or disposed - no pick
-// in suppressed states.
+// Cursor facts: fresh sample per capture, plus a pick while FFC
+// is on; the core owns the crossing-only rule. Off rides point-only
+// (no pick); the first capture after enabling rides null until a
+// committed capture acknowledges it (see `ffcNullPending`).
 //
 // Host wiring obligations:
 // - `onTrackingWanted` edges for the FFC subscription only,
@@ -304,6 +303,10 @@ export class GnomeInputTracker {
     private ffcLastToken: string | null = null;
     private ffcCaptureToken: string | null | undefined = undefined;
     private cursorCheckCancel: (() => void) | null = null;
+    // Null owed after enabling over an off-mode point core may hold
+    // (see `notePointSent`); startup-on owes none.
+    private ffcNullPending = false;
+    private ffcPointSentWhileOff = false;
 
     constructor(options: GnomeInputTrackerOptions) {
         this.options = options;
@@ -336,6 +339,7 @@ export class GnomeInputTracker {
             return;
         }
         this.focusFollowsCursorFlag = enabled;
+        this.ffcNullPending = enabled && this.ffcPointSentWhileOff;
         if (!enabled) {
             this.clearCursorSeed();
         } else if (this.desiredTrackingWanted()) {
@@ -398,17 +402,46 @@ export class GnomeInputTracker {
         }
     }
 
-    // Capture-time facts: fresh sample + pick on every capture.
-    // The truthful hit (bound token under the pointer, else empty)
-    // always rides: the core owns the crossing-only focus-follows
-    // rule (and the close-focus cursor attribution), so nothing is
-    // spent here - the resolved token is only recorded for the
-    // wake lane's dedup - and an entry in a failed or unsent
-    // capture reaches core on the next accepted report. Suppression
-    // holds only while the lane itself is unavailable (FFC off,
-    // fullscreen-suspended, grab active, disposed).
+    // Record an off-mode point the host actually sent (facts built
+    // here may still prove unsent). Enables the transition null.
+    notePointSent(point: GesturePointTuple | null): void {
+        if (!this.focusFollowsCursorFlag && point !== null) {
+            this.ffcPointSentWhileOff = true;
+        }
+    }
+
+    // Spend the owed null on a committed capture that carried it.
+    acknowledgeCursorNull(): boolean {
+        if (!this.ffcNullPending) {
+            return false;
+        }
+        this.ffcNullPending = false;
+        this.ffcPointSentWhileOff = false;
+        return true;
+    }
+
+    // Whether a follow-up seed capture can ride facts right now:
+    // FFC on, not fullscreen-suspended, no grab, not disposed.
+    cursorSeedLive(): boolean {
+        return !this.disposedFlag
+            && this.focusFollowsCursorFlag
+            && !this.fullscreenSuspendedFlag
+            && this.activeGrab === null;
+    }
+
+    // Capture-time facts: fresh sample, plus a pick while FFC is
+    // on. Nothing is spent here (the core owns crossing policy);
+    // the resolved token is only recorded for wake dedup, so an
+    // entry in an unsent capture reaches core on the next report.
     captureCursorFacts(): CursorFacts {
-        if (this.disposedFlag || !this.focusFollowsCursorFlag || this.fullscreenSuspendedFlag || this.activeGrab !== null) {
+        if (this.disposedFlag || this.activeGrab !== null) {
+            return Object.freeze({ cursor: null, cursorHit: "" });
+        }
+        if (!this.focusFollowsCursorFlag) {
+            // Off ignores the (possibly stale) fullscreen flag.
+            return Object.freeze({ cursor: this.samplePointer(), cursorHit: "" });
+        }
+        if (this.fullscreenSuspendedFlag || this.ffcNullPending) {
             return Object.freeze({ cursor: null, cursorHit: "" });
         }
         const point = this.samplePointer();

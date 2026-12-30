@@ -2044,6 +2044,13 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             const tracker = state.inputTracker;
             const pendingGesture: PendingGestureIngress | null = proofCapture ? null : tracker?.pendingIngress() ?? null;
             let gestureExtras: BuildReportExtras | undefined;
+            // Facts this single flight sends, recorded at build;
+            // spent/marked only at send/commit below.
+            let sentNullCursor = false;
+            let sentCursorPoint: readonly [number, number] | null = null;
+            // This round owes a seed follow-up (see ack below);
+            // preserves its ticket across the final-round clear.
+            let seedDue = false;
             if (!proofCapture && tracker !== null) {
                 if (tracker.pendingOverflow) {
                     if (!state.gestureOverflowLogged) {
@@ -2054,6 +2061,8 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     state.gestureOverflowLogged = false;
                 }
                 const facts = tracker.captureCursorFacts();
+                sentNullCursor = facts.cursor === null;
+                sentCursorPoint = facts.cursor;
                 gestureExtras = {
                     ...(pendingGesture !== null ? { gestureIngress: pendingGesture.row } : {}),
                     gestureBarrier: pendingGesture?.row.phase === "started"
@@ -2093,6 +2102,9 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             // needs no timer and never spins on stale facts.
             const job = prepareCommandRound(state, proofCapture);
             const sentWatermark = String(state.invalidCounter);
+            // The report is actually sending now (encode passed):
+            // mark any off-mode point it carries, same round.
+            tracker?.notePointSent(sentCursorPoint);
             let outcome = await client.capture(inner, {
                 nativeInvalid: sentWatermark,
                 ...(job.send.length > 0 ? { inlineCommands: job.send.map((entry) => entry.command) } : {}),
@@ -2217,6 +2229,20 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 }
                 retireDelivered(state, delivered, value.reply, !value.staleReply);
                 acceptReport();
+                if (!proofCapture && sentNullCursor && tracker !== null
+                    && tracker.acknowledgeCursorNull() && tracker.cursorSeedLive()) {
+                    // The accepted null leaves core without a
+                    // cursor sample; enqueue exactly one follow-up
+                    // round so the picking seed report rides now
+                    // instead of waiting for a wake-lane crossing
+                    // that core would swallow as the seed. A stale
+                    // reply already continues into the next round,
+                    // so only the final round needs the ticket.
+                    seedDue = true;
+                    if (!value.staleReply || round >= MAX_CAPTURE_ROUNDS - 1) {
+                        state.capturePending = true;
+                    }
+                }
                 if (pendingGesture !== null) {
                     tracker?.acknowledgePending(pendingGesture);
                     // Acking the last queued row drains the overflow
@@ -2373,7 +2399,8 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     const headPhase = round >= MAX_CAPTURE_ROUNDS - 1
                         ? tracker?.pendingIngress()?.row.phase
                         : undefined;
-                    if (headPhase !== "released" && headPhase !== "cancelled") {
+                    if (headPhase !== "released" && headPhase !== "cancelled"
+                        && !(seedDue && round >= MAX_CAPTURE_ROUNDS - 1)) {
                         state.capturePending = false;
                     }
                     return "continue";
