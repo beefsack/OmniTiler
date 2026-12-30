@@ -737,9 +737,13 @@ export default class OmnitilerExtension extends Extension {
         // GN5 lifecycle hint, fired after local fencing (signals,
         // binder, tracker and presentation are down) but before
         // client disposal, which would null the bound generation
-        // the hint must name: strict `isLocked === true` suspends
-        // for retained resume, anything else (false, unreadable,
-        // non-boolean) resets. Fire-and-forget: local authority
+        // the hint must name: strict current lock evidence
+        // (`isLocked === true` at this disable) suspends for
+        // retained resume; anything else (false, unreadable,
+        // non-boolean) resets. Sleeping is never a lock proxy:
+        // an ordinary unlocked disable during sleep resets, so
+        // manual disable cannot retain broker state across it.
+        // Fire-and-forget: local authority
         // is already retired above and never waits on the reply;
         // the client snapshots adapter/generation synchronously
         // and sends only while bound.

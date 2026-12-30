@@ -509,7 +509,10 @@ impl WorldEngine {
 
     /// Capture observation lanes without promoting held native currency or
     /// view attempts into authority. Raw window facts remain verbatim; replay
-    /// equality and request sizing use the original report.
+    /// equality and request sizing use the original report. `closed` is the
+    /// effective lane, so proof-inferred closes ride the ordinary close
+    /// lanes at adoption; grading never rewrites `closed`, and digest/replay
+    /// still key on the original report upstream.
     pub(crate) fn capture_effective_observation_v4(
         report: &WorldReportV4,
         effective: &WorldReportV4,
@@ -518,7 +521,7 @@ impl WorldEngine {
             inventory_complete: report.inventory_complete,
             observation_seq: report.observation_seq,
             raw_windows: report.windows.clone(),
-            closed: report.closed.clone(),
+            closed: effective.closed.clone(),
             native: effective.native.clone(),
             cursor: report.cursor,
             pointer_activity: report.pointer_activity,

@@ -2966,7 +2966,7 @@ describe("workspace activation show-settle gate", () => {
         }
     });
 
-    it("retains the settle wait through sleep and gates an early rebind until the pass", async () => {
+    it("retains the settle wait through sleep on the retained binding and gates the wake capture until the pass", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -2984,8 +2984,12 @@ describe("workspace activation show-settle gate", () => {
             __firePrepareForSleep(false);
             completeDisplayConfig();
             await flushMicrotasks();
-            await acceptPlannerBind();
-            assert.equal(captureCount(), booted, "early rebind handshake completes but capture stays gated until the pass");
+            assert.equal(
+                gjsFake.plannerCalls.some((call) => call.method === "DiscoverWorld" && !call.completed),
+                false,
+                "wake rebinds by handshake instead of capturing the retained generation",
+            );
+            assert.equal(captureCount(), booted, "wake capture stays gated until the pass");
             display.modelShowPass();
             await flushMicrotasks();
             assert.equal(reportRow("961").hostHidden, false, "post-pass capture observes the settled show state");
@@ -3005,8 +3009,59 @@ describe("workspace activation show-settle gate", () => {
             __firePrepareForSleep(false);
             completeDisplayConfig();
             await flushMicrotasks();
-            await acceptPlannerBind();
             assert.equal(captureCount(), beforeSleepPass + 1, "post-wake capture flows exactly once after the pass settled the gate");
+            await acceptCapture();
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+        }
+    });
+
+    it("sleep fence drops a pre-sleep in-flight reply and gestures recorded asleep; wake captures live facts", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const { ext, display, scope, winA } = bootTwoWorkspaces(true);
+        try {
+            await bootParked(ext);
+            const booted = captureCount();
+            // A capture goes in flight, then sleep fences it: its
+            // ready reply (which would tile winA to a new frame)
+            // lands across the edge and must write nothing.
+            display.fire("notify::focus-window");
+            await flushMicrotasks();
+            const inFlight = pendingPlannerBody("DescribeWorld");
+            const inFlightReport = inFlight.report as { windows?: Array<{ win: string; out: string }> };
+            const out = inFlightReport.windows?.find((row) => row.win === "960")?.out;
+            assert.ok(out !== undefined, "in-flight report carries the window output");
+            const rectBefore = { ...winA.rect };
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const windows: WorldReply["windows"] = [{
+                win: "960", out, ws: "ws-a", alloc: null, frame: [25, 25, 250, 250],
+                frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                visibility: null, visibility_auth: "untouched", visibility_hold: "", state: [],
+            }];
+            await acceptCapture({ windows });
+            assert.deepEqual(winA.moveCalls, [], "pre-sleep reply must not write frames across the sleep edge");
+            assert.deepEqual(winA.rect, rectBefore, "pre-sleep reply must not move the window");
+            assert.equal(captureCount(), booted + 1, "only the fenced flight was sent");
+            // A grab recorded while asleep never rides the wake
+            // capture: the wake fence resets the gesture inbox.
+            display.fire("grab-op-begin", display as never, winA as never, 1 as never);
+            winA.fire("position-changed", winA as never);
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(captureCount(), booted + 1, "asleep gesture sent a capture");
+            __firePrepareForSleep(false);
+            completeDisplayConfig();
+            await flushMicrotasks();
+            const wakeBody = pendingPlannerBody("DescribeWorld");
+            const wakeReport = wakeBody.report as { gestureIngress?: unknown; windows?: Array<{ win: string }> };
+            assert.equal(wakeReport.gestureIngress, undefined, "gesture recorded during sleep rode the wake capture");
+            assert.deepEqual(wakeReport.windows?.map((row) => row.win), ["960", "961"]);
             await acceptCapture();
         } finally {
             ext.disable();

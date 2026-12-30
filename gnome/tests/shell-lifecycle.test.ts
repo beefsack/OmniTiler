@@ -12,6 +12,8 @@ import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../src/extension";
 import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey, type StaticSecondaryProof } from "../src/workspace-bindings";
+import { proofRefusalReason } from "../src/capture-loop";
+import type { ObserveSnapshot } from "../src/observe";
 import type { WorldFrameAttempt, WorldReply } from "../../ts/world-client/src/index";
 import { gjsFake } from "./gjs/state";
 import { __appearPlanner, __completeNextPlannerCall, __fireCapturePause, __fireMutterChanged, __firePrepareForSleep, __setLogindOwner, __vanishPlanner } from "./gjs/Gio";
@@ -24,7 +26,7 @@ import { FALLBACK_APPEARANCE } from "../src/appearance";
 import { silentLogger } from "../src/log";
 import type { RuntimeState } from "../src/runtime-state";
 import { BrokerEvalTransport, FakeDisplay, FakeManager, FakeWindow, FakeWorkspace, replyShell } from "./support/shell-fakes";
-import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
+import { acceptCapture, acceptPlannerBind, bindShortcutLane, bootParked, bootToCreation, cleanGlobal, completeDisplayConfig, creationReply, drainPlannerCalls, drainPlannerToBroker, failDisplayConfig, fakeSettings, fireMonitorsChanged, fireTrustedShellOwner, flushMicrotasks, installFakeGlobal, lastCaptureReply, pendingPlannerBody, pressToggleWorkspaceTiling, setMonitorConnectorIndex, shortcutSettings, workspaceRows, type BrokerReplyRecord } from "./support/shell-harness";
 
 // GN5 armed boot-to-suspend shared by the resume-refusal and
 // proof-seal fallback cases below: ready gen1 under the real
@@ -1476,6 +1478,58 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(isProvedStaticSecondaryRow(state, "o-B", "ws-b", proof()), false, "dead generation");
     });
 
+    it("proofRefusalReason fails closed on incoherent or incomplete inventory, roster echo strict", () => {
+        const state = { resumeRoster: ["w0", "w1"] } as unknown as RuntimeState;
+        const win = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+            win: "211", out: "o-A", nativeWs: "w0", windowType: "normal", ...over,
+        });
+        const nativeRow = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+            out: "o-A", order: ["w0", "w1"], current: "w0", occupancy: [], ...over,
+        });
+        const snapshot = (over: Record<string, unknown> = {}): ObserveSnapshot => ({
+            windows: [win()],
+            native: [nativeRow()],
+            focusedGlobal: "211",
+            foregroundKnown: true,
+            complete: true,
+            workspaceCount: 2,
+            primaryOnly: false,
+            displayConfig: { kind: "ready", rows: [] },
+            outputs: [],
+            ...over,
+        }) as unknown as ObserveSnapshot;
+        // Coherent complete inventory on the exact granted roster passes.
+        assert.equal(proofRefusalReason(state, snapshot(), 0), null);
+        // Roster count and order stay strict, both directions.
+        assert.equal(proofRefusalReason(state, snapshot({ native: [nativeRow({ order: ["w1", "w0"] })] }), 0), "roster-mismatch");
+        assert.equal(proofRefusalReason(state, snapshot({ native: [nativeRow({ order: ["w0"] })] }), 0), "roster-mismatch");
+        assert.equal(proofRefusalReason(state, snapshot({ native: [nativeRow({ order: ["w0", "w1", "w2"] })] }), 0), "roster-mismatch");
+        // Incomplete or unsettled inventory never rides.
+        assert.equal(proofRefusalReason(state, snapshot({ complete: false }), 0), "incomplete-inventory");
+        assert.equal(proofRefusalReason(state, snapshot({ displayConfig: { kind: "pending" } }), 0), "displayconfig-unavailable");
+        // Contradictory output projections refuse locally.
+        assert.equal(proofRefusalReason(state, snapshot({
+            native: [nativeRow(), nativeRow()],
+        }), 0), "duplicate-output-row");
+        assert.equal(proofRefusalReason(state, snapshot({
+            windows: [win({ out: "o-Z" })],
+        }), 0), "window-on-unknown-output");
+        assert.equal(proofRefusalReason(state, snapshot({
+            windows: [win(), win()],
+        }), 0), "duplicate-window-id");
+        assert.equal(proofRefusalReason(state, snapshot({
+            windows: [win({ win: "" })],
+        }), 0), "duplicate-window-id");
+        assert.equal(proofRefusalReason(state, snapshot({
+            windows: [win({ nativeWs: null })],
+        }), 0), "homeless-window");
+        // Desktop/dock surfaces are excluded from proof by design,
+        // never held rows: they may name no native workspace.
+        assert.equal(proofRefusalReason(state, snapshot({
+            windows: [win(), win({ win: "210", windowType: "desktop", nativeWs: null, out: "o-Z" })],
+        }), 0), null);
+    });
+
     it("re-parks one wait on a bound native event after a timeout, without idle retries", async () => {
         gjsFake.reset();
         __resetMain();
@@ -2370,7 +2424,7 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("GN5 armed evaluator: lock-time close seals the proof with empty closed and handshakes fresh", async () => {
+    it("GN5 armed evaluator: lock-time close prunes ordinarily and the proof succeeds on the resumed generation", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -2399,8 +2453,10 @@ describe("extension enable/disable sequencing", () => {
             assert.ok(ack !== undefined && ack.reply["gen"] === gen1, "suspend hint not acked");
 
             // Close the homed window during the lock: the fresh
-            // enable has no emitted-id history, so the proof must
-            // ride with empty `closed` and be refused by core.
+            // enable has no emitted-id history, so the proof rides
+            // with empty `closed` over a complete inventory that
+            // simply omits it; core prunes the departed lifetime
+            // as an ordinary close and the proof succeeds.
             display.windows.splice(display.windows.indexOf(winB), 1);
             const segmentStart = replies.length;
             const callsBeforeResume = gjsFake.plannerCalls.length;
@@ -2421,23 +2477,16 @@ describe("extension enable/disable sequencing", () => {
             assert.deepEqual(((report["windows"] as Array<Record<string, unknown>>).map((row) => row["win"])), ["211"]);
             const proofReply = segment.find((record) => record.method === "DescribeWorld")?.reply;
             assert.ok(proofReply !== undefined);
-            assert.equal(proofReply["kind"], "resume-proof-failed", JSON.stringify(proofReply).slice(0, 600));
-            // Explicit fresh handshake follows the seal in the
-            // same drain, under a new generation, and its first
-            // capture settles ready.
-            const handshakeIndex = calls.findIndex((call) => {
-                if (call.method !== "DiscoverWorld") {
-                    return false;
-                }
-                return (JSON.parse(call.body) as Record<string, unknown>)["type"] === "handshake";
-            });
-            assert.ok(handshakeIndex > proofIndex, "no explicit handshake after the sealed proof");
-            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
-            assert.ok(handshakeReply !== undefined);
-            assert.notEqual(handshakeReply["gen"], grant["gen"]);
+            assert.equal(proofReply["ready"], true, `proof refused: ${JSON.stringify(proofReply).slice(0, 600)}`);
+            assert.equal(proofReply["gen"], grant["gen"]);
+            // No fresh handshake follows a successful proof: the
+            // resumed generation carries the ordinary close.
+            const handshakeAfter = calls.slice(proofIndex + 1).some((call) => call.method === "DiscoverWorld"
+                && (JSON.parse(call.body) as Record<string, unknown>)["type"] === "handshake");
+            assert.equal(handshakeAfter, false, "successful proof handshook fresh instead of resuming");
             const finalReply = lastCaptureReply(replies);
-            assert.equal(finalReply["ready"], true, `fresh-handshake capture not ready: ${JSON.stringify(finalReply).slice(0, 400)}`);
-            assert.equal(finalReply["gen"], handshakeReply["gen"]);
+            assert.equal(finalReply["ready"], true, `post-proof capture not ready: ${JSON.stringify(finalReply).slice(0, 400)}`);
+            assert.equal(finalReply["gen"], grant["gen"]);
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -2445,14 +2494,19 @@ describe("extension enable/disable sequencing", () => {
         }
     });
 
-    it("GN5 armed evaluator: PrepareForSleep stands down while asleep and handshakes fresh on wake", async () => {
+    it("GN5 armed evaluator: PrepareForSleep retains the binding native-side, stands down asleep, and captures the same generation on wake", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
         gjsFake.settings = shortcutSettings();
         const manager = new FakeManager(2);
         const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
-        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        // Pinned from boot: the survivor whose pin and tiled
+        // placement must ride the sleep edge unchanged. winB
+        // shares winA's workspace as the ordinary anchor a pin
+        // never provides, so the later lock proof can anchor w0.
+        winA.onAllWorkspaces = true;
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
         const display = new FakeDisplay(manager, [winA, winB], winA);
         const scope = installFakeGlobal(display, manager);
         const ext = new OmnitilerExtension();
@@ -2477,6 +2531,12 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(displayConfigFetches(), 1, "bootstrap issued a synthetic wake fetch");
             bindShortcutLane();
             const wmRemovesAtBind = gjsFake.wmRemoveLog.length;
+            // Survivor placement baseline: winA's tiled frame in
+            // the last pre-sleep reply must come back identical
+            // after the retained wake (pin rides from boot).
+            const frame211Pre = (lastCaptureReply(replies)["windows"] as Array<Record<string, unknown>>)
+                .find((row) => row["win"] === "211")?.["frame"];
+            assert.ok(frame211Pre !== undefined, "pre-sleep reply lacks the survivor frame");
 
             // Sender authentication is by current UNIQUE owner
             // (real Gio never delivers the well-known name): a
@@ -2501,6 +2561,8 @@ describe("extension enable/disable sequencing", () => {
             __firePrepareForSleep(true);
             assert.ok(gjsFake.wmRemoveLog.length > wmRemovesAtBind,
                 "sleep start did not synchronously release owned shortcuts");
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false,
+                "shortcut lane stayed bound while asleep");
             await flushMicrotasks();
             __flushGlue();
             display.fire("notify::focus-window");
@@ -2513,8 +2575,11 @@ describe("extension enable/disable sequencing", () => {
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.length, callsAtSleep);
 
-            // The world moves during sleep: winB closes.
-            display.windows.splice(display.windows.indexOf(winB), 1);
+            // The world moves during sleep: winB is resized by
+            // hand (a live-facts change the wake must observe,
+            // not a close: winB anchors winA's workspace for the
+            // lock proof below).
+            winB.rect = { x: 300, y: 300, width: 150, height: 150 };
 
             // Wake starts a fresh DisplayConfig fetch; until it
             // positively completes, still no planner traffic. The
@@ -2540,29 +2605,42 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(gjsFake.plannerCalls.length, callsAtSleep);
 
             const segmentStart = replies.length;
+            const callsBeforeWakeDrain = gjsFake.plannerCalls.length;
             completeDisplayConfig();
             await drainPlannerToBroker(transport, replies);
             const segment = replies.slice(segmentStart);
             assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
-                "wake replayed a resume instead of a fresh handshake");
-            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
-            assert.ok(handshakeReply !== undefined, JSON.stringify(segment).slice(0, 400));
-            const gen2 = handshakeReply["gen"] as string;
-            assert.notEqual(gen2, gen1);
+                "wake sent a resume instead of capturing the retained generation");
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                "wake handshook fresh instead of capturing the retained generation");
             const ready = lastCaptureReply(replies);
-            assert.equal(ready["gen"], gen2);
-            assert.equal(ready["ready"], true, `wake capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
-            // Fresh evidence only: the window closed during sleep
-            // is absent from the first post-wake capture.
-            const wakeCall = [...gjsFake.plannerCalls].reverse().find((call) => call.method === "DescribeWorld" && call.completed);
+            assert.equal(ready["gen"], gen1, "wake capture left the retained generation");
+            assert.equal(ready["ready"], true, `wake capture not ready: ${JSON.stringify(ready).slice(0, 600)}`);
+            const frame211Post = (ready["windows"] as Array<Record<string, unknown>>)
+                .find((row) => row["win"] === "211")?.["frame"];
+            assert.deepEqual(frame211Post, frame211Pre, "survivor tiled placement changed across sleep");
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true,
+                "shortcut lane did not rebind after the wake capture");
+            // Fresh evidence only: the hand-resized window rides
+            // the first post-wake capture at its new rect (report
+            // rects are [x, y, w, h] arrays).
+            const wakeCall = gjsFake.plannerCalls.slice(callsBeforeWakeDrain)
+                .find((call) => call.method === "DescribeWorld" && call.completed);
             assert.ok(wakeCall !== undefined);
             const wakeReport = (JSON.parse(wakeCall.body) as Record<string, unknown>)["report"] as Record<string, unknown>;
             const wakeWins = (wakeReport["windows"] as Array<Record<string, unknown>>).map((row) => row["win"]);
-            assert.deepEqual(wakeWins, ["211"], JSON.stringify(wakeWins));
+            assert.deepEqual(wakeWins, ["211", "212"], JSON.stringify(wakeWins));
+            const movedRow = (wakeReport["windows"] as Array<Record<string, unknown>>).find((row) => row["win"] === "212");
+            assert.deepEqual(movedRow?.["rect"], [300, 300, 150, 150]);
+            const pinnedRow = (wakeReport["windows"] as Array<Record<string, unknown>>).find((row) => row["win"] === "211");
+            assert.equal(pinnedRow?.["sticky"], true, "survivor pin fact lost across sleep");
 
-            // Sleep crosses a locked disable: no logind or adapter
-            // state survives, stale signals stay inert, and the
-            // re-enable subscribes afresh onto a fresh handshake.
+            // Sleep crosses a locked disable: the retained binding
+            // suspends for lock, no logind or adapter state
+            // survives, stale signals stay inert, and the
+            // re-enable (after this wake) resumes that generation.
             __firePrepareForSleep(true);
             await flushMicrotasks();
             const callsBeforeDisable = gjsFake.plannerCalls.length;
@@ -2571,8 +2649,13 @@ describe("extension enable/disable sequencing", () => {
             await flushMicrotasks();
             assert.equal(gjsFake.logindSubs.length, 0, "logind subscription survived disable");
             assert.equal(gjsFake.logindWatches.length, 0, "logind owner watch survived disable");
-            assert.equal(gjsFake.plannerCalls.slice(callsBeforeDisable).some((call) => call.method === "DiscoverWorld"), false,
-                "locked disable during sleep sent a lifecycle hint for the retired generation");
+            const hintCall = gjsFake.plannerCalls.slice(callsBeforeDisable)
+                .find((call) => call.method === "DiscoverWorld");
+            assert.ok(hintCall !== undefined, "locked disable during sleep sent no lifecycle hint");
+            const hintBody = JSON.parse(hintCall.body) as Record<string, unknown>;
+            assert.equal(hintBody["type"], "suspend-for-lock");
+            assert.equal(hintBody["gen"], gen1);
+            await drainPlannerToBroker(transport, replies);
             const callsAfterDisable = gjsFake.plannerCalls.length;
             __firePrepareForSleep(false);
             await flushMicrotasks();
@@ -2586,12 +2669,13 @@ describe("extension enable/disable sequencing", () => {
             assert.equal(gjsFake.logindSubs.length, 1, "re-enable did not subscribe logind afresh");
             assert.equal(gjsFake.logindWatches.length, 1, "re-enable did not rewatch the logind owner");
             const reenableSegment = replies.slice(reenableStart);
-            const reHandshakes = reenableSegment.filter((record) => record.reply["type"] === "handshake-reply");
-            assert.equal(reHandshakes.length, 1, JSON.stringify(reenableSegment).slice(0, 400));
-            assert.notEqual(reHandshakes[0]?.reply["gen"], gen2);
+            const reGrant = reenableSegment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(reGrant !== undefined, JSON.stringify(reenableSegment).slice(0, 600));
+            assert.equal(reenableSegment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                `re-enable handshook fresh instead of resuming the suspended generation: ${JSON.stringify(reenableSegment).slice(0, 1200)}`);
             const reReady = lastCaptureReply(replies);
             assert.equal(reReady["ready"], true, `re-enable capture not ready: ${JSON.stringify(reReady).slice(0, 400)}`);
-            assert.equal(reReady["gen"], reHandshakes[0]?.reply["gen"]);
+            assert.equal(reReady["gen"], reGrant["gen"]);
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -2606,6 +2690,9 @@ describe("extension enable/disable sequencing", () => {
         gjsFake.settings = shortcutSettings();
         const manager = new FakeManager(2);
         const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        // Pinned from boot: the survivor whose pin and tiled
+        // placement must ride the sleep edge unchanged.
+        winA.onAllWorkspaces = true;
         const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
         const display = new FakeDisplay(manager, [winA, winB], winA);
         const scope = installFakeGlobal(display, manager);
@@ -2624,6 +2711,19 @@ describe("extension enable/disable sequencing", () => {
             const gen1 = firstReply["gen"] as string;
             bindShortcutLane();
             const wmRemovesAtBind = gjsFake.wmRemoveLog.length;
+
+            // Float winA's workspace before the wake: the choice
+            // must ride the retained generation afterwards.
+            const rowW0 = workspaceRows(firstReply).find((row) => row.bind === "w0");
+            assert.ok(rowW0 !== undefined, `native bind w0 missing: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const floated = await pressToggleWorkspaceTiling();
+            assert.deepEqual(floated, { op: "toggle-workspace-tiling", out: rowW0.out, ws: rowW0.id });
+            await drainPlannerToBroker(transport, replies);
+            assert.equal(
+                workspaceRows(lastCaptureReply(replies)).find((row) => row.id === rowW0.id)?.mode,
+                "floating",
+                "pre-wake float toggle did not land",
+            );
             const callsAtWake = gjsFake.plannerCalls.length;
             const fetchesAtWake = displayConfigFetches();
 
@@ -2663,13 +2763,468 @@ describe("extension enable/disable sequencing", () => {
             await drainPlannerToBroker(transport, replies);
             const segment = replies.slice(segmentStart);
             assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
-                "first wake replayed a resume instead of a fresh handshake");
-            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
-            assert.ok(handshakeReply !== undefined, JSON.stringify(segment).slice(0, 400));
-            assert.notEqual(handshakeReply["gen"], gen1);
+                "first wake sent a resume instead of capturing the retained generation");
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                "first wake handshook fresh instead of capturing the retained generation");
             const ready = lastCaptureReply(replies);
             assert.equal(ready["ready"], true, `first-wake capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], gen1);
+            assert.equal(workspaceRows(ready).find((row) => row.id === rowW0.id)?.mode, "floating",
+                "float choice lost across a wake-without-start");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    // Shared armed boot for the sleep-composition cases below:
+    // ready gen1 under the real broker, parked wait live.
+    const bootArmedReady = async (): Promise<{
+        ext: OmnitilerExtension;
+        manager: FakeManager;
+        display: FakeDisplay;
+        scope: Record<string, unknown>;
+        transport: BrokerEvalTransport;
+        replies: BrokerReplyRecord[];
+        gen1: string;
+        displayConfigFetches: () => number;
+    }> => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const winA = new FakeWindow(211, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[0] as WorkspaceLike);
+        const winB = new FakeWindow(212, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [winA, winB], winA);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start({ gnome: true });
+        const replies: BrokerReplyRecord[] = [];
+        __appearPlanner(":1.42");
+        ext.enable();
+        completeDisplayConfig();
+        await drainPlannerToBroker(transport, replies);
+        const firstReply = lastCaptureReply(replies);
+        assert.equal(firstReply["ready"], true, `boot capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+        return {
+            ext,
+            manager,
+            display,
+            scope,
+            transport,
+            replies,
+            gen1: firstReply["gen"] as string,
+            displayConfigFetches: (): number =>
+                gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length,
+        };
+    };
+
+    it("GN5 armed evaluator: displays changed during sleep wake through the monitors gate onto the same generation", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies, gen1, displayConfigFetches } = boot;
+        try {
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtSleep = gjsFake.plannerCalls.length;
+            // The latch records the signal without moving anything
+            // while asleep; the wake replays it through the gate.
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            __flushGlue();
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "monitors-changed during sleep moved planner traffic");
+            const fetchesAtWake = displayConfigFetches();
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake + 1, "wake did not fetch fresh DisplayConfig");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "capture issued before positive DisplayConfig through the monitors gate");
+            const segmentStart = replies.length;
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                "monitors-during-sleep wake handshook fresh instead of resuming in place");
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "monitors-during-sleep wake sent a resume");
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["gen"], gen1);
+            assert.equal(ready["ready"], true, `gate-lifted capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    // Planner-service loss/replacement (PLANNER_SERVICE watch):
+    // the retained binding fences while asleep and the wake
+    // rebinds fresh. The distinct `org.gnome.Shell` trusted-owner
+    // watch has its own case below.
+    it("GN5 armed evaluator: broker loss while sleeping fences the retained binding and handshakes fresh on wake", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies, gen1 } = boot;
+        try {
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtLoss = gjsFake.plannerCalls.length;
+            __vanishPlanner();
+            __appearPlanner(":1.99");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.slice(callsAtLoss).some((call) => call.method === "DiscoverWorld"),
+                false,
+                "owner change while asleep started a bind flight",
+            );
+            const segmentStart = replies.length;
+            __firePrepareForSleep(false);
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.notEqual(handshakeReply["gen"], gen1);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true, `post-loss capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
             assert.equal(ready["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    // Trusted-owner replacement (PLANNER_TRUSTED_OWNER =
+    // `org.gnome.Shell` watch, distinct from PLANNER_SERVICE):
+    // seeding the first trusted owner adopts it as the
+    // bind-pinned owner; a different owner while asleep fires
+    // the trusted-owner-replaced reset fence with no bind
+    // traffic asleep, and the wake handshakes fresh. This drives
+    // the adapter-side fence only; a broker-side owner epoch
+    // change is not simulated by this harness (real
+    // selected-owner logic is covered broker-side).
+    it("GN5 armed evaluator: trusted Shell owner replacement while sleeping fences the retained binding and handshakes fresh on wake", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies, gen1 } = boot;
+        try {
+            const repliesAtSeed = replies.length;
+            fireTrustedShellOwner(":1.50");
+            await flushMicrotasks();
+            assert.equal(replies.length, repliesAtSeed,
+                "first trusted-owner appearance reset the bound session");
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtReplacement = gjsFake.plannerCalls.length;
+            fireTrustedShellOwner(":1.99");
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(
+                gjsFake.plannerCalls.slice(callsAtReplacement).some((call) => call.method === "DiscoverWorld"),
+                false,
+                "trusted-owner replacement while asleep started a bind flight",
+            );
+            const segmentStart = replies.length;
+            __firePrepareForSleep(false);
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const handshakeReply = segment.find((record) => record.reply["type"] === "handshake-reply")?.reply;
+            assert.ok(handshakeReply !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.notEqual(handshakeReply["gen"], gen1);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true, `post-replacement capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], handshakeReply["gen"]);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: unlock and re-enable before the wake edge still settle ready", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies } = boot;
+        try {
+            // Sleep, then a locked disable (suspend-for-lock), then
+            // unlock/re-enable all before PrepareForSleep(false):
+            // the wake lands inside the new enable with no
+            // preceding true there and must not strand the bind.
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            const segmentStart = replies.length;
+            __setSessionLocked(false);
+            ext.enable();
+            __firePrepareForSleep(false);
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.ok(segment.length > 0, "no bind traffic after unlock-before-wake");
+            // The in-flight grant adopted across the wake fence
+            // settles through the normal lock proof: resumed
+            // generation, model binds intact, no fallback.
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                `unlock-before-wake fell back to a fresh handshake: ${JSON.stringify(segment).slice(0, 1200)}`);
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true,
+                `unlock-before-wake capture not ready: ${JSON.stringify(segment).slice(0, 600)}`);
+            assert.equal(ready["gen"], grant["gen"], "unlock-before-wake left the resumed generation");
+            assert.deepEqual(workspaceRows(ready).map((row) => row.bind).sort(), ["w0", "w1"],
+                "retained model binds lost across unlock-before-wake");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: a pre-sleep fetch finishing asleep cannot rebaseline the wake topology comparison", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies, gen1, displayConfigFetches } = boot;
+        try {
+            const twoMonitors: Array<readonly [string, string, string, string]> = [
+                ["HDMI-1", "ACME", "Mon", "S1"],
+                ["DP-1", "ACME", "Mon", "S2"],
+            ];
+            setMonitorConnectorIndex("DP-1", 0);
+            // A recovery fetch goes in flight awake (rows discarded
+            // to pending; last-ready signature still names the
+            // one-connector topology). Sleep then latches that
+            // baseline, and the fetch finishes DURING sleep with
+            // changed topology: fence it whole or the wake
+            // re-fence would rebaseline from its rows and miss
+            // the delta entirely.
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            const fetchesAtSleep = displayConfigFetches();
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtSleep = gjsFake.plannerCalls.length;
+            completeDisplayConfig(twoMonitors);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "asleep fetch completion moved planner traffic");
+            assert.equal(displayConfigFetches(), fetchesAtSleep,
+                "asleep fetch completion started another fetch");
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtSleep + 1, "wake did not fetch fresh DisplayConfig");
+            completeDisplayConfig(twoMonitors);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtSleep + 2,
+                "wake fetch echoing the asleep rows skipped the topology gate replay");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "capture issued before the gate refetch settled");
+            const segmentStart = replies.length;
+            completeDisplayConfig(twoMonitors);
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                "race wake handshook fresh instead of lifting the gate in place");
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "race wake sent a resume");
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["gen"], gen1);
+            assert.equal(ready["ready"], true, `race gate-lifted capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: topology delta during sleep without a monitors signal wakes through the gate onto the same generation", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies, gen1, displayConfigFetches } = boot;
+        try {
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtSleep = gjsFake.plannerCalls.length;
+            const fetchesAtWake = displayConfigFetches();
+            // No monitors-changed signal fires: the dock gained a
+            // second connector while suspended. Only the fresh
+            // DisplayConfig topology comparison can see it.
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtWake + 1, "wake did not fetch fresh DisplayConfig");
+            const twoMonitors: Array<readonly [string, string, string, string]> = [
+                ["HDMI-1", "ACME", "Mon", "S1"],
+                ["DP-1", "ACME", "Mon", "S2"],
+            ];
+            // The fake display still proves one logical monitor:
+            // index the new connector onto it (mirrored) so the
+            // gate's freshness proof can pass on the refetch.
+            setMonitorConnectorIndex("DP-1", 0);
+            completeDisplayConfig(twoMonitors);
+            await flushMicrotasks();
+            await flushMicrotasks();
+            // The delta replayed the monitors gate, which
+            // refetches under itself: a second fetch is pending
+            // and no capture has moved yet.
+            assert.equal(displayConfigFetches(), fetchesAtWake + 2,
+                "topology delta did not replay the monitors gate fetch");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "capture issued before the gate refetch settled");
+            const segmentStart = replies.length;
+            completeDisplayConfig(twoMonitors);
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                `topology-delta wake handshook fresh instead of lifting the gate in place: ${JSON.stringify(segment.map((r) => [r.method, r.reply["type"], r.reply["kind"], r.reply["ready"]])).slice(0, 800)}`);
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "topology-delta wake sent a resume");
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["gen"], gen1);
+            assert.equal(ready["ready"], true, `gate-lifted capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: logind owner disappearance while sleeping ends the episode through the wake path", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies, gen1, displayConfigFetches } = boot;
+        try {
+            // Disappearance with no sleep episode standing is not
+            // a wake: no fetch, nothing moves.
+            const fetchesAwake = displayConfigFetches();
+            __setLogindOwner(null);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAwake,
+                "logind disappearance while awake started a recovery fetch");
+            __setLogindOwner(":1.7");
+            await flushMicrotasks();
+
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtSleep = gjsFake.plannerCalls.length;
+            const fetchesAtVanish = displayConfigFetches();
+            // The authenticated owner vanishes mid-episode: its
+            // matching false can never arrive, so the disappearance
+            // itself ends the episode via the existing wake path -
+            // exactly one fresh DisplayConfig fetch, no capture
+            // before it positively completes.
+            __setLogindOwner(null);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtVanish + 1,
+                "owner disappearance while sleeping did not start the wake fetch");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSleep,
+                "bind/capture issued before positive DisplayConfig on disappearance wake");
+            // Duplicates coalesce, and the old owner's late false
+            // (unauthenticated while the owner is unknown, spent
+            // besides) starts nothing.
+            __setLogindOwner(null);
+            __firePrepareForSleep(false, ":1.7");
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesAtVanish + 1,
+                "duplicate disappearance wake started a second fetch");
+            const segmentStart = replies.length;
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                "disappearance wake handshook fresh instead of capturing the retained generation");
+            assert.equal(segment.some((record) => record.reply["type"] === "resume-reply"), false,
+                "disappearance wake sent a resume");
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["gen"], gen1);
+            assert.equal(ready["ready"], true, `disappearance-wake capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+
+            // The replacement owner works normally: its stray false
+            // coalesces onto the spent wake, its true starts a new
+            // episode, and its false wakes that episode.
+            __setLogindOwner(":1.9");
+            await flushMicrotasks();
+            const fetchesNewOwner = displayConfigFetches();
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesNewOwner,
+                "new owner's stray false re-woke a spent episode");
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsAtSecondSleep = gjsFake.plannerCalls.length;
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(displayConfigFetches(), fetchesNewOwner + 1,
+                "new owner's true/false episode did not wake");
+            assert.equal(gjsFake.plannerCalls.length, callsAtSecondSleep,
+                "capture issued before positive DisplayConfig on new owner's wake");
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const ready2 = lastCaptureReply(replies);
+            assert.equal(ready2["gen"], gen1);
+            assert.equal(ready2["ready"], true, `new-owner wake capture not ready: ${JSON.stringify(ready2).slice(0, 400)}`);
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: ordinary unlocked disable while asleep sends reset, never suspend-for-lock", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport } = boot;
+        try {
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            const callsBeforeDisable = gjsFake.plannerCalls.length;
+            // Not locked: a manual disable during sleep must not
+            // retain broker state; sleeping is not lock evidence.
+            ext.disable();
+            await flushMicrotasks();
+            const hintCall = gjsFake.plannerCalls.slice(callsBeforeDisable)
+                .find((call) => call.method === "DiscoverWorld");
+            assert.ok(hintCall !== undefined, "unlocked disable while asleep sent no lifecycle hint");
+            const hintBody = JSON.parse(hintCall.body) as Record<string, unknown>;
+            assert.equal(hintBody["type"], "reset");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("GN5 armed evaluator: lock-first order resumes by proof after inert sleep edges while disabled", async () => {
+        const boot = await bootArmedReady();
+        const { ext, scope, transport, replies } = boot;
+        try {
+            // Locked disable first (suspend-for-lock), then the
+            // whole sleep edge pair fires while disabled: inert.
+            __setSessionLocked(true);
+            ext.disable();
+            await drainPlannerToBroker(transport, replies);
+            const callsAfterDisable = gjsFake.plannerCalls.length;
+            __firePrepareForSleep(true);
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsAfterDisable,
+                "sleep edges moved state while disabled");
+            const segmentStart = replies.length;
+            __setSessionLocked(false);
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const segment = replies.slice(segmentStart);
+            const grant = segment.find((record) => record.reply["type"] === "resume-reply")?.reply;
+            assert.ok(grant !== undefined, JSON.stringify(segment).slice(0, 600));
+            assert.equal(segment.some((record) => record.reply["type"] === "handshake-reply"), false,
+                "lock-first re-enable handshook fresh instead of resuming by proof");
+            const ready = lastCaptureReply(replies);
+            assert.equal(ready["ready"], true, `lock-first capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
+            assert.equal(ready["gen"], grant["gen"]);
         } finally {
             ext.disable();
             cleanGlobal(scope);

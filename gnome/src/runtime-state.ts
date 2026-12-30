@@ -597,6 +597,31 @@ export interface RuntimeState {
     // its matching false: no bind, capture, wait, settings or
     // command may move while sleeping.
     sleeping: boolean;
+    // Bumped synchronously at every native-mode sleep fence
+    // (sleep start, or a first wake with no preceding start):
+    // bind/settings/capture flights begun before the fence hold
+    // the old value and drop their answers on it, so a stale
+    // in-flight reply can never apply across the sleep edge
+    // while the binding itself is retained.
+    sleepEpoch: number;
+    // A monitors-changed signal landed while sleeping: the
+    // wake runs the existing hotplug gate (pauseHotplug)
+    // instead of the plain DisplayConfig refresh, so displays
+    // changed during sleep fence exactly like awake ones.
+    monitorsChangedWhileAsleep: boolean;
+    // Topology signature of the held DisplayConfig at the sleep
+    // fence (connector:index per row, sorted), or null when no
+    // ready config was held. The wake's fresh fetch must echo
+    // it exactly; a delta replays the monitors gate even when
+    // no monitors-changed signal ever fired.
+    sleepTopologySignature: string | null;
+    // Signature of the last ready DisplayConfig rows ever held
+    // this enable (updated only by an awake fetch finish). The
+    // sleep fence falls back to it when the held config is
+    // pending because a pre-sleep recovery fetch discarded the
+    // ready rows, so the latched start baseline still names
+    // the topology the broker model was proved against.
+    lastReadyTopologySignature: string | null;
     // Owned logind PrepareForSleep subscription teardown (per
     // enable); null when not subscribed. Cancelled/unsubscribed
     // first in teardown so no stale callback can fire afterwards.
@@ -793,6 +818,10 @@ export function createState(): RuntimeState {
         lastObserved: null,
         resumeRoster: null,
         sleeping: false,
+        sleepEpoch: 0,
+        monitorsChangedWhileAsleep: false,
+        sleepTopologySignature: null,
+        lastReadyTopologySignature: null,
         unwatchPrepareForSleep: null,
         awaitingRecoveryDisplayConfig: false,
         freshHandshakeRequired: false,

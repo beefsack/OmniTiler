@@ -5,14 +5,23 @@
 // UNIQUE name (never the well-known name the subscription matched
 // on), so authentication tracks the current unique logind owner
 // via bus_watch_name_on_connection and fails closed while that
-// owner is unknown or the sender differs. PrepareForSleep(true)
-// is a confirmed disruptive edge: authority retires synchronously
-// (capture-loop retireAuthority) and nothing binds or actuates
-// while sleeping. The matching false starts a fresh
-// DisplayConfig fetch; only its positive ready result releases
-// the owed fresh handshake through noteInvalid. An enable can
+// owner is unknown or the sender differs. If the authenticated
+// owner vanishes while a sleep episode stands, its matching
+// false can never arrive, so the disappearance ends the episode
+// through the same wake path (the replacement owner's later
+// true/false pair runs normally; duplicates coalesce). A
+// disappearance while awake only clears the owner. PrepareForSleep(true)
+// is a confirmed disruptive edge. In native mode the binding is
+// retained across it: capture-loop's sleep fence synchronously
+// drops in-flight/queued motion and nothing binds, captures,
+// waits or actuates while sleeping. The matching false starts
+// a fresh DisplayConfig fetch; only its positive ready result
+// releases the owed capture (same generation, through the
+// monitors gate when displays changed during sleep) via
+// noteInvalid. Owned mode instead retires authority on both
+// edges and rebinds by fresh handshake, as before. An enable can
 // also land between the two edges (lock lifecycle), so the first
-// positively authenticated false with no preceding true retires
+// positively authenticated false with no preceding true fences
 // and recovers the same way; subsequent duplicates coalesce
 // until the next true. Fail-open throughout: an unavailable
 // system bus, unknown owner, or malformed signal fences nothing
@@ -24,7 +33,7 @@
 
 import Gio from "gi://Gio";
 import type { DBusConnectionLike } from "gi://Gio";
-import { clearHotplugGate, retireAuthority } from "./capture-loop";
+import { applyCapturePauseLane, clearHotplugGate, fenceForSleep, pauseHotplug, retireAuthority } from "./capture-loop";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import type { RuntimeState } from "./runtime-state";
 
@@ -84,6 +93,14 @@ export function watchPrepareForSleep(state: RuntimeState): () => void {
     // falses coalesce until the next true.
     let wakeConsumed = false;
     const isLive = (): boolean => live && !state.disposed;
+    // Native mode retains its binding across sleep: the client
+    // session and settings generation stand, only motion is
+    // fenced (fenceForSleep), and the wake captures the same
+    // generation once a fresh DisplayConfig proves the roster
+    // (through the hotplug gate instead when displays changed
+    // during sleep). Owned (per-display) mode is unchanged:
+    // both edges retire authority and the wake rebinds by
+    // fresh handshake onto stored homes.
     const noteSleepStart = (): void => {
         wakeConsumed = false;
         if (state.disposed || state.sleeping) {
@@ -91,9 +108,14 @@ export function watchPrepareForSleep(state: RuntimeState): () => void {
         }
         state.sleeping = true;
         // Sleep supersedes any hotplug gate: the wake runs the
-        // plain baseline.
+        // plain baseline (or re-arms the gate from the latched
+        // monitors-changed-during-sleep instead).
         clearHotplugGate(state);
-        retireAuthority(state, "prepare-for-sleep", { awaitFreshDisplayConfig: true });
+        if (state.ownedMode === true) {
+            retireAuthority(state, "prepare-for-sleep", { awaitFreshDisplayConfig: true });
+        } else {
+            fenceForSleep(state);
+        }
     };
     const noteSleepEnd = (): void => {
         if (state.disposed || wakeConsumed) {
@@ -102,15 +124,42 @@ export function watchPrepareForSleep(state: RuntimeState): () => void {
         wakeConsumed = true;
         const wasSleeping = state.sleeping;
         state.sleeping = false;
+        const monitorsChanged = state.monitorsChangedWhileAsleep;
+        state.monitorsChangedWhileAsleep = false;
         if (!wasSleeping) {
             // First authenticated wake with no preceding true in
             // this enable: anything bound from pre-sleep facts is
-            // stale, so retire here exactly like the sleep-start
-            // edge before the fresh DisplayConfig fetch.
+            // stale. Native mode fences flights the same way
+            // (retaining the binding); owned mode retires here
+            // exactly like the sleep-start edge, before the
+            // fresh DisplayConfig fetch.
             clearHotplugGate(state);
-            retireAuthority(state, "prepare-for-sleep-wake", { awaitFreshDisplayConfig: true });
+            if (state.ownedMode === true) {
+                retireAuthority(state, "prepare-for-sleep-wake", { awaitFreshDisplayConfig: true });
+            } else {
+                fenceForSleep(state);
+            }
+        } else if (state.ownedMode !== true) {
+            // Drop anything recorded while asleep (gesture rows
+            // above all) so the wake capture presents only
+            // post-wake facts on the retained generation. The
+            // topology baseline latched at sleep start is
+            // preserved verbatim across this re-fence.
+            fenceForSleep(state, { preserveTopologyBaseline: true });
         }
-        beginRecoveryDisplayConfig(state);
+        if (wasSleeping && monitorsChanged && state.ownedMode !== true) {
+            // Displays changed during sleep: the existing
+            // monitors path gates, fences and re-fetches; its
+            // fresh accepted capture lifts the gate in place
+            // on the same generation.
+            pauseHotplug(state);
+        } else {
+            beginRecoveryDisplayConfig(state);
+        }
+        // Recovery still owes a positive config: the shortcut
+        // lane stays paused until its finish clears the debt
+        // through noteInvalid.
+        applyCapturePauseLane(state);
     };
     try {
         cancellable = new Gio.Cancellable();
@@ -159,7 +208,17 @@ export function watchPrepareForSleep(state: RuntimeState): () => void {
                         if (!isLive()) {
                             return;
                         }
+                        const wasAuthenticated = currentOwner !== null;
                         currentOwner = null;
+                        // The authenticated owner vanished: no
+                        // matching false can arrive from it, so a
+                        // standing sleep episode ends here through
+                        // the existing wake path (wakeConsumed still
+                        // coalesces duplicates). Awake, this is just
+                        // the owner going unknown.
+                        if (wasAuthenticated && state.sleeping) {
+                            noteSleepEnd();
+                        }
                     },
                 );
             } catch (error) {

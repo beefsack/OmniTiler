@@ -17,7 +17,7 @@ import type { WindowLike, WindowType, WorkspaceLike } from "gi://Meta";
 import OmnitilerExtension from "../src/extension";
 import { fenceLocalAuthority, retireAuthority } from "../src/capture-loop";
 import { GnomeTransportError } from "../src/dbus-client";
-import { createState, type RuntimeState } from "../src/runtime-state";
+import { createState, OWNED_DEV_ENV_KEY, type RuntimeState } from "../src/runtime-state";
 import {
     GnomeVisibility,
     createStateVisibility,
@@ -1796,11 +1796,16 @@ describe("visibility release paths through real callers", () => {
         }
     });
 
+    // Actual release on sleep is the owned-mode edge
+    // (retireAuthority): native mode retains visibility holds
+    // across sleep by design, so this probe runs owned (dev
+    // switch) and pins that resolution before firing the edge.
     it("logind PrepareForSleep(true) releases through the real subscription", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
         gjsFake.settings = shortcutSettings();
+        gjsFake.env.set(OWNED_DEV_ENV_KEY, "1");
         __setLogindOwner(":1.7");
         const manager = new FakeManager(1);
         const display = new VisDisplay(manager, [], null);
@@ -1813,6 +1818,7 @@ describe("visibility release paths through real callers", () => {
             await Promise.resolve();
             await Promise.resolve();
             const state = (ext as unknown as { _state: RuntimeState })._state;
+            assert.equal(state.ownedMode, true, "probe requires owned mode (dev switch + probe)");
             state.visibilityArmed = true;
             assert.equal(state.visibility?.hideFamilyContaining(p), true);
             __firePrepareForSleep(true);

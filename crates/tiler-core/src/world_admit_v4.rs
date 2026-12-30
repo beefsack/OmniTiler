@@ -536,9 +536,9 @@ impl WorldEngine {
         // verifies the commandless first capture before replay or any
         // adoption. Envelope, capability, size, and syntax refusals
         // above never reach here, so they never consume the proof slot.
-        let proof_verified =
+        let (proof_verified, proof_closes) =
             match self.retention_gate(effective, report.command.is_some() || !queued.is_empty()) {
-                Ok(verified) => verified,
+                Ok(gate) => gate,
                 Err((kind, message)) => {
                     return Ok(rejected_transition(
                         kind,
@@ -547,6 +547,23 @@ impl WorldEngine {
                     ));
                 }
             };
+        // Proof-verified absent retained lifetimes ride the ordinary
+        // close lane at adoption: add them to the internal effective
+        // copy only. The original report - digest and replay equality
+        // identity - is untouched, and nothing changes on the wire.
+        let proof_effective;
+        let effective = if proof_closes.is_empty() {
+            effective
+        } else {
+            let mut owned = (*effective).clone();
+            for id in proof_closes {
+                if !owned.closed.contains(&id) {
+                    owned.closed.push(id);
+                }
+            }
+            proof_effective = owned;
+            &proof_effective
+        };
         let digest = report_digest_v4(report);
         if let Some(replay) = &self.replay {
             // Fast digest pre-check first; full typed input equality

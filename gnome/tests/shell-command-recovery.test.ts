@@ -704,7 +704,10 @@ describe("shell command recovery", () => {
             __firePrepareForSleep(false);
             completeDisplayConfig();
             await flushMicrotasks();
-            await acceptPlannerBind();
+            // Native sleep retains the binding (no retire at
+            // either edge): no DiscoverWorld on wake, the wake
+            // capture rides the retained generation and the
+            // wait chain re-parks from it.
             await acceptCapture();
             pendingPlannerBody("WaitWorldWake");
 

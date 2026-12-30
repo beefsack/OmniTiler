@@ -31,7 +31,7 @@ use crate::ids::{CorrelationId, OwnerId};
 use crate::session::DomainKey;
 use crate::world_engine::{WorldEngine, WorldState};
 use crate::world_report::{
-    AttemptOutcome, PresentationRowV4, StateProperty, TilingMode, TransferKind, WorldReportV4,
+    AttemptOutcome, PresentationRowV4, StateProperty, TransferKind, WorldReportV4,
 };
 use crate::world_settlement_state::AbovePolicy;
 use crate::world_state::StateBindingMeta;
@@ -137,16 +137,6 @@ pub struct RetentionStatus {
     pub native_roster: Option<Vec<String>>,
 }
 
-/// One logical workspace as captured in the verified snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RetainedWorkspace {
-    pub(crate) domain: DomainKey,
-    /// Pristine empties (no member at capture, not the selected view,
-    /// default tiling, no write-affecting history) rebind by ordinal;
-    /// anything else needs a surviving live anchor at proof time.
-    pub(crate) pristine: bool,
-}
-
 /// Immutable snapshot of the last verified complete observation:
 /// per-output native orders, the counted-once physical order, verified
 /// native bindings, retained member homes, and workspace provenance.
@@ -185,7 +175,7 @@ pub(crate) struct RetainedSnapshot {
     /// by exact stable id, exact output and still-pinned; they
     /// never anchor a workspace.
     pub(crate) pinned: BTreeMap<WindowId, OutputId>,
-    pub(crate) workspaces: Vec<RetainedWorkspace>,
+    pub(crate) workspaces: Vec<DomainKey>,
     /// Lifetimes with retained semantic sticky intent (keys of
     /// `world.intent.restored_sticky`), primary-only snapshots only.
     /// The proof admits `sticky: true` on a static secondary only for
@@ -367,39 +357,17 @@ fn snapshot_sticky(
         .collect()
 }
 
-/// Per-workspace provenance for one snapshot: pristine empties (no home,
-/// not the selected view, configured default tiling, no write-affecting
-/// history). An absent tiling entry means tiled, so pristine compares
-/// the effective mode against the connection's configured default.
-fn snapshot_workspaces(
-    world: &WorldState,
-    homes: &BTreeMap<WindowId, DomainKey>,
-    default_tiled: bool,
-) -> Vec<RetainedWorkspace> {
-    let home_domains: BTreeSet<&DomainKey> = homes.values().collect();
-    let default_mode = if default_tiled {
-        TilingMode::Tiled
-    } else {
-        TilingMode::Floating
-    };
+/// Logical workspace domains of one snapshot (ring order per output):
+/// every workspace rebinds by ordinal at proof under the exact
+/// granted roster echo, so no per-workspace provenance is retained.
+fn snapshot_workspaces(world: &WorldState) -> Vec<DomainKey> {
     let mut workspaces = Vec::new();
     for (output, ring) in &world.workspace.mapping {
         for workspace in ring {
-            let domain = DomainKey {
+            workspaces.push(DomainKey {
                 output: OutputId(output.clone()),
                 workspace: crate::directional::WorkspaceId(workspace.clone()),
-            };
-            let effective_mode = world
-                .workspace
-                .tiling
-                .get(&domain)
-                .copied()
-                .unwrap_or(TilingMode::Tiled);
-            let pristine = !home_domains.contains(&domain)
-                && world.workspace.views.get(output) != Some(workspace)
-                && effective_mode == default_mode
-                && !world.workspace.history.names_workspace(output, workspace);
-            workspaces.push(RetainedWorkspace { domain, pristine });
+            });
         }
     }
     workspaces
@@ -412,7 +380,6 @@ fn capture_snapshot(
     report: &WorldReportV4,
     world: &WorldState,
     caps: &HostCapabilities,
-    default_tiled: bool,
 ) -> Option<RetainedSnapshot> {
     if !caps.host_owned
         || !report.inventory_complete
@@ -470,7 +437,7 @@ fn capture_snapshot(
     for home in homes.values() {
         bound_native.get(&(home.output.0.as_str(), home.workspace.0.as_str()))?;
     }
-    let workspaces = snapshot_workspaces(world, &homes, default_tiled);
+    let workspaces = snapshot_workspaces(world);
     let sticky = snapshot_sticky(world, &homes);
     let pinned = snapshot_pinned(world, &homes);
     let semantic_sticky = if primary_output.is_some() {
@@ -492,22 +459,17 @@ fn capture_snapshot(
 }
 
 /// Rebind the verified snapshot's model-bound fields (homes, native
-/// bindings, workspace provenance) to the world immediately before
+/// bindings, workspace domains) to the world immediately before
 /// retirement, against the verified per-output orders. Reports since
 /// the last complete capture may have advanced the model while leaving
 /// the frozen projection stale (partial or incoherent admitted reports
-/// never recapture), and a stale pristine flag must never anchor a
-/// proof: suspend proves against the ACTUAL pre-suspend retained
-/// model. Binds only on full success — every current binding must
+/// never recapture): suspend proves against the ACTUAL pre-suspend
+/// retained model. Binds only on full success — every current binding must
 /// resolve inside the verified orders and every current home through
 /// the current indexed bindings — otherwise the caller refuses the
 /// hint without mutation. Indexed O(n log n), suspend-time only: no
 /// durable model copy rides hot reports.
-fn rebind_snapshot_to_world(
-    snapshot: &mut RetainedSnapshot,
-    world: &WorldState,
-    default_tiled: bool,
-) -> bool {
+fn rebind_snapshot_to_world(snapshot: &mut RetainedSnapshot, world: &WorldState) -> bool {
     // Primary-only snapshots prove against the latest accepted
     // staged capture, not the capture that froze the snapshot:
     // incomplete or ambiguous reports since then never recapture
@@ -554,7 +516,7 @@ fn rebind_snapshot_to_world(
             return false;
         }
     }
-    let workspaces = snapshot_workspaces(world, &homes, default_tiled);
+    let workspaces = snapshot_workspaces(world);
     let sticky = snapshot_sticky(world, &homes);
     let pinned = snapshot_pinned(world, &homes);
     snapshot.native_map = native_map;
@@ -784,16 +746,16 @@ impl WorldEngine {
         // Eligibility over the intact bindings, then bind the frozen
         // projection to the actual pre-suspend model (see
         // `rebind_snapshot_to_world`): admitted reports since the last
-        // complete capture may have drifted homes/pristine state, and a
+        // complete capture may have drifted homes/workspace state, and a
         // stale projection must never anchor a proof. A missing or
         // unresolvable projection denies only retained resume: the hint
         // still suspends and retires below (GN5-7/GN5-10).
         let policy = retention_eligibility(&self.world);
-        let default_tiled = self.connection.default_tiled();
-        let usable_projection =
-            self.retention.verified.as_mut().is_some_and(|verified| {
-                rebind_snapshot_to_world(verified, &self.world, default_tiled)
-            });
+        let usable_projection = self
+            .retention
+            .verified
+            .as_mut()
+            .is_some_and(|verified| rebind_snapshot_to_world(verified, &self.world));
         self.retention.resume_eligible = usable_projection && policy.is_some();
         self.retention_retire(policy.unwrap_or_default());
         self.retention.phase = RetentionPhase::Suspended;
@@ -1035,8 +997,7 @@ impl WorldEngine {
         let Some(caps) = self.connection.capabilities.as_ref() else {
             return;
         };
-        let default_tiled = self.connection.default_tiled();
-        if let Some(snapshot) = capture_snapshot(report, &self.world, caps, default_tiled) {
+        if let Some(snapshot) = capture_snapshot(report, &self.world, caps) {
             self.retention.verified = Some(snapshot);
         }
     }
@@ -1048,23 +1009,25 @@ impl WorldEngine {
 
     /// Admission gate for suspended / awaiting-proof / sealed phases,
     /// called after envelope and syntax gates and before replay. On
-    /// `Ok(true)` the first capture verified: the caller stages the
-    /// ordinary commandless transition and completes the proof on
-    /// adoption. Verified tokens are the granted wire tokens reused at
-    /// the same ordinals (exact echo, independently rechecked in
-    /// `verify_proof`) — there is no remint translation to apply, so
-    /// success is a plain marker, not a map rebuild. A well-formed
-    /// failed proof seals the slot as a side effect; caller-busy and
-    /// syntactically refused attempts never reach here.
+    /// `Ok((true, closes))` the first capture verified: the caller
+    /// stages the ordinary commandless transition (with `closes`
+    /// added as ordinary close rows on its internal effective copy)
+    /// and completes the proof on adoption. Verified tokens are the
+    /// granted wire tokens reused at the same ordinals (exact echo,
+    /// independently rechecked in `verify_proof`) — there is no
+    /// remint translation to apply, so success is a plain marker, not
+    /// a map rebuild. A well-formed failed proof seals the slot as a
+    /// side effect; caller-busy and syntactically refused attempts
+    /// never reach here.
     pub(crate) fn retention_gate(
         &mut self,
         effective: &WorldReportV4,
         has_commands: bool,
-    ) -> Result<bool, (&'static str, &'static str)> {
+    ) -> Result<(bool, Vec<WindowId>), (&'static str, &'static str)> {
         let unavailable = (KIND_LIFECYCLE_UNAVAILABLE, MSG_LIFECYCLE_UNAVAILABLE);
         let failed = (KIND_RESUME_PROOF_FAILED, MSG_RESUME_PROOF_FAILED);
         match self.retention.phase {
-            RetentionPhase::Active => Ok(false),
+            RetentionPhase::Active => Ok((false, Vec::new())),
             RetentionPhase::Suspended => Err(unavailable),
             RetentionPhase::ProofSealed => Err(failed),
             RetentionPhase::AwaitingProof => {
@@ -1080,7 +1043,37 @@ impl WorldEngine {
                     return Err(unavailable);
                 }
                 if self.verify_proof(effective).is_ok() {
-                    Ok(true)
+                    // Proof-verified absent retained lifetimes become
+                    // ordinary closes at adoption (the clear close
+                    // lane): without this, a lifetime already
+                    // minimized at lock would keep its restore slot
+                    // and publish a minimized-hold row forever, since
+                    // absence alone must never infer closure for
+                    // minimized slots or transfers. Held rows are
+                    // unknown, not closed, so they stay out.
+                    let absent = self
+                        .retention
+                        .proof
+                        .as_ref()
+                        .map(|proof| {
+                            proof
+                                .snapshot
+                                .homes
+                                .keys()
+                                .chain(proof.snapshot.pinned.keys())
+                                .filter(|id| {
+                                    !effective.windows.iter().any(|fact| &fact.window == *id)
+                                        && !effective.closed.contains(*id)
+                                        && !effective
+                                            .held_windows
+                                            .iter()
+                                            .any(|held| &held.window == *id)
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok((true, absent))
                 } else {
                     self.retention.phase = RetentionPhase::ProofSealed;
                     self.retention.proof = None;
@@ -1096,11 +1089,26 @@ impl WorldEngine {
     /// provisional ordinal-rebind wire tokens for the new lifetime),
     /// every surviving retained member at its expected native home
     /// (independent ordinal recheck through built-once indexes), no
-    /// births, and an anchor (or pristine emptiness) for every retained
-    /// workspace. The ordinary `native_workspace` fact lane plus the
+    /// births. Every mutable-roster workspace rebinds by ordinal
+    /// under the exact granted roster echo - visited, selected,
+    /// non-default-mode, history-bearing and pin-only workspaces
+    /// included: no live anchor is required for any of them, and a
+    /// pin never anchors (nor needs to). Completeness
+    /// semantics: the gate at the head of this check requires
+    /// `inventory_complete` with no held screens, windows, native
+    /// rows or attempts and no feedback lanes, so governed absence
+    /// in the proof inventory is a complete departure - a retained
+    /// home or pin absent there closed during suspension and goes
+    /// through ordinary close on adoption (explicit closes and the
+    /// complete-inventory lifetime prune clear its references),
+    /// whether or not the adapter also lists it in `closed`. An
+    /// incomplete or held absence proves nothing and seals instead.
+    /// The ordinary `native_workspace` fact lane plus the
     /// reported native orders express the whole proof; a fact that
     /// cannot name its native workspace is unreadable evidence and
-    /// fails closed here rather than through any new lane. On a
+    /// fails closed here rather than through any new lane. (A
+    /// lifetime both live and closed in one capture never reaches
+    /// here: canonical snapshot validation refuses it first.) On a
     /// mutable roster the observed `sticky` fact must also return
     /// readable and equal to the snapshot's: a pin gained or lost
     /// during suspension, or an unreadable pin, is contradictory
@@ -1128,9 +1136,9 @@ impl WorldEngine {
     /// the static shape and fails closed). `sticky: null` there is
     /// the ordinary unobservable pin and is admissible; `sticky:
     /// true` for a member without retained semantic sticky intent
-    /// contradicts the retained home. An empty such secondary (no
-    /// retained homes at capture) rebinds by output identity with no
-    /// live anchor. A non-primary output whose retained ring is not
+    /// contradicts the retained home. An empty such secondary
+    /// rebinds by output identity with no live anchor. A
+    /// non-primary output whose retained ring is not
     /// the single static workspace (a former primary) fails closed:
     /// output identity alone cannot prove which logical workspace
     /// holds a window there.
@@ -1199,7 +1207,7 @@ impl WorldEngine {
                 let ring_len = snapshot
                     .workspaces
                     .iter()
-                    .filter(|workspace| &workspace.domain.output == output)
+                    .filter(|domain| &domain.output == output)
                     .count();
                 if ring_len != 1 {
                     return Err(());
@@ -1283,15 +1291,15 @@ impl WorldEngine {
                 return Err(());
             }
         }
-        let closed: BTreeSet<&WindowId> = report.closed.iter().collect();
-        let mut anchored: BTreeSet<DomainKey> = BTreeSet::new();
+        // Retained lifetimes absent from the coherent complete proof
+        // inventory departed during suspension: ordinary close on
+        // adoption clears them, and their workspaces rebind by
+        // ordinal (mutable roster) or output identity (static
+        // secondary) under the exact granted roster echo above.
         for (window, home) in &snapshot.homes {
-            if closed.contains(window) {
+            let Some(fact) = facts.get(window) else {
                 continue;
-            }
-            // A surviving retained member missing from a complete
-            // inventory is contradictory evidence, never an inference.
-            let fact = facts.get(window).ok_or(())?;
+            };
             if fact.output.as_ref() != Some(&home.output) {
                 return Err(());
             }
@@ -1318,7 +1326,6 @@ impl WorldEngine {
                 if fact.sticky == Some(true) && !snapshot.semantic_sticky.contains(window) {
                     return Err(());
                 }
-                anchored.insert(home.clone());
                 continue;
             }
             // Mutable-roster pin proof: the observed sticky fact must
@@ -1346,8 +1353,9 @@ impl WorldEngine {
                             // never home evidence, so it is not compared or
                             // ordinally rechecked here. It must still be
                             // readable (unreadable native evidence fails
-                            // closed), and a pin never anchors its home
-                            // workspace: only an ordinary member can.
+                            // closed). A pin never anchors its home
+                            // workspace, and none is needed: the
+                            // workspace rebinds by ordinal regardless.
                             if fact.native_workspace.as_deref().is_none() {
                                 return Err(());
                             }
@@ -1366,8 +1374,8 @@ impl WorldEngine {
             // Indexed expected-native resolution, then an independent
             // ordinal recheck: the fact must name the expected granted
             // token, sitting at the retained ordinal in the fresh order.
-            // A pristine workspace without a live anchor needs no fact;
-            // its handle replacement uses the provisional inherited wire
+            // Workspaces without a surviving fact need none: their
+            // handle replacement uses the provisional inherited wire
             // token at its ordinal, already echoed exactly above.
             let expected = expected_native
                 .get(&(home.output.0.as_str(), home.workspace.0.as_str()))
@@ -1387,20 +1395,17 @@ impl WorldEngine {
             if fresh_position != retained_position {
                 return Err(());
             }
-            anchored.insert(home.clone());
         }
         // Externally pinned lifetimes with no model home prove by
         // exact stable id (the map key, missing above), exact output
         // and still-pinned only. Their native spelling is the
         // active-workspace proxy: readable-token required, value
-        // never home evidence. They never anchor a workspace, so a
-        // protected workspace held only by a pin stays unanchored
-        // and fails below.
+        // never home evidence. They never anchor a workspace, and
+        // none is needed for the workspace to rebind by ordinal.
         for (window, output) in &snapshot.pinned {
-            if closed.contains(window) {
+            let Some(fact) = facts.get(window) else {
                 continue;
-            }
-            let fact = facts.get(window).ok_or(())?;
+            };
             if fact.output.as_ref() != Some(output) || fact.sticky != Some(true) {
                 return Err(());
             }
@@ -1411,26 +1416,6 @@ impl WorldEngine {
         // Births during suspension cannot be homed from retained truth.
         for window in facts.keys() {
             if !snapshot.homes.contains_key(*window) && !snapshot.pinned.contains_key(*window) {
-                return Err(());
-            }
-        }
-        // Outputs carrying a retained home at capture: an empty
-        // static secondary is exactly one carrying none.
-        let home_outputs: BTreeSet<&OutputId> =
-            snapshot.homes.values().map(|home| &home.output).collect();
-        for retained in &snapshot.workspaces {
-            if anchored.contains(&retained.domain) || retained.pristine {
-                continue;
-            }
-            // An empty single-workspace static secondary (the sole
-            // workspace is its selected view, so it is never
-            // `pristine`, and no live window can anchor it) rebinds
-            // by output identity alone. A secondary that held
-            // members at capture and lost them all proves nothing by
-            // identity: its workspace stays unanchored and fails.
-            let empty_static = static_secondaries.contains(&retained.domain.output)
-                && !home_outputs.contains(&retained.domain.output);
-            if !empty_static {
                 return Err(());
             }
         }

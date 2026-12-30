@@ -2159,24 +2159,69 @@ impl WorldTransaction<'_> {
     }
 
     /// Closed ids converged for one staged domain: explicit closes homed
-    /// here plus safety/own-process exclusions the retained layout still
-    /// holds (links, exceptions, minimized slots). Exclusions never enter
-    /// or keep membership, so the sweep drops their slots exactly like a
-    /// close; this authorizes no native close, only slot removal.
+    /// here, plus every lifetime the retained layout still holds in this
+    /// domain (leaves, exceptions, suppressed records, minimized slots)
+    /// that is explicitly closed or safety/own-process excluded. For
+    /// non-member lifetimes held as a leaf, exception or suppressed
+    /// record, complete-inventory absence without a held row also
+    /// converges as closed (the lifetime-prune reading of absence).
+    /// Minimized restore slots are excluded from that inference: a
+    /// departed member's slot is retained restore state, not a close,
+    /// and dropping it would retire its domain. Member departures keep
+    /// the hidden/slot semantics membership settlement already owns.
+    /// A homeless pinned lifetime has no staged home, so its close
+    /// never arrives via `domain.closed`; without this lane convergence
+    /// would store a restore slot for its leaf and keep publishing a
+    /// minimized-hold row. Exclusions and complete-inventory departures
+    /// never enter or keep membership, so the sweep drops their slots
+    /// exactly like a close; this authorizes no native close, only slot
+    /// removal.
     pub(crate) fn closed_for_domain(&self, domain: &StagedDomain) -> Vec<WindowId> {
         let mut closed = domain.closed.clone();
         if !self.world.layout.contains_domain(&domain.key) {
             return closed;
         }
-        for id in &self.world.staged.excluded {
-            if closed.iter().any(|known| known == id) {
-                continue;
-            }
-            let held_here = self.world.layout.is_tiled_window(&domain.key, id)
+        let held_here = |id: &WindowId| {
+            self.world.layout.is_tiled_window(&domain.key, id)
                 || self.world.layout.is_exception(&domain.key, id)
                 || self.world.layout.has_suppressed_exception(&domain.key, id)
-                || self.world.layout.has_minimized_slot(&domain.key, id);
-            if held_here {
+                || self.world.layout.has_minimized_slot(&domain.key, id)
+        };
+        for id in self
+            .world
+            .staged
+            .closes
+            .iter()
+            .chain(self.world.staged.excluded.iter())
+        {
+            if !closed.contains(id) && held_here(id) {
+                closed.push(id.clone());
+            }
+        }
+        // Borrowed lanes only: clone an id solely when it is actually
+        // converged as closed (the `closed` membership check dedups
+        // across lanes), so complete captures allocate nothing here.
+        // Minimized restore slots deliberately stay out of this
+        // inference (see the fn doc).
+        if self.world.staged.observation.inventory_complete {
+            let layout = self.world.layout();
+            let candidates = layout
+                .tiled_windows(&domain.key)
+                .chain(layout.exception_windows(&domain.key))
+                .chain(layout.suppressed_exception_windows(&domain.key));
+            for id in candidates {
+                if closed.contains(id)
+                    || self.world.workspace.members.contains_key(id)
+                    || self.world.staged.facts.contains_key(id)
+                    || self
+                        .world
+                        .staged
+                        .held_windows
+                        .iter()
+                        .any(|held| &held.window == id)
+                {
+                    continue;
+                }
                 closed.push(id.clone());
             }
         }

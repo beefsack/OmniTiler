@@ -11,7 +11,8 @@ preview and confirmation UI remains Track 2A.
 - Fence Shell activity on disable and recovery boundaries. Use exact Mutter
   lifetimes and the physical roster; if resume cannot be proved, explicitly
   start a fresh world.
-- Recover on logind sleep transitions, monitor changes and planner owner
+- Fence native-mode capture and writes on logind sleep; keep the binding
+  and fetch fresh display facts on wake. Recover on monitor and planner owner
   changes. Treat direct replacement of the selected Shell owner as loss of
   the old owner even without a separate vanish event.
 - Exercise the production adapter with the real broker evaluator; leave
@@ -24,8 +25,9 @@ The resume grant carries physical workspace IDs, not retained window homes.
 Positive native evidence can exclude universally ungoverned surfaces. It
 cannot tell whether a currently sticky window already had a retained home at
 suspend. Ambiguous membership therefore takes the explicit fresh handshake
-path rather than guessing which rows to omit. A lifetime closed during lock
-cannot contribute positive close evidence after a stateless re-enable.
+path rather than guessing which rows to omit. After a stateless re-enable,
+absence from coherent complete proof inventory establishes an ordinary close
+without an explicit close event.
 
 The GNOME opt-in to `broker_world_eval` exercises the armed broker and core
 without touching a real session or durable stores. Transport and owner races
@@ -35,15 +37,17 @@ also need targeted tests because the evaluator serialises its input.
 
 - A settled world resumes after workspace roster churn. The proof carries
   the surviving native IDs and a minimised member but omits a desktop
-  surface. A lock-time close, birth or membership change rejects proof;
-  stale capabilities, a different workspace count, and a lost grant also
-  lead to explicit fresh handshakes.
+  surface. A lock-time close is processed normally when the remaining proof
+  matches. A birth, surviving home mismatch, stale capabilities, different
+  workspace count or lost grant still leads to an explicit fresh handshake.
 - The evaluator imports an intent while its member is minimised. A retained
   proof with fresh minimised facts does not apply the intent; a later
   readable unminimised capture does. The Shell adapter imports no intent
   records on proof.
-- Sleep and hotplug give up the old generation before fetching current
-  monitor facts. Planner restart binds a separate evaluator process.
+- Native-mode wake fetches fresh display facts before capturing on the
+  retained generation. A display change uses the existing monitor recovery
+  path. Tiler-owned per-display mode still releases windows and handshakes
+  fresh on wake. Planner restart binds a separate evaluator process.
   Physical recovery and the frequency of fallbacks remain open.
 
 ## Settings, preferences and diagnostics

@@ -70,6 +70,19 @@ export function fireMonitorsChanged(): void {
     currentMonitorManager.fire("monitors-changed");
 }
 
+// Drive the transport's `org.gnome.Shell` (PLANNER_TRUSTED_OWNER)
+// name watch directly: the fake helpers only dispatch
+// PLANNER_SERVICE appearances, so the trusted-owner watch entry
+// recorded in gjsFake.watches is fired with `owner` here. This
+// exercises the world-client trusted-owner replacement fence
+// (reset on a different owner than the bind-pinned one); it does
+// not simulate a broker process/owner epoch on the broker side.
+export function fireTrustedShellOwner(owner: string): void {
+    const watches = gjsFake.watches.filter((watch) => watch.name === "org.gnome.Shell");
+    assert.ok(watches.length > 0, "no org.gnome.Shell name watch registered");
+    watches[watches.length - 1]?.appeared({}, "org.gnome.Shell", owner);
+}
+
 // Join a DisplayConfig connector to its backend monitor index (the
 // monitorIndexForConnector seam), so a changed topology factually
 // carries a second output instead of collapsing onto index 0.

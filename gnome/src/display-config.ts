@@ -84,6 +84,22 @@ export function parseDisplayConfigMonitors(
     }
 }
 
+// Topology signature of a DisplayConfig row set: one
+// connector:monitorIndex token per physical row, sorted, so
+// ordering noise cannot fabricate or hide a delta. Connector
+// plus proved logical index is the whole downstream topology
+// identity (roster counts and distinct-index freshness proofs
+// key on exactly this); vendor, product, serial, geometry and
+// scale are not identity and must never fabricate a delta.
+// The sleep fence records the held ready signature; the wake
+// compares its fresh fetch against it (capture-loop noteInvalid).
+export function displayConfigTopologySignature(rows: readonly OutputIdentityRow[]): string {
+    return rows
+        .map((row) => `${row.connector ?? ""}:${row.monitorIndex ?? ""}`)
+        .sort()
+        .join("|");
+}
+
 // Fresh positive DisplayConfig for a disruptive-edge recovery
 // (wake, monitor hotplug): the held result is discarded back to
 // pending first, so a stale ready can never authorize the fresh
@@ -122,7 +138,19 @@ export function fetchDisplayConfig(state: RuntimeState): void {
     const isCurrent = (): boolean => !state.disposed && epoch === state.displayConfigEpoch;
     const finish = (config: DisplayConfigState): void => {
         state.displayConfigCancellable = null;
+        if (state.sleeping) {
+            // Fence the stale completion whole: rows landing
+            // across the sleep edge must not overwrite the held
+            // pre-sleep topology the wake baseline was latched
+            // from (nor the last-ready signature). The wake
+            // refetches under recovery regardless, so nothing
+            // is lost by dropping this answer.
+            return;
+        }
         state.displayConfig = config;
+        if (config.kind === "ready") {
+            state.lastReadyTopologySignature = displayConfigTopologySignature(config.rows);
+        }
         state.log.debug(`event=displayconfig kind=${config.kind}`);
         noteInvalid(state);
     };

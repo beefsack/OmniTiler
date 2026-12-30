@@ -54,7 +54,7 @@ import {
     settleCommandCut,
 } from "./command-lane";
 import { captureSettledObservation, holdCaptureForShowSettle, noteShowSettlePending, noteShowSettleTransition, pruneClosedShowSettleWindows, type ShowSettleRelease } from "./show-settle";
-import { beginRecoveryDisplayConfig } from "./display-config";
+import { beginRecoveryDisplayConfig, displayConfigTopologySignature } from "./display-config";
 import type { GnomeCaptureClientOutcome, GnomeWorldClient } from "./world-client";
 import type { PendingGestureIngress } from "./input";
 import type { PagerWorkspaceSelectionEntry } from "./pager";
@@ -357,7 +357,7 @@ export function applyCapturePauseLane(state: RuntimeState): void {
     // shortcuts stay dead from resume adoption until the proof
     // capture commits, whatever the lease proof says.
     const paused = state.brokerCapturePaused || state.settingsAcceptedGeneration !== state.settingsGeneration
-        || state.client?.awaitingProof === true;
+        || state.client?.awaitingProof === true || state.sleeping || recoveryDisplayBlocked(state);
     // The lane gates shortcut capture only; it does not drop world
     // authority. In particular a broker-only pause/unpause retains
     // the last accepted workspace mapping: unpause schedules no
@@ -503,7 +503,16 @@ function expireHotplugGate(state: RuntimeState): void {
 // a flapping display cannot hold windows past one deadline
 // from the first signal.
 export function pauseHotplug(state: RuntimeState): void {
-    if (state.disposed || state.sleeping) {
+    if (state.disposed) {
+        return;
+    }
+    if (state.sleeping) {
+        // Latched, not dropped: the wake replays this through
+        // the gate below (native mode) once awake, so a roster
+        // change during sleep fences queued/in-flight work
+        // exactly like an awake signal instead of vanishing
+        // into the sleeping guard.
+        state.monitorsChangedWhileAsleep = true;
         return;
     }
     state.hotplugEpoch += 1;
@@ -659,6 +668,7 @@ export function retireAuthority(
     advanceFocusBreak(state);
     state.structuralCounter += 1;
     state.resumeRoster = null;
+    state.sleepTopologySignature = null;
     state.freshHandshakeRequired = true;
     if (opts?.awaitFreshDisplayConfig === true) {
         state.displayConfigEpoch += 1;
@@ -681,6 +691,82 @@ export function retireAuthority(
     // discard, synchronously.
     fenceLocalAuthority(state, reason);
     state.settingsGeneration += 1;
+    applyCapturePauseLane(state);
+}
+
+// Synchronous sleep fence for NATIVE mode: the binding (client
+// session, settings generation, accepted bindings and retained
+// attempts) stands across the sleep edge, so the wake captures
+// the same generation once a fresh DisplayConfig proves the
+// roster. What retires here is only motion: the sleep epoch
+// bumps (every in-flight bind/settings/capture holding the old
+// value drops its answer), parked waits stand down, queued
+// commands and any command cut are dropped, the gesture inbox
+// resets, the native-invalid watermark advances past every
+// pre-sleep flight, and the shortcut lane pauses. Nothing
+// binds, captures, waits or writes while sleeping (the
+// sleeping guards), and the wake re-derives all of it from the
+// fresh capture. Owned mode never takes this path: its sleep
+// edges retire authority through retireAuthority as before.
+export function fenceForSleep(
+    state: RuntimeState,
+    opts?: { readonly preserveTopologyBaseline?: boolean },
+): void {
+    state.sleepEpoch += 1;
+    // Latch the topology baseline at the first fence of the
+    // episode: the wake fetch must echo it or the monitors gate
+    // replays, signal or no signal. Held ready rows win;
+    // pending rows (a pre-sleep recovery fetch already discarded
+    // them) fall back to the last ready signature. Every
+    // non-preserve fence re-latches (a prior episode's
+    // unconsumed baseline never leaks forward); the wake
+    // re-fence passes preserveTopologyBaseline so the latched
+    // start baseline survives verbatim to the comparison.
+    if (opts?.preserveTopologyBaseline !== true) {
+        state.sleepTopologySignature = state.displayConfig.kind === "ready"
+            ? displayConfigTopologySignature(state.displayConfig.rows)
+            : state.lastReadyTopologySignature;
+    }
+    cancelCaptureWake(state);
+    state.capturePending = false;
+    advanceFocusBreak(state);
+    state.structuralCounter += 1;
+    state.waitEpoch += 1;
+    state.waitParked = false;
+    const rearmId = state.waitRearmId;
+    state.waitRearmId = null;
+    removeGlueSource(rearmId);
+    const heldWakeId = state.waylandWakeId;
+    state.waylandWakeId = null;
+    removeGlueSource(heldWakeId);
+    if (state.commandCut !== null) {
+        try {
+            dropCommandCut(state, state.commandCut.entries, "prepare-for-sleep");
+        } catch (error) {
+            void error;
+        }
+    }
+    if (state.commandQueue.length > 0) {
+        state.log.warn(`event=inline-batch-dropped count=${state.commandQueue.length} reason=prepare-for-sleep`);
+    }
+    state.commandQueue = [];
+    try {
+        state.inputTracker?.reset();
+    } catch (error) {
+        void error;
+    }
+    state.gestureOverflowLogged = false;
+    const watermark = advanceCounter(state, "invalid");
+    try {
+        state.client?.noteNativeInvalid(watermark);
+    } catch (error) {
+        void error;
+    }
+    try {
+        state.presentation?.invalidate();
+    } catch (error) {
+        void error;
+    }
     applyCapturePauseLane(state);
 }
 
@@ -1465,15 +1551,18 @@ function currentSettingsSnapshot(state: RuntimeState): GnomeSettingsSnapshot {
 // tiling proceeds on the accepted siblings.
 async function publishSettingsSnapshot(
     state: RuntimeState, client: GnomeWorldClient, generation: number,
-    snapshot: GnomeSettingsSnapshot,
+    snapshot: GnomeSettingsSnapshot, sleepEpoch: number,
 ): Promise<SettingsPublishOutcome> {
     const outcome = await client.settings(snapshot.values);
-    if (state.disposed || generation !== state.settingsGeneration || !client.bound) {
+    if (state.disposed || generation !== state.settingsGeneration || sleepEpoch !== state.sleepEpoch || !client.bound) {
         // The verified mismatch resets the client (bound=false)
         // under the SAME settings generation: that causal loss is
         // distinguishable from disposal/replacement/supersession,
         // whose generation or disposed checks above already fired.
-        if (!state.disposed && generation === state.settingsGeneration
+        // A sleep-epoch mismatch is fenced here too (never
+        // "mismatch"): the retained binding survives the edge,
+        // so the wake re-derives the publication, not a rebind.
+        if (!state.disposed && generation === state.settingsGeneration && sleepEpoch === state.sleepEpoch
             && outcome.status === "rejected" && outcome.kind === "generation-mismatch") {
             return "mismatch";
         }
@@ -1590,10 +1679,14 @@ function proofPhysicalRoster(
 // not echo the grant, duplicate ids, a row naming no native
 // workspace). Home, pin and window-kind verification itself stays
 // core's: a complete, exact-roster, unambiguous inventory always
-// rides as the proof, even when core will seal it (a lock-time
-// close with empty `closed`, a pin gained or lost while locked).
+// rides as the proof. Core verifies it there (a pin gained or
+// lost while locked still refuses and seals); a retained
+// lifetime absent from that complete inventory - a lock-time
+// departure with empty `closed` - is proof-verified absence,
+// closed through core's ordinary close lane at adoption, not a
+// seal.
 
-function proofRefusalReason(
+export function proofRefusalReason(
     state: RuntimeState,
     snapshot: ObserveSnapshot,
     primaryIndex: unknown,
@@ -1614,15 +1707,32 @@ function proofRefusalReason(
         || physical.some((id, index) => id !== roster[index])) {
         return "roster-mismatch";
     }
+    // Coherence beyond the roster echo: one native row per
+    // output, every governed row naming a real stable id on an
+    // output the inventory itself carries. Anything less refuses
+    // locally (no slot consumed) rather than letting core guess
+    // which of two contradictory projections to believe. Rows on
+    // static secondaries keep their own output row here; only
+    // the physical roster above is primary-shaped.
+    const outputs = new Set<string>();
+    for (const row of snapshot.native) {
+        if (outputs.has(row.out)) {
+            return "duplicate-output-row";
+        }
+        outputs.add(row.out);
+    }
     const seen = new Set<string>();
     for (const row of snapshot.windows) {
         if (row.windowType === "desktop" || row.windowType === "dock") {
             continue;
         }
-        if (seen.has(row.win)) {
+        if (row.win === "" || seen.has(row.win)) {
             return "duplicate-window-id";
         }
         seen.add(row.win);
+        if (!outputs.has(row.out)) {
+            return "window-on-unknown-output";
+        }
         if (row.nativeWs === null) {
             return "homeless-window";
         }
@@ -1644,14 +1754,14 @@ function retireProofForFreshHandshake(state: RuntimeState, _client: GnomeWorldCl
     requestBind(state);
 }
 
-async function bindClient(state: RuntimeState, client: GnomeWorldClient, generation: number): Promise<boolean> {
+async function bindClient(state: RuntimeState, client: GnomeWorldClient, generation: number, sleepEpoch: number): Promise<boolean> {
     // A resumed session whose settings leg failed mid-flight is
     // still bound awaiting proof: retry the settings legs only.
     // Handshaking here would abandon the proof slot, and the
     // client refuses it while the proof is pending.
     if (client.bound && client.awaitingProof) {
         state.settingsAttemptedAtBind = true;
-        if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state))) !== "accepted") {
+        if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state), sleepEpoch)) !== "accepted") {
             return false;
         }
         state.log.info(`event=resumed gen=${client.generation} proof=awaiting`);
@@ -1706,7 +1816,16 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
                 if (seeded) {
                     state.resumeRoster = [...grant.nativeRoster];
                     state.settingsAttemptedAtBind = true;
-                    if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state))) !== "accepted") {
+                    if (sleepEpoch !== state.sleepEpoch) {
+                        // The sleep fence landed while the grant
+                        // was in flight: the grant and its seeded
+                        // roster are adopted whole (never half),
+                        // but the settings leg is re-derived by
+                        // the awaiting-proof branch once awake,
+                        // so the normal lock proof still runs.
+                        return false;
+                    }
+                    if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state), sleepEpoch)) !== "accepted") {
                         return false;
                     }
                     state.log.info(`event=resumed gen=${grant.gen} proof=awaiting`);
@@ -1719,7 +1838,7 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
         }
     }
     const hs = await client.handshake();
-    if (state.disposed || generation !== state.settingsGeneration) {
+    if (state.disposed || generation !== state.settingsGeneration || sleepEpoch !== state.sleepEpoch) {
         return false;
     }
     if (hs.status !== "ok" || hs.value.gen === null) {
@@ -1733,7 +1852,7 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
     // capture under it); the tracker stays disarmed until an FFC
     // value accepts without a diagnostic.
     state.settingsAttemptedAtBind = true;
-    if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state))) !== "accepted") {
+    if ((await publishSettingsSnapshot(state, client, generation, freshSettingsSnapshot(state), sleepEpoch)) !== "accepted") {
         return false;
     }
     state.log.info(`event=bound gen=${hs.value.gen}`);
@@ -1815,7 +1934,16 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
             state.workspaceGates = gates;
         }
         const generation = state.settingsGeneration;
-        if (await bindClient(state, client, generation)) {
+        const sleepEpoch = state.sleepEpoch;
+        const boundNow = await bindClient(state, client, generation, sleepEpoch);
+        if (sleepEpoch !== state.sleepEpoch) {
+            // The sleep fence landed mid-flight: the retained
+            // binding stands, the wake's noteInvalid re-derives
+            // bind/capture from it. Never clearRetained across
+            // the edge.
+            return;
+        }
+        if (boundNow) {
             if (state.disposed) {
                 return;
             }
@@ -1915,6 +2043,12 @@ export async function runCapture(state: RuntimeState): Promise<void> {
     }
     state.capturePending = false;
     const generation = state.settingsGeneration;
+    // Sleep epoch this run began in: a native sleep fence
+    // bumps it, and every later fence in the run (round top,
+    // settings flight, in-flight reply, replay) keys on the
+    // mismatch - a pre-sleep answer never applies across the
+    // edge even though the generation is retained.
+    const sleepEpoch = state.sleepEpoch;
     // Hotplug epoch this run began in: a monitors-changed
     // signal during the run bumps it, and every later fence in
     // the run (round top, in-flight reply, deadline cancel)
@@ -1937,7 +2071,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
     let settingsAttemptedKey: string | null = null;
     state.captureInFlight = true;
     try {
-        for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration; round += 1) {
+        for (let round = 0; round < MAX_CAPTURE_ROUNDS && !state.disposed && generation === state.settingsGeneration && sleepEpoch === state.sleepEpoch; round += 1) {
             // A hotplug pause that began (or repeated)
             // after this run started fences every later round:
             // no send rides the pre-signal epoch. The ticket
@@ -1991,7 +2125,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 if (diverged && snapshot.key !== settingsAttemptedKey
                     && !(settingsAttemptedAtBind && snapshot.key === state.settingsSnapshotKey)) {
                     settingsAttemptedKey = snapshot.key;
-                    const outcome = await publishSettingsSnapshot(state, client, generation, snapshot);
+                    const outcome = await publishSettingsSnapshot(state, client, generation, snapshot, sleepEpoch);
                     // A pause that began while the settings flight
                     // was in flight fences everything after it -
                     // the mismatch rebind included: no fence may
@@ -2009,6 +2143,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                         // owner-loss handshake.
                         state.log.warn("event=settings-generation-mismatch-rebind");
                         requestBind(state);
+                        break;
+                    }
+                    if (sleepEpoch !== state.sleepEpoch) {
+                        state.capturePending = true;
                         break;
                     }
                     if (outcome === "lost" || state.disposed || generation !== state.settingsGeneration || !client.bound) {
@@ -2207,6 +2345,15 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 nativeInvalid: sentWatermark,
                 ...(job.send.length > 0 ? { inlineCommands: job.send.map((entry) => entry.command) } : {}),
             });
+            if (sleepEpoch !== state.sleepEpoch) {
+                // The sleep fence landed mid-flight: drop this
+                // reply whole (no apply, no delivery retirement,
+                // no gesture ack) and ticket the wake capture,
+                // which re-presents everything from live facts
+                // on the retained generation.
+                state.capturePending = true;
+                break;
+            }
             if (state.disposed || generation !== state.settingsGeneration) {
                 break;
             }
@@ -2225,6 +2372,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
             let action = classifyCommandOutcome(job, outcome, false);
             if (action.kind === "replay") {
                 outcome = await client.resendLastCapture();
+                if (sleepEpoch !== state.sleepEpoch) {
+                    state.capturePending = true;
+                    break;
+                }
                 if (state.disposed || generation !== state.settingsGeneration) {
                     break;
                 }
@@ -2274,6 +2425,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     requestBind(state);
                     break;
                 case "replay": break;
+            }
+            if (sleepEpoch !== state.sleepEpoch) {
+                state.capturePending = true;
+                break;
             }
             if (state.disposed || generation !== state.settingsGeneration) {
                 break;
@@ -3875,6 +4030,29 @@ export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: 
     // blocked and coalesce onto the in-flight fetch (epoch).
     if (state.awaitingRecoveryDisplayConfig && state.displayConfig.kind === "ready") {
         state.awaitingRecoveryDisplayConfig = false;
+        // Wake topology proof: the fresh fetch must echo the
+        // signature the sleep fence recorded, signal or no
+        // signal. A delta with no gate standing replays the
+        // full monitors gate (which refetches under the gate).
+        // A delta under an already-standing gate (the wake
+        // replay of an asleep signal) adds nothing: the gate
+        // owns this recovery and the just-landed config is its
+        // fresh config, so fall through to the gate checks
+        // below instead of discarding it for a redundant
+        // refetch. The signature is consumed either way.
+        const expectedTopology = state.sleepTopologySignature;
+        state.sleepTopologySignature = null;
+        if (expectedTopology !== null
+            && !state.hotplugPaused
+            && displayConfigTopologySignature(state.displayConfig.rows) !== expectedTopology) {
+            pauseHotplug(state);
+            return;
+        }
+        // The recovery debt is paid: a retained native binding
+        // unpauses its shortcut lane here (owned rebinds stay
+        // paused on the unaccepted settings generation until
+        // their bind flight accepts, in applyCapturePauseLane).
+        applyCapturePauseLane(state);
     }
     if (recoveryDisplayBlocked(state)) {
         // A transiently failed recovery fetch must not wedge

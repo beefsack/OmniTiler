@@ -699,9 +699,14 @@ describe("monitor hotplug quieting", () => {
 
             __firePrepareForSleep(false);
             await flushMicrotasks();
-            // Wake baseline: a ready config binds even when short
-            // of the proved roster (prior native wake policy).
+            // Wake replay gates on the fresh fetch; a config
+            // short of the proved roster never lifts the gate,
+            // so expiry retires and the wake binds fresh on the
+            // held ready-short config.
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"]]);
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
             await settleRebind(boot, segmentStart);
             assert.deepEqual(oor, []);
         } finally {

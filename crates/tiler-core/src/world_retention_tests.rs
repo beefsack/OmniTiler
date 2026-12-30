@@ -497,8 +497,91 @@ fn retention_bypass_typed_entry_blocked_until_proof() {
 }
 
 #[test]
-fn retention_stateful_unanchored_empty_seals_then_handshake_recovers() {
+fn retention_sole_member_close_during_lock_rebinds_by_ordinal_and_clears() {
     let capabilities = caps(false);
+    for listed in [true, false] {
+        let mut engine = bound_engine(capabilities.clone());
+        accepted(
+            &mut engine,
+            &native_report(
+                1,
+                "adapter-1",
+                "gen-1",
+                vec![
+                    host_fact("win-a", "native-1", 8),
+                    host_fact("win-b", "native-2", 60),
+                ],
+                &["native-1", "native-2"],
+                "native-1",
+                "win-a",
+            ),
+        );
+        let ring_before = engine.logical_ring("out-a");
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 2);
+
+        // win-b closed during suspension (explicitly listed, or
+        // simply omitted): in a coherent complete proof inventory
+        // its absence is a complete departure. Its workspace is
+        // stateful and now unanchored, but the exact granted roster
+        // echo rebinds it by ordinal, and ordinary adoption prunes
+        // the departed lifetime.
+        let mut proof = native_report(
+            1,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        );
+        if listed {
+            proof.closed = vec![WindowId("win-b".to_owned())];
+        }
+        let reply = accepted(&mut engine, &proof);
+        assert!(reply.ready, "listed={listed}");
+        assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+        // Ordinary dynamic-roster adoption prunes the emptied
+        // workspace (and its native binding), keeping the trailing
+        // spare: exactly what a live sole-member close does.
+        assert_eq!(
+            engine.logical_ring("out-a"),
+            vec![ring_before[0].clone(), ring_before[2].clone()]
+        );
+        assert_eq!(
+            engine.logical_members_all(),
+            vec![WindowId("win-a".to_owned())]
+        );
+        assert!(
+            !reply
+                .windows
+                .iter()
+                .any(|row| row.lifetime == WindowId("win-b".to_owned()))
+        );
+        assert_eq!(
+            engine
+                .world
+                .workspace
+                .core_homing(&WindowId("win-b".to_owned())),
+            None
+        );
+        assert!(
+            !engine
+                .world
+                .settlement
+                .native_map
+                .contains_key(&("out-a".to_owned(), "native-2".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn retention_later_occupied_shift_after_departure_seals_then_handshake_recovers() {
+    let capabilities = caps(false);
+
+    // Positive counterpart: the middle workspace empties by a
+    // lock-time close, the later occupied workspace still reads
+    // its retained ordinal, and the proof passes.
     let mut engine = bound_engine(capabilities.clone());
     accepted(
         &mut engine,
@@ -509,29 +592,82 @@ fn retention_stateful_unanchored_empty_seals_then_handshake_recovers() {
             vec![
                 host_fact("win-a", "native-1", 8),
                 host_fact("win-b", "native-2", 60),
+                host_fact("win-c", "native-3", 120),
             ],
-            &["native-1", "native-2"],
+            &["native-1", "native-2", "native-3"],
             "native-1",
             "win-a",
         ),
     );
+    let ring_before = engine.logical_ring("out-a");
     suspended_engine(&mut engine);
-    let grant = resumed(&mut engine, &capabilities, 2);
+    let grant = resumed(&mut engine, &capabilities, 3);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-c", "native-3", 120),
+        ],
+        &["native-1", "native-2", "native-3"],
+        "native-1",
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    // Ordinary adoption prunes the emptied middle workspace; the
+    // later occupied workspace keeps its ordinal binding.
+    assert_eq!(
+        engine.logical_ring("out-a"),
+        vec![
+            ring_before[0].clone(),
+            ring_before[2].clone(),
+            ring_before[3].clone()
+        ]
+    );
+    assert_eq!(
+        engine.logical_members_all(),
+        vec![WindowId("win-a".to_owned()), WindowId("win-c".to_owned())]
+    );
 
-    // win-b closed during suspension: its workspace held a member at
-    // capture, so it is stateful and now unanchored. The proof seals.
+    // Shifted later occupant: win-c now reads the departed middle
+    // workspace's ordinal (prune+add shift). No later occupied
+    // workspace may pass on the emptied workspace's rebind.
+    let mut shifted = bound_engine(capabilities.clone());
+    accepted(
+        &mut shifted,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-2", 60),
+                host_fact("win-c", "native-3", 120),
+            ],
+            &["native-1", "native-2", "native-3"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut shifted);
+    let grant = resumed(&mut shifted, &capabilities, 3);
     let mut proof = native_report(
         1,
         "adapter-2",
         &grant.generation.clone(),
-        vec![host_fact("win-a", "native-1", 8)],
-        &["native-1", "native-2"],
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-c", "native-2", 120),
+        ],
+        &["native-1", "native-2", "native-3"],
         "native-1",
         "win-a",
     );
     proof.closed = vec![WindowId("win-b".to_owned())];
-    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
-    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    assert_eq!(report_rejected(&mut shifted, &proof), "resume-proof-failed");
+    assert_eq!(shifted.retention_phase(), RetentionPhase::ProofSealed);
 
     // Sealed: even a now-correct capture cannot reopen the slot.
     let retry = native_report(
@@ -540,19 +676,19 @@ fn retention_stateful_unanchored_empty_seals_then_handshake_recovers() {
         &grant.generation.clone(),
         vec![
             host_fact("win-a", "native-1", 8),
-            host_fact("win-b", "native-2", 60),
+            host_fact("win-c", "native-3", 120),
         ],
-        &["native-1", "native-2"],
+        &["native-1", "native-2", "native-3"],
         "native-1",
         "win-a",
     );
-    assert_eq!(report_rejected(&mut engine, &retry), "resume-proof-failed");
+    assert_eq!(report_rejected(&mut shifted, &retry), "resume-proof-failed");
 
     // Recovery is the ordinary fresh handshake.
-    let reply = engine.handshake(&handshake("adapter-3", capabilities));
+    let reply = shifted.handshake(&handshake("adapter-3", capabilities));
     assert_eq!(reply.kind, None);
-    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
-    assert!(!engine.retention_status().ready_latched);
+    assert_eq!(shifted.retention_phase(), RetentionPhase::Active);
+    assert!(!shifted.retention_status().ready_latched);
 }
 
 #[test]
@@ -752,15 +888,17 @@ fn retention_proof_unchanged_pinned_beside_anchor_accepted() {
 }
 
 #[test]
-fn retention_proof_pin_only_protected_workspace_seals() {
+fn retention_proof_pin_only_protected_workspace_rebinds_by_ordinal() {
     // The pinned window is the only lifetime on the selected
-    // workspace: a pin proves identity/output/pin only and can
-    // never anchor a protected workspace.
+    // workspace: a pin never anchors, but that is no reason to
+    // refuse it - the workspace rebinds by ordinal under the exact
+    // granted roster echo, and the pin proves by stable id/output.
     let capabilities = caps(false);
     let mut engine = boot_sticky_window(capabilities.clone(), true);
     let proof = sticky_proof(&mut engine, &capabilities, Some(true));
-    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
-    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
 }
 
 #[test]
@@ -954,25 +1092,6 @@ fn retention_proof_pinned_lock_time_changes_seal() {
         report_rejected(&mut born, &proof),
         "resume-proof-failed",
         "pinned birth during lock"
-    );
-
-    // Pinned lifetime missing from the proof (not closed).
-    let mut missing = boot_pinned_beside_anchor(capabilities.clone());
-    suspended_engine(&mut missing);
-    let grant = resumed(&mut missing, &capabilities, 2);
-    let proof = native_report(
-        1,
-        "adapter-2",
-        &grant.generation.clone(),
-        vec![host_fact("win-b", "native-1", 60)],
-        &["native-1", "native-2"],
-        "native-2",
-        "win-b",
-    );
-    assert_eq!(
-        report_rejected(&mut missing, &proof),
-        "resume-proof-failed",
-        "pinned lifetime missing at proof"
     );
 }
 
@@ -1169,7 +1288,7 @@ fn retention_proof_recorded_unreadable_sticky_seals() {
 }
 
 #[test]
-fn retention_proof_birth_and_disappearance_seal_on_mutable_roster() {
+fn retention_proof_birth_seals_but_departure_closes_on_mutable_roster() {
     let capabilities = caps(false);
 
     // Birth during suspension seals.
@@ -1191,8 +1310,9 @@ fn retention_proof_birth_and_disappearance_seal_on_mutable_roster() {
     assert_eq!(report_rejected(&mut born, &birth), "resume-proof-failed");
     assert_eq!(born.retention_phase(), RetentionPhase::ProofSealed);
 
-    // Disappearance without a close: a surviving member missing
-    // from the complete proof inventory seals.
+    // Departure without an explicit close row: a retained member
+    // missing from the coherent complete proof inventory departed
+    // during suspension and goes through ordinary close.
     let mut vanished = bound_engine(capabilities.clone());
     accepted(
         &mut vanished,
@@ -1220,11 +1340,716 @@ fn retention_proof_birth_and_disappearance_seal_on_mutable_roster() {
         "native-1",
         "win-a",
     );
+    let reply = accepted(&mut vanished, &missing);
+    assert!(reply.ready);
+    assert_eq!(vanished.retention_phase(), RetentionPhase::Active);
     assert_eq!(
-        report_rejected(&mut vanished, &missing),
-        "resume-proof-failed"
+        vanished.logical_members_all(),
+        vec![WindowId("win-a".to_owned())]
     );
-    assert_eq!(vanished.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+/// Lock-time closes of every retained flavour - tiled, floating,
+/// pinned (homeless and homed) and focused - are ordinary closes in
+/// a coherent complete proof: the proof passes, adoption clears
+/// every reference to the departed lifetime, and surviving
+/// float/pin/layout state is preserved.
+#[test]
+fn retention_proof_closes_tiled_floating_pinned_and_focused() {
+    let capabilities = caps(false);
+
+    // Floating member closes beside tiled siblings on one workspace.
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_float("win-f", "native-1", 100),
+                host_fact("win-b", "native-1", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert!(
+        engine
+            .logical_members_all()
+            .contains(&WindowId("win-f".to_owned())),
+        "floating boot member not admitted: {:?}",
+        engine.logical_members_all()
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-b", "native-1", 60),
+        ],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    proof.closed = vec![WindowId("win-f".to_owned())];
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(
+        engine.logical_members_all(),
+        vec![WindowId("win-a".to_owned()), WindowId("win-b".to_owned())]
+    );
+    assert!(
+        !reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime == WindowId("win-f".to_owned()))
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-f".to_owned())),
+        None
+    );
+
+    // Focused tiled sole member closes; focus lands on the survivor.
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-2", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-2",
+            "win-b",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(
+        engine.logical_members_all(),
+        vec![WindowId("win-a".to_owned())]
+    );
+    assert!(
+        reply
+            .windows
+            .iter()
+            .any(|row| row.lifetime == WindowId("win-a".to_owned()))
+    );
+
+    // Homeless pinned lifetime departs beside its anchor, listed
+    // or absent-only: proof passes and no slot or row survives.
+    for listed in [true, false] {
+        let mut engine = boot_pinned_beside_anchor(capabilities.clone());
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 2);
+        let mut proof = native_report(
+            1,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-b",
+        );
+        if listed {
+            proof.closed = vec![WindowId("win-a".to_owned())];
+        }
+        let reply = accepted(&mut engine, &proof);
+        assert!(reply.ready, "listed={listed}");
+        assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+        let dom = crate::session::DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        };
+        assert!(
+            !engine
+                .world
+                .layout
+                .has_minimized_slot(&dom, &WindowId("win-a".to_owned())),
+            "listed={listed}: departed pin keeps a restore slot"
+        );
+        assert!(
+            !reply
+                .windows
+                .iter()
+                .any(|row| row.lifetime == WindowId("win-a".to_owned())),
+            "listed={listed}: departed pin still publishes a row"
+        );
+        assert_eq!(
+            engine.logical_members_all(),
+            vec![WindowId("win-b".to_owned())]
+        );
+        assert_eq!(
+            engine
+                .world
+                .workspace
+                .core_homing(&WindowId("win-a".to_owned())),
+            None
+        );
+    }
+}
+
+#[test]
+fn retention_proof_minimized_at_lock_absent_clears_slots() {
+    // A lifetime already minimized when locked (homed pin and
+    // homeless pin alike) that is absent-only in the proof: every
+    // existing minimized slot for that exact lifetime must go -
+    // proof-verified absence becomes an ordinary close at adoption.
+    let capabilities = caps(false);
+    let dom = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId("ws-1".to_owned()),
+    };
+    let win_a = WindowId("win-a".to_owned());
+
+    // Homed: ordinary member pinned and minimized before lock.
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-1", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-b",
+        ),
+    );
+    let mut pinned_min = host_fact("win-a", "native-1", 8);
+    pinned_min.sticky = Some(true);
+    pinned_min.minimized = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![pinned_min, host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-b",
+        ),
+    );
+    assert!(
+        engine.world.layout.has_minimized_slot(&dom, &win_a),
+        "homed minimized pin boot slot missing"
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-b",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert!(
+        !engine.world.layout.has_minimized_slot(&dom, &win_a),
+        "homed minimized pin keeps its slot after absent proof"
+    );
+    assert!(
+        !reply.windows.iter().any(|row| row.lifetime == win_a),
+        "homed minimized pin still publishes after absent proof"
+    );
+
+    // Homeless: raw pinned lifetime minimized before lock.
+    let mut engine = boot_pinned_beside_anchor(capabilities.clone());
+    let mut pinned_min = host_fact("win-a", "native-1", 8);
+    pinned_min.sticky = Some(true);
+    pinned_min.minimized = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![pinned_min, host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-b",
+        ),
+    );
+    assert!(
+        engine.world.layout.has_minimized_slot(&dom, &win_a),
+        "homeless minimized pin boot slot missing"
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-b",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert!(
+        !engine.world.layout.has_minimized_slot(&dom, &win_a),
+        "homeless minimized pin keeps its slot after absent proof"
+    );
+    assert!(
+        !reply.windows.iter().any(|row| row.lifetime == win_a),
+        "homeless minimized pin still publishes after absent proof"
+    );
+}
+
+#[test]
+fn retention_proof_absent_only_close_matches_explicit_close() {
+    // A proof-inferred close (retained lifetime absent from the
+    // coherent complete proof inventory, not listed in `closed`)
+    // must behave exactly like an explicit close row: the staged
+    // observation carries it, so every observation.closed-keyed
+    // cleanup (intent ingest, learned mins/frames, state bindings)
+    // fires, and no stale state or reply intent survives. Twin
+    // engines per flavour: absent-only proof vs explicit close.
+    #[derive(Debug, PartialEq)]
+    struct Snapshot {
+        observation_closed: bool,
+        members: Vec<WindowId>,
+        homing: Option<crate::session::DomainKey>,
+        intent_desired: Vec<WindowId>,
+        learned_mins: Vec<WindowId>,
+        frames: Vec<WindowId>,
+        reply_windows: Vec<WindowId>,
+        reply_intent: Vec<WindowId>,
+        minimized_slot: bool,
+    }
+    fn run_case(flavour: &str, listed: bool) -> (Snapshot, WindowId) {
+        let capabilities = caps(false);
+        let departed = if flavour == "floating" {
+            WindowId("win-f".to_owned())
+        } else {
+            WindowId("win-a".to_owned())
+        };
+        let mut engine = match flavour {
+            "floating" => {
+                let mut engine = bound_engine(capabilities.clone());
+                accepted(
+                    &mut engine,
+                    &native_report(
+                        1,
+                        "adapter-1",
+                        "gen-1",
+                        vec![
+                            host_fact("win-a", "native-1", 8),
+                            host_float("win-f", "native-1", 100),
+                            host_fact("win-b", "native-1", 60),
+                        ],
+                        &["native-1", "native-2"],
+                        "native-1",
+                        "win-a",
+                    ),
+                );
+                assert!(
+                    engine.logical_members_all().contains(&departed),
+                    "floating boot member not admitted"
+                );
+                engine
+            }
+            "sticky_homed" | "sticky_homed_minimized" => {
+                let mut engine = bound_engine(capabilities.clone());
+                accepted(
+                    &mut engine,
+                    &native_report(
+                        1,
+                        "adapter-1",
+                        "gen-1",
+                        vec![
+                            host_fact("win-a", "native-1", 8),
+                            host_fact("win-b", "native-1", 60),
+                        ],
+                        &["native-1", "native-2"],
+                        "native-1",
+                        "win-a",
+                    ),
+                );
+                let mut pin = host_fact("win-a", "native-1", 8);
+                pin.sticky = Some(true);
+                if flavour == "sticky_homed_minimized" {
+                    pin.minimized = Some(true);
+                }
+                accepted(
+                    &mut engine,
+                    &native_report(
+                        2,
+                        "adapter-1",
+                        "gen-1",
+                        vec![pin, host_fact("win-b", "native-1", 60)],
+                        &["native-1", "native-2"],
+                        "native-1",
+                        "win-b",
+                    ),
+                );
+                assert!(
+                    engine.world.workspace.core_homing(&departed).is_some(),
+                    "{flavour}: sticky member not homed"
+                );
+                engine
+            }
+            "homeless_pin" | "homeless_pin_minimized" => {
+                let mut engine = boot_pinned_beside_anchor(capabilities.clone());
+                if flavour == "homeless_pin_minimized" {
+                    let mut pin = host_fact("win-a", "native-1", 8);
+                    pin.sticky = Some(true);
+                    pin.minimized = Some(true);
+                    accepted(
+                        &mut engine,
+                        &native_report(
+                            2,
+                            "adapter-1",
+                            "gen-1",
+                            vec![pin, host_fact("win-b", "native-1", 60)],
+                            &["native-1", "native-2"],
+                            "native-1",
+                            "win-b",
+                        ),
+                    );
+                }
+                assert_eq!(
+                    engine.world.workspace.core_homing(&departed),
+                    None,
+                    "{flavour}: pin unexpectedly homed"
+                );
+                engine
+            }
+            other => panic!("unknown flavour {other}"),
+        };
+        // Seed by-lifetime state the close lanes must clear.
+        engine
+            .world
+            .intent
+            .intent_desired
+            .insert(departed.clone(), Some(IntentData::new(Some(true), None)));
+        engine.world.settlement.learned_mins.insert(
+            departed.clone(),
+            crate::world_frames::LearnedMin {
+                min_w: Some(320),
+                min_h: Some(240),
+            },
+        );
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 2);
+        let survivors = if flavour == "floating" {
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-1", 60),
+            ]
+        } else {
+            vec![host_fact("win-b", "native-1", 60)]
+        };
+        let survivor_focus = if flavour == "floating" {
+            "win-a"
+        } else {
+            "win-b"
+        };
+        let mut proof = native_report(
+            1,
+            "adapter-2",
+            &grant.generation.clone(),
+            survivors,
+            &["native-1", "native-2"],
+            "native-1",
+            survivor_focus,
+        );
+        if listed {
+            proof.closed = vec![departed.clone()];
+        }
+        let reply = accepted(&mut engine, &proof);
+        assert!(reply.ready, "{flavour} listed={listed}");
+        let dom = crate::session::DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        };
+        let snapshot = Snapshot {
+            observation_closed: engine.world.staged.observation.closed.contains(&departed),
+            members: engine.logical_members_all(),
+            homing: engine.world.workspace.core_homing(&departed),
+            intent_desired: engine.world.intent.intent_desired.keys().cloned().collect(),
+            learned_mins: engine
+                .world
+                .settlement
+                .learned_mins
+                .keys()
+                .cloned()
+                .collect(),
+            frames: engine.world.settlement.frames.keys().cloned().collect(),
+            reply_windows: reply
+                .windows
+                .iter()
+                .map(|row| row.lifetime.clone())
+                .collect(),
+            reply_intent: reply
+                .intent_desired
+                .iter()
+                .map(|row| row.win.clone())
+                .collect(),
+            minimized_slot: engine.world.layout.has_minimized_slot(&dom, &departed),
+        };
+        (snapshot, departed)
+    }
+    for flavour in [
+        "floating",
+        "sticky_homed",
+        "sticky_homed_minimized",
+        "homeless_pin",
+        "homeless_pin_minimized",
+    ] {
+        let (absent, departed) = run_case(flavour, false);
+        let (explicit, _) = run_case(flavour, true);
+        assert!(
+            absent.observation_closed,
+            "{flavour}: proof-inferred close absent from staged observation"
+        );
+        assert!(
+            !absent.intent_desired.contains(&departed),
+            "{flavour}: stale intent_desired survives absent-only proof"
+        );
+        assert!(
+            !absent.learned_mins.contains(&departed),
+            "{flavour}: stale learned mins survive absent-only proof"
+        );
+        assert!(
+            !absent.reply_intent.contains(&departed),
+            "{flavour}: reply intent survives absent-only proof"
+        );
+        assert!(
+            !absent.reply_windows.contains(&departed),
+            "{flavour}: departed lifetime still publishes"
+        );
+        assert!(
+            !absent.members.contains(&departed),
+            "{flavour}: departed lifetime still a member"
+        );
+        assert_eq!(absent.homing, None, "{flavour}: departed home survives");
+        assert!(
+            !absent.minimized_slot,
+            "{flavour}: departed lifetime keeps a minimized slot"
+        );
+        assert_eq!(
+            absent, explicit,
+            "{flavour}: absent-only proof close differs from explicit close"
+        );
+    }
+}
+
+#[test]
+fn retention_live_homeless_pin_close_clears_slot_and_row() {
+    // Ordinary (live) close of a homeless pinned lifetime, listed
+    // or simply absent from a complete inventory: no restore slot
+    // or published row may survive it.
+    let capabilities = caps(false);
+    for listed in [true, false] {
+        let mut engine = boot_pinned_beside_anchor(capabilities.clone());
+        let win_a = WindowId("win-a".to_owned());
+        let dom = crate::session::DomainKey {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId("ws-1".to_owned()),
+        };
+        let mut close = native_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-b",
+        );
+        if listed {
+            close.closed = vec![win_a.clone()];
+        }
+        let reply = accepted(&mut engine, &close);
+        assert!(
+            !engine.world.layout.has_minimized_slot(&dom, &win_a),
+            "listed={listed}: departed pin keeps a restore slot"
+        );
+        assert!(
+            !reply.windows.iter().any(|row| row.lifetime == win_a),
+            "listed={listed}: departed pin still publishes a row"
+        );
+        assert_eq!(
+            engine.logical_members_all(),
+            vec![WindowId("win-b".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn retention_proof_pinned_member_close_clears_home() {
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-1", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    let mut pin = host_fact("win-a", "native-1", 8);
+    pin.sticky = Some(true);
+    accepted(
+        &mut engine,
+        &native_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![pin, host_fact("win-b", "native-1", 60)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-b", "native-1", 60)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-b",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-a".to_owned())),
+        None
+    );
+    assert_eq!(
+        engine.logical_members_all(),
+        vec![WindowId("win-b".to_owned())]
+    );
+}
+
+/// Completeness semantics: only a coherent complete inventory
+/// licenses reading an absence as departure. An incomplete
+/// inventory, an absence contradicted by a live fact, or a held
+/// row for the absent lifetime seals fail-closed.
+#[test]
+fn retention_proof_absent_requires_coherent_complete_inventory() {
+    let capabilities = caps(false);
+
+    // Incomplete inventory: absence is ignorance, never a close.
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &native_report(
+            1,
+            "adapter-1",
+            "gen-1",
+            vec![
+                host_fact("win-a", "native-1", 8),
+                host_fact("win-b", "native-2", 60),
+            ],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    proof.inventory_complete = false;
+    proof.closed = vec![WindowId("win-b".to_owned())];
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+
+    // Contradictory: the lifetime is both live and closed.
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![host_fact("win-a", "native-1", 8)],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    proof.closed = vec![WindowId("win-a".to_owned())];
+    // Contradictory live+closed facts never reach the proof gate:
+    // the syntax gate refuses snapshot-invalid and the slot stays
+    // open for a coherent capture.
+    assert_eq!(report_rejected(&mut engine, &proof), "snapshot-invalid");
+    assert_eq!(engine.retention_phase(), RetentionPhase::AwaitingProof);
+
+    // Held row for the absent lifetime: unreadable, not departed.
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![],
+        &["native-1", "native-2"],
+        "native-1",
+        "",
+    );
+    proof.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-a".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: true,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
 }
 
 fn primary_only_caps() -> HostCapabilities {
@@ -1423,6 +2248,48 @@ fn retention_primary_only_empty_secondary_rebinds_by_output_identity() {
     assert_eq!(engine.logical_ring("out-b").len(), 1);
 }
 
+#[test]
+fn retention_primary_only_secondary_losing_all_members_rebinds_by_output() {
+    let capabilities = primary_only_caps();
+    for listed in [true, false] {
+        let mut engine = boot_primary_only_occupied(capabilities.clone());
+        let secondary_ring = engine.logical_ring("out-b");
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 2);
+        // win-b closed during lock: the static secondary's sole
+        // workspace loses its only member, its native row goes
+        // empty, and it rebinds by output identity while the
+        // primary member and layout survive untouched.
+        let mut proof = primary_only_report(
+            1,
+            "adapter-2",
+            &grant.generation.clone(),
+            vec![primary_fact("win-a", "out-a", "native-a1", 8)],
+            "native-a2",
+            &[],
+            "win-a",
+        );
+        if listed {
+            proof.closed = vec![WindowId("win-b".to_owned())];
+        }
+        let reply = accepted(&mut engine, &proof);
+        assert!(reply.ready, "listed={listed}");
+        assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+        assert_eq!(engine.logical_ring("out-b"), secondary_ring);
+        assert_eq!(
+            engine.logical_members_all(),
+            vec![WindowId("win-a".to_owned())]
+        );
+        assert_eq!(
+            engine
+                .world
+                .workspace
+                .core_homing(&WindowId("win-b".to_owned())),
+            None
+        );
+    }
+}
+
 /// Boot occupied, suspend, and resume; present the occupied proof
 /// shape mutated by `mutate` and expect the sealed-slot refusal.
 fn assert_primary_only_proof_seals(mutate: impl FnOnce(&mut WorldReportV4)) {
@@ -1479,10 +2346,12 @@ fn retention_primary_only_role_and_contradiction_failures_seal() {
     assert_primary_only_proof_seals(|proof| {
         proof.windows[1].native_workspace = NativeWorkspaceFact::Null;
     });
-    // A surviving secondary member missing from a complete
-    // inventory (not reported closed) contradicts the retained home.
+    // A secondary member missing from an INCOMPLETE inventory is
+    // ignorance, not departure: completeness is what licenses the
+    // ordinary-close reading of an absence, so this seals.
     assert_primary_only_proof_seals(|proof| {
         proof.windows.retain(|fact| fact.window.0 != "win-b");
+        proof.inventory_complete = false;
     });
 }
 
@@ -2612,10 +3481,11 @@ fn retention_unresolvable_projection_still_suspends_retires_and_refuses_resume()
     assert_eq!(engine.retention_status().generation, "gen-1");
 }
 
-/// Proof helper shared by the pristine-provenance regressions: suspend,
+/// Proof helper shared by the stateful-empty regressions: suspend,
 /// resume under a fresh adapter, then present `proof` and expect the
-/// sealed-slot refusal.
-fn assert_proof_seals(
+/// ordinal rebind to pass (a visited/selected/history-bearing empty
+/// needs no live anchor).
+fn assert_proof_passes(
     engine: &mut WorldEngine,
     capabilities: &HostCapabilities,
     proof: &WorldReportV4,
@@ -2624,8 +3494,78 @@ fn assert_proof_seals(
     let grant = resumed(engine, capabilities, 2);
     let mut proof = proof.clone();
     proof.core_generation = grant.generation.clone();
-    assert_eq!(report_rejected(engine, &proof), "resume-proof-failed");
-    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    let reply = accepted(engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_no_anchor_equal_count_prune_add_rebinds_by_ordinal() {
+    // Never-occupied stateful empty: ws-2 was the selected view at
+    // capture (visited, history-bearing) and holds no member. An
+    // equal-count prune+add of its native object during lock is
+    // indistinguishable at the wire-token level and needs no
+    // departure to pass: ordinal rebind carries it, while the later
+    // occupied workspace still proves at its own ordinal.
+    let mut capabilities = caps(false);
+    capabilities.native_selector_scope = NativeSelectorScope::PrimaryOnly;
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+    assert_eq!(ring.len(), 2);
+    // Visit the never-occupied empty and return (executing selects,
+    // then a confirming echo settling the flights): the empty is
+    // history-bearing and unanchored at capture.
+    for (seq, target) in [(2_u64, ring[1].clone()), (3_u64, ring[0].clone())] {
+        let mut report = native_report(
+            seq,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        );
+        report.command_seq = Some(seq);
+        report.command = Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(target),
+        });
+        let (_, dispositions) = accepted_with_dispositions(&mut engine, &report);
+        assert!(
+            !matches!(
+                dispositions[0].disposition,
+                CommandDisposition::Refused(_) | CommandDisposition::NotRun
+            ),
+            "select must execute: {dispositions:?}"
+        );
+    }
+    accepted(
+        &mut engine,
+        &native_report(
+            4,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert!(engine.world.settlement.retained.is_empty());
+    assert_eq!(engine.world.workspace.views.get("out-a"), Some(&ring[0]));
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    // Equal-count prune+add of the empty's native object during
+    // lock: same roster tokens, no departure, and the occupied
+    // workspace proves at its own ordinal.
+    let proof = proof_report(&grant.generation.clone());
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert_eq!(
+        engine.logical_members_all(),
+        vec![WindowId("win-a".to_owned())]
+    );
 }
 
 fn proof_report(generation: &str) -> WorldReportV4 {
@@ -2641,7 +3581,7 @@ fn proof_report(generation: &str) -> WorldReportV4 {
 }
 
 #[test]
-fn retention_logical_history_names_empty_not_pristine() {
+fn retention_logical_history_empty_rebinds_by_ordinal() {
     // A primary-only selector keeps the per-output mode (an
     // all-outputs selector forces shared mode at settings time, whose
     // select path rotates only the shared logical pair) while the
@@ -2744,11 +3684,11 @@ fn retention_logical_history_names_empty_not_pristine() {
         Some(ring[1].as_str())
     );
 
-    assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
+    assert_proof_passes(&mut engine, &capabilities, &proof_report("gen-1"));
 }
 
 #[test]
-fn retention_shared_observed_history_names_empty_not_pristine() {
+fn retention_shared_observed_history_empty_rebinds_by_ordinal() {
     let capabilities = caps(false);
     let mut engine = bound_engine_with_settings(
         capabilities.clone(),
@@ -2894,7 +3834,7 @@ fn retention_shared_observed_history_names_empty_not_pristine() {
         Some(ring[1].as_str())
     );
 
-    assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
+    assert_proof_passes(&mut engine, &capabilities, &proof_report("gen-1"));
 }
 
 fn floating_default_engine(capabilities: HostCapabilities) -> (WorldEngine, Vec<String>) {
@@ -2932,7 +3872,7 @@ fn tiling_of(engine: &WorldEngine, workspace: &str) -> Option<TilingMode> {
 }
 
 #[test]
-fn retention_default_floating_empty_is_pristine() {
+fn retention_default_floating_empty_rebinds_by_ordinal() {
     let capabilities = caps(false);
     let (mut engine, ring) = floating_default_engine(capabilities.clone());
     assert_eq!(
@@ -2950,7 +3890,7 @@ fn retention_default_floating_empty_is_pristine() {
 }
 
 #[test]
-fn retention_toggled_tiled_empty_not_pristine_under_floating_default() {
+fn retention_toggled_tiled_empty_rebinds_by_ordinal_under_floating_default() {
     let capabilities = caps(false);
     let (mut engine, ring) = floating_default_engine(capabilities.clone());
     assert_eq!(
@@ -2988,7 +3928,7 @@ fn retention_toggled_tiled_empty_not_pristine_under_floating_default() {
         "empty toggled tiled under the floating default"
     );
 
-    assert_proof_seals(&mut engine, &capabilities, &proof_report("gen-1"));
+    assert_proof_passes(&mut engine, &capabilities, &proof_report("gen-1"));
 }
 
 #[test]

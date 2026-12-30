@@ -431,19 +431,22 @@ window never anchors a workspace. A retained window with no pin recorded
 before the lock must return `sticky: false` and then pass the ordinal check.
 An unreadable pin, before or after the lock, requires a fresh handshake. Don't
 infer missing proof from geometry or current selection. A live-but-homeless
-window that was not recorded as pinned, a newly born window, a missing
-surviving lifetime, unreadable or contradictory facts, a primary-designation
-or output mismatch, a multi-workspace static ring (for example an unmerged
-former primary), or a home mismatch requires fresh handshake.
+window that was not recorded as pinned, a newly born window, unreadable or
+contradictory facts, a primary-designation or output mismatch, a
+multi-workspace static ring (for example an unmerged former primary), or a
+home mismatch requires a fresh handshake. A retained homed or pinned
+lifetime absent from the coherent complete proof inventory is an ordinary
+close, even when it is not listed in `closed`. Incomplete or held inventory
+cannot prove a close.
 
-For any workspace without a surviving live-window anchor on an output with a
-mutable native roster, require fresh handshake if that workspace retains a
-selected view, a non-default tiling mode or write-affecting history. Pristine
-unanchored empties can rebind by ordinal. Count equality does not establish
-workspace identity. An empty single-workspace static secondary whose same
-proved primary holds across lock rebinds its sole static view by output
-identity; a multi-workspace static ring without proof requires fresh
-handshake.
+An unanchored workspace on an output with a mutable native roster rebinds
+by ordinal, including when it retains a selected view, a non-default tiling
+mode or history. Count equality alone does not establish workspace identity:
+a later surviving member shifted to another ordinal still fails proof. With
+no surviving anchor to distinguish two empty workspaces, retained empty
+workspace state may follow the ordinal. A single-workspace static secondary
+under the same proved primary rebinds by output identity, including after
+its last member closes; a multi-workspace static ring still fails closed.
 
 See the [field-by-field retain/retire inventory](lock-retention.md) for model
 continuity and the handling of unresolved native writes.
