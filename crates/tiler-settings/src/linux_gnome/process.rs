@@ -79,6 +79,18 @@ impl CommandRunner for ProcessRunner {
         args: &[&str],
         env: &[(String, String)],
     ) -> Result<CommandOutput, String> {
+        self.run_with_timeout(program, args, env, GSETTINGS_TIMEOUT)
+    }
+}
+
+impl ProcessRunner {
+    fn run_with_timeout(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<CommandOutput, String> {
         let mut command = Command::new(program);
         command.args(args);
         for (name, value) in env {
@@ -90,9 +102,11 @@ impl CommandRunner for ProcessRunner {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("could not start {program}: {error}"))?;
-        let deadline = std::time::Instant::now() + GSETTINGS_TIMEOUT;
+        let deadline = std::time::Instant::now() + timeout;
         let result = (|child: &mut Child| -> Result<CommandOutput, String> {
-            let timed_out = || format!("{program} timed out");
+            let timed_out_did_not_exit = || format!("{program} timed out: did not exit in time");
+            let timed_out_drain =
+                |stream| format!("{program} timed out: exited but its {stream} did not finish");
             let (stdout_tx, stdout_rx) = channel();
             let (stderr_tx, stderr_rx) = channel();
             let mut stdout_pipe = child
@@ -128,8 +142,11 @@ impl CommandRunner for ProcessRunner {
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        let stdout = drain(&stdout_rx).ok_or_else(timed_out)?;
-                        let stderr = drain(&stderr_rx).ok_or_else(timed_out)?;
+                        if std::time::Instant::now() >= deadline {
+                            return Err(timed_out_did_not_exit());
+                        }
+                        let stdout = drain(&stdout_rx).ok_or_else(|| timed_out_drain("stdout"))?;
+                        let stderr = drain(&stderr_rx).ok_or_else(|| timed_out_drain("stderr"))?;
                         return Ok(CommandOutput {
                             success: status.success(),
                             stdout,
@@ -138,7 +155,7 @@ impl CommandRunner for ProcessRunner {
                     }
                     Ok(None) => {
                         if std::time::Instant::now() >= deadline {
-                            return Err(timed_out());
+                            return Err(timed_out_did_not_exit());
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -205,4 +222,45 @@ pub(super) fn monitor_line_is_owned(line: &str, owned: &[String]) -> bool {
         return false;
     };
     rest.starts_with(' ') && owned.iter().any(|owned| owned == key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn child_that_does_not_exit_reports_did_not_exit() {
+        let error = ProcessRunner
+            .run_with_timeout("sh", &["-c", "exec sleep 2"], &[], TEST_TIMEOUT)
+            .expect_err("a child that stays alive past the deadline must time out");
+        assert_eq!(error, "sh timed out: did not exit in time");
+    }
+
+    #[test]
+    fn immediate_exit_at_expired_deadline_reports_exit_timeout() {
+        let error = ProcessRunner
+            .run_with_timeout("sh", &["-c", "exit 0"], &[], Duration::ZERO)
+            .expect_err("a child with no time to exit must time out");
+        assert_eq!(error, "sh timed out: did not exit in time");
+    }
+
+    #[test]
+    fn exited_child_with_undrained_output_reports_drain_timeout() {
+        let error = ProcessRunner
+            .run_with_timeout(
+                "sh",
+                &["-c", "sleep 5 2>/dev/null & exit 0"],
+                &[],
+                Duration::from_secs(2),
+            )
+            .expect_err("a descendant holding stdout open must time out the drain");
+        assert!(error.contains("timed out"), "unexpected: {error}");
+        assert!(
+            error.contains("exited but its stdout did not finish"),
+            "unexpected: {error}"
+        );
+        assert!(!error.contains("did not exit"), "unexpected: {error}");
+    }
 }
