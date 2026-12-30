@@ -193,6 +193,18 @@ export interface GnomeOverlayHost {
     // Drag-preview master switch, read live on every evaluation:
     // false strict-hides the preview even when core carries one.
     readonly previewEnabled?: () => boolean;
+    // Observational only: a border that was shown is being hidden
+    // by a frame/terminal refusal (no capture is in flight to
+    // carry the verdict). Fired once per shown->hidden transition,
+    // before the hide; the host dedupes episodes itself. It must
+    // never drive native calls or wakes.
+    readonly onBorderHidden?: (reason: GnomeBorderRefusalReason) => void;
+    // Observational counterpart: a hidden->shown transition (in
+    // practice frame-signal promotion out of a zero-scale or
+    // refused wait, with no capture in flight). Lets the host
+    // clear its refusal episode so a later identical refusal is
+    // a fresh disappearance, not a suppressed repeat.
+    readonly onBorderShown?: () => void;
 }
 
 export interface GnomeOverlayAcceptInput {
@@ -201,8 +213,36 @@ export interface GnomeOverlayAcceptInput {
     readonly suspendedOutput?: string | null;
 }
 
+// Closed in-process vocabulary naming the exact check that last
+// refused the border in the renderer. Never on the wire: the
+// presentation adapter logs it (episode-deduped) and nothing else
+// consumes it. Null while the border is shown or not applicable.
+export type GnomeBorderRefusalReason =
+    | "terminal-fence"
+    | "not-applicable"
+    | "invalid-shape"
+    | "foreground-mismatch"
+    | "witness-mismatch"
+    | "join-unavailable"
+    | "subject-hidden"
+    | "subject-fullscreen"
+    | "output-suspended"
+    | "output-unpaintable"
+    | "anchor-mismatch"
+    | "frame-unreadable"
+    | "style-failed"
+    | "actor-unavailable"
+    | "zero-scale"
+    | "geometry-failed"
+    | "stacking-failed"
+    | "anchor-connect-failed"
+    | "show-failed"
+    | "restyle-failed"
+    | "fullscreen-retired";
+
 export interface GnomeOverlayAcceptResult {
     readonly borderShown: boolean;
+    readonly borderRefusal?: GnomeBorderRefusalReason | null;
     readonly underlayShown: boolean;
     readonly previewShown: boolean;
     readonly underlay: WorldPresentationUnderlay;
@@ -276,6 +316,7 @@ export class GnomeOverlayRenderer {
         preview: null,
     };
     private borderShownState = false;
+    private borderRefusalState: GnomeBorderRefusalReason | null = null;
     private underlayShownState = false;
     private previewShownState = false;
     private underlayStackingFailedState = false;
@@ -337,6 +378,7 @@ export class GnomeOverlayRenderer {
         this.lastInput = { presentation: input.presentation, preview: input.preview, suspendedOutput: suspended };
         for (const kind of kinds) {
             if (kind === "border") {
+                this.borderRefusalState = "fullscreen-retired";
                 this.disconnectAnchor();
                 this.hideKind("border");
             } else if (kind === "underlay") {
@@ -411,16 +453,21 @@ export class GnomeOverlayRenderer {
     // kind closed (anchor dropped, border hidden); other kinds
     // are untouched. Reads retained shape fields only.
     private restyleBorderStyle(): void {
-        const fail = (): void => {
+        const fail = (reason: GnomeBorderRefusalReason): void => {
+            this.borderRefusalState = reason;
+            this.notifyBorderHidden(reason);
             this.disconnectAnchor();
             this.hideKind("border");
         };
         const border = this.lastInput?.presentation.border;
         const existing = this.actors.border;
         if (border === undefined || !border.visible || border.subject === null
-            || border.width === null || border.radius === null || border.outsets === null
-            || existing === null || !this.overlayAlive(existing)) {
-            fail();
+            || border.width === null || border.radius === null || border.outsets === null) {
+            fail("not-applicable");
+            return;
+        }
+        if (existing === null || !this.overlayAlive(existing)) {
+            fail("actor-unavailable");
             return;
         }
         let borderColor = "";
@@ -428,22 +475,24 @@ export class GnomeOverlayRenderer {
             borderColor = this.host.kindStyle?.("border") ?? "";
         } catch (error) {
             void error;
-            fail();
+            fail("restyle-failed");
             return;
         }
         const scaleFactor = this.borderStyleScaleFactor();
         const styleKey = this.borderStyleKey(border, borderColor, scaleFactor);
         if (styleKey === this.appliedBorderStyleKey) {
+            this.borderRefusalState = null;
             return;
         }
         try {
             this.host.applyBorderStyle?.(existing, border, scaleFactor);
         } catch (error) {
             void error;
-            fail();
+            fail("restyle-failed");
             return;
         }
         this.appliedBorderStyleKey = styleKey;
+        this.borderRefusalState = null;
     }
 
     restack(): GnomeOverlayAcceptResult {
@@ -467,6 +516,7 @@ export class GnomeOverlayRenderer {
         }
         this.disconnectAnchor();
         this.hideAll();
+        this.borderRefusalState = null;
         this.underlayStackingFailedState = false;
         this.fenceUnderlayDescriptor();
         this.lastInput = null;
@@ -499,6 +549,7 @@ export class GnomeOverlayRenderer {
         }
         this.disconnectAnchor();
         this.hideAll();
+        this.borderRefusalState = null;
         this.underlayStackingFailedState = false;
         this.fenceUnderlayDescriptor();
         this.lastInput = null;
@@ -531,9 +582,32 @@ export class GnomeOverlayRenderer {
         this.destroyedState = true;
     }
 
+    private notifyBorderShownTransition(wasShown: boolean): void {
+        if (wasShown) {
+            return;
+        }
+        try {
+            this.host.onBorderShown?.();
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private notifyBorderHidden(reason: GnomeBorderRefusalReason, wasShown: boolean = this.borderShownState): void {
+        if (!wasShown) {
+            return;
+        }
+        try {
+            this.host.onBorderHidden?.(reason);
+        } catch (error) {
+            void error;
+        }
+    }
+
     private result(): GnomeOverlayAcceptResult {
         return {
             borderShown: this.borderShownState,
+            borderRefusal: this.borderRefusalState,
             underlayShown: this.underlayShownState,
             previewShown: this.previewShownState,
             underlay: this.effectiveUnderlay,
@@ -1145,6 +1219,8 @@ export class GnomeOverlayRenderer {
             // lifecycle markers still resolve the old join. The
             // next accept() clears the fence.
             this.borderTerminalFence = true;
+            this.borderRefusalState = "terminal-fence";
+            this.notifyBorderHidden("terminal-fence");
             this.disconnectAnchor();
             this.hideKind("border");
         };
@@ -1187,6 +1263,8 @@ export class GnomeOverlayRenderer {
         const input = this.lastInput;
         const actor = this.actors.border;
         if (input === null || actor === null) {
+            this.borderRefusalState = actor === null ? "actor-unavailable" : "not-applicable";
+            this.notifyBorderHidden(this.borderRefusalState);
             this.disconnectAnchor();
             this.hideKind("border");
             return;
@@ -1208,35 +1286,54 @@ export class GnomeOverlayRenderer {
             return;
         }
         const border = input.presentation.border;
-        const fail = (): void => {
+        const fail = (reason: GnomeBorderRefusalReason): void => {
+            this.borderRefusalState = reason;
+            this.notifyBorderHidden(reason);
             this.disconnectAnchor();
             this.hideKind("border");
         };
         if (!border.visible || border.subject === null || border.outsets === null) {
-            fail();
+            fail("not-applicable");
             return;
         }
         const subjectJoin = this.currentJoin(border.subject);
-        if (
-            border.subject !== input.presentation.foreground ||
-            subjectJoin === null ||
-            subjectJoin.window !== anchor.window ||
-            subjectJoin.actor !== anchor.actor ||
-            this.windowFullscreen(subjectJoin.window) ||
-            input.suspendedOutput === subjectJoin.out ||
-            this.actorVisibilityState(subjectJoin.actor) === "invisible" ||
-            !this.canPaintBorder(subjectJoin.out)
-        ) {
-            fail();
+        if (border.subject !== input.presentation.foreground) {
+            fail("foreground-mismatch");
+            return;
+        }
+        if (subjectJoin === null
+            || subjectJoin.window !== anchor.window
+            || subjectJoin.actor !== anchor.actor) {
+            fail("join-unavailable");
+            return;
+        }
+        if (this.windowFullscreen(subjectJoin.window)) {
+            fail("subject-fullscreen");
+            return;
+        }
+        if (input.suspendedOutput === subjectJoin.out) {
+            fail("output-suspended");
+            return;
+        }
+        if (this.actorVisibilityState(subjectJoin.actor) === "invisible") {
+            fail("subject-hidden");
+            return;
+        }
+        if (!this.canPaintBorder(subjectJoin.out)) {
+            fail("output-unpaintable");
             return;
         }
         const frame = this.readFrame(subjectJoin.window);
-        if (frame === null || !this.overlayAlive(actor)) {
-            fail();
+        if (frame === null) {
+            fail("frame-unreadable");
+            return;
+        }
+        if (!this.overlayAlive(actor)) {
+            fail("actor-unavailable");
             return;
         }
         if (!this.proveBorderAbove(actor, subjectJoin.actor)) {
-            fail();
+            fail("stacking-failed");
             return;
         }
         const outcome = applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor);
@@ -1245,20 +1342,27 @@ export class GnomeOverlayRenderer {
             // on the live anchor instead of tearing it down. The
             // next frame signal promotes via evaluateBorder above.
             this.borderZeroScaleWait = true;
+            this.borderRefusalState = "zero-scale";
+            this.notifyBorderHidden("zero-scale");
             this.hideKind("border");
         } else if (outcome !== "applied") {
-            fail();
+            fail("geometry-failed");
+        } else {
+            this.borderRefusalState = null;
         }
     }
 
     private evaluateBorder(input: AcceptedInput, mode: "accept" | "restack"): boolean {
-        const fail = (): boolean => {
+        const shownAtEntry = this.borderShownState;
+        const fail = (reason: GnomeBorderRefusalReason): boolean => {
+            this.borderRefusalState = reason;
+            this.notifyBorderHidden(reason, shownAtEntry);
             this.disconnectAnchor();
             this.hideKind("border");
             return false;
         };
         if (mode === "restack" && this.borderTerminalFence) {
-            return fail();
+            return fail("terminal-fence");
         }
         const presentation = input.presentation;
         const border = presentation.border;
@@ -1272,21 +1376,21 @@ export class GnomeOverlayRenderer {
             border.radius === null ||
             border.witness === null
         ) {
-            return fail();
+            return fail("not-applicable");
         }
         if (!validRectTuple(border.outsets) || !validRectTuple(border.witness.frame)) {
-            return fail();
+            return fail("invalid-shape");
         }
         if (finiteNumber(border.width) === null || border.width < 0 || finiteNumber(border.radius) === null || border.radius < 0) {
-            return fail();
+            return fail("invalid-shape");
         }
         // Exact foreground guard: subject, witness, and presentation
         // foreground must name the same live window object + actor.
         if (presentation.foreground.length === 0 || border.subject !== presentation.foreground) {
-            return fail();
+            return fail("foreground-mismatch");
         }
         if (border.witness.win !== border.subject || border.witness.foreground !== presentation.foreground) {
-            return fail();
+            return fail("witness-mismatch");
         }
         // The foreground and subject resolutions for this token
         // must agree on the exact window/actor objects: a join
@@ -1300,12 +1404,20 @@ export class GnomeOverlayRenderer {
         if (foregroundJoin === null
             || subjectJoin === null
             || foregroundJoin.window !== subjectJoin.window
-            || foregroundJoin.actor !== subjectJoin.actor
-            || this.actorVisibilityState(subjectJoin.actor) === "invisible"
-            || this.windowFullscreen(subjectJoin.window)
-            || input.suspendedOutput === subjectJoin.out
-            || !this.canPaintBorder(subjectJoin.out)) {
-            return fail();
+            || foregroundJoin.actor !== subjectJoin.actor) {
+            return fail("join-unavailable");
+        }
+        if (this.actorVisibilityState(subjectJoin.actor) === "invisible") {
+            return fail("subject-hidden");
+        }
+        if (this.windowFullscreen(subjectJoin.window)) {
+            return fail("subject-fullscreen");
+        }
+        if (input.suspendedOutput === subjectJoin.out) {
+            return fail("output-suspended");
+        }
+        if (!this.canPaintBorder(subjectJoin.out)) {
+            return fail("output-unpaintable");
         }
         // The live anchor, if it already names this exact join.
         // Keeping it avoids disconnect/reconnect churn on every
@@ -1325,18 +1437,18 @@ export class GnomeOverlayRenderer {
         // closed and tears the wait down. An explicit accept is
         // new evidence and may re-anchor below.
         if (mode === "restack" && this.borderZeroScaleWait && this.anchor !== null && matchingAnchor === null) {
-            return fail();
+            return fail("anchor-mismatch");
         }
         const frame = this.readFrame(subjectJoin.window);
         if (frame === null) {
-            return fail();
+            return fail("frame-unreadable");
         }
         let borderColor = "";
         try {
             borderColor = this.host.kindStyle?.("border") ?? "";
         } catch (error) {
             void error;
-            return fail();
+            return fail("style-failed");
         }
         const scaleFactor = this.borderStyleScaleFactor();
         const styleKey = this.borderStyleKey(border, borderColor, scaleFactor);
@@ -1363,11 +1475,12 @@ export class GnomeOverlayRenderer {
                         this.host.applyBorderStyle?.(existing, border, scaleFactor);
                     } catch (error) {
                         void error;
-                        return fail();
+                        return fail("style-failed");
                     }
                     this.appliedBorderStyleKey = styleKey;
                 }
                 this.borderZeroScaleWait = false;
+                this.borderRefusalState = null;
                 return true;
             }
             // Placement no longer satisfies (or geometry unproven):
@@ -1380,7 +1493,7 @@ export class GnomeOverlayRenderer {
         this.hideKind("border");
         const actor = this.ensureActor("border");
         if (actor === null) {
-            return fail();
+            return fail("actor-unavailable");
         }
         const outcome = applyBorderGeometry(actor, frame, border.outsets, subjectJoin.actor);
         if (outcome === "zero-scale") {
@@ -1393,14 +1506,16 @@ export class GnomeOverlayRenderer {
             // hideRetired, or destroy tears the anchor (and the
             // wait) down via disconnectAnchor.
             if (matchingAnchor === null && !this.connectAnchor(subjectJoin, border.subject)) {
-                return fail();
+                return fail("anchor-connect-failed");
             }
             this.borderZeroScaleWait = true;
+            this.borderRefusalState = "zero-scale";
+            this.notifyBorderHidden("zero-scale", shownAtEntry);
             this.hideKind("border");
             return false;
         }
         if (outcome !== "applied") {
-            return fail();
+            return fail("geometry-failed");
         }
         // Same reused actor with unchanged style inputs keeps its
         // declaration across subjects and hide/show cycles; a new
@@ -1410,23 +1525,25 @@ export class GnomeOverlayRenderer {
                 this.host.applyBorderStyle?.(actor, border, scaleFactor);
             } catch (error) {
                 void error;
-                return fail();
+                return fail("style-failed");
             }
             this.appliedBorderStyleKey = styleKey;
         }
         if (!this.pinAbove(actor, subjectJoin.actor) || !this.proveBorderAbove(actor, subjectJoin.actor)) {
-            return fail();
+            return fail("stacking-failed");
         }
         if (matchingAnchor === null && !this.connectAnchor(subjectJoin, border.subject)) {
-            return fail();
+            return fail("anchor-connect-failed");
         }
         // Promotion (or a fresh show) ends any zero-scale wait;
         // failures below tear the anchor down via fail(), which
         // clears the wait with it.
         this.borderZeroScaleWait = false;
         if (!this.showKind("border", actor)) {
-            return fail();
+            return fail("show-failed");
         }
+        this.borderRefusalState = null;
+        this.notifyBorderShownTransition(shownAtEntry);
         return true;
     }
 

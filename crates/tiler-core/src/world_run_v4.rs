@@ -948,6 +948,16 @@ impl WorldTransaction<'_> {
                     self.settle_intent_admissions();
                     self.sync_toggle_float_command(dispatched.as_ref());
                     let result = self.world.command_result.take();
+                    if self.diagnostics.is_some()
+                        && let Some(line) = self.command_no_effect_diagnostic_v4(
+                            report,
+                            dispatched.as_ref(),
+                            command_seq,
+                            &result,
+                        )
+                    {
+                        self.emit_diagnostic_info(DiagnosticKind::CommandNoEffect, &line);
+                    }
                     self.finish_command_success_tail_v4(
                         dispatched.as_ref(),
                         command_seq,
@@ -966,6 +976,10 @@ impl WorldTransaction<'_> {
                     self.settle_intent_admissions();
                     self.sync_toggle_float_command(dispatched.as_ref());
                     let result = self.world.command_result.take();
+                    // No no-effect diagnostic here: the redundant-detached
+                    // producers retire superseded view flights before
+                    // returning, so this arm alone cannot prove the
+                    // command changed nothing.
                     self.finish_command_success_tail_v4(
                         dispatched.as_ref(),
                         command_seq,

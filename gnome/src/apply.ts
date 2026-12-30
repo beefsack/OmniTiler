@@ -221,6 +221,7 @@ export function applyWorldReply(
 
 
     const stateSpent = new Set<string>();
+    let frameWritesApplied = 0;
     for (const row of reply.windows) {
         // Sticky fence retirement (KWin world-native-state parity):
         // a listed row publishing no sticky entry at any authority
@@ -559,7 +560,7 @@ export function applyWorldReply(
                 // identical writes forever; the frame lane carries
                 // only actual calls, so no row is fabricated here.
                 if (liveNow.x === target[0] && liveNow.y === target[1] && liveNow.w === target[2] && liveNow.h === target[3]) {
-                    log.debug(`event=frame-already-at-target win=${row.win}`);
+                    log.debug("event=frame-already-at-target");
                     veto = true;
                 }
                 let threw = false;
@@ -606,6 +607,9 @@ export function applyWorldReply(
                     }
                 }
                 if (!veto) {
+                    if (ok) {
+                        frameWritesApplied += 1;
+                    }
                     out.frames.push({
                         win: row.win,
                         target: [target[0], target[1], target[2], target[3]],
@@ -619,8 +623,23 @@ export function applyWorldReply(
                     });
                 }
             } else {
-                log.debug(`event=frame-veto win=${row.win}`);
+                log.debug("event=frame-veto");
             }
+        }
+    }
+
+    // The count names accepted setter writes (move_resize_frame
+    // did not throw), never readback-proved placement. A throwing
+    // debug probe must not abort the apply: skip the line.
+    if (frameWritesApplied > 0) {
+        let frameDebugEnabled = false;
+        try {
+            frameDebugEnabled = log.debugEnabled?.() ?? true;
+        } catch (error) {
+            void error;
+        }
+        if (frameDebugEnabled) {
+            log.debug(`event=frame-setter-writes-accepted count=${frameWritesApplied}`);
         }
     }
 

@@ -359,6 +359,115 @@ describe("extension enable/disable sequencing", () => {
         assert.equal((pagerState.updates[1] as WorldReply["presentation"]).border.visible, true);
     });
 
+    it("M3: border refusal logs once per episode, clears on success and on no applicable border", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const good = visibleBorderPresentation(material.witness);
+        const refusedWarns = (): string[] => state.warns.filter((m) => m.includes("presentation-border-refused"));
+        const refusedDebugs = (): string[] => state.debugs.filter((m) => m.includes("presentation-border-refused"));
+        // Renderer refusal (border valid, renderer does not show it):
+        // the renderer's closed reason threads through the result at
+        // debug level; first refusal logs, the repeat is silent, and
+        // ordinary refusals never warn.
+        renderer.result = { ...renderer.result, borderShown: false, borderRefusal: "output-unpaintable" };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        assert.deepEqual(refusedDebugs(), ["event=presentation-border-refused reason=output-unpaintable"]);
+        assert.deepEqual(refusedWarns(), []);
+        // Success clears the episode: a later refusal logs again.
+        renderer.result = { ...renderer.result, borderShown: true, borderRefusal: null };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        renderer.result = { ...renderer.result, borderShown: false, borderRefusal: "output-unpaintable" };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        assert.equal(refusedDebugs().length, 2);
+        // Witness mismatch is the one refusal that warns (once per
+        // episode, replacing the old duplicate witness warn).
+        renderer.result = { ...renderer.result, borderShown: true, borderRefusal: null };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        const bad = visibleBorderPresentation({ ...material.witness, obs: "999" });
+        adapter.acceptReply(replyShell([], { presentation: bad }));
+        adapter.acceptReply(replyShell([], { presentation: bad }));
+        assert.deepEqual(refusedWarns(), ["event=presentation-border-refused reason=witness-mismatch"]);
+        assert.deepEqual(state.warns.filter((m) => m.includes("witness-mismatch-hidden")), []);
+        // No applicable window (border not visible) clears too.
+        const hidden = { ...good, border: { ...good.border, visible: false } };
+        adapter.acceptReply(replyShell([], { presentation: hidden }));
+        adapter.acceptReply(replyShell([], { presentation: bad }));
+        assert.equal(refusedWarns().length, 2);
+        // Single-slot semantics: a reason transition replaces the
+        // episode, so alternating determining checks each log once
+        // (at debug level).
+        renderer.result = { ...renderer.result, borderShown: false, borderRefusal: "subject-hidden" };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        renderer.result = { ...renderer.result, borderShown: false, borderRefusal: "output-unpaintable" };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        assert.deepEqual(refusedDebugs().at(-2), "event=presentation-border-refused reason=subject-hidden");
+        assert.deepEqual(refusedDebugs().at(-1), "event=presentation-border-refused reason=output-unpaintable");
+        assert.equal(refusedWarns().length, 2);
+        // Redaction: no line names the native window id.
+        for (const line of [...refusedWarns(), ...refusedDebugs()]) {
+            assert.ok(!line.includes("71"), `border refusal leaked window id: ${line}`);
+        }
+    });
+
+    it("M3: frame-signal refusal with no intervening capture logs once through the episode", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        const good = visibleBorderPresentation(material.witness);
+        renderer.result = { ...renderer.result, borderShown: true, borderRefusal: null };
+        adapter.acceptReply(replyShell([], { presentation: good }));
+        const refusedWarns = (): string[] => state.warns.filter((m) => m.includes("presentation-border-refused"));
+        const refusedDebugs = (): string[] => state.debugs.filter((m) => m.includes("presentation-border-refused"));
+        assert.deepEqual(refusedWarns(), []);
+        assert.deepEqual(refusedDebugs(), []);
+        // No intervening capture: the renderer reports the shown
+        // border's disappearance directly at debug level; repeats
+        // stay silent and ordinary events never warn.
+        renderer.host?.onBorderHidden?.("subject-fullscreen");
+        renderer.host?.onBorderHidden?.("subject-fullscreen");
+        assert.deepEqual(refusedDebugs(), ["event=presentation-border-refused reason=subject-fullscreen"]);
+        assert.deepEqual(refusedWarns(), []);
+        // Zero-scale is filtered on every path: a transient
+        // animation collapse never logs, even as a disappearance.
+        renderer.host?.onBorderHidden?.("zero-scale");
+        assert.deepEqual(refusedDebugs(), ["event=presentation-border-refused reason=subject-fullscreen"]);
+        // Frame-signal promotion success clears the episode, so the
+        // next identical refusal logs again (no intervening capture).
+        renderer.host?.onBorderShown?.();
+        renderer.host?.onBorderHidden?.("subject-fullscreen");
+        assert.equal(refusedDebugs().filter((m) => m.includes("reason=subject-fullscreen")).length, 2);
+        assert.deepEqual(refusedWarns(), []);
+    });
+
+    it("M3: restyle refusal of a previously applicable border logs its reason once", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        renderer.result = { ...renderer.result, borderShown: true, borderRefusal: null };
+        adapter.acceptReply(replyShell([], { presentation: visibleBorderPresentation(material.witness) }));
+        assert.deepEqual(state.warns.filter((m) => m.includes("presentation-border-refused")), []);
+        // Restyle now refuses the retained, previously applicable border.
+        renderer.result = { ...renderer.result, borderShown: false, borderRefusal: "restyle-failed" };
+        adapter.restyleAppearance();
+        adapter.restyleAppearance();
+        assert.deepEqual(
+            state.debugs.filter((m) => m.includes("presentation-border-refused")),
+            ["event=presentation-border-refused reason=restyle-failed"],
+        );
+        assert.deepEqual(state.warns.filter((m) => m.includes("presentation-border-refused")), []);
+    });
+
     it("M3: accepted presentation projects to both pager surfaces; teardown disposes both independently", () => {
         const { adapter, pagerState, stripState, state } = makeAdapterHarness();
         const manager = new FakeManager(1);

@@ -29,6 +29,7 @@ use crate::connection::{
 use crate::directional::{OutputId, WindowId};
 use crate::ids::{CorrelationId, OwnerId};
 use crate::session::DomainKey;
+use crate::world_diagnostics::{DiagnosticKind, DiagnosticSink, diag_id, emit_refusal};
 use crate::world_engine::{WorldEngine, WorldState};
 use crate::world_report::{
     AttemptOutcome, PresentationRowV4, StateProperty, TransferKind, WorldReportV4,
@@ -1023,6 +1024,7 @@ impl WorldEngine {
         &mut self,
         effective: &WorldReportV4,
         has_commands: bool,
+        mut diagnostics: Option<&mut dyn DiagnosticSink>,
     ) -> Result<(bool, Vec<WindowId>), (&'static str, &'static str)> {
         let unavailable = (KIND_LIFECYCLE_UNAVAILABLE, MSG_LIFECYCLE_UNAVAILABLE);
         let failed = (KIND_RESUME_PROOF_FAILED, MSG_RESUME_PROOF_FAILED);
@@ -1042,42 +1044,64 @@ impl WorldEngine {
                 {
                     return Err(unavailable);
                 }
-                if self.verify_proof(effective).is_ok() {
-                    // Proof-verified absent retained lifetimes become
-                    // ordinary closes at adoption (the clear close
-                    // lane): without this, a lifetime already
-                    // minimized at lock would keep its restore slot
-                    // and publish a minimized-hold row forever, since
-                    // absence alone must never infer closure for
-                    // minimized slots or transfers. Held rows are
-                    // unknown, not closed, so they stay out.
-                    let absent = self
-                        .retention
-                        .proof
-                        .as_ref()
-                        .map(|proof| {
-                            proof
-                                .snapshot
-                                .homes
-                                .keys()
-                                .chain(proof.snapshot.pinned.keys())
-                                .filter(|id| {
-                                    !effective.windows.iter().any(|fact| &fact.window == *id)
-                                        && !effective.closed.contains(*id)
-                                        && !effective
-                                            .held_windows
-                                            .iter()
-                                            .any(|held| &held.window == *id)
-                                })
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Ok((true, absent))
-                } else {
-                    self.retention.phase = RetentionPhase::ProofSealed;
-                    self.retention.proof = None;
-                    Err(failed)
+                match self.verify_proof(effective) {
+                    Ok(()) => {
+                        // Proof-verified absent retained lifetimes become
+                        // ordinary closes at adoption (the clear close
+                        // lane): without this, a lifetime already
+                        // minimized at lock would keep its restore slot
+                        // and publish a minimized-hold row forever, since
+                        // absence alone must never infer closure for
+                        // minimized slots or transfers. Held rows are
+                        // unknown, not closed, so they stay out.
+                        let absent = self
+                            .retention
+                            .proof
+                            .as_ref()
+                            .map(|proof| {
+                                proof
+                                    .snapshot
+                                    .homes
+                                    .keys()
+                                    .chain(proof.snapshot.pinned.keys())
+                                    .filter(|id| {
+                                        !effective.windows.iter().any(|fact| &fact.window == *id)
+                                            && !effective.closed.contains(*id)
+                                            && !effective
+                                                .held_windows
+                                                .iter()
+                                                .any(|held| &held.window == *id)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok((true, absent))
+                    }
+                    Err(reason) => {
+                        // Seal first, exactly as before: the proof
+                        // outcome never depends on a log sink. Only then
+                        // emit the one diagnostic a fresh handshake must
+                        // explain: exact closed reason, no window,
+                        // native, or output ids. Sealed retries below
+                        // never re-log (the slot already sealed here).
+                        self.retention.phase = RetentionPhase::ProofSealed;
+                        self.retention.proof = None;
+                        if diagnostics.is_some() {
+                            let line = format!(
+                                "omnitiler:resume-proof-refused req={} reqseq={} reason={}",
+                                diag_id(&effective.request_id),
+                                effective.request_seq,
+                                reason,
+                            );
+                            emit_refusal(
+                                diagnostics.take(),
+                                DiagnosticKind::ResumeProofRefused,
+                                &line,
+                            );
+                        }
+                        Err(failed)
+                    }
                 }
             }
         }
@@ -1142,38 +1166,55 @@ impl WorldEngine {
     /// the single static workspace (a former primary) fails closed:
     /// output identity alone cannot prove which logical workspace
     /// holds a window there.
-    fn verify_proof(&self, report: &WorldReportV4) -> Result<(), ()> {
-        let proof = self.retention.proof.as_ref().ok_or(())?;
+    fn verify_proof(&self, report: &WorldReportV4) -> Result<(), &'static str> {
+        let proof = self.retention.proof.as_ref().ok_or("proof-slot-missing")?;
         let snapshot = &proof.snapshot;
-        if !report.inventory_complete
-            || report.gesture_barrier
-            || report.gesture.is_some()
-            || !report.held_screens.is_empty()
+        // Coherent-proof head gate, split so the sealing diagnostic
+        // names the exact closed reason. Old-binding
+        // feedback/delivery lanes never belong to a proof: a spent warp
+        // retires only a live pending warp, a focus interval
+        // adjudicates close-focus/cut floats, and intent records ingest
+        // into the intent model. Retirement cleared their authorities
+        // at suspend, so any presence here is contradictory evidence
+        // and seals rather than consuming.
+        if !report.inventory_complete {
+            return Err("incomplete-inventory");
+        }
+        if report.gesture_barrier || report.gesture.is_some() {
+            return Err("gesture-active");
+        }
+        if !report.held_screens.is_empty()
             || !report.held_windows.is_empty()
             || !report.held_native.is_empty()
             || !report.held_attempts.is_empty()
-            || !report.frames.is_empty()
+        {
+            return Err("held-evidence");
+        }
+        if !report.frames.is_empty()
             || !report.member_attempts.is_empty()
             || !report.view_attempts.is_empty()
             || !report.creation_attempts.is_empty()
             || !report.state_attempts.is_empty()
             || !report.visibility_attempts.is_empty()
             || !report.focus_feedback.is_empty()
-            // Old-binding feedback/delivery lanes never belong to a
-            // proof: a spent warp retires only a live pending warp, a
-            // focus interval adjudicates close-focus/cut floats, and
-            // intent records ingest into the intent model. Retirement
-            // cleared their authorities at suspend, so any presence here
-            // is contradictory evidence and seals rather than consuming.
-            || report.warp_spent.is_some()
+        {
+            return Err("attempt-or-feedback-lanes");
+        }
+        if report.warp_spent.is_some()
             || report.focus_changes.is_some()
             || !report.intent_records.is_empty()
             || matches!(report.presentation, PresentationRowV4::Held(_))
-            || !screens_usable(report)
         {
-            return Err(());
+            return Err("contradictory-feedback-lanes");
         }
-        let caps = self.connection.capabilities.as_ref().ok_or(())?;
+        if !screens_usable(report) {
+            return Err("screens-unusable");
+        }
+        let caps = self
+            .connection
+            .capabilities
+            .as_ref()
+            .ok_or("capabilities-missing")?;
         let screen_outputs: BTreeSet<&OutputId> =
             report.screens.iter().map(|screen| &screen.output).collect();
         if screen_outputs.len() != snapshot.orders.len()
@@ -1181,7 +1222,7 @@ impl WorldEngine {
                 .iter()
                 .all(|out| snapshot.orders.contains_key(*out))
         {
-            return Err(());
+            return Err("output-set-mismatch");
         }
         // Same proved primary across lock (primary-only only): any
         // primary change, or an undesignated/held primary on the
@@ -1191,7 +1232,7 @@ impl WorldEngine {
         if primary_only
             && proved_primary_output(caps, report).as_ref() != snapshot.primary_output.as_ref()
         {
-            return Err(());
+            return Err("primary-mismatch");
         }
         // Proved single-workspace static secondaries: every
         // non-primary output whose retained ring is exactly its one
@@ -1210,7 +1251,7 @@ impl WorldEngine {
                     .filter(|domain| &domain.output == output)
                     .count();
                 if ring_len != 1 {
-                    return Err(());
+                    return Err("static-secondary-ring");
                 }
                 static_secondaries.insert(output);
             }
@@ -1221,12 +1262,12 @@ impl WorldEngine {
                 || fresh_orders.contains_key(&row.output)
                 || !unique_ids(&row.native_order)
             {
-                return Err(());
+                return Err("native-row-invalid");
             }
             fresh_orders.insert(row.output.clone(), row.native_order.clone());
         }
         if fresh_orders.len() != snapshot.orders.len() {
-            return Err(());
+            return Err("native-row-count");
         }
         // Exact granted echo, independently rechecked: the fresh physical
         // order must reproduce the granted roster verbatim (count and
@@ -1234,11 +1275,11 @@ impl WorldEngine {
         // Equal lengths, or a positional zip over arbitrary reminted ids,
         // never establish identity: count equality does not establish
         // workspace identity, and a reordered equal-count roster seals.
-        let fresh_physical =
-            physical_order(caps, &fresh_orders, report.primary_output.as_ref()).ok_or(())?;
+        let fresh_physical = physical_order(caps, &fresh_orders, report.primary_output.as_ref())
+            .ok_or("roster-unreadable")?;
         if fresh_physical != snapshot.physical_order || fresh_physical.len() != proof.physical_count
         {
-            return Err(());
+            return Err("roster-mismatch");
         }
         for (output, retained_order) in &snapshot.orders {
             if static_secondaries.contains(output) {
@@ -1252,12 +1293,12 @@ impl WorldEngine {
                     .get(output)
                     .is_some_and(|fresh| fresh.len() > 1)
                 {
-                    return Err(());
+                    return Err("static-secondary-roster");
                 }
                 continue;
             }
             if fresh_orders.get(output) != Some(retained_order) {
-                return Err(());
+                return Err("output-order-mismatch");
             }
         }
         // Built-once indexes (no per-window scans): per-output
@@ -1280,7 +1321,7 @@ impl WorldEngine {
         let mut expected_native: BTreeMap<(&str, &str), &str> = BTreeMap::new();
         for ((output, native), logical) in &snapshot.native_map {
             if !retained_ordinal.contains_key(&(output.as_str(), native.as_str())) {
-                return Err(());
+                return Err("retained-binding-unresolvable");
             }
             expected_native.insert((output.as_str(), logical.as_str()), native.as_str());
         }
@@ -1288,7 +1329,7 @@ impl WorldEngine {
         let mut facts: BTreeMap<&WindowId, &crate::world_report::WindowFact> = BTreeMap::new();
         for fact in &report.windows {
             if facts.insert(&fact.window, fact).is_some() {
-                return Err(());
+                return Err("duplicate-window");
             }
         }
         // Retained lifetimes absent from the coherent complete proof
@@ -1301,7 +1342,7 @@ impl WorldEngine {
                 continue;
             };
             if fact.output.as_ref() != Some(&home.output) {
-                return Err(());
+                return Err("home-output-mismatch");
             }
             if static_secondaries.contains(&home.output) {
                 // Output-identity proof only: exact stable ID (the
@@ -1316,15 +1357,18 @@ impl WorldEngine {
                 // retained semantic sticky intent (`sticky: null` is
                 // the ordinary unobservable pin there and is
                 // admissible).
-                let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
+                let fresh_native = fact
+                    .native_workspace
+                    .as_deref()
+                    .ok_or("native-unreadable")?;
                 if !fresh_orders
                     .get(&home.output)
                     .is_some_and(|order| order.iter().any(|native| native == fresh_native))
                 {
-                    return Err(());
+                    return Err("static-secondary-native");
                 }
                 if fact.sticky == Some(true) && !snapshot.semantic_sticky.contains(window) {
-                    return Err(());
+                    return Err("sticky-mismatch");
                 }
                 continue;
             }
@@ -1344,7 +1388,7 @@ impl WorldEngine {
                 match snapshot.sticky.get(window) {
                     Some(&Some(expected_sticky)) => {
                         if fact.sticky != Some(expected_sticky) {
-                            return Err(());
+                            return Err("sticky-mismatch");
                         }
                         if expected_sticky {
                             // Pinned at capture and still pinned: the model
@@ -1357,20 +1401,23 @@ impl WorldEngine {
                             // workspace, and none is needed: the
                             // workspace rebinds by ordinal regardless.
                             if fact.native_workspace.as_deref().is_none() {
-                                return Err(());
+                                return Err("native-unreadable");
                             }
                             continue;
                         }
                     }
-                    Some(None) => return Err(()),
+                    Some(None) => return Err("sticky-unreadable"),
                     None => {
                         if fact.sticky != Some(false) {
-                            return Err(());
+                            return Err("sticky-mismatch");
                         }
                     }
                 }
             }
-            let fresh_native = fact.native_workspace.as_deref().ok_or(())?;
+            let fresh_native = fact
+                .native_workspace
+                .as_deref()
+                .ok_or("native-unreadable")?;
             // Indexed expected-native resolution, then an independent
             // ordinal recheck: the fact must name the expected granted
             // token, sitting at the retained ordinal in the fresh order.
@@ -1380,20 +1427,20 @@ impl WorldEngine {
             let expected = expected_native
                 .get(&(home.output.0.as_str(), home.workspace.0.as_str()))
                 .copied()
-                .ok_or(())?;
+                .ok_or("expected-native-missing")?;
             let retained_position = retained_ordinal
                 .get(&(home.output.0.as_str(), expected))
                 .copied()
-                .ok_or(())?;
+                .ok_or("retained-position-missing")?;
             if fresh_native != expected {
-                return Err(());
+                return Err("home-native-mismatch");
             }
             let fresh_position = fresh_ordinal
                 .get(&(home.output.0.as_str(), fresh_native))
                 .copied()
-                .ok_or(())?;
+                .ok_or("fresh-position-missing")?;
             if fresh_position != retained_position {
-                return Err(());
+                return Err("fresh-position-mismatch");
             }
         }
         // Externally pinned lifetimes with no model home prove by
@@ -1407,16 +1454,16 @@ impl WorldEngine {
                 continue;
             };
             if fact.output.as_ref() != Some(output) || fact.sticky != Some(true) {
-                return Err(());
+                return Err("pinned-mismatch");
             }
             if fact.native_workspace.as_deref().is_none() {
-                return Err(());
+                return Err("native-unreadable");
             }
         }
         // Births during suspension cannot be homed from retained truth.
         for window in facts.keys() {
             if !snapshot.homes.contains_key(*window) && !snapshot.pinned.contains_key(*window) {
-                return Err(());
+                return Err("birth-window");
             }
         }
         // Exact echo verified: the fresh tokens ARE the granted wire

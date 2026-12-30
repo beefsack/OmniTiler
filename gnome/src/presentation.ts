@@ -704,6 +704,14 @@ export class GnomePresentationAdapter {
     private lastResult: GnomeOverlayAcceptResult | null = null;
     private suspendedOutput: string | null = null;
     private underlayDiagEpisode = false;
+    // First determining border refusal per focused-window/reason
+    // episode, for comparison only (never logged): repeats stay
+    // silent until success, no applicable border, or teardown
+    // clears it. Subject ids are held solely to key the episode.
+    // Single slot by design: a reason transition replaces the
+    // episode and logs again, since a different determining check
+    // is a new first refusal, not a repeat of the old one.
+    private borderRefusalEpisode: { readonly subject: string; readonly reason: string } | null = null;
     // Style strings memoised per resolved appearance object:
     // the host returns the same object until a stored-change
     // signal refreshes it, so accept/restack evaluations reuse
@@ -793,6 +801,21 @@ export class GnomePresentationAdapter {
                 return null;
             },
             previewEnabled: (): boolean => this.currentAppearance().dragPreviewEnabled,
+            onBorderHidden: (reason): void => {
+                if (this.disposed || reason === "zero-scale") {
+                    return;
+                }
+                const border = this.lastPresentation?.border;
+                if (border === undefined || !border.visible) {
+                    return;
+                }
+                this.noteBorderRefusal(border.subject, reason);
+            },
+            onBorderShown: (): void => {
+                if (!this.disposed) {
+                    this.clearBorderRefusal();
+                }
+            },
         };
         this.renderer = options.createRenderer !== undefined
             ? options.createRenderer(host)
@@ -891,12 +914,19 @@ export class GnomePresentationAdapter {
             }
         }
         let effectiveBorder = presentation.border;
+        let preRefusal: string | null = null;
         if (presentation.border.visible && structuralMismatch) {
+            preRefusal = "structural";
             effectiveBorder = { ...presentation.border, visible: false };
         } else if (presentation.border.visible
             && !witnessReceiptMatches(this.pendingWitness, presentation.border.witness)) {
-            this.port.log.warn("event=presentation-border-witness-mismatch-hidden");
+            preRefusal = "witness-mismatch";
             effectiveBorder = { ...presentation.border, visible: false };
+        }
+        if (preRefusal !== null) {
+            this.noteBorderRefusal(presentation.border.subject, preRefusal);
+        } else if (!presentation.border.visible || presentation.border.subject === null) {
+            this.clearBorderRefusal();
         }
         const effectiveUnderlay: WorldPresentationUnderlay = structuralMismatch
             ? { status: "hidden", reason: "suspended", baseRev: null }
@@ -930,11 +960,50 @@ export class GnomePresentationAdapter {
             return null;
         }
         this.lastResult = result;
+        if (preRefusal === null && effectiveBorder.visible && effectiveBorder.subject !== null) {
+            if (result.borderShown) {
+                this.clearBorderRefusal();
+            } else if (result.borderRefusal !== "zero-scale") {
+                // Zero-scale is a transient animation wait on a
+                // live anchor, not a refusal: the next frame
+                // signal re-proves or refuses for a real reason.
+                this.noteBorderRefusal(effectiveBorder.subject, result.borderRefusal ?? "renderer-refused");
+            }
+        }
         this.observeUnderlay(result, effectiveUnderlay);
         if (!structuralMismatch) {
             this.projectPager(presentation);
         }
         return result;
+    }
+
+    private noteBorderRefusal(subject: string | null, reason: string): void {
+        if (subject === null || subject.length === 0) {
+            return;
+        }
+        const episode = this.borderRefusalEpisode;
+        if (episode !== null && episode.subject === subject && episode.reason === reason) {
+            return;
+        }
+        this.borderRefusalEpisode = { subject, reason };
+        try {
+            // Ordinary desktop events (fullscreen entry, focused
+            // close, animation waits) are expected refusals: debug
+            // only. A witness mismatch means the border almost
+            // painted on stale evidence - the one warn.
+            const line = `event=presentation-border-refused reason=${reason}`;
+            if (reason === "witness-mismatch") {
+                this.port.log.warn(line);
+            } else {
+                this.port.log.debug(line);
+            }
+        } catch (error) {
+            void error;
+        }
+    }
+
+    private clearBorderRefusal(): void {
+        this.borderRefusalEpisode = null;
     }
 
     // Stored appearance changed: repaint resolved colours in
@@ -976,6 +1045,13 @@ export class GnomePresentationAdapter {
             return;
         }
         this.lastResult = result;
+        if (this.lastPresentation.border.visible && this.lastPresentation.border.subject !== null) {
+            if (result.borderShown) {
+                this.clearBorderRefusal();
+            } else if (result.borderRefusal !== "zero-scale") {
+                this.noteBorderRefusal(this.lastPresentation.border.subject, result.borderRefusal ?? "renderer-refused");
+            }
+        }
         this.observeUnderlay(result, this.lastPresentation.underlay);
     }
 
@@ -1017,6 +1093,13 @@ export class GnomePresentationAdapter {
             return null;
         }
         this.lastResult = result;
+        if (this.lastPresentation.border.visible && result.borderShown) {
+            this.clearBorderRefusal();
+        } else if (this.lastPresentation.border.visible && !result.borderShown && result.borderRefusal !== "zero-scale") {
+            this.noteBorderRefusal(this.lastPresentation.border.subject, result.borderRefusal ?? "renderer-refused");
+        } else if (!this.lastPresentation.border.visible) {
+            this.clearBorderRefusal();
+        }
         this.observeUnderlay(result, this.lastPresentation.underlay);
         return result;
     }
@@ -1128,6 +1211,11 @@ export class GnomePresentationAdapter {
             return null;
         }
         this.lastResult = result;
+        if (borderRetired && retained.border.visible) {
+            this.noteBorderRefusal(retained.border.subject, "fullscreen-retired");
+        } else if (result.borderShown) {
+            this.clearBorderRefusal();
+        }
         this.observeUnderlay(result, retained.underlay);
         return result;
     }
@@ -1171,6 +1259,7 @@ export class GnomePresentationAdapter {
         this.pendingStructural = null;
         this.suspendedOutput = null;
         this.underlayDiagEpisode = false;
+        this.clearBorderRefusal();
     }
 
     // Generation loss (session lost, settings rebind, bind
@@ -1227,6 +1316,7 @@ export class GnomePresentationAdapter {
         this.lastResult = null;
         this.pendingWitness = null;
         this.suspendedOutput = null;
+        this.clearBorderRefusal();
     }
 
     // Pager-strip precedent: one "changed" subscription, silent

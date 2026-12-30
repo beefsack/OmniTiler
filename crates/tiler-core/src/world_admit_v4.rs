@@ -536,17 +536,20 @@ impl WorldEngine {
         // verifies the commandless first capture before replay or any
         // adoption. Envelope, capability, size, and syntax refusals
         // above never reach here, so they never consume the proof slot.
-        let (proof_verified, proof_closes) =
-            match self.retention_gate(effective, report.command.is_some() || !queued.is_empty()) {
-                Ok(gate) => gate,
-                Err((kind, message)) => {
-                    return Ok(rejected_transition(
-                        kind,
-                        message,
-                        not_run_dispositions(report, queued),
-                    ));
-                }
-            };
+        let (proof_verified, proof_closes) = match self.retention_gate(
+            effective,
+            report.command.is_some() || !queued.is_empty(),
+            reborrow_sink(&mut diagnostics),
+        ) {
+            Ok(gate) => gate,
+            Err((kind, message)) => {
+                return Ok(rejected_transition(
+                    kind,
+                    message,
+                    not_run_dispositions(report, queued),
+                ));
+            }
+        };
         // Proof-verified absent retained lifetimes ride the ordinary
         // close lane at adoption: add them to the internal effective
         // copy only. The original report - digest and replay equality

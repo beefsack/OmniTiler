@@ -14,7 +14,7 @@ import { GnomePresentationAdapter, type OverlayRendererLike, type PresentationAd
 import { GNOME_SHORTCUT_CATALOG, gnomeShortcutKeyForToken } from "../../src/shortcuts";
 import type { ActiveGrabFacts } from "../../src/input";
 import { FALLBACK_APPEARANCE, type GnomeAppearance } from "../../src/appearance";
-import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
+import type { GnomeOverlayAcceptInput, GnomeOverlayAcceptResult, GnomeOverlayHost, GnomeOverlayKind, LiveWindowJoin } from "../../src/overlays";
 import type { GnomeTopBarPager } from "../../src/pager";
 import type { GnomePagerStrip } from "../../src/pager-strip";
 import { parseWorldReply, type WorldReply } from "../../../ts/world-client/src/index";
@@ -602,6 +602,7 @@ export const emptyRetained = { frames: [], members: [], views: [], states: [], c
 // --- M3 presentation adapter (unit) ---
 
 export class FakeOverlayRenderer implements OverlayRendererLike {
+    host: GnomeOverlayHost | null = null;
     readonly accepts: GnomeOverlayAcceptInput[] = [];
     result: GnomeOverlayAcceptResult = {
         borderShown: false,
@@ -756,7 +757,10 @@ export function makeAdapterHarness(): {
         log: logger,
     };
     const adapter = new GnomePresentationAdapter(port, pager, {
-        createRenderer: (): OverlayRendererLike => renderer,
+        createRenderer: (host: GnomeOverlayHost): OverlayRendererLike => {
+            renderer.host = host;
+            return renderer;
+        },
         strip,
     });
     return { adapter, renderer, state, pagerState, stripState };

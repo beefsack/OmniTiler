@@ -12,8 +12,10 @@ import assert from "node:assert/strict";
 import Gio from "gi://Gio";
 import Meta from "gi://Meta";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
+import { GnomeHiddenActivation } from "../src/activation";
 import { applyWorldReply, type ApplyHost } from "../src/apply";
-import { nextEmittedTracking, submitPagerWorkspaceSelection } from "../src/capture-loop";
+import { GNOME_SHORTCUT_TOKENS } from "../src/shortcuts";
+import { nextEmittedTracking, submitInlineCommand, submitPagerWorkspaceSelection } from "../src/capture-loop";
 import { boundLogicalWorkspaceId, publishWorkspaceBindings } from "../src/workspace-bindings";
 import { compatUnmaximize, listWorkspaces, readMaximized, readMaximizedFlags } from "../src/compat";
 import { parseDisplayConfigMonitors } from "../src/display-config";
@@ -27,7 +29,7 @@ import type { RuntimeState } from "../src/runtime-state";
 import { __completeNextPlannerCall } from "./gjs/Gio";
 import { __flushGlue } from "./gjs/GLib";
 import { overview as overviewFake, __resetMain, layoutManager } from "./gjs/main";
-import type { WorldAfterShown, WorldReply } from "../../ts/world-client/src/index";
+import { cmdFocus, type WorldAfterShown, type WorldReply } from "../../ts/world-client/src/index";
 import { FakeDisplay, FakeManager, FakeMonitorManager, FakeWindow, FakeWorkspace, applyHost, observedFact, readyConfig, replyShell, shellHost } from "./support/shell-fakes";
 import { acceptCapture, bootToCreation, cleanGlobal, creationReply, fakeSettings, flushMicrotasks, installFakeGlobal, pendingPlannerBody } from "./support/shell-harness";
 import { gjsFake } from "./gjs/state";
@@ -214,7 +216,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, overview: true, scope: [] }), reply, observed, false);
@@ -231,7 +233,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, overview: null, scope: [] }), reply, observed, false);
@@ -248,7 +250,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const host: ApplyHost = {
@@ -313,7 +315,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "31", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
@@ -338,7 +340,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "32", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, observed, false);
@@ -387,7 +389,7 @@ describe("apply fences", () => {
         const tileRow = (state: WorldReply["windows"][number]["state"]): WorldReply["windows"][number] => ({
             win: "2", out: "o0", ws: "ws-a", alloc: [tile.x, tile.y, tile.w, tile.h], frame: [tile.x, tile.y, tile.w, tile.h],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state,
         });
         const host = applyHost({ windows, focused: null, scope: [] });
@@ -445,7 +447,7 @@ describe("apply fences", () => {
             const reply = replyShell([{
                 win: String(seq), out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
                 frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
                 visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
             }]);
             const outcome = applyWorldReply(
@@ -473,7 +475,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "93", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(
@@ -500,7 +502,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "33", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { kind: "window", id: "fx-1", target: "33", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1", afterShown: null },
@@ -1303,7 +1305,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "37", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { kind: "window", id: "fx-hover", target: "37", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
@@ -1329,7 +1331,7 @@ describe("apply fences", () => {
         const provedReply = replyShell([{
             win: "38", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { kind: "window", id: "fx-proved", target: "38", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
@@ -1346,7 +1348,7 @@ describe("apply fences", () => {
         const throwingReply = replyShell([{
             win: "39", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { kind: "window", id: "fx-throw", target: "39", rev: "1", cause: "focus-follows-cursor", out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null },
@@ -1368,7 +1370,7 @@ describe("apply fences", () => {
         const explicitReply = replyShell([{
             win: "40", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { kind: "window", id: "fx-explicit", target: "40", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "7", afterShown: null },
@@ -1538,7 +1540,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "41", out: "o0", ws: "ws-a", alloc: null, frame: [10, 10, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({
@@ -1556,7 +1558,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
@@ -1572,7 +1574,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "maximized", value: true, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
@@ -1589,7 +1591,7 @@ describe("apply fences", () => {
             const reply = replyShell([{
                 win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
                 frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
                 visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
                 state: [{ property: "sticky", value, auth: "controlled", reason: "", cmdSeq: null }],
             }]);
@@ -1620,7 +1622,7 @@ describe("apply fences", () => {
             const reply = replyShell([{
                 win: "42", out: "o0", ws: "ws-a", alloc: null, frame: [0, 0, 200, 200],
                 frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-                frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+                frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
                 visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
                 state: [{ property: "sticky", value, auth: "controlled", reason: "", cmdSeq: null }],
             }]);
@@ -1653,7 +1655,7 @@ describe("apply fences", () => {
         const stateReply = (state: WorldReply["windows"][number]["state"]) => replyShell([{
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state,
         }]);
@@ -1703,7 +1705,7 @@ describe("apply fences", () => {
         const stateReply = (state: WorldReply["windows"][number]["state"]) => replyShell([{
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state,
         }]);
@@ -1735,7 +1737,7 @@ describe("apply fences", () => {
         const stateReply = (state: WorldReply["windows"][number]["state"]) => replyShell([{
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state,
         }]);
@@ -1773,7 +1775,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "42", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "fullscreen", value: false, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
@@ -1790,7 +1792,7 @@ describe("apply fences", () => {
         const row: WorldReply["windows"][number] = {
             win: "43", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const observed = new Map([["43", observedFact("43", { x: 0, y: 0, w: 100, h: 100 }, true)]]);
@@ -1815,7 +1817,7 @@ describe("apply fences", () => {
         const row: WorldReply["windows"][number] = {
             win: "43", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const observed = new Map([["43", observedFact("43", { x: 0, y: 0, w: 100, h: 100 })]]);
@@ -2234,7 +2236,7 @@ describe("apply fences", () => {
         const frameRow = (win: string): WorldReply["windows"][number] => ({
             win, out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         });
         const reply = replyShell([frameRow("41"), frameRow("42")]);
@@ -2286,7 +2288,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "37", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: [] }), reply, new Map([["37", observedFact("37", { x: 50, y: 50, w: 200, h: 200 })]]), false);
@@ -2300,7 +2302,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "65", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const outcome = applyWorldReply(applyHost({ windows, focused: null, scope: ["App"] }), reply, new Map([["65", observedFact("65", { x: 50, y: 50, w: 200, h: 200 })]]), false);
@@ -2317,7 +2319,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "38", out: "o0", ws: "ws-a", alloc: null, frame: [9, 9, 300, 300],
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const,
             state: [{ property: "maximized", value: false, auth: "controlled", reason: "", cmdSeq: null }],
         }]);
@@ -2335,7 +2337,7 @@ describe("apply fences", () => {
         const reply = replyShell([{
             win: "39", out: "o0", ws: "ws-a", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }], {
             focusRequest: { kind: "window", id: "fx-2", target: "39", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "1",
@@ -2984,7 +2986,7 @@ describe("follow send view actuation", () => {
         const moverRow: WorldReply["windows"][number] = {
             win: "50", out: "o-A", ws: "ws-a2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([moverRow], {
@@ -3583,7 +3585,7 @@ describe("follow send view actuation", () => {
         const row: WorldReply["windows"][number] = {
             win: "50", out: "o-B", ws: "ws-b1", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([row], {
@@ -3631,7 +3633,7 @@ describe("follow send view actuation", () => {
         const row: WorldReply["windows"][number] = {
             win: "50", out: "o-B", ws: "ws-b1", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const replyFor = (bind: string) => replyShell([row], {
@@ -3694,7 +3696,7 @@ describe("follow send view actuation", () => {
         const row: WorldReply["windows"][number] = {
             win: "50", out: "o-B", ws: "ws-b2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([row], {
@@ -3767,7 +3769,7 @@ describe("follow send view actuation", () => {
         const row: WorldReply["windows"][number] = {
             win: "50", out: "o-B", ws: "ws-b2", alloc: null, frame: null,
             frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         };
         const reply = replyShell([row], {
@@ -3824,6 +3826,146 @@ describe("capabilities and logging", () => {
         enabled = true;
         log.debug("now shown");
         assert.deepEqual(lines, ["[omnitiler] shown", "[omnitiler] debug: now shown"]);
+    });
+
+    it("logs one debug frame-write count per apply and no native window id on frame lines", () => {
+        const lines: string[] = [];
+        const log = createOmnitilerLogger({ debugLogging: (): boolean => true, emit: (l: string): void => { lines.push(l); } });
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(30, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["30", win]]);
+        const row = {
+            win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200] as [number, number, number, number],
+            frame_auth: "controlled" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        };
+        const host: ApplyHost = { ...applyHost({ windows, focused: null, scope: [] }), log };
+        const outcome = applyWorldReply(host, replyShell([row]), new Map([["30", observedFact("30", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(win.moveCalls.length, 1);
+        assert.equal(outcome.frames.length, 1);
+        assert.deepEqual(lines.filter((l) => l.includes("frame-setter-writes-accepted")), ["[omnitiler] debug: event=frame-setter-writes-accepted count=1"]);
+        // Second apply at target: already-at-target line, no count, and
+        // no frame diagnostic line anywhere names the native window id.
+        const before = lines.length;
+        applyWorldReply(host, replyShell([row]), new Map([["30", observedFact("30", { x: 50, y: 50, w: 200, h: 200 })]]), false);
+        const second = lines.slice(before);
+        assert.deepEqual(second.filter((l) => l.includes("frame-setter-writes-accepted")), []);
+        assert.ok(second.some((l) => l.includes("event=frame-already-at-target")));
+        for (const line of lines) {
+            assert.ok(!line.includes("win=30"), `frame line leaked native id: ${line}`);
+        }
+    });
+
+    it("a throwing debug probe never aborts apply and skips the frame count line", () => {
+        const lines: string[] = [];
+        const log = {
+            info: (): void => undefined,
+            warn: (): void => undefined,
+            debug: (m: string): void => { lines.push(m); },
+            debugEnabled: (): boolean => { throw new Error("probe unreadable"); },
+        };
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(30, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const windows = new Map<string, WindowLike>([["30", win]]);
+        const row = {
+            win: "30", out: "o0", ws: "ws-a", alloc: null, frame: [50, 50, 200, 200] as [number, number, number, number],
+            frame_auth: "controlled" as const, frame_hold: "" as const, member_auth: "controlled" as const, member_hold: "" as const,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched" as const, visibility_hold: "" as const, state: [],
+        };
+        const host: ApplyHost = { ...applyHost({ windows, focused: null, scope: [] }), log };
+        const outcome = applyWorldReply(host, replyShell([row]), new Map([["30", observedFact("30", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(win.moveCalls.length, 1);
+        assert.equal(outcome.frames.length, 1);
+        assert.deepEqual(lines.filter((l) => l.includes("count=")), []);
+    });
+
+    it("logs the dropped focus request at debug with its show-blocked cause, without window id", () => {
+        const lines: string[] = [];
+        const log = createOmnitilerLogger({ debugLogging: (): boolean => true, emit: (l: string): void => { lines.push(l); } });
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(41, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        win.minimized = true;
+        const windows = new Map<string, WindowLike>([["41", win]]);
+        const reply = replyShell([{
+            win: "41", out: "o0", ws: "ws-a", alloc: null, frame: null,
+            frame_auth: "untouched", frame_hold: "", member_auth: "controlled", member_hold: "",
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
+            visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
+        }], {
+            focusRequest: { kind: "window", id: "fx-hidden", target: "41", rev: "1", cause: "explicit-command", out: "o0", ws: "ws-a", cmdSeq: "7", afterShown: null },
+        });
+        const host: ApplyHost = { ...applyHost({ windows, focused: null, scope: [], liveView: { out: "o0", ws: "w0" } }), log };
+        const outcome = applyWorldReply(host, reply, new Map([["41", observedFact("41", { x: 0, y: 0, w: 100, h: 100 })]]), false);
+        assert.equal(win.activated, false);
+        assert.equal(outcome.focusFeedback?.disposition.kind, "not-called");
+        assert.deepEqual(lines.filter((l) => l.includes("focus-request-dropped")), ["[omnitiler] debug: event=focus-request-dropped reason=focus-show-blocked cause=minimized"]);
+        assert.ok(lines.every((l) => !l.includes("41")), `hidden focus line leaked native id: ${lines.join("|")}`);
+    });
+
+    it("logs accepted admissions from the trusted action set only, id-free", () => {
+        const lines: string[] = [];
+        const log = createOmnitilerLogger({ debugLogging: (): boolean => true, emit: (l: string): void => { lines.push(l); } });
+        const state = createState();
+        Object.assign(state, { log, captureWakeId: 424242 });
+        const catalogToken = GNOME_SHORTCUT_TOKENS[0] as string;
+        assert.equal(submitInlineCommand(state, cmdFocus("41"), catalogToken), true);
+        assert.equal(submitInlineCommand(state, cmdFocus("41"), "pager"), true);
+        assert.equal(submitInlineCommand(state, cmdFocus("41"), "app-menu"), true);
+        assert.equal(submitInlineCommand(state, cmdFocus("41"), "hidden-activation:41:3"), true);
+        // Arbitrary strings are never echoed: unknown actions and
+        // id-bearing tokens both reduce to the closed unknown.
+        assert.equal(submitInlineCommand(state, cmdFocus("41"), "totally-made-up-action"), true);
+        assert.equal(submitInlineCommand(state, cmdFocus("41"), "focus-left:41"), true);
+        assert.deepEqual(lines, [
+            `[omnitiler] event=command-queued action=${catalogToken}`,
+            "[omnitiler] event=command-queued action=select-workspace",
+            "[omnitiler] event=command-queued action=toggle-workspace-tiling",
+            "[omnitiler] event=command-queued action=hidden-activation-focus",
+            "[omnitiler] event=command-queued action=unknown",
+            "[omnitiler] event=command-queued action=unknown",
+        ]);
+    });
+
+    it("warns with the actual reason when a hidden activation pick is refused", () => {
+        const lines: string[] = [];
+        const log = createOmnitilerLogger({ debugLogging: (): boolean => true, emit: (l: string): void => { lines.push(l); } });
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(30, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const state = createState();
+        Object.assign(state, {
+            log,
+            captureWakeId: 424243,
+            ownedMode: true,
+            visibilityArmed: true,
+            visibility: {
+                onLedgerDrop: null,
+                isLedgered: (): boolean => true,
+                isHeldNewcomer: (): boolean => false,
+                userTimeOf: (): number => 41000,
+                hideUserTimeOf: (): number => 40000,
+            },
+        });
+        const activation = new GnomeHiddenActivation(state);
+        activation.noteUserTime(win);
+        // Fire only the deferred idle submit; the 1 s fallback
+        // timeout must stay queued until the answer arrives.
+        const due = gjsFake.glueQueue.filter((entry) => entry.kind === "idle");
+        gjsFake.glueQueue = gjsFake.glueQueue.filter((entry) => entry.kind !== "idle");
+        for (const entry of due) {
+            entry.callback();
+        }
+        assert.equal(state.commandQueue.length, 1);
+        const token = state.commandQueue[0]?.token ?? "";
+        assert.match(token, /^hidden-activation:30:/);
+        activation.noteAnswers([{ token }], [{ outcome: "failed", kind: "focus-refused", message: "focus-refused" }]);
+        assert.deepEqual(
+            lines.filter((l) => l.includes("hidden-activation-refused")),
+            ["[omnitiler] warn: event=hidden-activation-refused reason=failed"],
+        );
+        assert.ok(lines.every((l) => !l.includes("hidden-activation:30")), `activation line leaked token id: ${lines.join("|")}`);
+        activation.dispose();
     });
 
     it("keeps every emitted line single-line, marked, and bounded", () => {
@@ -4008,7 +4150,7 @@ describe("deferred-commit Wayland layout readback", () => {
         const row = (frame: [number, number, number, number]): WorldReply => replyShell([{
             win: "903", out: "o0", ws: "ws-a", alloc: frame, frame,
             frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const observed = new Map([["903", observedFact("903", { x: 0, y: 0, w: 956, h: 1000 })]]);
@@ -4110,7 +4252,7 @@ describe("deferred-commit Wayland layout readback", () => {
         const heldB = replyShell([{
             win: f.id, out: "o0", ws: "ws-a", alloc: [0, 0, 500, 1000], frame: [0, 0, 500, 1000],
             frame_auth: "hold", frame_hold: "constraint-clamp", member_auth: "hold", member_hold: "",
-            frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+            frame_op: "", floating: false, float_origin: "" as const, cmdSeq: null,
             visibility: null, visibility_auth: "untouched", visibility_hold: "" as const, state: [],
         }]);
         const heldOut = applyWorldReply(f.host, heldB, f.observed, false);

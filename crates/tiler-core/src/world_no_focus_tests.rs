@@ -12,6 +12,7 @@
 use crate::directional::{Direction, OutputId, WindowId, WorkspaceId};
 use crate::geometry::Rect;
 use crate::size_hints::WindowSizeHints;
+use crate::world_diagnostics::{DiagnosticKind, DiagnosticLevel, VecSink};
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     BatchedCommand, CommandRejectKind, FocusDirectionalSubject, PresentationIngressV4,
@@ -1060,6 +1061,248 @@ fn without_adjacent_output_route(route: FocusRoute) {
             "focus-unfocused-retained".to_owned(),
             Some("no-adjacent-output".to_owned())
         )
+    );
+}
+
+#[test]
+fn no_focus_no_target_diagnostic_names_action_and_outcome() {
+    // Adjacent output exists but is empty: the accepted directional
+    // command is a no-effect retain, and the diagnostic must name the
+    // shared action plus the exact outcome/cause without window ids.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let screens = side_by_side();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            screens.clone(),
+            vec![fact("win-a1", "out-a", 10)],
+            vec![],
+            "",
+            None,
+            None,
+            Some("out-a"),
+            None,
+        ),
+    );
+    let mut sink = VecSink::new(false);
+    let reply_report = report(
+        2,
+        screens,
+        vec![fact("win-a1", "out-a", 10)],
+        vec![],
+        "",
+        Some(11),
+        Some(no_focus_command("right")),
+        Some("out-a"),
+        None,
+    );
+    let (outcome, _) = engine.handle_report_with_diagnostics(&reply_report, &[], &mut sink);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    assert!(reply.focus_request.is_none());
+    let lines = sink.lines(DiagnosticKind::CommandNoEffect);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for needle in [
+        "op=focus-directional",
+        "outcome=focus-unfocused-retained",
+        "cause=no-target",
+        "cmdseq=11",
+    ] {
+        assert!(lines[0].contains(needle), "missing {needle}: {}", lines[0]);
+    }
+    assert!(
+        !lines[0].contains("win-a1"),
+        "no-effect diagnostic must not carry window ids here: {}",
+        lines[0]
+    );
+    assert_eq!(sink.records[0].0, DiagnosticLevel::Info);
+}
+
+#[test]
+fn no_effect_diagnostic_redacts_subject_focus_title_and_path() {
+    // Formatter-level redaction pin with every tempting value present:
+    // an explicit-window subject, a nonempty staged focused window, and
+    // fixture facts carrying a title and an executable path. The exact
+    // expected line proves none of them (and no subject=/focused= field)
+    // can ride the accepted no-effect diagnostic.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut row = fact("win-a2", "out-a", 100);
+    row.title = Some("Secret Title".to_owned());
+    row.executable = Some("/home/secret/path/app".to_owned());
+    let run = report(
+        2,
+        vec![screen_sized("out-a", 0, 0, 800, 600)],
+        vec![row],
+        vec![],
+        "win-a2",
+        Some(12),
+        None,
+        Some("out-a"),
+        None,
+    );
+    let command = WorldCommand::FocusDirectional {
+        window: crate::world_report::FocusDirectionalSubject::Window(WindowId("win-a2".to_owned())),
+        direction: Direction::Right,
+    };
+    let result = Some(crate::world_report::CommandResult::Directional {
+        outcome: crate::world_directional::DirectionalOutcome::FocusFloatRetained,
+        target: None,
+        rect: None,
+        cause: Some("no-target".to_owned()),
+    });
+    let line = engine
+        .tx(|tx| {
+            std::sync::Arc::make_mut(&mut tx.world.staged.observation).focused_global =
+                "win-a2".to_owned();
+            tx.command_no_effect_diagnostic_v4(&run, &command, 12, &result)
+        })
+        .expect("retained directional outcome must format");
+    assert_eq!(
+        line,
+        "omnitiler:command-no-effect req=req-2 reqseq=2 obsseq=2 cmdseq=12 op=focus-directional dir=right outcome=focus-float-retained cause=no-target"
+    );
+}
+
+#[test]
+fn effective_toggle_float_no_effect_arm_does_not_log_no_effect() {
+    // ToggleFloat returns CommandApplied::NoEffect (no one-shot effect)
+    // yet genuinely floats the window. The no-effect diagnostic must
+    // stay silent: only result-proven directional retained outcomes log.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let screens = vec![screen_sized("out-a", 0, 0, 800, 600)];
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            screens.clone(),
+            vec![fact("win-a", "out-a", 10)],
+            vec![],
+            "win-a",
+            None,
+            None,
+            Some("out-a"),
+            None,
+        ),
+    );
+    let command = WorldCommand::Operation(crate::boundary::CoreCommand::ToggleFloat {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+        float_rect: None,
+    });
+    let mut sink = VecSink::new(false);
+    let run = report(
+        2,
+        screens,
+        vec![fact("win-a", "out-a", 10)],
+        vec![],
+        "win-a",
+        Some(12),
+        Some(command),
+        Some("out-a"),
+        None,
+    );
+    let (outcome, dispositions) = engine.handle_report_with_diagnostics(&run, &[], &mut sink);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    let desire = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("win-a desire");
+    assert!(desire.floating, "toggle-float must take effect: {desire:?}");
+    assert!(
+        matches!(
+            dispositions.first().map(|entry| &entry.disposition),
+            Some(crate::world_report::CommandDisposition::Executed(_))
+        ),
+        "expected executed disposition, got {dispositions:?}"
+    );
+    assert!(
+        sink.lines(DiagnosticKind::CommandNoEffect).is_empty(),
+        "effective toggle-float must not log no-effect: {:?}",
+        sink.records
+    );
+}
+
+#[test]
+fn effective_set_fullscreen_no_effect_arm_does_not_log_no_effect() {
+    // SetFullscreen on a non-fullscreen window inserts a retained state
+    // binding and returns CommandApplied::NoEffect with no result: an
+    // effective command the no-effect diagnostic must not claim.
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            ..Default::default()
+        },
+    )
+    .expect("generation");
+    let screens = vec![screen_sized("out-a", 0, 0, 800, 600)];
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            screens.clone(),
+            vec![fact("win-a", "out-a", 10)],
+            vec![],
+            "win-a",
+            None,
+            None,
+            Some("out-a"),
+            None,
+        ),
+    );
+    let command = WorldCommand::SetFullscreen {
+        window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+        value: true,
+    };
+    let mut sink = VecSink::new(false);
+    let run = report(
+        2,
+        screens,
+        vec![fact("win-a", "out-a", 10)],
+        vec![],
+        "win-a",
+        Some(12),
+        Some(command),
+        Some("out-a"),
+        None,
+    );
+    let (outcome, dispositions) = engine.handle_report_with_diagnostics(&run, &[], &mut sink);
+    let reply = match outcome {
+        WorldOutcome::Accepted(reply) => reply,
+        other => panic!("expected accepted, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            dispositions.first().map(|entry| &entry.disposition),
+            Some(crate::world_report::CommandDisposition::Executed(_))
+        ),
+        "expected executed disposition, got {dispositions:?} records={:?}",
+        sink.records
+    );
+    let desire = reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("win-a desire");
+    assert!(
+        desire.state.iter().any(|target| target.property
+            == crate::world_report::StateProperty::Fullscreen
+            && target.value),
+        "set-fullscreen must take effect: {desire:?}"
+    );
+    assert!(
+        sink.lines(DiagnosticKind::CommandNoEffect).is_empty(),
+        "effective set-fullscreen must not log no-effect: {:?}",
+        sink.records
     );
 }
 

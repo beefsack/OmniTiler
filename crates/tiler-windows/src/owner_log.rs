@@ -404,6 +404,8 @@ impl DiagnosticSink for DaemonDiagnosticSink<'_> {
         };
         let event = match record.kind {
             DiagnosticKind::CommandRefused => Event::CommandRefused,
+            DiagnosticKind::CommandNoEffect => Event::CommandNoEffect,
+            DiagnosticKind::ResumeProofRefused => Event::ResumeProofRefused,
             DiagnosticKind::ResizeRefused => Event::ResizeRefused,
             DiagnosticKind::FocusTrace
             | DiagnosticKind::SettlementTrace

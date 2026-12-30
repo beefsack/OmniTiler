@@ -766,6 +766,9 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
         const win = focusWin === undefined ? ctx.resolveLive(targetId) : focusWin;
         const observedRow = reply.windows.find((w) => w.win === targetId);
         let noCallReason: FocusNoCallReason | null = null;
+        // Diagnostic only (never on the wire feedback): which
+        // concrete showability check produced focus-show-blocked.
+        let showBlockedCause: string | null = null;
         let called = false;
         let setter: FrameSetter = "refused";
         let post: string | null = null;
@@ -838,16 +841,28 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             const veto = focusAdmissionVeto(focusRequest.cause, fullscreen, minimized, observedFullscreen);
             if (noCallReason === null && veto !== null) {
                 noCallReason = veto;
+                if (veto === "focus-show-blocked") {
+                    showBlockedCause = minimized === null ? "minimized-unreadable" : "minimized";
+                }
             }
             if (noCallReason === null && expired) {
                 noCallReason = "focus-show-blocked";
+                showBlockedCause = "deadline-expired";
                 out.focusDeadlineSpent = true;
             }
             // Ordinary activation can switch workspaces. Require
             // fresh raw showability and home proof unless the
             // afterShown bracket already established them.
             if (noCallReason === null && focusRequest.afterShown === null) {
-                if (minimized !== false || readRawHidden(win) !== false) {
+                let showBlocked = false;
+                if (minimized !== false) {
+                    showBlockedCause = minimized === null ? "minimized-unreadable" : "minimized";
+                    showBlocked = true;
+                } else if (readRawHidden(win) !== false) {
+                    showBlockedCause = "raw-hidden";
+                    showBlocked = true;
+                }
+                if (showBlocked) {
                     noCallReason = "focus-show-blocked";
                 } else if (host.ownedMode === true && !ledgerHolds(host, win)) {
                     // Owned and actually shown (raw-hidden read
@@ -869,6 +884,7 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
                     }
                     if (home === null || !liveScopeShows(host, home.out, home.ws)) {
                         noCallReason = "focus-show-blocked";
+                        showBlockedCause = home === null ? "home-unreadable" : "scope-not-shown";
                     }
                 }
             }
@@ -908,6 +924,15 @@ export function spendFocusRequest(ctx: SelectionLaneContext, out: ApplyOutcome):
             };
         } else {
             const reason: FocusNoCallReason = noCallReason ?? "focus-superseded";
+            if (reason === "focus-show-blocked" || reason === "focus-fullscreen") {
+                try {
+                    host.log?.debug(reason === "focus-show-blocked"
+                        ? `event=focus-request-dropped reason=${reason} cause=${showBlockedCause ?? "unknown"}`
+                        : `event=focus-request-dropped reason=${reason}`);
+                } catch (error) {
+                    void error;
+                }
+            }
             out.focusFeedback = {
                 id: focusRequest.id,
                 target: targetId,

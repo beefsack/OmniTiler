@@ -9,6 +9,9 @@ export interface OmnitilerLogger {
     info(message: string): void;
     warn(message: string): void;
     debug(message: string): void;
+    // Optional gate probe so hot paths can skip formatting a
+    // debug line entirely. Absent reads as "ask debug anyway".
+    debugEnabled?(): boolean;
 }
 
 export interface OmnitilerLoggerOptions {
@@ -60,6 +63,9 @@ export function createOmnitilerLogger(options: OmnitilerLoggerOptions): Omnitile
         }
     };
     return {
+        debugEnabled(): boolean {
+            return debugEnabled();
+        },
         info(message: string): void {
             emitLine(`[omnitiler] ${boundedMessage(message)}`);
         },
@@ -100,6 +106,9 @@ export function logInlineCommandFailures(
 
 // No-op sink for teardown paths that must never throw.
 export const silentLogger: OmnitilerLogger = {
+    debugEnabled(): boolean {
+        return false;
+    },
     info(): void {
         return;
     },

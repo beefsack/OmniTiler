@@ -233,6 +233,8 @@ impl DiagnosticSink for BrokerDiagnosticSink<'_> {
         };
         let event = match record.kind {
             DiagnosticKind::CommandRefused => Event::CommandRefused,
+            DiagnosticKind::CommandNoEffect => Event::CommandNoEffect,
+            DiagnosticKind::ResumeProofRefused => Event::ResumeProofRefused,
             DiagnosticKind::ResizeRefused => Event::ResizeRefused,
             DiagnosticKind::FocusTrace
             | DiagnosticKind::SettlementTrace
@@ -475,6 +477,35 @@ mod tests {
             text.contains(
                 "| WARN  | core | resize-refused | payload=omnitiler:resize-refused%20req%3Dr1%20op%3Dresize%20subject%3Dwin-1%20dir%3Dright%20mode%3Doutwards%20press%3D0%20internal%3Dunchanged%20wire%3Doperation-refused%20rowsTotal%3D2"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn proof_and_no_effect_reach_broker_log_as_core_records() {
+        let dir = TestDir::new();
+        let session = open_test_session(&dir.0);
+        let log = session.log();
+        let mut sink = BrokerDiagnosticSink::new(&log);
+        sink.emit(DiagnosticRecord {
+            level: DiagnosticLevel::Warn,
+            kind: DiagnosticKind::ResumeProofRefused,
+            fields: "omnitiler:resume-proof-refused req=req-1 reqseq=3 reason=birth-window",
+        });
+        sink.emit(DiagnosticRecord {
+            level: DiagnosticLevel::Info,
+            kind: DiagnosticKind::CommandNoEffect,
+            fields: "omnitiler:command-no-effect req=req-2 reqseq=4 obsseq=4 cmdseq=11 op=focus-directional dir=right outcome=focus-unfocused-retained cause=no-target",
+        });
+        session.finish();
+
+        let text = read(&dir.0, Stream::Broker.file_name());
+        assert!(
+            text.contains("| WARN  | core | resume-proof-refused | payload=omnitiler:resume-proof-refused%20req%3Dreq-1%20reqseq%3D3%20reason%3Dbirth-window"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| INFO  | core | command-no-effect | payload=omnitiler:command-no-effect%20req%3Dreq-2%20reqseq%3D4%20obsseq%3D4%20cmdseq%3D11%20op%3Dfocus-directional%20dir%3Dright%20outcome%3Dfocus-unfocused-retained%20cause%3Dno-target"),
             "{text}"
         );
     }

@@ -184,6 +184,8 @@ token_enum! {
         PersistenceOutcome => "persistence-outcome",
         BrokerFault => "broker-fault",
         CommandRefused => "command-refused",
+        CommandNoEffect => "command-no-effect",
+        ResumeProofRefused => "resume-proof-refused",
         ResizeRefused => "resize-refused",
         ScopeHeld => "scope-held",
         ScopeRecovered => "scope-recovered",

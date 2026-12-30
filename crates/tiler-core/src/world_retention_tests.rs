@@ -9,6 +9,7 @@ use crate::connection::{
 };
 use crate::directional::{OutputId, WindowId, WindowSubject, WorkspaceId};
 use crate::intent_data::{IntentData, encode_intent_data};
+use crate::world_diagnostics::{DiagnosticKind, DiagnosticLevel, DiagnosticSink, VecSink};
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
     BatchDisposition, BatchedCommand, CommandDisposition, FrameSetter, HeldWindowRow, IntentRecord,
@@ -689,6 +690,49 @@ fn retention_later_occupied_shift_after_departure_seals_then_handshake_recovers(
     assert_eq!(reply.kind, None);
     assert_eq!(shifted.retention_phase(), RetentionPhase::Active);
     assert!(!shifted.retention_status().ready_latched);
+}
+
+#[test]
+fn retention_proof_rejection_diagnostic_carries_exact_reason() {
+    let capabilities = caps(false);
+    let mut born = boot_two_native(capabilities.clone());
+    suspended_engine(&mut born);
+    let grant = resumed(&mut born, &capabilities, 2);
+    let birth = native_report(
+        1,
+        "adapter-2",
+        &grant.generation.clone(),
+        vec![
+            host_fact("win-a", "native-1", 8),
+            host_fact("win-new", "native-2", 60),
+        ],
+        &["native-1", "native-2"],
+        "native-1",
+        "win-a",
+    );
+    let mut sink = VecSink::new(false);
+    let (outcome, _) = born.handle_report_with_diagnostics(&birth, &[], &mut sink);
+    assert_eq!(rejected_kind(&outcome), "resume-proof-failed");
+    assert_eq!(born.retention_phase(), RetentionPhase::ProofSealed);
+    let lines = sink.lines(DiagnosticKind::ResumeProofRefused);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("reason=birth-window"),
+        "exact proof reason: {}",
+        lines[0]
+    );
+    assert!(
+        !lines[0].contains("win-new") && !lines[0].contains("native-1"),
+        "proof diagnostic must not carry window/native ids: {}",
+        lines[0]
+    );
+    assert_eq!(
+        sink.records[0].0,
+        DiagnosticLevel::Warn,
+        "proof refusal is Warn and ungated by debug: {:?}",
+        sink.records
+    );
+    let _: &dyn DiagnosticSink = &sink;
 }
 
 #[test]

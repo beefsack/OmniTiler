@@ -21,6 +21,7 @@ import { applyWorldReply, type ApplyHost, type DeferredCreationAttempt } from ".
 import type { ApplyOutcome } from "./apply-lane-types";
 import { applyHost, liveStaticProof, shellHost } from "./shell-host";
 import { logInlineCommandFailures } from "./log";
+import { GNOME_SHORTCUT_TOKENS } from "./shortcuts";
 import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow, publishWorkspaceBindings, workspaceBindingKey } from "./workspace-bindings";
 import { compatChangeWindowWorkspace, compatFindRootAncestor, compatForeachTransient, listWorkspaces, scheduleBeforeRedraw } from "./compat";
 import {
@@ -322,6 +323,33 @@ export function inlineAdmission(state: RuntimeState): InlineAdmission {
     return state.commandQueue.length >= MAX_INLINE_COMMANDS ? "saturated" : "admitted";
 }
 
+// The only action names an admission line may ever print: the
+// binder's trusted shortcut catalog plus the closed non-shortcut
+// submission names. Anything else - including id-bearing
+// submission tokens - reduces to "unknown", never echoed.
+const KNOWN_INLINE_ACTIONS: ReadonlySet<string> = new Set([
+    ...GNOME_SHORTCUT_TOKENS,
+    "pager",
+    "app-menu",
+    "hidden-activation",
+]);
+
+function closedInlineAction(token: string): string {
+    // Fixed producer tokens name a source, not an action: print
+    // the logical action they submit instead.
+    if (token.startsWith("hidden-activation:")) {
+        return "hidden-activation-focus";
+    }
+    switch (token) {
+        case "pager":
+            return "select-workspace";
+        case "app-menu":
+            return "toggle-workspace-tiling";
+        default:
+            return KNOWN_INLINE_ACTIONS.has(token) ? token : "unknown";
+    }
+}
+
 export function submitInlineCommand(
     state: RuntimeState,
     command: WorldInlineCommandEntry,
@@ -329,7 +357,11 @@ export function submitInlineCommand(
     stamp?: { readonly focusId: string | null; readonly known: boolean; readonly epoch: number } | null,
 ): boolean {
     if (inlineAdmission(state) !== "admitted") {
-        state.log.warn(`event=shortcut-submission-refused token=${token}`);
+        try {
+            state.log.warn(`event=shortcut-submission-refused action=${closedInlineAction(token)}`);
+        } catch (error) {
+            void error;
+        }
         return false;
     }
     state.commandQueue.push({
@@ -338,7 +370,15 @@ export function submitInlineCommand(
         implicit: isImplicitSubjectCommand(command),
         token,
     });
+    // Wake first, then the observational line: local queueing is
+    // dispatch, never broker/core acceptance or completion, and a
+    // throwing logger must not skip the wake.
     scheduleCaptureWake(state);
+    try {
+        state.log.info(`event=command-queued action=${closedInlineAction(token)}`);
+    } catch (error) {
+        void error;
+    }
     return true;
 }
 

@@ -395,6 +395,8 @@ interface HarnessOptions {
 }
 
 interface Harness {
+    readonly borderHiddenReasons: string[];
+    readonly borderShownNotifications: string[];
     readonly renderer: GnomeOverlayRenderer;
     readonly group: FakeGroup;
     readonly otherGroup: FakeGroup;
@@ -444,6 +446,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         styleThrowsOnCreate: { border: false, underlay: false, preview: false },
         underlayAccepted: false,
         currentHook: null as Harness["currentHook"],
+        borderHiddenReasons: [] as string[],
+        borderShownNotifications: [] as string[],
     };
     const mode = options.underlayMode ?? "flag";
     const host: GnomeOverlayHost = {
@@ -500,7 +504,19 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         },
         previewEnabled: (): boolean => state.previewEnabled,
     };
+    // Assigned structurally so this harness compiles against a
+    // host interface without the optional notification yet.
+    Object.assign(host, {
+        onBorderHidden: (reason: string): void => {
+            state.borderHiddenReasons.push(reason);
+        },
+        onBorderShown: (): void => {
+            state.borderShownNotifications.push("shown");
+        },
+    });
     const harness: Harness = {
+        borderHiddenReasons: state.borderHiddenReasons,
+        borderShownNotifications: state.borderShownNotifications,
         renderer: new GnomeOverlayRenderer(host),
         group,
         otherGroup,
@@ -1035,6 +1051,62 @@ describe("GnomeOverlayRenderer border", () => {
         entry.actor.emit("notify::scale-x");
         assert.equal(border.visibleFlag, false);
         assert.equal(border.showCalls, 0);
+    });
+
+    it("notifies once when a shown border is refused on a frame signal, with the actual check", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        harness.setCanPaintBorder("out-1", false);
+        entry.window.emit("position-changed");
+        assert.deepEqual(harness.borderHiddenReasons, ["output-unpaintable"]);
+        // Anchor torn down: further frame signals stay inert.
+        entry.window.emit("position-changed");
+        assert.deepEqual(harness.borderHiddenReasons, ["output-unpaintable"]);
+    });
+
+    it("notifies terminal-fence when a shown border's window unmanages", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        entry.window.emit("unmanaging");
+        assert.deepEqual(harness.borderHiddenReasons, ["terminal-fence"]);
+        entry.window.emit("unmanaging");
+        assert.deepEqual(harness.borderHiddenReasons, ["terminal-fence"]);
+    });
+
+    it("notifies zero-scale disappearance and shown again on frame-signal promotion", () => {
+        const harness = makeHarness();
+        const entry = harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        // The initial accept is itself a hidden->shown transition.
+        assert.deepEqual(harness.borderShownNotifications, ["shown"]);
+        harness.borderShownNotifications.length = 0;
+        const border = harness.overlay("border");
+        entry.actor.scale = [0, 0];
+        entry.actor.emit("notify::scale-x");
+        assert.equal(border.visibleFlag, false);
+        assert.deepEqual(harness.borderHiddenReasons, ["zero-scale"]);
+        assert.deepEqual(harness.borderShownNotifications, []);
+        entry.actor.scale = [1, 1];
+        entry.actor.emit("notify::scale-y");
+        assert.equal(border.visibleFlag, true);
+        assert.deepEqual(harness.borderShownNotifications, ["shown"]);
+        // A later collapse is a fresh disappearance, reported again.
+        entry.actor.scale = [0, 1];
+        entry.actor.emit("notify::scale-x");
+        assert.deepEqual(harness.borderHiddenReasons, ["zero-scale", "zero-scale"]);
+    });
+
+    it("restyle with an unreadable border colour refuses as restyle-failed", () => {
+        const harness = makeHarness();
+        harness.addWindow("win-a", "out-1", FRAME_A);
+        assert.equal(harness.renderer.accept(acceptInput(projection({}))).borderShown, true);
+        harness.kindStyleThrows.border = true;
+        const result = harness.renderer.restyle();
+        assert.equal(result.borderShown, false);
+        assert.equal(result.borderRefusal, "restyle-failed");
+        assert.deepEqual(harness.borderHiddenReasons, ["restyle-failed"]);
     });
 
     it("close while waiting fences the anchor so restack cannot promote it", () => {

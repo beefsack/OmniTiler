@@ -42,6 +42,8 @@ pub enum DiagnosticLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticKind {
     CommandRefused,
+    CommandNoEffect,
+    ResumeProofRefused,
     ResizeRefused,
     FocusTrace,
     SettlementTrace,
@@ -102,6 +104,19 @@ pub(crate) fn emit_trace(sink: Option<&mut dyn DiagnosticSink>, kind: Diagnostic
     if let Some(sink) = sink {
         sink.emit(DiagnosticRecord {
             level: DiagnosticLevel::Debug,
+            kind,
+            fields: line,
+        });
+    }
+}
+
+/// Emit one already-formatted accepted-outcome record when a sink is
+/// attached. Accepted no-effect outcomes are `Info`-level: not gated on
+/// `debug_enabled()`, so a caller formats them only when a sink is present.
+pub(crate) fn emit_info(sink: Option<&mut dyn DiagnosticSink>, kind: DiagnosticKind, line: &str) {
+    if let Some(sink) = sink {
+        sink.emit(DiagnosticRecord {
+            level: DiagnosticLevel::Info,
             kind,
             fields: line,
         });
@@ -457,6 +472,67 @@ impl WorldTransaction<'_> {
         line
     }
 
+    /// Diagnostic-only accepted no-effect line for one executed v4 batch
+    /// command, present only when the carried result itself proves the
+    /// no-change outcome: a directional retain
+    /// (`FocusFloatRetained`/`FocusUnfocusedRetained` - the lattice miss
+    /// and no-focus paths that retain without mutation). `NoEffect` alone
+    /// proves nothing (effective ToggleFloat/SetFullscreen commands ride
+    /// the same arm), so every other result - `None`, float/migration/
+    /// maximize/rejected results, and non-retained directional outcomes -
+    /// returns `None` and logs nothing. The line carries the executing
+    /// command sequence, the shared action name (`op`), and the exact
+    /// directional outcome/cause. Pure formatting; the caller owns sink
+    /// emission and the requester outcome is untouched.
+    pub(crate) fn command_no_effect_diagnostic_v4(
+        &self,
+        report: &WorldReportV4,
+        command: &WorldCommand,
+        command_seq: u64,
+        result: &Option<crate::world_report::CommandResult>,
+    ) -> Option<String> {
+        let (outcome, cause): (&str, &str) = match result {
+            Some(crate::world_report::CommandResult::Directional {
+                outcome:
+                    retained @ (crate::world_directional::DirectionalOutcome::FocusFloatRetained
+                    | crate::world_directional::DirectionalOutcome::FocusUnfocusedRetained),
+                cause,
+                ..
+            }) => (
+                retained.as_str(),
+                cause
+                    .as_deref()
+                    .map(|value| diag_token(value, 32))
+                    .unwrap_or("-"),
+            ),
+            _ => return None,
+        };
+        // No subject/focused fields: both can carry native lifetime ids,
+        // and the accepted outcome is fully named by op/dir/outcome/cause.
+        let mut line = format!(
+            "omnitiler:command-no-effect req={} reqseq={} obsseq={} cmdseq={} op={} dir={} outcome={} cause={}",
+            diag_id(&report.request_id),
+            report.request_seq,
+            report.observation_seq,
+            command_seq,
+            diag_command_op(command),
+            diag_command_dir(command)
+                .map(|dir| diag_token(dir, 16))
+                .unwrap_or("-"),
+            outcome,
+            cause,
+        );
+        if line.len() > COMMAND_REFUSAL_DIAG_MAX {
+            let mut end = COMMAND_REFUSAL_DIAG_MAX - RESIZE_REFUSAL_DIAG_CUT.len();
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push_str(RESIZE_REFUSAL_DIAG_CUT);
+        }
+        Some(line)
+    }
+
     /// v4 resize detail for the actually executing command: the same staged
     /// context as [`WorldEngine::resize_refusal_diagnostic`] but bound
     /// to the executing (bookkeeping-resolved) command and its sequence
@@ -606,6 +682,13 @@ impl WorldTransaction<'_> {
     /// `debug_enabled()`; the caller formats only when a sink is present.
     pub(crate) fn emit_diagnostic_refusal(&mut self, kind: DiagnosticKind, line: &str) {
         emit_refusal(reborrow_sink(&mut self.diagnostics), kind, line);
+    }
+
+    /// Emit one accepted-outcome record through this transaction's sink,
+    /// when attached. Info-level and not gated on `debug_enabled()`; the
+    /// caller formats only when a sink is present.
+    pub(crate) fn emit_diagnostic_info(&mut self, kind: DiagnosticKind, line: &str) {
+        emit_info(reborrow_sink(&mut self.diagnostics), kind, line);
     }
 
     /// Record the current staged run's `drag_preview` branch reason when core

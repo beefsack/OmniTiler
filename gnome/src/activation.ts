@@ -170,7 +170,7 @@ export class GnomeHiddenActivation {
             }
             this.cancelAwaiting(awaiting.win);
             if (result.outcome === "failed" || result.result?.op === "rejected") {
-                this.state.log.debug("event=hidden-activation-refused");
+                this.state.log.warn(`event=hidden-activation-refused reason=${result.outcome === "failed" ? "failed" : "rejected"}`);
             }
         }
     }
