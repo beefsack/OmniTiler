@@ -7167,6 +7167,19 @@ results stay TBD until KDE-tested.
 | native mode: Repeat with the same roster and count, but spawn a new governed window while locked. | The stable ID has no retained proven home. Proof seals the attempt and requires an explicit fresh handshake without adopting the window or running any command on the old model. | Real producer inventory completeness remains M4. |
 | native mode: Suspend a ready binding, lose or replace the selected Shell name, then acquire it again (including by the same unique sender) and attempt resume. | Selected-name transition immediately drops that session; the new lease cannot resume it. An unrelated Settings capture-pause lease remains independent. KDE replacement behaviour is unchanged. | Native display-session and lock acceptance remain M4. |
 
+## Tier 1 state across lock, sleep and close while locked
+
+Read from source at COSMIC `epoch-1.11.0`, Hyprland `v0.57.2`, i3 `4.25.1` and
+sway `1.12`; not live-tested. "Kept" means the event never touches the
+in-memory state, not that it is saved and restored.
+
+| Minimal action sequence | Tier 1 outcome | Not established |
+| --- | --- | --- |
+| Float A, pin B, tile C/D and leave an empty workspace active; lock and unlock | All four keep floats, pins, layout, workspace views and focus history. Lock handlers only manage lock surfaces and keyboard focus (COSMIC `src/wayland/handlers/session_lock.rs:19-57`; Hyprland `src/managers/SessionLockManager.cpp:80-102`; sway `sway/lock.c:214-307`); i3 has no lock code. An active empty workspace is kept, as without a lock (COSMIC `src/shell/mod.rs:668-719`; sway `sway/tree/workspace.c:314-332`; i3 `src/workspace.c:530-551`). | Live runs TBD. Hyprland's lifetime for an active empty workspace is inferred from reference counting. |
+| Same windows; suspend and resume with the outputs unchanged | All four keep everything. None handles logind's `PrepareForSleep`; COSMIC's session pause touches only input and DRM devices (`src/backend/kms/mod.rs:473-485`). | Whether a real suspend removes and recreates outputs under sway and Hyprland TBD (wlroots and aquamarine). |
+| Same windows; an output disappears on wake and returns | Workspaces move to another output with their layout (COSMIC `src/shell/mod.rs:610-620`; Hyprland `src/state/workspace/LifecyclePolicy.cpp:95-119`; sway `sway/tree/output.c:214-254`; i3 `src/randr.c:860-895`). sway and i3 drop empty workspaces on the lost output, and sway recentres its pinned floats (`sway/tree/output.c:188-242`). Hyprland returns workspaces and the shown workspace on reconnect (`src/state/workspace/LifecyclePolicy.cpp:39-72`). | COSMIC float geometry, and the shown workspace after return on COSMIC and sway, TBD. |
+| Close C while locked; unlock | An ordinary close: only C goes, and the others keep their float, pin and layout state (COSMIC `src/wayland/handlers/xdg_shell/mod.rs:353-408`; Hyprland `src/desktop/view/window/Window.cpp:1825-1843`; sway `sway/tree/view.c:992-1007`; i3 `src/handlers.c:554-562`). | Focus fallback when C was focused is inferred; live TBD. |
+
 ## GNOME tiler-owned mode
 
 GNOME-only section: each scenario has an Ours GNOME tiler-owned Then only; every other profile is TBD here and no reference outcome is proposed.
