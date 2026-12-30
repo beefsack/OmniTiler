@@ -1336,8 +1336,19 @@ fn reapply_gate_loss_between_steps_stops_before_next_holder() {
             .iter()
             .filter(|call| call.starts_with(&format!("get {WM} minimize")))
             .count(),
-        4,
-        "first holder reads complete before cancellation: {:?}",
+        3,
+        "first holder fresh reads (apply_one plus verified set) complete before cancellation: {:?}",
+        fixture.fake.calls()
+    );
+    assert_eq!(
+        fixture
+            .fake
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == format!("list-recursively {MUTTER}").as_str())
+            .count(),
+        0,
+        "second holder schema must not be snapshotted after gate loss: {:?}",
         fixture.fake.calls()
     );
     assert_eq!(fixture.fake.set_calls_for(WM, "minimize").len(), 1);
@@ -1416,6 +1427,251 @@ fn reapply_gate_loss_before_settle_leaves_entry_pending() {
         Some(words(&["mystery-entry", "<Super>H"]))
     );
     assert_eq!(entry.applied(), None);
+}
+
+#[test]
+fn reapply_settled_same_schema_holders_use_one_snapshot_and_no_writes() {
+    // Steady state: two settled holders of one foreign schema are
+    // classified from a single operation-local `list-recursively`
+    // snapshot (approval order preserved), with no per-key reads,
+    // no native sets and no ledger publishes.
+    let fixture = fixture();
+    let second_key = "second-holder";
+    let approvals = vec![
+        Approval {
+            holder: format!("{WM}/minimize"),
+            action: ActionId::FocusLeft,
+            removed: words(&["<Super>h"]),
+            before: words(&["<Super>h", "mystery-entry", "<Super>H"]),
+            after: words(&["mystery-entry", "<Super>H"]),
+        },
+        Approval {
+            holder: format!("{WM}/{second_key}"),
+            action: ActionId::FocusDown,
+            removed: words(&["<Super>j"]),
+            before: words(&["<Super>j", "keep"]),
+            after: words(&["keep"]),
+        },
+    ];
+    fixture
+        .fake
+        .plant(WM, "minimize", &["mystery-entry", "<Super>H"]);
+    fixture.fake.plant(WM, second_key, &["keep"]);
+    fixture.fake.scalars.lock().expect("scalars").insert(
+        (
+            GNOME_SCHEMA_ID.to_owned(),
+            SHORTCUT_BACKEND_STATE_KEY.to_owned(),
+        ),
+        encode_payload(&default_intent(), &approvals),
+    );
+    {
+        let mut ledger = crate::preimage_ledger::ShortcutPreimageLedger::<Vec<String>>::open(
+            fixture.ledger_path.clone(),
+        )
+        .expect("seed open");
+        for approval in &approvals {
+            ledger
+                .prepare(
+                    approval.holder.clone(),
+                    approval.before.clone(),
+                    approval.after.clone(),
+                )
+                .expect("seed prepare");
+            ledger
+                .record_applied(&approval.holder, approval.after.clone())
+                .expect("seed applied");
+        }
+    }
+    let ledger_before = std::fs::read(&fixture.ledger_path).expect("ledger bytes");
+    fixture.fake.clear_calls();
+    let outcome = reapply_with(
+        &fixture.ledger_path,
+        &fixture.backend.store,
+        &fixture.backend.foreign_store,
+        &[],
+        &|| true,
+    )
+    .expect("reapply");
+    assert_eq!(
+        outcome.already_applied,
+        vec![format!("{WM}/minimize"), format!("{WM}/{second_key}")]
+    );
+    assert!(outcome.applied.is_empty() && outcome.preserved_drift.is_empty());
+    let calls = fixture.fake.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.as_str() == format!("list-recursively {WM}").as_str())
+            .count(),
+        1,
+        "one snapshot for the shared schema: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.starts_with(&format!("get {WM} "))),
+        "settled holders need no per-key reads: {calls:?}"
+    );
+    assert!(
+        fixture.fake.set_calls().is_empty(),
+        "settled reapply must not set: {:?}",
+        fixture.fake.set_calls()
+    );
+    assert_eq!(
+        std::fs::read(&fixture.ledger_path).expect("ledger bytes after"),
+        ledger_before,
+        "settled reapply must not publish the ledger"
+    );
+}
+
+#[test]
+fn reapply_duplicate_holder_sees_written_host_not_stale_snapshot() {
+    // A duplicate approved holder repeats after the first approval's
+    // native write landed: it must classify against the updated
+    // host (already applied), not the stale schema snapshot taken
+    // before the write, and must not write a second time.
+    let fixture = fixture();
+    let approval = Approval {
+        holder: format!("{WM}/minimize"),
+        action: ActionId::FocusLeft,
+        removed: words(&["<Super>h"]),
+        before: words(&["<Super>h", "mystery-entry", "<Super>H"]),
+        after: words(&["mystery-entry", "<Super>H"]),
+    };
+    fixture
+        .fake
+        .plant(WM, "minimize", &["<Super>h", "mystery-entry", "<Super>H"]);
+    fixture.fake.scalars.lock().expect("scalars").insert(
+        (
+            GNOME_SCHEMA_ID.to_owned(),
+            SHORTCUT_BACKEND_STATE_KEY.to_owned(),
+        ),
+        encode_payload(&default_intent(), &[approval.clone(), approval.clone()]),
+    );
+    fixture.fake.clear_calls();
+    let outcome = reapply_with(
+        &fixture.ledger_path,
+        &fixture.backend.store,
+        &fixture.backend.foreign_store,
+        &[],
+        &|| true,
+    )
+    .expect("reapply with duplicate holder");
+    assert_eq!(outcome.applied, vec![format!("{WM}/minimize")]);
+    assert_eq!(
+        outcome.already_applied,
+        vec![format!("{WM}/minimize")],
+        "repeat must see the written host value: {outcome:?}"
+    );
+    assert!(outcome.preserved_drift.is_empty());
+    assert_eq!(
+        fixture.fake.set_calls_for(WM, "minimize").len(),
+        1,
+        "duplicate must not write twice: {:?}",
+        fixture.fake.calls()
+    );
+    assert_eq!(
+        fixture.fake.value(WM, "minimize"),
+        words(&["mystery-entry", "<Super>H"])
+    );
+}
+
+#[test]
+fn reapply_with_preloaded_empty_payload_performs_no_io() {
+    // The empty path: the candidate snapshot already proved there
+    // are no approvals, so the preloaded reapply opens no ledger
+    // and runs no further command at all.
+    let fixture = fixture();
+    fixture.fake.clear_calls();
+    let outcome = reapply_with_preloaded_payload(
+        &fixture.ledger_path,
+        &fixture.backend.store,
+        &fixture.backend.foreign_store,
+        &[],
+        &|| true,
+        "",
+    )
+    .expect("preloaded reapply");
+    assert_eq!(outcome, ReapplyOutcome::default());
+    assert!(
+        fixture.fake.calls().is_empty(),
+        "empty preloaded path must run no commands: {:?}",
+        fixture.fake.calls()
+    );
+    assert!(!fixture.ledger_path.exists());
+}
+
+#[test]
+fn reapply_gate_loss_during_snapshot_refuses_before_settle_read_or_publish() {
+    let fixture = fixture();
+    let plan = fixture.backend.plan_apply(&default_intent()).expect("plan");
+    fixture.backend.execute_apply(&plan).expect("execute");
+    auto_restore(&fixture);
+    // Crash-pending entry at the saved after value, host already there.
+    {
+        let mut ledger = crate::preimage_ledger::ShortcutPreimageLedger::<Vec<String>>::open(
+            fixture.ledger_path.clone(),
+        )
+        .expect("seed open");
+        ledger
+            .prepare(
+                format!("{WM}/minimize"),
+                words(&["<Super>h", "mystery-entry", "<Super>H"]),
+                words(&["mystery-entry", "<Super>H"]),
+            )
+            .expect("seed pending");
+    }
+    fixture
+        .fake
+        .plant(WM, "minimize", &["mystery-entry", "<Super>H"]);
+    fixture.fake.clear_calls();
+    let ledger_before = std::fs::read(&fixture.ledger_path).expect("ledger bytes");
+    // Ownership is lost while the schema snapshot is in flight: the
+    // gate must be rechecked immediately before the settlement's
+    // fresh per-key read, so that read is never dispatched and the
+    // pending entry is neither settled nor published.
+    let fake = fixture.fake.clone();
+    let gate = move || {
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.as_str() == format!("list-recursively {WM}").as_str())
+    };
+    let refused = reapply_with(
+        &fixture.ledger_path,
+        &fixture.backend.store,
+        &fixture.backend.foreign_store,
+        &[],
+        &gate,
+    );
+    assert!(
+        matches!(refused, Err(ShortcutLedgerError::OwnershipRefused)),
+        "reapply after gate loss during snapshot: {refused:?}"
+    );
+    assert_eq!(
+        fixture
+            .fake
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with(&format!("get {WM} minimize")))
+            .count(),
+        0,
+        "settlement fresh read must not dispatch after gate loss: {:?}",
+        fixture.fake.calls()
+    );
+    assert!(fixture.fake.set_calls().is_empty());
+    assert_eq!(
+        std::fs::read(&fixture.ledger_path).expect("ledger bytes after"),
+        ledger_before,
+        "pending entry must not be published after gate loss"
+    );
+    assert_eq!(
+        ledger_entry(&fixture, &format!("{WM}/minimize"))
+            .expect("entry")
+            .pending_intended()
+            .cloned(),
+        Some(words(&["mystery-entry", "<Super>H"]))
+    );
 }
 
 #[test]

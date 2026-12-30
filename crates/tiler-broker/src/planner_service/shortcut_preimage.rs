@@ -152,7 +152,7 @@ pub(super) enum FenceOrder {
 
 impl FenceOrder {
     /// Strictly newer than `other` within the same order domain.
-    fn is_newer_than(&self, other: &Self) -> bool {
+    pub(super) fn is_newer_than(&self, other: &Self) -> bool {
         match (self, other) {
             (
                 Self::Armed {
@@ -300,23 +300,27 @@ fn dispatch_shortcut_op(
     }
 }
 
-/// Admit and run one lifecycle shortcut operation off the async event
-/// loop. Admission (receipt-order claim plus watermark update) runs
-/// inline in the handler so receipt order is the fence order. The
-/// handler then parks on the shared dispatch lock (no thread per
-/// queued call), re-checks the gate, and only then spawns the single
-/// worker thread that runs the backend sweep; the owned dispatch
-/// guard moves into that thread and drops only after the sweep
-/// completes, so cancelling the awaiting handler never releases
-/// serialization while native I/O is still running. The gate (receipt
-/// currency plus fence admissibility) is re-checked by the backend
-/// under its ledger lock and before each native write.
-pub(super) async fn run_lifecycle_shortcut_op(
+/// One admitted lifecycle shortcut operation: its fence order and
+/// the combined gate (receipt currency plus fence admissibility)
+/// handed to the backend and re-checked before dispatch and before
+/// each native write.
+pub(super) struct AdmittedShortcutOp {
+    gate: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The actual backend fence order claimed at admission; the
+    /// replay overlay install is watermark-ordered by it.
+    order: FenceOrder,
+}
+
+/// Claim backend receipt order for one operation. Synchronous by
+/// design: the caller runs this before its first await or spawn,
+/// so fence order is exactly handler observation order and a
+/// successor admitted later provably supersedes this operation.
+/// Returns the operation plus a receipt-currency validator for
+/// terminal reporting after dispatch.
+pub(super) fn admit_shortcut_op(
     endpoint: &PlannerEndpoint,
-    kind: ShortcutOpKind,
     receipt: TrustedReceipt,
-    path: PathBuf,
-) -> Result<(), ShortcutOpFailure> {
+) -> (AdmittedShortcutOp, Arc<dyn Fn() -> bool + Send + Sync>) {
     let fence = Arc::clone(&endpoint.shortcut_fence);
     let order = fence.order_for(&receipt);
     fence.admit(&order);
@@ -324,8 +328,34 @@ pub(super) async fn run_lifecycle_shortcut_op(
     let gate: Arc<dyn Fn() -> bool + Send + Sync> = {
         let fence = Arc::clone(&fence);
         let order = order.clone();
+        let receipt_gate = Arc::clone(&receipt_gate);
         Arc::new(move || receipt_gate() && fence.still_admissible(&order))
     };
+    let validator: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || receipt_gate());
+    (
+        AdmittedShortcutOp {
+            gate,
+            order: order.clone(),
+        },
+        validator,
+    )
+}
+
+/// Run one admitted lifecycle shortcut operation off the async
+/// event loop: park on the shared dispatch lock (no thread per
+/// queued call), re-check the gate, and only then spawn the single
+/// worker thread that runs the backend sweep; the owned dispatch
+/// guard moves into that thread and drops only after the sweep
+/// completes, so cancelling the awaiting caller never releases
+/// serialization while native I/O is still running.
+pub(super) async fn run_admitted_shortcut_op(
+    endpoint: &PlannerEndpoint,
+    admitted: AdmittedShortcutOp,
+    kind: ShortcutOpKind,
+    path: PathBuf,
+) -> Result<(), ShortcutOpFailure> {
+    let fence = &endpoint.shortcut_fence;
+    let gate = admitted.gate;
     // Park on the shared dispatch lock without holding a thread:
     // queued calls wait here in async order. A future cancelled
     // while parked drops the acquire future and holds nothing.
@@ -334,6 +364,15 @@ pub(super) async fn run_lifecycle_shortcut_op(
         // Superseded (or ownership revoked) before dispatch: zero
         // writes, backend never entered, no thread spawned.
         return Err(ShortcutOpFailure::Superseded);
+    }
+    // Test seam: simulate a worker-thread spawn failure so the
+    // terminal path is provable without exhausting real threads.
+    #[cfg(test)]
+    let spawn_failed = endpoint.take_shortcut_worker_spawn_failure_for_test();
+    #[cfg(not(test))]
+    let spawn_failed = false;
+    if spawn_failed {
+        return Err(ShortcutOpFailure::Backend);
     }
     let result_slot: Arc<Mutex<Option<Result<(), ShortcutOpFailure>>>> = Arc::new(Mutex::new(None));
     let done = Arc::new(async_lock::Semaphore::new(0));
@@ -376,6 +415,20 @@ pub(super) async fn run_lifecycle_shortcut_op(
         Err(_) if !gate() => Err(ShortcutOpFailure::Superseded),
         outcome => outcome,
     }
+}
+
+/// Admit and run one lifecycle shortcut operation off the async event
+/// loop (the restore route): admission runs inline in the handler
+/// so receipt order is the fence order, then dispatch proceeds as
+/// [`run_admitted_shortcut_op`].
+pub(super) async fn run_lifecycle_shortcut_op(
+    endpoint: &PlannerEndpoint,
+    kind: ShortcutOpKind,
+    receipt: TrustedReceipt,
+    path: PathBuf,
+) -> Result<(), ShortcutOpFailure> {
+    let (admitted, _validator) = admit_shortcut_op(endpoint, receipt);
+    run_admitted_shortcut_op(endpoint, admitted, kind, path).await
 }
 
 fn log_shortcut_rejection(log: &BrokerLog, op: &'static str, reason: &'static str) {
@@ -447,29 +500,106 @@ pub(super) async fn handle_restore_shortcut_preimage(
     }
 }
 
-/// Internal fresh-handshake reapply, fused into `DiscoverWorld` after
-/// the handshake commit and before the capture-pause bootstrap: the
-/// binder observes the foreign request (paused at its side) only once
-/// reapply has finished, so it cannot register first. Runs only for an
-/// accepted fresh GNOME handshake (never a resume grant or lock arm).
-/// A refused or failed reapply never changes the handshake reply: it
-/// is logged with fixed tokens and the bootstrap still follows.
-pub(super) async fn reapply_shortcuts_after_handshake(
+/// Internal fresh-handshake reapply, started from `DiscoverWorld`
+/// after the handshake commit: claims the backend receipt order
+/// synchronously (before any await or spawn), installs the replay
+/// pause overlay and unicasts the initial `true` bootstrap to the
+/// exact joining owner, then returns so the normal handshake reply
+/// goes back without awaiting the sweep. The sweep itself runs as
+/// a detached task on the serving connection's executor through
+/// the same serialized worker dispatch and receipt/fence gate; at
+/// every terminal outcome (success, refusal, backend failure,
+/// worker panic, spawn failure) it finishes the installed token
+/// and - while the receipt is still current - unicasts the actual
+/// Settings-lease state to the exact owner. Runs only for an
+/// accepted fresh GNOME handshake (never a resume grant or lock
+/// arm). Returns whether the replay branch handled the bootstrap
+/// (the caller then skips the plain lease-state bootstrap).
+pub(super) async fn begin_reapply_after_handshake(
     endpoint: &PlannerEndpoint,
     receipt: TrustedReceipt,
-) {
+    connection: &zbus::Connection,
+    caller: &str,
+) -> bool {
     let Some(path) = endpoint.shortcut_preimage_path.clone() else {
-        return;
+        return false;
     };
-    if let Err(failure) =
-        run_lifecycle_shortcut_op(endpoint, ShortcutOpKind::Reapply, receipt, path).await
+    // Synchronous receipt-order claim before the first await: a
+    // successor handshake (or restore) admitted after this point
+    // provably supersedes this sweep's backend gate.
+    let (admitted, validator) = admit_shortcut_op(endpoint, receipt);
+    // Test-only barrier: park after admission, before overlay
+    // install, so a successor can interleave deterministically.
+    #[cfg(test)]
+    endpoint.park_at_replay_install_gate_for_test().await;
+    let token = match endpoint
+        .capture_pause
+        .begin_replay(connection, caller, &admitted.order, &*validator)
+        .await
     {
-        log_shortcut_rejection(
-            &endpoint.log,
-            ShortcutOpKind::Reapply.op(),
-            failure.reason(),
-        );
-    }
+        super::capture_pause::ReplayInstall::Installed(token) => Some(token),
+        super::capture_pause::ReplayInstall::Superseded => None,
+        super::capture_pause::ReplayInstall::Revoked => {
+            // Receipt went stale before install: nothing was
+            // sent and no sweep spawns; the plain bootstrap is
+            // still skipped by the caller (never an unpaused
+            // fallback for a superseded install).
+            return true;
+        }
+        super::capture_pause::ReplayInstall::SendFailed => {
+            // Best-effort like the former bootstrap: a send
+            // failure on this socket also prevents the correlated
+            // reply, and any overlay was rolled back inside
+            // `begin_replay`.
+            endpoint.log.log(
+                tiler_log::Level::Warn,
+                tiler_log::Event::BrokerFault,
+                &[
+                    tiler_log::Field::text(tiler_log::FieldKey::Op, "discover-world"),
+                    tiler_log::Field::text(
+                        tiler_log::FieldKey::Reason,
+                        "capture-pause-bootstrap-failed",
+                    ),
+                ],
+            );
+            return true;
+        }
+    };
+    let worker = endpoint.clone();
+    let capture = Arc::clone(&endpoint.capture_pause);
+    let connection = connection.clone();
+    let owner = caller.to_owned();
+    // zbus 5.19 exposes no public weak connection handle, so the
+    // detached task holds a strong clone for the sweep's lifetime
+    // only; it cannot outlive the terminal finish below.
+    let executor = connection.executor().clone();
+    executor
+        .spawn(
+            async move {
+                if let Err(failure) =
+                    run_admitted_shortcut_op(&worker, admitted, ShortcutOpKind::Reapply, path).await
+                {
+                    log_shortcut_rejection(
+                        &worker.log,
+                        ShortcutOpKind::Reapply.op(),
+                        failure.reason(),
+                    );
+                }
+                // Release only this token's overlay (a superseded
+                // install has none and sends nothing), reporting
+                // the lease state only if the receipt is still
+                // current when the emission lock is acquired
+                // inside `finish_replay`.
+                if let Some(token) = token {
+                    capture
+                        .finish_replay(token, &connection, &owner, &*validator)
+                        .await;
+                }
+            },
+            "shortcut-reapply",
+        )
+        .detach();
+    true
 }
 
 #[cfg(test)]

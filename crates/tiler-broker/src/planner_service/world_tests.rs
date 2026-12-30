@@ -50,7 +50,7 @@ fn private_bus_world_broker_splits_capture_and_query_roles() {
     use crate::world_service::{DISCOVERY_METHOD, QUEUE_METHOD, READ_METHOD, TAKE_METHOD};
     let bus = PrivateBus::start();
     let server = bus.session();
-    serve_intent_endpoint(&server, PlannerEndpoint::new());
+    serve_intent_endpoint(&server, PlannerEndpoint::without_intent_store());
     let owner = bus.session();
     // The actuator holds the live KWin name; the outsider shares only
     // the UID.
@@ -153,7 +153,7 @@ fn private_bus_wait_wake_end_to_end_does_not_block_queue() {
     use crate::world_service::{QUEUE_METHOD, TAKE_METHOD, WAIT_METHOD, WORLD_METHOD};
     let bus = PrivateBus::start();
     let server = bus.session();
-    serve_intent_endpoint(&server, PlannerEndpoint::new());
+    serve_intent_endpoint(&server, PlannerEndpoint::without_intent_store());
     let owner = bus.session();
     owner
         .request_name(kwin_service())

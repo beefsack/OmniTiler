@@ -734,6 +734,35 @@ impl JoinedCapturePauseListener {
 
 type PositionedPauseSignal = (zbus::message::Sequence, Option<String>, bool);
 
+fn reply_and_replay_completion(
+    joined: &JoinedCapturePauseListener,
+    serial: std::num::NonZeroU32,
+    owner: &str,
+    lease_paused: bool,
+    context: &str,
+) -> String {
+    let (prior, reply_position, body) = joined.reply_with_prior_signals(serial, context);
+    let Some(((position, destination, paused), rest)) = prior.split_first() else {
+        panic!("{context}: replay bootstrap must precede the reply");
+    };
+    assert!(*position < reply_position, "{context}: bootstrap order");
+    assert_eq!(destination.as_deref(), Some(owner), "{context}: bootstrap owner");
+    assert!(*paused, "{context}: bootstrap must pause the binder");
+    match rest {
+        [] => assert_completion_signal(joined, owner, lease_paused, context),
+        [(completion_position, destination, paused)] => {
+            assert!(
+                *position < *completion_position && *completion_position < reply_position,
+                "{context}: replay completion order"
+            );
+            assert_eq!(destination.as_deref(), Some(owner), "{context}: completion owner");
+            assert_eq!(*paused, lease_paused, "{context}: completion lease state");
+        }
+        _ => panic!("{context}: unexpected replay signals before the reply: {prior:?}"),
+    }
+    body
+}
+
 #[test]
 fn capture_pause_bootstrap_unicasts_current_state_to_joining_owner() {
     // Order is asserted on the joiner's single socket stream: the
@@ -774,32 +803,14 @@ fn capture_pause_bootstrap_unicasts_current_state_to_joining_owner() {
     capture_pause_warm(&proxy);
 
     let serial = joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-1"));
-    let (prior, reply_position, reply_body) =
-        joined.reply_with_prior_signals(serial, "handshake reply");
+    let reply_body =
+        reply_and_replay_completion(&joined, serial, &owner_unique, true, "handshake reply");
     let handshake: serde_json::Value =
         serde_json::from_str(&reply_body).expect("handshake reply is JSON");
     assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
     assert_eq!(handshake["kind"], "", "{handshake}");
 
-    // Exactly one unicast bootstrap, `true`, strictly before the
-    // correlated reply on this stream. A broadcast copy of the
-    // holder's earlier `true` can never appear here: the match was
-    // registered before any signal was sent to this connection
-    // after subscription, and the broker only re-sends on the
-    // handshake above.
-    assert_eq!(prior.len(), 1, "one bootstrap before the reply: {prior:?}");
-    let (bootstrap_position, destination, paused) = &prior[0];
-    assert_eq!(
-        destination.as_deref(),
-        Some(owner_unique.as_str()),
-        "bootstrap must unicast to the joining owner"
-    );
-    assert!(*paused, "bootstrap reports the live pause");
-    assert!(
-        *bootstrap_position < reply_position,
-        "bootstrap must precede its correlated reply on this stream"
-    );
-    watcher.assert_none("bootstrap is unicast, watcher sees nothing");
+    watcher.assert_none("bootstrap and completion stay unicast");
 
     // Settings never bootstrap: the correlated settings reply
     // barrier proves no signal preceded it on this stream.
@@ -850,22 +861,16 @@ fn capture_pause_bootstrap_unicasts_current_state_to_joining_owner() {
         }
     }
 
-    // A second accepted handshake bootstraps `false`, again
-    // strictly before its correlated reply on this stream.
+    // A second accepted handshake bootstraps `true` again (the new
+    // replay holds the pause), strictly before its correlated
+    // reply; its sweep completion then unicasts the released
+    // lease state, `false`.
     let serial2 = joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-2"));
-    let (prior, reply_position2, reply_body2) =
-        joined.reply_with_prior_signals(serial2, "second handshake reply");
+    let reply_body2 =
+        reply_and_replay_completion(&joined, serial2, &owner_unique, false, "second handshake reply");
     let handshake2: serde_json::Value =
         serde_json::from_str(&reply_body2).expect("second handshake reply is JSON");
     assert_eq!(handshake2["type"], "handshake-reply", "{handshake2}");
-    assert_eq!(prior.len(), 1, "one bootstrap before the reply: {prior:?}");
-    let (bootstrap_position, destination, paused) = &prior[0];
-    assert_eq!(destination.as_deref(), Some(owner_unique.as_str()));
-    assert!(!*paused, "bootstrap reports the released pause");
-    assert!(
-        *bootstrap_position < reply_position2,
-        "second bootstrap must precede its correlated reply on this stream"
-    );
     watcher.assert_none("second bootstrap stays unicast");
 
     watcher.close();
@@ -910,13 +915,11 @@ fn capture_pause_bootstrap_covers_resume_grant_only() {
     capture_pause_warm(&proxy);
 
     let serial = joined.discover(&lcgn_handshake("adapter-cap-1", "hs-cap-r1"));
-    let (prior, _position, reply_body) = joined.reply_with_prior_signals(serial, "handshake reply");
+    let reply_body =
+        reply_and_replay_completion(&joined, serial, &owner_unique, true, "handshake reply");
     let handshake: serde_json::Value =
         serde_json::from_str(&reply_body).expect("handshake reply is JSON");
     assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
-    assert_eq!(prior.len(), 1, "handshake bootstraps once: {prior:?}");
-    assert_eq!(prior[0].1.as_deref(), Some(owner_unique.as_str()));
-    assert!(prior[0].2, "handshake bootstrap reports the live pause");
     let generation = handshake["gen"]
         .as_str()
         .expect("handshake generation")
@@ -1052,6 +1055,216 @@ fn capture_pause_bootstrap_covers_resume_grant_only() {
     drop(stranger_proxy);
     drop(client_proxy);
     drop(client);
+    server.close().expect("close serving connection");
+    observer.join().expect("serving drainer must exit cleanly");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn next_pause_signal(
+    joined: &JoinedCapturePauseListener,
+    context: &str,
+) -> (Option<String>, bool) {
+    match joined.next_message(context) {
+        JoinedMessage::Signal {
+            destination, paused, ..
+        } => (destination, paused),
+        JoinedMessage::Reply { .. } => panic!("{context}: expected signal, got a reply"),
+    }
+}
+
+#[test]
+fn capture_replay_install_ordered_by_fence_order_and_revoked_install_sends_nothing() {
+    use super::shortcut_preimage::FenceOrder;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::capture_pause::ReplayInstall;
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, capture, root) = serve_gnome_capture_endpoint(&bus);
+    let serving = server.inner().clone();
+    let owner = bus.session();
+    let owner_unique = owner.unique_name().expect("owner unique").to_string();
+    let joined = JoinedCapturePauseListener::start(&owner);
+
+    let current = Arc::new(AtomicBool::new(true));
+    let check = {
+        let current = Arc::clone(&current);
+        move || current.load(Ordering::SeqCst)
+    };
+    let order2 = FenceOrder::Local(2);
+    let order1 = FenceOrder::Local(1);
+
+    // Newer order installs first and owns the gate.
+    let install2 = async_io::block_on(capture.begin_replay(
+        &serving,
+        &owner_unique,
+        &order2,
+        &check,
+    ));
+    let ReplayInstall::Installed(token2) = install2 else {
+        panic!("newer install must succeed, got {install2:?}");
+    };
+    assert_eq!(
+        next_pause_signal(&joined, "newer install bootstrap"),
+        (Some(owner_unique.clone()), true)
+    );
+
+    // Delayed older order installs nothing and bootstraps only
+    // the current effective state (`true` from the successor).
+    let install1 = async_io::block_on(capture.begin_replay(
+        &serving,
+        &owner_unique,
+        &order1,
+        &check,
+    ));
+    assert!(
+        matches!(install1, ReplayInstall::Superseded),
+        "older install must be superseded, got {install1:?}"
+    );
+    assert_eq!(
+        next_pause_signal(&joined, "older install bootstrap"),
+        (Some(owner_unique.clone()), true)
+    );
+
+    // The successor finisher alone releases, reporting the lease
+    // state (no lease: `false`); the older has no token to finish.
+    let finished = async_io::block_on(capture.finish_replay(
+        token2,
+        &serving,
+        &owner_unique,
+        &check,
+    ));
+    assert!(finished, "installed finisher must clear");
+    assert_eq!(
+        next_pause_signal(&joined, "successor finish"),
+        (Some(owner_unique.clone()), false)
+    );
+
+    // Revoked receipt at install: nothing installed, nothing
+    // sent - the next signal is the emit_current barrier's own.
+    current.store(false, Ordering::SeqCst);
+    let revoked = async_io::block_on(capture.begin_replay(
+        &serving,
+        &owner_unique,
+        &FenceOrder::Local(3),
+        &check,
+    ));
+    assert!(
+        matches!(revoked, ReplayInstall::Revoked),
+        "revoked install must refuse, got {revoked:?}"
+    );
+    assert!(
+        async_io::block_on(capture.emit_current_to(&serving, &owner_unique)),
+        "emit_current barrier must send"
+    );
+    assert_eq!(
+        next_pause_signal(&joined, "emit_current barrier after revoked install"),
+        (Some(owner_unique.clone()), false),
+        "revoked install must send nothing before the barrier"
+    );
+
+    drop(joined);
+    drop(owner);
+    server.close().expect("close serving connection");
+    observer.join().expect("serving drainer must exit cleanly");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn capture_replay_finish_checks_receipt_inside_lock_and_reaps_expired_lease() {
+    use super::shortcut_preimage::FenceOrder;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use super::capture_pause::ReplayInstall;
+    let bus = PrivateBus::start();
+    let (server, _auth, observer, capture, root) = serve_gnome_capture_endpoint(&bus);
+    let serving = server.inner().clone();
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+
+    // Independent Settings lease stands before the replay install.
+    let holder = bus.session();
+    let holder_proxy = intent_proxy(&holder);
+    capture_pause_warm(&holder_proxy);
+    assert_eq!(
+        capture_pause_begin(&holder_proxy, pid, 81, 10_000).expect("holder begin"),
+        "direct"
+    );
+    assert!(watcher.next("holder begin pauses"));
+
+    let owner = bus.session();
+    let owner_unique = owner.unique_name().expect("owner unique").to_string();
+    let joined = JoinedCapturePauseListener::start(&owner);
+
+    let current = Arc::new(AtomicBool::new(true));
+    let check = {
+        let current = Arc::clone(&current);
+        move || current.load(Ordering::SeqCst)
+    };
+    let install = async_io::block_on(capture.begin_replay(
+        &serving,
+        &owner_unique,
+        &FenceOrder::Local(1),
+        &check,
+    ));
+    let ReplayInstall::Installed(token) = install else {
+        panic!("install must succeed, got {install:?}");
+    };
+    assert_eq!(
+        next_pause_signal(&joined, "replay install bootstrap"),
+        (Some(owner_unique.clone()), true)
+    );
+
+    // Park the finisher on the emission lock, rotate the receipt
+    // stale while it is parked, then release: currency is judged
+    // inside the lock, so it clears without sending. The lease
+    // is expired in place first, so the matching finish must
+    // also reap it silently (no later broadcast `false`).
+    capture.expire_lease_in_place();
+    let held = async_io::block_on(capture.acquire_emit_lock_for_test());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+    let finisher_capture = Arc::clone(&capture);
+    let finisher_serving = serving.clone();
+    let finisher_owner = owner_unique.clone();
+    let finisher_current = Arc::clone(&current);
+    std::thread::spawn(move || {
+        let check = move || finisher_current.load(Ordering::SeqCst);
+        let _ = entered_tx.send(());
+        let cleared = async_io::block_on(finisher_capture.finish_replay(
+            token,
+            &finisher_serving,
+            &finisher_owner,
+            &check,
+        ));
+        let _ = done_tx.send(cleared);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("finisher reached finish_replay");
+    current.store(false, Ordering::SeqCst);
+    drop(held);
+    let cleared = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("finisher completed");
+    assert!(cleared, "matching finisher clears even when revoked");
+
+    // Barrier: emit_current reports the cleared overlay and the
+    // silently reaped lease as one unicast `false`. A stale
+    // finisher send or a wedged overlay would prepend signals
+    // (or report `true`) on this stream first.
+    assert!(
+        async_io::block_on(capture.emit_current_to(&serving, &owner_unique)),
+        "emit_current barrier must send"
+    );
+    assert_eq!(
+        next_pause_signal(&joined, "emit_current barrier after parked finish"),
+        (Some(owner_unique.clone()), false)
+    );
+    assert!(!capture.is_paused(), "expired lease was reaped by finish");
+
+    drop(joined);
+    drop(holder_proxy);
+    drop(holder);
+    watcher.close();
+    drop(owner);
     server.close().expect("close serving connection");
     observer.join().expect("serving drainer must exit cleanly");
     let _ = std::fs::remove_dir_all(root);

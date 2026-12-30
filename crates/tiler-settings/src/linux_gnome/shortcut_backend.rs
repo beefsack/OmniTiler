@@ -113,7 +113,7 @@ use payload::{
 use reapply::read_payload_raw_free;
 pub use reapply::{ReapplyOutcome, reapply_shortcuts_at_fenced};
 #[cfg(test)]
-use reapply::{reapply_inner, reapply_with};
+use reapply::{reapply_inner, reapply_with, reapply_with_preloaded_payload};
 
 #[cfg(test)]
 #[path = "shortcut_backend_tests.rs"]

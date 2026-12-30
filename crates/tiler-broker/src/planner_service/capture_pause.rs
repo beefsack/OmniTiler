@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use crate::host::Host;
 
+use super::shortcut_preimage::FenceOrder;
 use super::{OBJECT, PlannerEndpoint};
 
 /// TTL bounds from the v1 control-plane contract (`1..=10_000` ms).
@@ -183,6 +184,60 @@ impl Lease {
 struct CaptureState {
     lease: Option<Lease>,
     next_generation: u64,
+    /// Fresh-handshake shortcut replay currently pending, if any:
+    /// an overlay independent of the Settings lease. While it
+    /// stands, the effective pause is `true` no matter what the
+    /// lease does, so no lease release can emit `false` and no
+    /// bootstrap can report unpaused. Only the matching token's
+    /// terminal finish (under the emission lock) clears it; a
+    /// successor handshake replaces it, and a stale finish never
+    /// touches the successor's marker. Installs are ordered by
+    /// the replay's actual backend `FenceOrder`: a delayed older
+    /// handler whose order precedes `latest_replay_order` can
+    /// never install over a newer replay, whatever order the
+    /// handlers reach the emission lock in.
+    replay_pending: Option<u64>,
+    latest_replay_order: Option<FenceOrder>,
+    next_replay_token: u64,
+}
+
+impl CaptureState {
+    fn lease_live_at(&self, now: Instant) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.live_at(now))
+    }
+
+    /// Effective paused state seen by the adapter: the replay
+    /// overlay OR a live Settings lease.
+    fn effective_paused_at(&self, now: Instant) -> bool {
+        self.replay_pending.is_some() || self.lease_live_at(now)
+    }
+}
+
+/// Outcome of [`CapturePause::begin_replay`].
+#[derive(Debug)]
+pub(super) enum ReplayInstall {
+    /// Overlay installed under this token; its finisher owns the
+    /// release report.
+    Installed(u64),
+    /// A newer replay already owns (or owned) the gate: this
+    /// handler bootstrapped the current effective state but
+    /// installs nothing; its finisher must send nothing.
+    Superseded,
+    /// Receipt no longer current at install time: nothing
+    /// installed, nothing sent (never an unpaused fallback).
+    Revoked,
+    /// The bootstrap unicast could not be sent.
+    SendFailed,
+}
+
+fn build_pause_unicast(destination: &str, paused: bool) -> zbus::Result<zbus::message::Message> {
+    zbus::message::Message::signal(
+        OBJECT,
+        crate::planner_service::INTERFACE,
+        "CapturePauseChanged",
+    )?
+    .destination(destination)?
+    .build(&(paused,))
 }
 
 /// Outcome of one expiry pass by a sleeper thread.
@@ -228,6 +283,9 @@ impl CapturePause {
             state: Mutex::new(CaptureState {
                 lease: None,
                 next_generation: 1,
+                replay_pending: None,
+                latest_replay_order: None,
+                next_replay_token: 1,
             }),
             emit_lock: async_lock::Mutex::new(()),
             expiry_changed: Condvar::new(),
@@ -369,7 +427,9 @@ impl CapturePause {
                             state.lease = None;
                             self.expiry_changed.notify_all();
                         }
-                        emit_false = emit_false_on_rollback;
+                        // The replay overlay still holds the adapter
+                        // paused: the rollback owes no `false`.
+                        emit_false = emit_false_on_rollback && state.replay_pending.is_none();
                         result = Err(CapturePauseError::Unavailable);
                     }
                 }
@@ -409,7 +469,10 @@ impl CapturePause {
                 Some(lease) if matches(lease) => {
                     state.lease = None;
                     self.expiry_changed.notify_all();
-                    emit_false = true;
+                    // Suppressed while the replay overlay holds the
+                    // adapter paused; the replay finisher reports
+                    // the then-current lease state instead.
+                    emit_false = state.replay_pending.is_none();
                     Err(CapturePauseError::StaleLease)
                 }
                 _ => Err(CapturePauseError::StaleLease),
@@ -432,6 +495,7 @@ impl CapturePause {
         lease_id: u64,
     ) -> Result<(), CapturePauseError> {
         let _emit = self.emit_lock.lock().await;
+        let mut emit_false = false;
         let result = {
             let mut state = lock(&self.state);
             let matches = state
@@ -441,12 +505,13 @@ impl CapturePause {
             if matches {
                 state.lease = None;
                 self.expiry_changed.notify_all();
+                emit_false = state.replay_pending.is_none();
                 Ok(())
             } else {
                 Err(CapturePauseError::StaleLease)
             }
         };
-        if result.is_ok() {
+        if emit_false {
             self.emit_paused(connection, false).await;
         }
         result
@@ -481,7 +546,7 @@ impl CapturePause {
                     state.lease = None;
                     self.expiry_changed.notify_all();
                 }
-                matches
+                matches && state.replay_pending.is_none()
             };
             if cleared {
                 self.emit_paused(connection, false).await;
@@ -542,9 +607,9 @@ impl CapturePause {
         async_io::block_on(async {
             let _emit = self.emit_lock.lock().await;
             let now = Instant::now();
-            let outcome = {
+            let (outcome, emit_false) = {
                 let mut state = lock(&self.state);
-                match state.lease.as_ref() {
+                let outcome = match state.lease.as_ref() {
                     Some(lease) if lease.generation == generation && !lease.live_at(now) => {
                         state.lease = None;
                         self.expiry_changed.notify_all();
@@ -552,9 +617,12 @@ impl CapturePause {
                     }
                     Some(lease) if lease.generation == generation => Expiry::Extended,
                     _ => Expiry::Gone,
-                }
+                };
+                let emit_false =
+                    matches!(outcome, Expiry::Cleared) && state.replay_pending.is_none();
+                (outcome, emit_false)
             };
-            if matches!(outcome, Expiry::Cleared) {
+            if emit_false {
                 self.emit_paused(connection, false).await;
             }
             outcome
@@ -599,11 +667,13 @@ impl CapturePause {
         // One lock, one `Instant`: reap, liveness, and the unicast
         // value come from a single snapshot, never a second read
         // that could report `false` for a lease that expired between
-        // the reads yet was never reaped.
+        // the reads yet was never reaped. The reported value is the
+        // effective pause: a pending fresh-handshake replay holds
+        // it `true` regardless of the lease, and an expired-lease
+        // reap broadcasts `false` only when no replay is pending.
         let now = Instant::now();
-        let (paused, reaped) = {
+        let (paused, reaped_broadcast) = {
             let mut state = lock(&self.state);
-            let live = state.lease.as_ref().is_some_and(|lease| lease.live_at(now));
             let expired = state
                 .lease
                 .as_ref()
@@ -611,30 +681,144 @@ impl CapturePause {
             if expired {
                 state.lease = None;
             }
-            (live, expired)
+            let paused = state.effective_paused_at(now);
+            let reaped_broadcast = expired && state.replay_pending.is_none();
+            (paused, reaped_broadcast)
         };
-        if reaped {
+        if reaped_broadcast {
             self.emit_paused(connection, false).await;
         }
-        fn build_bootstrap(
-            destination: &str,
-            paused: bool,
-        ) -> zbus::Result<zbus::message::Message> {
-            zbus::message::Message::signal(
-                OBJECT,
-                crate::planner_service::INTERFACE,
-                "CapturePauseChanged",
-            )?
-            .destination(destination)?
-            .build(&(paused,))
-        }
-        let Ok(message) = build_bootstrap(destination, paused) else {
+        let Ok(message) = build_pause_unicast(destination, paused) else {
             return false;
         };
         // `send` returns once the message is queued on the serving
         // socket; socket order then keeps it causally ahead of any
         // later transition and of this handler's method reply.
         connection.send(&message).await.is_ok()
+    }
+
+    /// Install the fresh-handshake replay overlay and unicast the
+    /// initial bootstrap to exactly this joining owner, under the
+    /// emission lock, before the handshake reply: the binder
+    /// cannot register (it registers only once unpaused) while
+    /// the shortcut replay runs detached. Receipt currency is
+    /// re-checked here, inside the lock: a revoked receipt
+    /// installs and sends nothing. Installs are watermark-ordered
+    /// by the replay's actual backend `FenceOrder`: an allowed
+    /// install replaces any predecessor token and raises the
+    /// watermark (a restore never does); a delayed older handler
+    /// whose order precedes the watermark installs nothing and
+    /// bootstraps only the current effective state (the
+    /// successor's pending `true`, or the lease state if the
+    /// successor already finished) - never an unpaused fallback
+    /// while a successor owns the gate, and its finisher (no
+    /// token) sends nothing. An expired-but-unreaped lease is
+    /// reaped silently in the same critical section (its watcher
+    /// exits on the empty slot) - the overlay or the reported
+    /// effective state already accounts for it, so no separate
+    /// `false` is owed. On send failure an installed overlay is
+    /// rolled back if still ours (the transport best-effort
+    /// policy stands: a send failure on this socket means the
+    /// correlated reply cannot be delivered either).
+    pub(super) async fn begin_replay(
+        &self,
+        connection: &zbus::Connection,
+        destination: &str,
+        order: &FenceOrder,
+        receipt_current: &(dyn Fn() -> bool + Sync),
+    ) -> ReplayInstall {
+        if self.host != Host::Gnome {
+            return ReplayInstall::SendFailed;
+        }
+        let _emit = self.emit_lock.lock().await;
+        if !receipt_current() {
+            return ReplayInstall::Revoked;
+        }
+        let (installed, effective) = {
+            let now = Instant::now();
+            let mut state = lock(&self.state);
+            let expired = state
+                .lease
+                .as_ref()
+                .is_some_and(|lease| !lease.live_at(now));
+            if expired {
+                state.lease = None;
+            }
+            let superseded = state
+                .latest_replay_order
+                .as_ref()
+                .is_some_and(|latest| latest.is_newer_than(order));
+            if superseded {
+                (None, state.effective_paused_at(now))
+            } else {
+                let token = state.next_replay_token;
+                state.next_replay_token = state.next_replay_token.checked_add(1).unwrap_or(1);
+                state.replay_pending = Some(token);
+                state.latest_replay_order = Some(order.clone());
+                (Some(token), true)
+            }
+        };
+        let sent = match build_pause_unicast(destination, effective) {
+            Ok(message) => connection.send(&message).await.is_ok(),
+            Err(_) => false,
+        };
+        if !sent {
+            if let Some(token) = installed {
+                let mut state = lock(&self.state);
+                if state.replay_pending == Some(token) {
+                    state.replay_pending = None;
+                }
+            }
+            return ReplayInstall::SendFailed;
+        }
+        match installed {
+            Some(token) => ReplayInstall::Installed(token),
+            None => ReplayInstall::Superseded,
+        }
+    }
+
+    /// Terminal finish for one replay token, under the emission
+    /// lock. Receipt currency is evaluated here, after the lock
+    /// is acquired (never a pre-await snapshot): a finisher that
+    /// parked while the owner rotated clears its matching
+    /// overlay but sends nothing to the departed owner. Only the
+    /// still-installed current token clears; a stale finisher
+    /// (superseded by a successor handshake) clears nothing and
+    /// sends nothing, so it can never unpause the successor. A
+    /// matching finish also reaps an expired-but-unreaped lease
+    /// silently (its watcher exits on the empty slot), so no
+    /// duplicate broadcast `false` follows the terminal unicast;
+    /// a live lease is untouched and reported. Returns whether
+    /// this finisher was the installed current one.
+    pub(super) async fn finish_replay(
+        &self,
+        token: u64,
+        connection: &zbus::Connection,
+        destination: &str,
+        receipt_current: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        let _emit = self.emit_lock.lock().await;
+        let current = receipt_current();
+        let lease_live = {
+            let now = Instant::now();
+            let mut state = lock(&self.state);
+            if state.replay_pending != Some(token) {
+                return false;
+            }
+            state.replay_pending = None;
+            if state
+                .lease
+                .as_ref()
+                .is_some_and(|lease| !lease.live_at(now))
+            {
+                state.lease = None;
+            }
+            state.lease_live_at(now)
+        };
+        if current && let Ok(message) = build_pause_unicast(destination, lease_live) {
+            let _ = connection.send(&message).await;
+        }
+        true
     }
 
     /// Test seam: wake expiry sleepers without touching state, so a

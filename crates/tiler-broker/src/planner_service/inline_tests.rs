@@ -913,7 +913,7 @@ fn private_bus_b6_strict_ingress_precedence_and_no_state_effects() {
     };
     let bus = PrivateBus::start();
     let server = bus.session();
-    serve_intent_endpoint(&server, PlannerEndpoint::new());
+    serve_intent_endpoint(&server, PlannerEndpoint::without_intent_store());
     let owner = bus.session();
     owner
         .request_name(kwin_service())

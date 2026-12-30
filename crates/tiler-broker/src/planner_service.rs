@@ -120,6 +120,17 @@ struct TestDiscoveryCommitGate {
     release_lock: Arc<async_lock::Mutex<()>>,
 }
 
+/// Test-only replay-install barrier: parks the next fresh-handshake
+/// reapply after backend admission (receipt order claimed) and
+/// before the capture-pause overlay install, so a regression can
+/// deterministically interleave a successor handshake in between.
+#[cfg(test)]
+#[derive(Debug)]
+struct TestReplayInstallGate {
+    entered_tx: std::sync::mpsc::Sender<()>,
+    release_lock: Arc<async_lock::Mutex<()>>,
+}
+
 /// Test-only lifecycle shortcut backend: replaces the whole
 /// `tiler-settings` dispatch so broker fencing decisions (restore vs
 /// fresh-handshake reapply admission order, gate verdicts, bootstrap
@@ -179,6 +190,11 @@ pub struct PlannerEndpoint {
     shortcut_fence: Arc<shortcut_preimage::ShortcutOpFence>,
     #[cfg(test)]
     shortcut_backend: Arc<std::sync::Mutex<Option<Arc<TestShortcutBackend>>>>,
+    /// Test seam: fail the next shortcut worker-thread spawn once,
+    /// so spawn-failure terminal handling is provable without
+    /// exhausting real threads. Production never sets it.
+    #[cfg(test)]
+    shortcut_worker_spawn_failure: Arc<std::sync::atomic::AtomicBool>,
     /// Per-serving-connection ordered authorization cache. Remains `None`
     /// for endpoints attached directly to an object server (tests and other
     /// local seams): those cache nothing and query the bus live. The armed
@@ -196,6 +212,8 @@ pub struct PlannerEndpoint {
     queue_auth_calls: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     discovery_commit_gate: Arc<std::sync::Mutex<Option<Arc<TestDiscoveryCommitGate>>>>,
+    #[cfg(test)]
+    replay_install_gate: Arc<std::sync::Mutex<Option<Arc<TestReplayInstallGate>>>>,
 }
 
 impl PlannerEndpoint {
@@ -212,6 +230,11 @@ impl PlannerEndpoint {
             host,
             FloatIntentStore::from_runtime_dir(),
             NativePreimageStore::from_runtime_dir_for_host(host),
+            if host == Host::Gnome {
+                tiler_settings::linux_gnome::gnome_shortcut_preimage_path()
+            } else {
+                None
+            },
         )
     }
 
@@ -219,6 +242,7 @@ impl PlannerEndpoint {
         host: Host,
         intent_store: Option<FloatIntentStore>,
         preimage_store: Option<NativePreimageStore>,
+        shortcut_preimage_path: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             world: WorldService::with_host(host),
@@ -227,14 +251,12 @@ impl PlannerEndpoint {
             intent_lock: Arc::new(async_lock::Mutex::new(())),
             preimage_lock: Arc::new(async_lock::Mutex::new(())),
             capture_pause: capture_pause::CapturePause::new(host),
-            shortcut_preimage_path: if host == Host::Gnome {
-                tiler_settings::linux_gnome::gnome_shortcut_preimage_path()
-            } else {
-                None
-            },
+            shortcut_preimage_path,
             shortcut_fence: Arc::new(shortcut_preimage::ShortcutOpFence::new()),
             #[cfg(test)]
             shortcut_backend: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            shortcut_worker_spawn_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             serving_auth: None,
             log: BrokerLog::default(),
             #[cfg(test)]
@@ -243,6 +265,8 @@ impl PlannerEndpoint {
             queue_auth_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             discovery_commit_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            replay_install_gate: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -278,6 +302,57 @@ impl PlannerEndpoint {
     }
 
     #[cfg(test)]
+    #[must_use]
+    fn with_shortcut_worker_spawn_failure_for_test(self) -> Self {
+        self.shortcut_worker_spawn_failure
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Test seam: arm the one-shot replay-install barrier for the
+    /// next fresh-handshake reapply.
+    #[cfg(test)]
+    fn install_replay_install_gate_for_test(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, Arc<async_lock::Mutex<()>>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release_lock = Arc::new(async_lock::Mutex::new(()));
+        *self
+            .replay_install_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::new(TestReplayInstallGate {
+                entered_tx,
+                release_lock: Arc::clone(&release_lock),
+            }));
+        (entered_rx, release_lock)
+    }
+
+    /// Test seam: park the current handler if the replay-install
+    /// barrier is armed (see [`TestReplayInstallGate`]).
+    #[cfg(test)]
+    async fn park_at_replay_install_gate_for_test(&self) {
+        let gate = {
+            let mut slot = self
+                .replay_install_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.take()
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _release = gate.release_lock.lock().await;
+        }
+    }
+
+    /// Consume the one-shot simulated worker spawn failure.
+    #[cfg(test)]
+    pub(in crate::planner_service) fn take_shortcut_worker_spawn_failure_for_test(&self) -> bool {
+        self.shortcut_worker_spawn_failure
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(in crate::planner_service) fn shortcut_backend_override(
         &self,
     ) -> Option<ShortcutBackendFn> {
@@ -296,6 +371,7 @@ impl PlannerEndpoint {
             Host::default(),
             Some(FloatIntentStore::with_root(root.clone())),
             Some(NativePreimageStore::with_root(root)),
+            None,
         )
     }
 
@@ -307,6 +383,7 @@ impl PlannerEndpoint {
             host,
             Some(FloatIntentStore::with_root(root.clone())),
             Some(NativePreimageStore::with_root_and_host(root, host)),
+            None,
         )
     }
 
@@ -315,7 +392,7 @@ impl PlannerEndpoint {
     /// touching disk. The world uses the default host.
     #[must_use]
     pub fn without_intent_store() -> Self {
-        Self::with_stores(Host::default(), None, None)
+        Self::with_stores(Host::default(), None, None, None)
     }
 }
 

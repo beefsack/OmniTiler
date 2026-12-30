@@ -279,19 +279,28 @@ impl PlannerEndpoint {
         let call = check_world_call(&self.log, route, result)?;
         log_world_call(&self.log, &call.summary);
         // Fresh-handshake shortcut reapply (GNOME only): an accepted
-        // fresh handshake (never a resume grant or lock arm) reapplies
-        // previously approved foreign shortcut pairs through the
-        // receipt-fenced lifecycle shortcut dispatch, finishing before
-        // the capture-pause bootstrap below so the binder cannot
-        // register before reapply has run. A refused or failed
-        // reapply logs fixed tokens inside the dispatch and never
-        // changes this reply.
-        if self.world.host() == Host::Gnome
+        // fresh handshake (never a resume grant or lock arm) claims
+        // its backend receipt order synchronously, installs the
+        // replay pause overlay with an initial `true` bootstrap to
+        // this exact owner (so the binder cannot register before
+        // the sweep runs), and spawns the sweep detached; the
+        // handshake reply below returns without awaiting it. A
+        // refused or failed sweep logs fixed tokens inside the
+        // dispatch and never changes this reply; its finisher
+        // unicasts the then-current lease state instead.
+        let fresh_handshake = self.world.host() == Host::Gnome
             && call.summary.reason.is_none()
             && call.summary.outcome == BrokerOutcome::Handshake
-            && !call.summary.resume_grant
-        {
-            super::shortcut_preimage::reapply_shortcuts_after_handshake(self, receipt).await;
+            && !call.summary.resume_grant;
+        let mut replay_started = false;
+        if fresh_handshake {
+            replay_started = super::shortcut_preimage::begin_reapply_after_handshake(
+                self,
+                receipt,
+                emitter.connection(),
+                &caller,
+            )
+            .await;
         }
         // Joining-compositor bootstrap (GN2): an accepted handshake or
         // resume grant unicasts the current pause state to this exact
@@ -299,11 +308,15 @@ impl PlannerEndpoint {
         // returned. Settings, lifecycle hints, and every refusal never
         // bootstrap: success outcomes carry no `reason`, and the resume
         // arm is the typed `resume_grant` discriminator minted at the
-        // resume site, never a re-parse of reply bytes.
+        // resume site, never a re-parse of reply bytes. Fresh
+        // handshakes already bootstrapped `true` above as replay
+        // holders, so the plain lease-state bootstrap is skipped for
+        // them (falling back to it only when no replay path exists).
         let joining = self.world.host() == Host::Gnome
             && call.summary.reason.is_none()
             && (call.summary.outcome == BrokerOutcome::Handshake || call.summary.resume_grant);
         if joining
+            && !replay_started
             && !self
                 .capture_pause
                 .emit_current_to(emitter.connection(), &caller)

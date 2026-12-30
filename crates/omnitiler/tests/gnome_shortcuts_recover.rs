@@ -41,7 +41,19 @@ fn words(items: &[&str]) -> Vec<String> {
 fn require_tool(program: &str) {
     // Launch only: gsettings exits 1 even for `--version` when the host
     // has no schemas installed. `Fixture::new` proves it really works.
-    let ok = Command::new(program).arg("--version").output().is_ok();
+    // The probe pins a `disabled:` bus address (never autolaunch) and
+    // carries no display/runtime env, so GLib cannot activate a host
+    // service (e.g. gvfs) on the real bus through it. Merely removing
+    // `DBUS_SESSION_BUS_ADDRESS` would let libdbus autolaunch via
+    // `$DISPLAY` on an unwrapped run.
+    let ok = Command::new(program)
+        .arg("--version")
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .is_ok();
     assert!(
         ok,
         "{program} is required for this test's compiled-fixture coverage; \
@@ -90,7 +102,8 @@ impl Fixture {
         let schema_dir = root_path.join("schemas");
         let config_home = root_path.join("config");
         let empty_path_dir = root_path.join("empty-path");
-        for dir in [&schema_dir, &config_home, &empty_path_dir] {
+        let runtime_dir = root_path.join("run");
+        for dir in [&schema_dir, &config_home, &empty_path_dir, &runtime_dir] {
             std::fs::create_dir_all(dir).expect("create fixture dir");
         }
 
@@ -126,6 +139,9 @@ impl Fixture {
         .expect("write foreign fixture schema");
         let compiled = Command::new("glib-compile-schemas")
             .arg(&schema_dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .output()
             .expect("run glib-compile-schemas on fixture schemas");
         assert!(
@@ -191,12 +207,34 @@ impl Fixture {
                 "XDG_CACHE_HOME".to_owned(),
                 self.root_path.join("cache").into_os_string(),
             ),
+            (
+                "XDG_RUNTIME_DIR".to_owned(),
+                self.root_path.join("run").into_os_string(),
+            ),
+            // Structural bus isolation: `disabled:` refuses every
+            // connection and never autolaunches, unlike a merely
+            // removed address (which falls back to `$DISPLAY`).
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+                OsString::from("disabled:"),
+            ),
             ("GSETTINGS_BACKEND".to_owned(), OsString::from("keyfile")),
             (
                 "GSETTINGS_SCHEMA_DIR".to_owned(),
                 self.schema_dir.as_os_str().to_owned(),
             ),
         ]
+    }
+
+    /// Apply `child_env` plus the display removals `child_env` cannot
+    /// express: no `DISPLAY`/`WAYLAND_DISPLAY` inheritance, so no
+    /// autolaunch or display contact is reachable from any child.
+    fn apply_child_env(&self, command: &mut Command, path_value: &OsString) {
+        command.env_remove("DISPLAY");
+        command.env_remove("WAYLAND_DISPLAY");
+        for (name, value) in self.child_env(path_value) {
+            command.env(name, value);
+        }
     }
 
     fn inherited_path(&self) -> OsString {
@@ -206,9 +244,7 @@ impl Fixture {
     fn gsettings(&self, args: &[&str]) -> Output {
         let mut command = Command::new("gsettings");
         command.args(args);
-        for (name, value) in self.child_env(&self.inherited_path()) {
-            command.env(name, value);
-        }
+        self.apply_child_env(&mut command, &self.inherited_path());
         command.output().expect("run fixture gsettings")
     }
 
@@ -234,9 +270,7 @@ impl Fixture {
     fn run_recover(&self, path_value: &OsString) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_omnitiler"));
         command.arg("gnome-shortcuts-recover");
-        for (name, value) in self.child_env(path_value) {
-            command.env(name, value);
-        }
+        self.apply_child_env(&mut command, path_value);
         command
             .output()
             .expect("run omnitiler gnome-shortcuts-recover")
@@ -406,9 +440,7 @@ fn recover_rejects_arguments() {
     let fixture = Fixture::new("args", true);
     let mut command = Command::new(env!("CARGO_BIN_EXE_omnitiler"));
     command.args(["gnome-shortcuts-recover", "extra"]);
-    for (name, value) in fixture.child_env(&fixture.inherited_path()) {
-        command.env(name, value);
-    }
+    fixture.apply_child_env(&mut command, &fixture.inherited_path());
     let output = command.output().expect("run omnitiler with extra argument");
     assert!(
         !output.status.success(),

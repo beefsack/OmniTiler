@@ -286,14 +286,50 @@ fn serve_gnome_shortcut_armed(
     Arc<super::shortcut_preimage::ShortcutOpFence>,
     std::path::PathBuf,
 ) {
+    serve_gnome_shortcut_armed_spawn_failure(bus, backend, false)
+}
+
+fn serve_gnome_shortcut_armed_spawn_failure(
+    bus: &PrivateBus,
+    backend: ShortcutBackendFn,
+    worker_spawn_failure: bool,
+) -> (
+    Connection,
+    Arc<ServingAuth>,
+    ServingObserver,
+    Arc<super::shortcut_preimage::ShortcutOpFence>,
+    std::path::PathBuf,
+) {
     let root = fresh_intent_root().expect("create shortcut intent root");
     let ledger = shortcut_ledger_path(&root);
-    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone())
+    let mut endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone())
         .with_shortcut_preimage_path(ledger)
         .with_shortcut_backend_for_test(backend);
+    if worker_spawn_failure {
+        endpoint = endpoint.with_shortcut_worker_spawn_failure_for_test();
+    }
     let fence = Arc::clone(&endpoint.shortcut_fence);
     let (server, auth, observer) = serve_world_armed(bus, endpoint);
     (server, auth, observer, fence, root)
+}
+
+fn wait_shortcut_events(
+    events: &Arc<std::sync::Mutex<Vec<String>>>,
+    expected: &[&str],
+    context: &str,
+) {
+    let start = std::time::Instant::now();
+    loop {
+        if shortcut_op_event_snapshot(events) == expected {
+            return;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{context}: expected events {expected:?}, got {:?}",
+            shortcut_op_event_snapshot(events)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -321,12 +357,14 @@ fn shortcut_fresh_handshake_reapplies_once_and_resume_does_not() {
     // capture-pause tests): stream order is causal proof.
     let joined = JoinedCapturePauseListener::start(&owner);
 
-    // Accepted fresh handshake: exactly one gated Reapply dispatch,
-    // and exactly one unicast bootstrap (`false`: no lease armed),
-    // strictly before the correlated reply.
+    // Accepted fresh handshake: exactly one unicast bootstrap
+    // (`true`: the replay holds the pause while its sweep runs
+    // detached), strictly before the correlated reply. The sweep
+    // completion signal is the barrier for the
+    // exactly-one gated Reapply dispatch assertion.
     let serial = joined.discover(&lcgn_handshake("adapter-sc-1", "hs-sc-1"));
-    let (prior, reply_position, reply_body) =
-        joined.reply_with_prior_signals(serial, "fresh handshake reply");
+    let reply_body =
+        reply_and_replay_completion(&joined, serial, &owner_unique, false, "fresh handshake reply");
     let handshake: serde_json::Value =
         serde_json::from_str(&reply_body).expect("handshake reply is JSON");
     assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
@@ -337,18 +375,6 @@ fn shortcut_fresh_handshake_reapplies_once_and_resume_does_not() {
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![(ShortcutOpKind::Reapply, true)],
         "fresh handshake must reapply exactly once with a current gate"
-    );
-    assert_eq!(prior.len(), 1, "one bootstrap before the reply: {prior:?}");
-    let (bootstrap_position, destination, paused) = &prior[0];
-    assert_eq!(
-        destination.as_deref(),
-        Some(owner_unique.as_str()),
-        "bootstrap must unicast to the joining owner"
-    );
-    assert!(!*paused, "no lease armed: bootstrap reports not paused");
-    assert!(
-        *bootstrap_position < reply_position,
-        "bootstrap must precede its correlated reply on this stream"
     );
     drop(joined);
     let proxy = intent_proxy(&owner);
@@ -416,109 +442,6 @@ fn shortcut_fresh_handshake_reapplies_once_and_resume_does_not() {
 }
 
 #[test]
-fn shortcut_blocked_reapply_finishes_before_bootstrap_and_yields_to_newer_restore() {
-    use super::shortcut_preimage::{ShortcutOpFailure, ShortcutOpKind};
-    let bus = PrivateBus::start();
-    let events = shortcut_op_events();
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
-    let backend_events = Arc::clone(&events);
-    let backend: ShortcutBackendFn = Arc::new(move |kind, _path, gate| match kind {
-        ShortcutOpKind::Reapply => {
-            shortcut_op_event(&backend_events, "reapply-entered");
-            let _ = entered_tx.send(());
-            let _ = release_rx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .recv();
-            if gate() {
-                shortcut_op_event(&backend_events, "reapply-applied");
-                Ok(())
-            } else {
-                shortcut_op_event(&backend_events, "reapply-superseded");
-                Err(ShortcutOpFailure::Superseded)
-            }
-        }
-        ShortcutOpKind::Restore => {
-            if gate() {
-                shortcut_op_event(&backend_events, "restore-applied");
-                Ok(())
-            } else {
-                shortcut_op_event(&backend_events, "restore-superseded");
-                Err(ShortcutOpFailure::Superseded)
-            }
-        }
-    });
-    let (server, _auth, observer, fence, root) = serve_gnome_shortcut_armed(&bus, backend);
-    let owner = bus.session();
-    owner
-        .request_name(gnome_trusted_name())
-        .expect("claim GNOME Shell name");
-    let owner_unique = owner.unique_name().expect("owner unique name").to_string();
-    let joined = JoinedCapturePauseListener::start(&owner);
-
-    // Fresh handshake: reapply dispatch starts and blocks; the
-    // handshake reply and the capture-pause bootstrap must not
-    // appear on the joiner's stream before it finishes (handler
-    // program order: reapply completes before bootstrap, bootstrap
-    // before the reply is returned).
-    let serial = joined.discover(&lcgn_handshake("adapter-sc-b1", "hs-sc-b1"));
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("handshake reapply reached the backend");
-    assert!(
-        matches!(
-            joined.signals.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ),
-        "bootstrap must not be emitted while reapply is still running"
-    );
-    // The async event loop stays responsive while the worker thread
-    // is blocked inside the backend: a same-UID call still answers.
-    let warm_proxy = intent_proxy(&owner);
-    let warm: (String,) = warm_proxy
-        .call("SetLogLevel", &("info",))
-        .expect("SetLogLevel answers while reapply is blocked");
-    assert_eq!(warm.0, "info");
-
-    // A newer restore receipt is admitted behind the blocked reapply.
-    let restore_rx = spawn_shortcut_restore(owner.clone());
-    wait_shortcut_admitted(&fence, 2);
-
-    // Releasing the older reapply now finds its gate fenced by the
-    // newer restore admission: zero further writes for it, the
-    // handshake reply still lands, bootstrap follows, and the newer
-    // restore then runs to completion.
-    release_tx.send(()).expect("release blocked reapply");
-    let (prior, _reply_position, reply_body) =
-        joined.reply_with_prior_signals(serial, "handshake reply after reapply");
-    let handshake: serde_json::Value =
-        serde_json::from_str(&reply_body).expect("handshake reply is JSON");
-    assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
-    assert_eq!(prior.len(), 1, "one bootstrap before the reply: {prior:?}");
-    let (_bootstrap_position, destination, paused) = &prior[0];
-    assert_eq!(
-        destination.as_deref(),
-        Some(owner_unique.as_str()),
-        "bootstrap must unicast to the joining owner"
-    );
-    assert!(!*paused, "no lease armed: bootstrap reports not paused");
-    let restore = restore_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("newer restore completes");
-    assert_eq!(restore, Ok(()));
-    assert_eq!(
-        shortcut_op_event_snapshot(&events),
-        vec!["reapply-entered", "reapply-superseded", "restore-applied"]
-    );
-
-    server.close().expect("close server connection");
-    observer.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
 fn shortcut_delayed_older_restore_cannot_undo_newer_reapply() {
     use super::shortcut_preimage::{ShortcutOpFailure, ShortcutOpKind};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -565,9 +488,10 @@ fn shortcut_delayed_older_restore_cannot_undo_newer_reapply() {
         .expect("claim GNOME Shell name");
     let proxy = intent_proxy(&owner);
 
-    // Boot consumes admission #1 (fresh-handshake reapply, pass-through).
+    // Boot consumes admission #1 (fresh-handshake reapply, pass-through,
+    // now detached: the event barrier proves the sweep landed).
     let _gen = lcgn_boot(&proxy, "adapter-sc-c1", "hs-sc-c1");
-    assert_eq!(shortcut_op_event_snapshot(&events), vec!["reapply-applied"]);
+    wait_shortcut_events(&events, &["reapply-applied"], "boot reapply");
 
     // Older restore receipt (admission #2) enters the backend and blocks.
     block_restore.store(true, Ordering::SeqCst);
@@ -599,14 +523,15 @@ fn shortcut_delayed_older_restore_cannot_undo_newer_reapply() {
     )
     .expect("handshake reply is JSON");
     assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
-    assert_eq!(
-        shortcut_op_event_snapshot(&events),
-        vec![
+    wait_shortcut_events(
+        &events,
+        &[
             "reapply-applied",
             "restore-entered",
             "restore-superseded",
-            "reapply-applied"
-        ]
+            "reapply-applied",
+        ],
+        "newer reapply lands last",
     );
 
     server.close().expect("close server connection");
@@ -614,6 +539,826 @@ fn shortcut_delayed_older_restore_cannot_undo_newer_reapply() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+
+// --- Decoupled fresh-handshake sweep regressions ---------------------
+//
+// Target contract for the next production step: an accepted fresh
+// handshake replies without waiting for its shortcut reapply sweep.
+// While that sweep runs, the joining owner first sees a paused
+// bootstrap (so its binder cannot register), settings and first
+// capture proceed, and real capture-pause transitions emit no
+// `false`. The sweep finisher then unicasts the current lease state
+// to that exact owner. A newer handshake supersedes the older sweep
+// gate: stale completion emits nothing, and only the current
+// generation's sweep releases the gate. Every wait below is a
+// channel, reply-serial, or stream-position barrier; the cleanup
+// guard releases blocked sweeps on drop so a red run cannot hang.
+
+struct BlockedSweepCleanup {
+    release_tx: Option<std::sync::mpsc::Sender<()>>,
+    pending: usize,
+}
+
+impl BlockedSweepCleanup {
+    fn new(release_tx: std::sync::mpsc::Sender<()>, pending: usize) -> Self {
+        Self {
+            release_tx: Some(release_tx),
+            pending,
+        }
+    }
+
+    fn release(&mut self, count: usize) {
+        if let Some(tx) = &self.release_tx {
+            for _ in 0..count.min(self.pending) {
+                let _ = tx.send(());
+            }
+        }
+        self.pending -= count.min(self.pending);
+    }
+}
+
+impl Drop for BlockedSweepCleanup {
+    fn drop(&mut self) {
+        self.release(self.pending);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BlockedReapplyOutcome {
+    Applied,
+    BackendFailure,
+    Panicked,
+}
+
+type BlockedReapplyFixture = (
+    Arc<std::sync::Mutex<Vec<String>>>,
+    std::sync::mpsc::Receiver<()>,
+    BlockedSweepCleanup,
+    Connection,
+    ServingObserver,
+    Arc<super::shortcut_preimage::ShortcutOpFence>,
+    std::path::PathBuf,
+);
+
+fn serve_blocked_reapply_sweep(
+    bus: &PrivateBus,
+    max_sweeps: usize,
+    outcome: BlockedReapplyOutcome,
+) -> BlockedReapplyFixture {
+    use super::shortcut_preimage::{ShortcutOpFailure, ShortcutOpKind};
+    let events = shortcut_op_events();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let backend_events = Arc::clone(&events);
+    let backend: ShortcutBackendFn = Arc::new(move |kind, _path, gate| match kind {
+        ShortcutOpKind::Reapply => {
+            shortcut_op_event(&backend_events, "reapply-entered");
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            match outcome {
+                BlockedReapplyOutcome::BackendFailure => {
+                    shortcut_op_event(&backend_events, "reapply-failed");
+                    Err(ShortcutOpFailure::Backend)
+                }
+                BlockedReapplyOutcome::Panicked => {
+                    shortcut_op_event(&backend_events, "reapply-panicked");
+                    panic!("injected blocked-reapply worker panic");
+                }
+                BlockedReapplyOutcome::Applied => {
+                    if gate() {
+                        shortcut_op_event(&backend_events, "reapply-applied");
+                        Ok(())
+                    } else {
+                        shortcut_op_event(&backend_events, "reapply-superseded");
+                        Err(ShortcutOpFailure::Superseded)
+                    }
+                }
+            }
+        }
+        ShortcutOpKind::Restore => {
+            if gate() {
+                shortcut_op_event(&backend_events, "restore-applied");
+                Ok(())
+            } else {
+                shortcut_op_event(&backend_events, "restore-superseded");
+                Err(ShortcutOpFailure::Superseded)
+            }
+        }
+    });
+    let (server, _auth, observer, fence, root) =
+        serve_gnome_shortcut_armed_spawn_failure(bus, backend, false);
+    (
+        events,
+        entered_rx,
+        BlockedSweepCleanup::new(release_tx, max_sweeps),
+        server,
+        observer,
+        fence,
+        root,
+    )
+}
+
+fn claim_shortcut_owner(bus: &PrivateBus) -> (Connection, String) {
+    let owner = bus.session();
+    owner
+        .request_name(gnome_trusted_name())
+        .expect("claim GNOME Shell name");
+    let unique = owner.unique_name().expect("owner unique name").to_string();
+    (owner, unique)
+}
+
+fn wait_blocked_sweep_entered(entered_rx: &std::sync::mpsc::Receiver<()>, context: &str) {
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|error| panic!("{context}: blocked reapply never entered: {error}"));
+}
+
+fn assert_blocked_sweep_paused_bootstrap(
+    prior: &[PositionedPauseSignal],
+    owner_unique: &str,
+    context: &str,
+) {
+    assert_eq!(
+        prior.len(),
+        1,
+        "{context}: exactly one bootstrap before the reply: {prior:?}"
+    );
+    let (_position, destination, paused) = &prior[0];
+    assert_eq!(
+        destination.as_deref(),
+        Some(owner_unique),
+        "{context}: bootstrap must unicast to the joining owner"
+    );
+    assert!(
+        *paused,
+        "{context}: bootstrap must report paused while the sweep runs"
+    );
+}
+
+fn assert_completion_signal(
+    joined: &JoinedCapturePauseListener,
+    owner_unique: &str,
+    paused: bool,
+    context: &str,
+) {
+    // Blocking-proxy replies on this same connection are also
+    // forwarded on the stream; skip any queued ahead of the signal.
+    loop {
+        match joined.next_message(context) {
+            JoinedMessage::Signal {
+                destination, paused: seen, ..
+            } => {
+                assert_eq!(
+                    destination.as_deref(),
+                    Some(owner_unique),
+                    "{context}: completion state must unicast to the exact owner"
+                );
+                assert_eq!(
+                    seen, paused,
+                    "{context}: completion must report the current lease state"
+                );
+                return;
+            }
+            JoinedMessage::Reply { .. } => {}
+        }
+    }
+}
+
+#[test]
+fn shortcut_blocked_reapply_does_not_block_handshake_settings_or_first_capture() {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, _fence, root) =
+        serve_blocked_reapply_sweep(&bus, 1, BlockedReapplyOutcome::Applied);
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+
+    // Fresh handshake: the reply lands while the sweep is still
+    // blocked in the backend, carrying a paused bootstrap first.
+    let serial = joined.discover(&lcgn_handshake("adapter-sc-d1", "hs-sc-d1"));
+    wait_blocked_sweep_entered(&entered_rx, "fresh handshake");
+    let (prior, _reply_position, reply_body) =
+        joined.reply_with_prior_signals(serial, "handshake reply while reapply blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "handshake");
+    let handshake: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("handshake reply is JSON");
+    assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
+    let generation = handshake["gen"].as_str().expect("gen").to_owned();
+
+    // Settings are accepted while the sweep is still blocked, with
+    // no pause signal ahead of the correlated settings reply.
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-sc-d1",
+        &generation,
+        "settings-sc-d1",
+        1,
+    ));
+    let (prior, _position, settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply while reapply blocked");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(
+        prior.is_empty(),
+        "settings while blocked must see no pause transition: {prior:?}"
+    );
+
+    // The first capture also completes while the sweep is blocked.
+    let proxy = intent_proxy(&owner);
+    let first = lcgn_capture(
+        &proxy,
+        &lcgn_envelope(
+            "adapter-sc-d1",
+            &generation,
+            "src-sc-d1",
+            1,
+            &[("win-a", "native-1")],
+        ),
+    );
+    assert_eq!(first["ready"], true, "first capture while blocked: {first}");
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered"],
+        "sweep must still be blocked after handshake, settings, and capture"
+    );
+
+    // Releasing the sweep unicasts the current (unpaused) lease
+    // state to the exact owner and finishes the sweep gated.
+    cleanup.release(1);
+    assert_completion_signal(
+        &joined,
+        &owner_unique,
+        false,
+        "sweep completion releases the gate",
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered", "reapply-applied"]
+    );
+
+    drop(joined);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_blocked_reapply_pauses_binder_until_owner_gets_current_lease_state() {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, _fence, root) =
+        serve_blocked_reapply_sweep(&bus, 1, BlockedReapplyOutcome::Applied);
+    // A real lease stands before the handshake, held by another
+    // connection; the watcher confirms its broadcast arm.
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+    let holder = bus.session();
+    let holder_proxy = intent_proxy(&holder);
+    capture_pause_warm(&holder_proxy);
+    assert_eq!(
+        capture_pause_begin(&holder_proxy, pid, 71, 10_000).expect("holder begin"),
+        "direct"
+    );
+    assert!(watcher.next("holder begin pauses"));
+
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+
+    // The owner sees the paused bootstrap before the handshake
+    // reply, hence before it can accept settings or register.
+    let serial = joined.discover(&lcgn_handshake("adapter-sc-d2", "hs-sc-d2"));
+    wait_blocked_sweep_entered(&entered_rx, "fresh handshake");
+    let (prior, _reply_position, reply_body) =
+        joined.reply_with_prior_signals(serial, "handshake reply while reapply blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "handshake");
+    let handshake: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("handshake reply is JSON");
+    assert_eq!(handshake["type"], "handshake-reply", "{handshake}");
+    let generation = handshake["gen"].as_str().expect("gen").to_owned();
+
+    // Settings are accepted while blocked, behind no transition.
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-sc-d2",
+        &generation,
+        "settings-sc-d2a",
+        1,
+    ));
+    let (prior, _position, settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply while reapply blocked");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(prior.is_empty(), "settings must see no transition: {prior:?}");
+
+    // The real lease releases while the sweep is still blocked: no
+    // `false` may reach the owner. A second settings reply is the
+    // stream barrier proving the owner's stream stayed paused.
+    assert!(capture_pause_end(&holder_proxy, 71).is_ok());
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-sc-d2",
+        &generation,
+        "settings-sc-d2b",
+        2,
+    ));
+    let (prior, _position, settings_body) = joined.reply_with_prior_signals(
+        settings_serial,
+        "settings reply after lease release while blocked",
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(
+        prior.is_empty(),
+        "lease release while blocked must emit no false to the owner: {prior:?}"
+    );
+
+    // Sweep completion unicasts the current lease state (now
+    // released, so unpaused) to the exact owner.
+    cleanup.release(1);
+    assert_completion_signal(
+        &joined,
+        &owner_unique,
+        false,
+        "sweep completion reports current lease state",
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered", "reapply-applied"]
+    );
+
+    drop(joined);
+    drop(holder_proxy);
+    drop(holder);
+    watcher.close();
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_newer_handshake_supersedes_blocked_reapply_gate() {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, fence, root) =
+        serve_blocked_reapply_sweep(&bus, 2, BlockedReapplyOutcome::Applied);
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+
+    // First handshake: paused bootstrap and reply while its sweep
+    // blocks in the backend.
+    let serial1 = joined.discover(&lcgn_handshake("adapter-sc-d3", "hs-sc-d3a"));
+    wait_blocked_sweep_entered(&entered_rx, "first handshake");
+    let (prior, _position, reply_body) =
+        joined.reply_with_prior_signals(serial1, "first handshake reply while blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "first handshake");
+    let handshake1: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("first handshake reply is JSON");
+    let generation1 = handshake1["gen"].as_str().expect("first gen").to_owned();
+
+    // A newer handshake while the old sweep runs: admitted behind
+    // it (fence barrier), replied with its own paused bootstrap,
+    // and on a fresh generation. Its sweep waits for dispatch.
+    let serial2 = joined.discover(&lcgn_handshake("adapter-sc-d3", "hs-sc-d3b"));
+    wait_shortcut_admitted(&fence, 2);
+    let (prior, _position, reply_body) =
+        joined.reply_with_prior_signals(serial2, "second handshake reply while first sweep blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "second handshake");
+    let handshake2: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("second handshake reply is JSON");
+    assert_eq!(handshake2["type"], "handshake-reply", "{handshake2}");
+    let generation2 = handshake2["gen"].as_str().expect("second gen").to_owned();
+    assert_ne!(
+        generation1, generation2,
+        "newer handshake must mint a fresh generation"
+    );
+
+    // Release the old sweep: its gate is fenced by the newer
+    // admission, so it applies nothing. The newer sweep then
+    // enters the backend (the entry barrier) and blocks again;
+    // a settings reply on the current generation proves the stale
+    // completion emitted no unpause ahead of it.
+    cleanup.release(1);
+    wait_blocked_sweep_entered(&entered_rx, "second handshake sweep");
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-sc-d3",
+        &generation2,
+        "settings-sc-d3",
+        1,
+    ));
+    let (prior, _position, settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply after stale completion");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(
+        prior.is_empty(),
+        "stale sweep completion must not unpause the current generation: {prior:?}"
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered", "reapply-superseded", "reapply-entered"]
+    );
+
+    // The current generation's sweep finishes gated and alone
+    // releases the pause, unicast to the owner.
+    cleanup.release(1);
+    assert_completion_signal(
+        &joined,
+        &owner_unique,
+        false,
+        "current sweep completion releases the pause",
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec![
+            "reapply-entered",
+            "reapply-superseded",
+            "reapply-entered",
+            "reapply-applied"
+        ]
+    );
+
+    // No second completion signal follows: the next settings reply
+    // barrier drains anything the stale finisher might still emit.
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-sc-d3",
+        &generation2,
+        "settings-sc-d3b",
+        2,
+    ));
+    let (prior, _position, _settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply after current completion");
+    assert!(
+        prior.is_empty(),
+        "exactly one completion release may reach the owner: {prior:?}"
+    );
+
+    drop(joined);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_delayed_install_cannot_overwrite_newer_replay_gate() {
+    use super::shortcut_preimage::{ShortcutOpFailure, ShortcutOpKind};
+    let bus = PrivateBus::start();
+    let events = shortcut_op_events();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let backend_events = Arc::clone(&events);
+    let backend: ShortcutBackendFn = Arc::new(move |kind, _path, gate| match kind {
+        ShortcutOpKind::Reapply => {
+            shortcut_op_event(&backend_events, "reapply-entered");
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            if gate() {
+                shortcut_op_event(&backend_events, "reapply-applied");
+                Ok(())
+            } else {
+                shortcut_op_event(&backend_events, "reapply-superseded");
+                Err(ShortcutOpFailure::Superseded)
+            }
+        }
+        ShortcutOpKind::Restore => Ok(()),
+    });
+    let root = fresh_intent_root().expect("create shortcut intent root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root.clone())
+        .with_shortcut_preimage_path(shortcut_ledger_path(&root))
+        .with_shortcut_backend_for_test(backend);
+    let fence = Arc::clone(&endpoint.shortcut_fence);
+    // Arm the install barrier, then hold its release: the next
+    // fresh handshake parks after admission, before overlay install.
+    let (gate_entered_rx, gate_release_lock) = endpoint.install_replay_install_gate_for_test();
+    let held_gate = gate_release_lock.lock_blocking();
+    let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
+    let mut cleanup = BlockedSweepCleanup::new(release_tx, 2);
+    let (owner1, _owner1_unique) = claim_shortcut_owner(&bus);
+    let joined1 = JoinedCapturePauseListener::start(&owner1);
+
+    // Older handshake: admitted (#1), then parked before install.
+    let _serial_old = joined1.discover(&lcgn_handshake("adapter-sc-d10", "hs-sc-d10a"));
+    gate_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("older handshake parked at install gate");
+
+    // The owner rotates while the older handler is parked: a
+    // successor owner claims the trusted name and its handshake
+    // flows end to end (admitted #2, installs the replay gate,
+    // bootstraps `true` to itself, replies, sweep blocks in the
+    // backend). The two owners make the finishers separately
+    // observable: only the successor's finisher may release it.
+    drop(joined1);
+    owner1.close().expect("close first owner connection");
+    let owner2 = bus.session();
+    claim_gnome_shell_name(&owner2);
+    let owner2_unique = owner2.unique_name().expect("second owner unique").to_string();
+    let joined2 = JoinedCapturePauseListener::start(&owner2);
+    let serial_new = joined2.discover(&lcgn_handshake("adapter-sc-d10", "hs-sc-d10b"));
+    wait_shortcut_admitted(&fence, 2);
+    wait_blocked_sweep_entered(&entered_rx, "newer handshake sweep");
+    let (prior, _position, _reply_body) =
+        joined2.reply_with_prior_signals(serial_new, "newer handshake reply");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner2_unique, "newer handshake");
+
+    // Release the older handler: revoked (its receipt's owner is
+    // gone) and older than the installed watermark, its install
+    // must neither overwrite the successor token nor bootstrap
+    // unpaused. Release the newer sweep: it applies gated and
+    // its finisher alone releases the successor.
+    drop(held_gate);
+    cleanup.release(1);
+    assert_completion_signal(
+        &joined2,
+        &owner2_unique,
+        false,
+        "newer sweep completion",
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered", "reapply-applied"],
+        "older delayed install must never enter or release"
+    );
+
+    drop(joined2);
+    drop(owner2);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn run_blocked_terminal_sweep(
+    outcome: BlockedReapplyOutcome,
+    adapter: &str,
+    handshake_id: &str,
+) -> (
+    PrivateBus,
+    Vec<String>,
+    Connection,
+    ServingObserver,
+    std::path::PathBuf,
+) {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, _fence, root) =
+        serve_blocked_reapply_sweep(&bus, 1, outcome);
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let serial = joined.discover(&lcgn_handshake(adapter, handshake_id));
+    wait_blocked_sweep_entered(&entered_rx, "terminal handshake");
+    let (prior, _position, _reply_body) =
+        joined.reply_with_prior_signals(serial, "handshake reply while sweep blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "terminal handshake");
+    cleanup.release(1);
+    assert_completion_signal(
+        &joined,
+        &owner_unique,
+        false,
+        "terminal sweep completion",
+    );
+    let snapshot = shortcut_op_event_snapshot(&events);
+    drop(joined);
+    drop(owner);
+    (bus, snapshot, server, observer, root)
+}
+
+#[test]
+fn shortcut_blocked_reapply_backend_failure_still_releases_gate() {
+    let (_bus, events, server, observer, root) = run_blocked_terminal_sweep(
+        BlockedReapplyOutcome::BackendFailure,
+        "adapter-sc-d4",
+        "hs-sc-d4",
+    );
+    assert_eq!(events, vec!["reapply-entered", "reapply-failed"]);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_blocked_reapply_worker_panic_still_releases_gate() {
+    let (_bus, events, server, observer, root) = run_blocked_terminal_sweep(
+        BlockedReapplyOutcome::Panicked,
+        "adapter-sc-d5",
+        "hs-sc-d5",
+    );
+    assert_eq!(events, vec!["reapply-entered", "reapply-panicked"]);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_blocked_reapply_refused_by_newer_restore_still_releases_gate() {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, fence, root) =
+        serve_blocked_reapply_sweep(&bus, 1, BlockedReapplyOutcome::Applied);
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let serial = joined.discover(&lcgn_handshake("adapter-sc-d8", "hs-sc-d8"));
+    wait_blocked_sweep_entered(&entered_rx, "refused handshake");
+    let (prior, _position, _reply_body) =
+        joined.reply_with_prior_signals(serial, "handshake reply while sweep blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "refused handshake");
+
+    // A newer restore receipt fences the running sweep's gate.
+    let restore_rx = spawn_shortcut_restore(owner.clone());
+    wait_shortcut_admitted(&fence, 2);
+    cleanup.release(1);
+
+    // Terminal refusal still clears the current bootstrap gate and
+    // reports the lease state to the exact owner; the restore then
+    // runs to completion behind it.
+    assert_completion_signal(&joined, &owner_unique, false, "refused sweep completion");
+    assert_eq!(
+        restore_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("newer restore completes"),
+        Ok(())
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered", "reapply-superseded", "restore-applied"]
+    );
+
+    drop(joined);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_reapply_worker_spawn_failure_still_releases_gate() {
+    let bus = PrivateBus::start();
+    let events = shortcut_op_events();
+    let backend_events = Arc::clone(&events);
+    let backend: ShortcutBackendFn = Arc::new(move |_kind, _path, _gate| {
+        shortcut_op_event(&backend_events, "backend-entered");
+        Ok(())
+    });
+    let (server, _auth, observer, _fence, root) =
+        serve_gnome_shortcut_armed_spawn_failure(&bus, backend, true);
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+
+    // The reply still lands behind the paused bootstrap; the
+    // simulated spawn failure is a terminal outcome, so the
+    // finisher clears the overlay and reports the lease state,
+    // and the backend is never entered.
+    let serial = joined.discover(&lcgn_handshake("adapter-sc-d9", "hs-sc-d9"));
+    let reply_body = reply_and_replay_completion(
+        &joined,
+        serial,
+        &owner_unique,
+        false,
+        "handshake reply with spawn failure",
+    );
+    let handshake: serde_json::Value =
+        serde_json::from_str(&reply_body).expect("handshake reply is JSON");
+    assert!(
+        shortcut_op_event_snapshot(&events).is_empty(),
+        "spawn failure must never enter the backend: {:?}",
+        shortcut_op_event_snapshot(&events)
+    );
+
+    // Settings proceed on the released gate.
+    let generation = handshake["gen"].as_str().expect("gen").to_owned();
+    let settings_serial = joined.discover(&lcgn_settings(
+        "adapter-sc-d9",
+        &generation,
+        "settings-sc-d9",
+        1,
+    ));
+    let (prior, _position, settings_body) =
+        joined.reply_with_prior_signals(settings_serial, "settings reply after spawn failure");
+    let settings: serde_json::Value =
+        serde_json::from_str(&settings_body).expect("settings reply is JSON");
+    assert_eq!(settings["status"], "accepted", "{settings}");
+    assert!(prior.is_empty(), "no further pause signal: {prior:?}");
+
+    drop(joined);
+    drop(owner);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_blocked_reapply_owner_loss_mid_replay_recovers_on_new_owner() {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, fence, root) =
+        serve_blocked_reapply_sweep(&bus, 2, BlockedReapplyOutcome::Applied);
+    let (owner1, owner1_unique) = claim_shortcut_owner(&bus);
+    let joined1 = JoinedCapturePauseListener::start(&owner1);
+    let serial1 = joined1.discover(&lcgn_handshake("adapter-sc-d6", "hs-sc-d6a"));
+    wait_blocked_sweep_entered(&entered_rx, "first owner handshake");
+    let (prior, _position, _reply_body) =
+        joined1.reply_with_prior_signals(serial1, "first owner handshake reply while blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner1_unique, "first owner handshake");
+
+    // The owner connection is lost mid-replay. The successor owner
+    // claims the trusted name and handshakes onto a fresh paused
+    // gate BEFORE the lost sweep is released: its admission fences
+    // the lost sweep's gate, and its own sweep waits for dispatch.
+    drop(joined1);
+    owner1.close().expect("close first owner connection");
+    let owner2 = bus.session();
+    claim_gnome_shell_name(&owner2);
+    let owner2_unique = owner2.unique_name().expect("second owner unique").to_string();
+    let joined2 = JoinedCapturePauseListener::start(&owner2);
+    let serial2 = joined2.discover(&lcgn_handshake("adapter-sc-d6", "hs-sc-d6b"));
+    wait_shortcut_admitted(&fence, 2);
+    let (prior, _position, _reply_body) =
+        joined2.reply_with_prior_signals(serial2, "successor handshake reply while blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner2_unique, "successor handshake");
+
+    // Releasing the lost owner's sweep now finds its gate fenced;
+    // the successor sweep then enters (entry is the barrier that
+    // dispatch was neither wedged nor hung by the loss).
+    cleanup.release(1);
+    wait_blocked_sweep_entered(&entered_rx, "successor owner sweep");
+    cleanup.release(1);
+    assert_completion_signal(
+        &joined2,
+        &owner2_unique,
+        false,
+        "successor sweep completion",
+    );
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec![
+            "reapply-entered",
+            "reapply-superseded",
+            "reapply-entered",
+            "reapply-applied"
+        ]
+    );
+
+    drop(joined2);
+    drop(owner2);
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_blocked_reapply_completion_preserves_independent_settings_pause_lease() {
+    let bus = PrivateBus::start();
+    let (events, entered_rx, mut cleanup, server, observer, _fence, root) =
+        serve_blocked_reapply_sweep(&bus, 1, BlockedReapplyOutcome::Applied);
+    let watcher = CapturePauseListener::start(&bus);
+    let pid = std::process::id();
+    let holder = bus.session();
+    let holder_proxy = intent_proxy(&holder);
+    capture_pause_warm(&holder_proxy);
+    assert_eq!(
+        capture_pause_begin(&holder_proxy, pid, 72, 10_000).expect("holder begin"),
+        "direct"
+    );
+    assert!(watcher.next("holder begin pauses"));
+
+    let (owner, owner_unique) = claim_shortcut_owner(&bus);
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let serial = joined.discover(&lcgn_handshake("adapter-sc-d7", "hs-sc-d7"));
+    wait_blocked_sweep_entered(&entered_rx, "lease-survival handshake");
+    let (prior, _position, _reply_body) =
+        joined.reply_with_prior_signals(serial, "handshake reply while sweep blocked");
+    assert_blocked_sweep_paused_bootstrap(&prior, &owner_unique, "lease-survival handshake");
+
+    // Sweep completion reports the still-live independent lease:
+    // unicast `true` to the owner, and the lease itself survives
+    // (renewable, then endable with its usual broadcast).
+    cleanup.release(1);
+    assert_completion_signal(&joined, &owner_unique, true, "sweep completion");
+    assert!(capture_pause_renew(&holder_proxy, 72, 10_000).is_ok());
+    assert!(capture_pause_end(&holder_proxy, 72).is_ok());
+    assert!(!watcher.next("holder end releases after sweep"));
+    match joined.next_message("holder end broadcast") {
+        JoinedMessage::Signal {
+            destination, paused, ..
+        } => {
+            assert_eq!(destination, None, "lease transitions stay broadcast");
+            assert!(!paused, "holder end reports unpaused");
+        }
+        JoinedMessage::Reply { .. } => panic!("expected broadcast release, got a reply"),
+    }
+    assert_eq!(
+        shortcut_op_event_snapshot(&events),
+        vec!["reapply-entered", "reapply-applied"]
+    );
+
+    drop(joined);
+    drop(holder_proxy);
+    drop(holder);
+    watcher.close();
+    server.close().expect("close server connection");
+    observer.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
 // --- Real GSettings fixture via an isolated test subprocess ----------
 //
 // The production fenced entries resolve stock foreign schemas through
@@ -773,10 +1518,8 @@ fn shortcut_gsettings_fixture_child() {
     };
     apply_draft(shortcuts, &draft);
 
-    // One shared ledger: backend Apply and broker dispatch both
-    // resolve the XDG-config path in this child environment (no
-    // builder override), so the D-Bus restore below consumes the
-    // exact entry Apply recorded.
+    // Give the broker the same private XDG-config ledger that Apply
+    // recorded, so the D-Bus restore consumes that exact entry.
     let shared_ledger = gnome_shortcut_preimage_path()
         .expect("fixture ledger path must resolve from the child XDG env");
     let recorded =
@@ -790,7 +1533,8 @@ fn shortcut_gsettings_fixture_child() {
 
     let bus = PrivateBus::start();
     let intent_root = root.join("intent");
-    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, intent_root);
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, intent_root)
+        .with_shortcut_preimage_path(shared_ledger.clone());
     let (server, _auth, observer) = serve_world_armed(&bus, endpoint);
     let owner = bus.session();
     claim_gnome_shell_name(&owner);
@@ -823,9 +1567,15 @@ fn shortcut_gsettings_fixture_child() {
     // Apply or manual edit is needed: the fresh-handshake reapply
     // strips the approved chord from that vector.
     //
-    // Accepted fresh handshake: reapply strips the approved pair and
-    // preserves the drifted holder, before the reply returns.
-    let _gen = lcgn_boot(&proxy, "fixture-adapter", "hs-fixture-1");
+    // Accepted fresh handshake: the reply returns while the reapply
+    // sweep runs detached; its completion signal on this stream is
+    // the barrier proving the sweep stripped the approved pair
+    // (and preserved the drifted holder) before the asserts below.
+    let owner_unique = owner.unique_name().expect("owner unique name").to_string();
+    let joined = JoinedCapturePauseListener::start(&owner);
+    let serial = joined.discover(&lcgn_handshake("fixture-adapter", "hs-fixture-1"));
+    reply_and_replay_completion(&joined, serial, &owner_unique, false, "fixture replay");
+    drop(joined);
     assert_eq!(
         gsettings_fixture_get(WM, "minimize"),
         "['mystery-entry']",
@@ -871,6 +1621,7 @@ fn shortcut_restore_and_reapply_real_gsettings_fixture() {
         // host has no schemas installed. The child asserts real use.
         std::process::Command::new(tool)
             .arg("--version")
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
             .output()
             .unwrap_or_else(|error| panic!("fixture tool {tool} unavailable: {error}"));
     }
@@ -895,7 +1646,9 @@ fn shortcut_restore_and_reapply_real_gsettings_fixture() {
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("HOME", root.join("home"))
         .env("OMNITILER_GNOME_SCHEMADIR", &schemas)
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .status()
         .expect("spawn isolated GSettings fixture child");
     assert!(

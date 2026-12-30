@@ -591,14 +591,35 @@ fn resolve_schema_location(
         Err(ResolveFailure::GateClosed) => Err(GnomeSettingsError::SchemaMissing {
             detail: "schema resolution gate closed unexpectedly".to_owned(),
         }),
+        // Unreachable: this entry point reads no payload.
+        Err(ResolveFailure::PayloadInvalid(error)) => Err(error),
     }
 }
 
 /// Why gated schema resolution stopped: the caller's gate closed
 /// (ownership lost), or no candidate carried the supported keys.
+#[derive(Debug)]
 enum ResolveFailure {
     GateClosed,
     SchemaMissing(GnomeSettingsError),
+    PayloadInvalid(GnomeSettingsError),
+}
+
+/// Candidate locations in resolution priority order: every directory
+/// candidate, then the compiled system default.
+fn schema_locations(env: &GnomeEnv) -> impl Iterator<Item = SchemaLocation> {
+    schema_dir_candidates(env)
+        .into_iter()
+        .map(SchemaLocation::Dir)
+        .chain(std::iter::once(SchemaLocation::SystemDefault))
+}
+
+fn schema_missing() -> ResolveFailure {
+    ResolveFailure::SchemaMissing(GnomeSettingsError::SchemaMissing {
+        detail: format!(
+            "no compiled {GNOME_SCHEMA_ID} schema carrying the supported keys found (set {SCHEMADIR_ENV} or install the GNOME extension)"
+        ),
+    })
 }
 
 /// Gate-checked resolution for the fenced reapply entry: the gate is
@@ -611,28 +632,103 @@ fn resolve_schema_location_gated(
     program: &str,
     gate: &dyn Fn() -> bool,
 ) -> Result<SchemaLocation, ResolveFailure> {
-    for candidate in schema_dir_candidates(env) {
+    for location in schema_locations(env) {
         if !gate() {
             return Err(ResolveFailure::GateClosed);
         }
-        let location = SchemaLocation::Dir(candidate);
         if supports_owned_keys(runner, program, &location) {
             return Ok(location);
         }
     }
-    if !gate() {
-        return Err(ResolveFailure::GateClosed);
+    Err(schema_missing())
+}
+
+/// One borrowed scan of a candidate's `list-recursively` output:
+/// `Ok(None)` when any supported key is absent (unsupported
+/// candidate), otherwise the payload string parsed from the single
+/// own-schema `payload_key` line. A supported candidate whose
+/// payload line is missing, duplicated or malformed is an error
+/// there, never a reason to fall through to a later candidate.
+fn payload_if_supported(
+    stdout: &str,
+    payload_key: &str,
+) -> Result<Option<String>, GnomeSettingsError> {
+    let owned = owned_keys();
+    let mut seen = vec![false; owned.len()];
+    let mut payload: Option<&str> = None;
+    let mut duplicated = false;
+    for line in stdout.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let (Some(schema), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if schema != GNOME_SCHEMA_ID {
+            continue;
+        }
+        if key == payload_key {
+            duplicated |= payload.replace(value).is_some();
+        } else if let Ok(index) = owned.binary_search_by(|probe| probe.as_str().cmp(key)) {
+            seen[index] = true;
+        }
     }
-    if supports_owned_keys(runner, program, &SchemaLocation::SystemDefault) {
-        return Ok(SchemaLocation::SystemDefault);
+    if seen.iter().any(|present| !present) {
+        return Ok(None);
     }
-    Err(ResolveFailure::SchemaMissing(
-        GnomeSettingsError::SchemaMissing {
-            detail: format!(
-                "no compiled {GNOME_SCHEMA_ID} schema carrying the supported keys found (set {SCHEMADIR_ENV} or install the GNOME extension)"
-            ),
-        },
-    ))
+    let invalid = |detail: String| GnomeSettingsError::InvalidValue { detail };
+    match payload {
+        Some(value) if !duplicated => parse_gvariant_string(value.trim())
+            .map(Some)
+            .map_err(|detail| invalid(format!("{GNOME_SCHEMA_ID} {payload_key}: {detail}"))),
+        Some(_) => Err(invalid(format!(
+            "{GNOME_SCHEMA_ID} {payload_key}: duplicated in list-recursively output"
+        ))),
+        None => Err(invalid(format!(
+            "{GNOME_SCHEMA_ID} {payload_key}: missing from list-recursively output"
+        ))),
+    }
+}
+
+/// Combined gated resolution for the fenced reapply entry: one
+/// `list-recursively` per candidate (same priority and supported-key
+/// requirement as [`resolve_schema_location_gated`]) both proves the
+/// candidate and carries the payload, replacing the standalone
+/// `list-keys` probe plus a separate payload `get`. The gate is
+/// consulted before each candidate command exactly as in the probe
+/// chain.
+fn resolve_schema_location_with_payload_gated(
+    env: &GnomeEnv,
+    runner: &dyn CommandRunner,
+    program: &str,
+    gate: &dyn Fn() -> bool,
+    payload_key: &str,
+) -> Result<(SchemaLocation, String), ResolveFailure> {
+    for location in schema_locations(env) {
+        if !gate() {
+            return Err(ResolveFailure::GateClosed);
+        }
+        let mut args: Vec<String> = Vec::new();
+        if let SchemaLocation::Dir(dir) = &location {
+            args.push("--schemadir".to_owned());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        args.push("list-recursively".to_owned());
+        args.push(GNOME_SCHEMA_ID.to_owned());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok(output) = runner.run(program, &refs) else {
+            continue;
+        };
+        if !output.success {
+            continue;
+        }
+        let Some(payload) = payload_if_supported(&output.stdout, payload_key)
+            .map_err(ResolveFailure::PayloadInvalid)?
+        else {
+            continue;
+        };
+        return Ok((location, payload));
+    }
+    Err(schema_missing())
 }
 
 /// Backend-owned keys in digest order is not required; the digest covers the
@@ -1008,6 +1104,40 @@ impl GnomeSettingsStore {
                 ),
             })
         }
+    }
+
+    /// One `list-recursively` snapshot of an arbitrary schema as raw
+    /// `key -> gvariant text`, scoped to exact schema lines. A
+    /// duplicated key line is malformed output and fails closed.
+    pub(crate) fn list_recursively_raw(
+        &self,
+        schema_id: &str,
+        env: &[(String, String)],
+    ) -> Result<BTreeMap<String, String>, GnomeSettingsError> {
+        let output = self.run_with_env(
+            vec!["list-recursively".to_owned(), schema_id.to_owned()],
+            env,
+        )?;
+        let mut raw = BTreeMap::new();
+        for line in output.stdout.lines() {
+            let mut parts = line.splitn(3, ' ');
+            let (Some(schema), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if schema != schema_id {
+                continue;
+            }
+            if raw
+                .insert(key.to_owned(), value.trim().to_owned())
+                .is_some()
+            {
+                return Err(GnomeSettingsError::InvalidValue {
+                    detail: format!("{schema_id} {key}: duplicated in list-recursively output"),
+                });
+            }
+        }
+        Ok(raw)
     }
 
     /// One `list-recursively` snapshot of the owned keys. Shortcut `strv`

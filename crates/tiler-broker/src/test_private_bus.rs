@@ -441,7 +441,7 @@ fn world_wake_tuples_and_replay_match_the_bound_replies() {
     let server = bus.session();
     server
         .object_server()
-        .at(OBJECT, PlannerEndpoint::with_host(Host::Kde))
+        .at(OBJECT, PlannerEndpoint::without_intent_store())
         .expect("register planner");
     prove_dispatch_registered(&server);
     server.request_name(SERVICE).expect("claim planner name");

@@ -303,6 +303,132 @@ fn gated_schema_resolution_checks_before_each_probe() {
 }
 
 #[test]
+fn combined_resolution_reads_payload_from_candidate_snapshots() {
+    // One `list-recursively` per candidate both proves the supported
+    // keys and carries the payload: the stale candidate (missing a
+    // supported key) is skipped, the good candidate's payload is
+    // extracted, and no `list-keys` probe or payload `get` runs.
+    struct Stub {
+        calls: Mutex<Vec<String>>,
+    }
+    impl CommandRunner for Stub {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+            let joined: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            self.calls.lock().expect("calls").push(joined.join(" "));
+            let dir = joined.join(" ");
+            let supported: Vec<String> = if dir.contains("stale-ext") {
+                owned_keys()
+                    .into_iter()
+                    .filter(|key| key != "border-width")
+                    .collect()
+            } else {
+                owned_keys()
+            };
+            let mut stdout = supported
+                .iter()
+                .map(|key| format!("{GNOME_SCHEMA_ID} {key} false"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            stdout.push_str(&format!(
+                "\n{GNOME_SCHEMA_ID} shortcut-backend-state 'saved-payload'\n"
+            ));
+            // Wrong-schema payload lines must not be picked up.
+            stdout.push_str("org.other shortcut-backend-state 'nope'\n");
+            Ok(CommandOutput {
+                success: true,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+    let stub = Stub {
+        calls: Mutex::new(Vec::new()),
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stale = tmp.path().join("stale-ext").join("schemas");
+    let good = tmp.path().join("good-ext").join("schemas");
+    let env = GnomeEnv {
+        schemadir_override: Some(stale),
+        extension_schemas_dir: Some(good.clone()),
+        ..GnomeEnv::default()
+    };
+    let (location, payload) = resolve_schema_location_with_payload_gated(
+        &env,
+        &stub,
+        "gsettings",
+        &|| true,
+        "shortcut-backend-state",
+    )
+    .expect("combined resolution resolves");
+    assert_eq!(location, SchemaLocation::Dir(good));
+    assert_eq!(payload, "saved-payload");
+    let calls = stub.calls.lock().expect("calls").clone();
+    assert_eq!(calls.len(), 2, "one snapshot per candidate: {calls:?}");
+    assert!(
+        calls.iter().all(|call| call.contains("list-recursively")),
+        "no probe or payload get may run: {calls:?}"
+    );
+}
+
+#[test]
+fn combined_resolution_errors_on_malformed_payload_at_supported_candidate() {
+    // Once a candidate proves supported, a malformed payload line is
+    // an error there, not a reason to fall through to later candidates.
+    struct Stub {
+        calls: Mutex<Vec<String>>,
+    }
+    impl CommandRunner for Stub {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<CommandOutput, String> {
+            let joined: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            self.calls.lock().expect("calls").push(joined.join(" "));
+            let mut stdout = owned_keys()
+                .iter()
+                .map(|key| format!("{GNOME_SCHEMA_ID} {key} false"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            stdout.push_str(&format!(
+                "\n{GNOME_SCHEMA_ID} shortcut-backend-state true\n"
+            ));
+            Ok(CommandOutput {
+                success: true,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+    }
+    let stub = Stub {
+        calls: Mutex::new(Vec::new()),
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let env = GnomeEnv {
+        schemadir_override: Some(tmp.path().join("good-ext").join("schemas")),
+        extension_schemas_dir: Some(tmp.path().join("later-ext").join("schemas")),
+        ..GnomeEnv::default()
+    };
+    let refused = resolve_schema_location_with_payload_gated(
+        &env,
+        &stub,
+        "gsettings",
+        &|| true,
+        "shortcut-backend-state",
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(ResolveFailure::PayloadInvalid(
+                GnomeSettingsError::InvalidValue { .. }
+            ))
+        ),
+        "got {refused:?}"
+    );
+    assert_eq!(
+        stub.calls.lock().expect("calls").len(),
+        1,
+        "malformed payload must not fall through to the next candidate"
+    );
+}
+
+#[test]
 fn load_from_raw_gnome_radius_default_ten_and_saved_values_win() {
     // Missing raw key: the seed is the GNOME default 10, not the
     // shared catalog 6.
@@ -1174,19 +1300,79 @@ fn key_mapping_covers_catalog() {
 
 /// Manual interoperability proof against a private fixture: compile
 /// the repo schema into a temp schemadir, then run with
-/// `OMNITILER_GNOME_SCHEMADIR=<dir>` and an isolated backend
-/// (`GSETTINGS_BACKEND=keyfile` with `XDG_CONFIG_HOME` pointed at the
-/// fixture, or the memory backend). Refuses to run without both.
+/// `OMNITILER_GNOME_SCHEMADIR=<dir>`. The backend environment is
+/// owned here, never inherited: the parent branch re-executes this
+/// test in a child process whose `keyfile` backend, `HOME`, and
+/// `XDG_*` dirs all point at a fresh tempdir and whose session bus
+/// is disabled, so no inherited `memory`/`keyfile`/`dconf`
+/// configuration (an inherited `XDG_CONFIG_HOME` could still be the
+/// user's real config) can be written. Re-exec is used because the
+/// store's probe/read/write helpers and the `gsettings monitor`
+/// spawner take no per-child env (only the `strv` seam does), and
+/// the child process env is the one seam all of them inherit.
 #[test]
-#[ignore = "needs an isolated GSETTINGS_BACKEND fixture with the compiled repo schema"]
+#[ignore = "needs the compiled repo schema in OMNITILER_GNOME_SCHEMADIR"]
 fn live_fixture_round_trip_and_monitor() {
+    const NAME: &str = "linux_gnome::tests::live_fixture_round_trip_and_monitor";
+    const CHILD_MARKER: &str = "OMNITILER_LIVE_FIXTURE_CHILD";
+    const ROOT_ENV: &str = "OMNITILER_LIVE_FIXTURE_ROOT";
+    if env::var_os(CHILD_MARKER).is_none() {
+        let schemadir = env::var_os(SCHEMADIR_ENV)
+            .filter(|value| !value.is_empty())
+            .expect("OMNITILER_GNOME_SCHEMADIR must point at the fixture");
+        assert!(
+            Path::new(&schemadir).is_dir(),
+            "OMNITILER_GNOME_SCHEMADIR must point at the compiled schema dir"
+        );
+        let root = tempfile::tempdir().expect("fixture root tempdir");
+        for sub in ["config", "data", "state", "run", "home"] {
+            fs::create_dir_all(root.path().join(sub)).expect("fixture subdir");
+        }
+        let output = Command::new(env::current_exe().expect("test binary path"))
+            .args(["--exact", NAME, "--ignored", "--nocapture"])
+            .env(CHILD_MARKER, "1")
+            .env(ROOT_ENV, root.path().as_os_str())
+            .env("GSETTINGS_BACKEND", "keyfile")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .env("HOME", root.path().join("home"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run fixture child");
+        assert!(
+            output.status.success(),
+            "live fixture child failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Child branch: prove the owned environment before touching
+    // GSettings, so a misconfigured spawn fails closed.
+    let root = PathBuf::from(env::var_os(ROOT_ENV).expect("fixture root"));
+    assert_eq!(
+        env::var("GSETTINGS_BACKEND").ok().as_deref(),
+        Some("keyfile")
+    );
+    assert_eq!(
+        env::var_os("XDG_CONFIG_HOME"),
+        Some(root.join("config").into_os_string())
+    );
+    assert_eq!(
+        env::var_os("HOME"),
+        Some(root.join("home").into_os_string())
+    );
+    assert_eq!(
+        env::var("DBUS_SESSION_BUS_ADDRESS").as_deref(),
+        Ok("disabled:"),
+        "fixture child must not reach a session bus"
+    );
     let schemadir = env::var_os(SCHEMADIR_ENV)
         .filter(|value| !value.is_empty())
         .expect("OMNITILER_GNOME_SCHEMADIR must point at the fixture");
-    assert!(
-        env::var_os("GSETTINGS_BACKEND").is_some_and(|v| !v.is_empty()),
-        "refusing to run against the host dconf backend"
-    );
     let store = GnomeSettingsStore::with_runner(
         Arc::new(ProcessRunner),
         "gsettings",
@@ -1372,7 +1558,11 @@ fn compiled_fixture_strv_round_trip_isolated() {
         .output();
     // Launch only: gsettings exits 1 even for `--version` when the host
     // has no schemas installed.
-    let gsettings_ok = Command::new("gsettings").arg("--version").output().is_ok();
+    let gsettings_ok = Command::new("gsettings")
+        .arg("--version")
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+        .output()
+        .is_ok();
     if compile.is_err() || !gsettings_ok {
         return;
     }
@@ -1403,6 +1593,10 @@ fn compiled_fixture_strv_round_trip_isolated() {
     );
     let env = vec![
         ("GSETTINGS_BACKEND".to_owned(), "keyfile".to_owned()),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+            "disabled:".to_owned(),
+        ),
         (
             "XDG_CONFIG_HOME".to_owned(),
             config_dir.path().to_string_lossy().into_owned(),

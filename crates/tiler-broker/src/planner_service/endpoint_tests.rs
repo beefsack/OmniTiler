@@ -1,4 +1,14 @@
 #[test]
+fn gnome_test_endpoint_leaves_shortcut_replay_disabled() {
+    let root = std::path::PathBuf::from("/nonexistent-intent-root");
+    let endpoint = PlannerEndpoint::with_host_and_intent_root(Host::Gnome, root);
+    assert!(
+        endpoint.shortcut_preimage_path.is_none(),
+        "test constructors must not attach a shortcut ledger"
+    );
+}
+
+#[test]
 fn contract_identity_is_exact() {
     assert_eq!(SERVICE, "com.omnitiler.Planner");
     assert_eq!(OBJECT, "/com/omnitiler/Planner");
@@ -7,7 +17,7 @@ fn contract_identity_is_exact() {
 
 #[test]
 fn endpoint_is_single_flight_shared() {
-    let endpoint = PlannerEndpoint::new();
+    let endpoint = PlannerEndpoint::without_intent_store();
     let cloned = endpoint.clone();
     assert!(Arc::ptr_eq(&endpoint.intent_lock, &cloned.intent_lock));
     assert!(Arc::ptr_eq(&endpoint.preimage_lock, &cloned.preimage_lock));
@@ -41,7 +51,7 @@ fn intent_lock_is_independent_of_world_lock() {
 
 #[test]
 fn single_flight_is_non_queuing_bounded() {
-    let endpoint = PlannerEndpoint::new();
+    let endpoint = PlannerEndpoint::without_intent_store();
     let guard = endpoint.intent_lock.try_lock();
     assert!(guard.is_some(), "idle endpoint must acquire");
     assert!(

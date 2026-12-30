@@ -2192,6 +2192,7 @@ mod tests {
         // host has no schemas installed.
         let gsettings_ok = std::process::Command::new("gsettings")
             .arg("--version")
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
             .output()
             .is_ok();
         if !glib_compile_ok || !gsettings_ok {
@@ -2231,6 +2232,10 @@ mod tests {
         );
         let env = vec![
             ("GSETTINGS_BACKEND".to_owned(), "keyfile".to_owned()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_owned(),
+                "disabled:".to_owned(),
+            ),
             (
                 "XDG_CONFIG_HOME".to_owned(),
                 config_dir.path().to_string_lossy().into_owned(),
