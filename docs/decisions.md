@@ -21,6 +21,7 @@ Each current decision lives exactly once in its topic file under `docs/decisions
 - [Layout and admission](decisions/layout-and-admission.md): placement, admission (including inactive-destination admission without focus steal), movement, output selection and native workspace adoption; post-0.1 preselected-split, optional-verb and scrollable-column scope, and parked second-layout selection.
 - [macOS](decisions/macos.md): native Spaces, input, presentation, lifecycle and macOS 0.1 scope.
 - [Observability](decisions/observability.md): logging, tracing, identity and privacy boundaries.
+- [Pauses and waits](decisions/pauses-and-waits.md): maintained list of every pause and wait, the platform shortcoming behind it and what would let us remove it; add a row whenever one is added.
 - [Persistence](decisions/persistence.md): restart adoption and durable user intent.
 - [Platforms](decisions/platforms.md): supported platform scope, safety and release gates.
 - [Reference and shortcuts](decisions/reference-and-shortcuts.md): reference authority, shortcut ownership, conflicts and presets. <a id="reference-tiers"></a>

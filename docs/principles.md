@@ -78,6 +78,9 @@ Durable project trade-off rules, approved by the user.
     state, never on what the app is. When a window's fullscreen state is
     unreadable or ambiguous, prefer leaving the window alone. A window known
     not to be fullscreen, including a maximised one, is an ordinary window.
+  - With focus-follows-cursor on, moving the pointer onto a window on another
+    display counts as the user asking to focus it, even from a fullscreen
+    window.
   - Explicit user actions apply to fullscreen windows as workspace members and
     always reach core ([Layering](#layering)), using the same keys without
     special cases beyond these safety rules.
@@ -145,6 +148,10 @@ Durable project trade-off rules, approved by the user.
 - Intent: the same action gives the same result on every target platform and
   matches the Tier 1 input tilers; this is a main reason the project exists.
 - Rule:
+  - Every functional change starts from what the Tier 1 input tilers do. Check
+    the [reference outcomes](spec/reference-outcomes.md) first, and add or
+    update the relevant rows in the same change. Where the change departs from
+    Tier 1, or no Tier 1 tiler has an equivalent, record that and the reason.
   - Share defaults and semantics wherever possible. A behavior difference
     that is a product choice is a user setting with one shared default, never
     a per-platform behavior.
@@ -290,6 +297,13 @@ Durable project trade-off rules, approved by the user.
     signals, so work happens only when something changed. Use a timer only
     for a genuine deadline or where the host offers no event, and state that
     reason where the timer is defined.
+  - Don't pause, suspend or wait unless a platform shortcoming would otherwise
+    cause a problem or break another principle. Never switch behaviour off in a
+    particular state when the general rule can apply. Record each pause or wait
+    as an exception in [Pauses and waits](decisions/pauses-and-waits.md): the
+    platform shortcoming, what goes wrong without it, and what would let us
+    remove it. Keep it as narrow and short as possible, end it on the event
+    that proves it's no longer needed, and remove it once it can be.
   - User input is never delayed for batching: a command reaches core as soon
     as it is captured. Debounce only bursts of host events that prove
     nothing yet; once an event proves the state being waited for, act on it

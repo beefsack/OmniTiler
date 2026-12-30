@@ -772,3 +772,43 @@ paths; selected intent and doc assertions are never evidence.
 - Variant hook: revealed-under-resting-pointer entry (distinct from
   R-MOU-01 hover, where the pointer crosses into an already-shown
   window).
+
+### R-MOU-05: hover between a fullscreen window and another output
+
+- Given: L and R are adjacent outputs. A is fullscreen and focused on L,
+  ordinary tiled B is visible on R, pointer over A. Focus-follows-mouse is on
+  (COSMIC needs its named enabled variant). Fullscreen is per output, not
+  global, and A holds no pointer lock or confinement.
+- When (leave leg): move the pointer onto B. When (return leg, continuing):
+  move it back onto A.
+- Observe: whether hover focuses B, whether A stays fullscreen, and whether
+  returning focuses A.
+- Then COSMIC (`epoch-1.11.0`): leave leg schedules focus on B after
+  `focus_follows_cursor_delay` (default 250 ms); the hover path has no
+  fullscreen check. Return leg takes the same path. An active pointer lock
+  returns before the hover path (`src/input/mod.rs`, pointer motion and
+  `element_under`).
+- Then Hyprland/Dwindle (`v0.57.2`): leave leg focuses B; fullscreen is
+  checked only on the pointer's own monitor and workspace. Return leg finds
+  and focuses A. An active pointer constraint returns earlier
+  (`src/managers/input/InputManager.cpp` `mouseMoveUnified`).
+- Then bspwm: TBD; no source audit.
+- Then i3 (`4.25.1`): leave leg focuses B, return leg focuses A; the enter
+  path has no fullscreen check (`src/handlers.c` `handle_enter_notify`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit.
+- Then sway (`1.12`): leave leg focuses B, return leg focuses A. Focus is
+  refused only for a view behind a fullscreen container on its own workspace
+  or behind global fullscreen (`sway/input/seatop_default.c`
+  `check_focus_follows_mouse`; `sway/input/seat.c:1148-1156`).
+- Then qtile/Columns: TBD; no source audit.
+- Then awesome/tile: TBD; no source audit.
+- Then niri: TBD; no source audit.
+- Then PaperWM: TBD; no source audit.
+- Then karousel/Lazy: fixture-inapplicable (single-screen profile).
+- Then paneru: TBD; no source audit.
+- Then Ours KDE: leave leg focuses B and A stays fullscreen (User 2026-12-30);
+  not implemented yet, hover focus still pauses under focused fullscreen.
+  Return leg TBD; core excludes fullscreen hover targets today.
+- Then Ours Windows: same shared target and gap.
+- Evidence is source reading at the tags above, not live runs.
+- Variant hook: return onto a fullscreen window; pointer locked by the game.
