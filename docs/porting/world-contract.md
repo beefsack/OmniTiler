@@ -408,7 +408,8 @@ commit of the bounded normal capture reply enter active authority again.
 
 Recheck the physical roster count and order after provisional ordinal
 rebinding. Under `primary-only`, require the same proved primary output before
-and after lock; apply the physical roster count and order check to the
+and after lock, except for the display changes allowed below; apply the
+physical roster count and order check to the
 primary output's roster. Validate a coherent complete governed inventory,
 including retained members currently ineligible for tiling. Encode
 `get_stable_sequence()` exactly as canonical unsigned decimal `win` text;
@@ -432,8 +433,8 @@ before the lock must return `sticky: false` and then pass the ordinal check.
 An unreadable pin, before or after the lock, requires a fresh handshake. Don't
 infer missing proof from geometry or current selection. A live-but-homeless
 window that was not recorded as pinned, a newly born window, unreadable or
-contradictory facts, a primary-designation or output mismatch, a
-multi-workspace static ring (for example an unmerged former primary), or a
+contradictory facts, a primary-designation or output mismatch not allowed
+below, a multi-workspace static ring (for example an unmerged former primary), or a
 home mismatch requires a fresh handshake. A retained homed or pinned
 lifetime absent from the coherent complete proof inventory is an ordinary
 close, even when it is not listed in `closed`. Incomplete or held inventory
@@ -447,6 +448,23 @@ no surviving anchor to distinguish two empty workspaces, retained empty
 workspace state may follow the ordinal. A single-workspace static secondary
 under the same proved primary rebinds by output identity, including after
 its last member closes; a multi-workspace static ring still fails closed.
+
+The set of displays may change between lock and proof if at least one display
+remains and the fresh display details are complete. Check every window and pin
+on a remaining display as above. A window from a removed display must be on a
+connected display with a readable native workspace. Where native workspaces
+identify its home, its workspace ordinal and pin state must also match. If
+every check passes, apply the change through the ordinary display disconnect
+and return rules in the same transaction. Otherwise require a fresh handshake.
+
+Under `primary-only`, the primary may change only if:
+
+- the old primary was removed, and the new one is the only display left or was
+  a secondary with a single workspace; or
+- the new primary was added, and the old one has a single workspace.
+
+The physical workspace count and order must still match. Hold automatic
+workspace writes on that first capture, as for any other primary change.
 
 See the [field-by-field retain/retire inventory](lock-retention.md) for model
 continuity and the handling of unresolved native writes.
