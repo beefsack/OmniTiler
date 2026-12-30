@@ -31,6 +31,19 @@
 //! module). Linux/X11, Windows and macOS refuse with the typed
 //! unsupported error, as does a Wayland compositor that never advertises
 //! the global.
+//!
+//! Creation-only `parent` (with its `modal` flag) states a transient
+//! parent/child relationship to an existing window. Supported on every
+//! backend (X11 transient-for, Wayland dialog parent whether or not the
+//! child is modal, Windows owned windows); creation `modal:true` is
+//! supported on every backend too (Wayland additionally needs the
+//! dialog global at runtime). macOS is sheets-only: a non-modal
+//! parented window would need an NSPanel, which winit cannot create,
+//! so [`parent_creation_supported`] is false there unless `modal` is
+//! true. What happens to descendants when the parent closes is a
+//! per-backend policy (see [`ParentClosePolicy`]): Linux leaves
+//! descendants alive without changing their native parent hints;
+//! Windows and macOS cascade the subtree.
 
 #[cfg(target_os = "linux")]
 use crate::protocol::X11WindowType;
@@ -41,6 +54,7 @@ pub const EXTENSION_ACTIONS: &[&str] = &[
     "x11_override_redirect",
     "pause_ui",
     "set_modal",
+    "parent_window",
 ];
 
 /// Actions supported on a live backend, derived from [`EXTENSION_ACTIONS`].
@@ -62,7 +76,45 @@ pub fn action_supported(action: &str, backend: &str) -> bool {
         "x11_override_redirect" => backend == "x11",
         "pause_ui" => backend == "windows",
         "set_modal" => backend == "wayland",
+        "parent_window" => matches!(backend, "x11" | "wayland" | "windows" | "macos"),
         _ => false,
+    }
+}
+
+/// What closing a parent does to its descendants, per backend. Direct
+/// parenthood is read from the accepted (`configured`) relationship,
+/// never from historical `requested` intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentClosePolicy {
+    /// Descendants stay alive at any nesting depth. The fixture forgets
+    /// the closed parent in each direct child's `configured.parent`;
+    /// it does not rewrite any native relationship.
+    LeaveDescendants,
+    /// The whole subtree closes descendant-first with the parent.
+    CascadeSubtree,
+}
+
+/// Whether a creation-only `parent` relationship may be accepted on
+/// `backend` for the given creation `modal` flag. macOS attached
+/// windows are modal sheets only - winit cannot create the NSPanel a
+/// non-modal parented window would need - so macOS requires
+/// `Some(true)`; every other known backend accepts any modal value
+/// (backend modal mechanisms still gate `modal:true` itself, e.g. the
+/// Wayland dialog global).
+pub fn parent_creation_supported(backend: &str, modal: Option<bool>) -> bool {
+    match backend {
+        "macos" => modal == Some(true),
+        "x11" | "wayland" | "windows" => true,
+        _ => false,
+    }
+}
+
+/// The descendant policy for one backend. Unknown backends take the
+/// least destructive default: descendants survive.
+pub fn parent_close_policy(backend: &str) -> ParentClosePolicy {
+    match backend {
+        "windows" | "macos" => ParentClosePolicy::CascadeSubtree,
+        _ => ParentClosePolicy::LeaveDescendants,
     }
 }
 
@@ -164,10 +216,67 @@ mod tests {
     fn catalog_matches_gating() {
         assert_eq!(
             supported_actions("x11"),
-            vec!["x11_window_type", "x11_override_redirect"]
+            vec!["x11_window_type", "x11_override_redirect", "parent_window"]
         );
-        assert_eq!(supported_actions("windows"), vec!["pause_ui"]);
-        assert_eq!(supported_actions("wayland"), vec!["set_modal"]);
+        assert_eq!(
+            supported_actions("windows"),
+            vec!["pause_ui", "parent_window"]
+        );
+        assert_eq!(
+            supported_actions("wayland"),
+            vec!["set_modal", "parent_window"]
+        );
+        assert_eq!(supported_actions("macos"), vec!["parent_window"]);
+    }
+
+    #[test]
+    fn parent_window_is_supported_on_all_backends() {
+        for backend in ["x11", "wayland", "windows", "macos"] {
+            assert!(action_supported("parent_window", backend), "{backend}");
+        }
+        assert!(!action_supported("parent_window", "unknown"));
+    }
+
+    #[test]
+    fn parent_creation_supported_per_backend() {
+        // macOS: modal sheets only (no NSPanel route in winit).
+        assert!(parent_creation_supported("macos", Some(true)));
+        assert!(!parent_creation_supported("macos", Some(false)));
+        assert!(!parent_creation_supported("macos", None));
+        for backend in ["x11", "wayland", "windows"] {
+            for modal in [None, Some(false), Some(true)] {
+                assert!(
+                    parent_creation_supported(backend, modal),
+                    "{backend} modal={modal:?}"
+                );
+            }
+        }
+        assert!(!parent_creation_supported("unknown", Some(true)));
+    }
+
+    #[test]
+    fn parent_close_policy_per_backend() {
+        // Linux leaves descendants alive; Windows and macOS cascade.
+        assert_eq!(
+            parent_close_policy("x11"),
+            ParentClosePolicy::LeaveDescendants
+        );
+        assert_eq!(
+            parent_close_policy("wayland"),
+            ParentClosePolicy::LeaveDescendants
+        );
+        assert_eq!(
+            parent_close_policy("windows"),
+            ParentClosePolicy::CascadeSubtree
+        );
+        assert_eq!(
+            parent_close_policy("macos"),
+            ParentClosePolicy::CascadeSubtree
+        );
+        assert_eq!(
+            parent_close_policy("unknown"),
+            ParentClosePolicy::LeaveDescendants
+        );
     }
 
     #[test]

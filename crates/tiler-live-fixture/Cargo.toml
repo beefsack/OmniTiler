@@ -44,6 +44,10 @@ rustix = { version = "1", features = ["event"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# X11 dialog support (src/dialog_x11.rs): pure-Rust safe x11rb, no libxcb
+# link and no extra features (core xproto only). 0.13 is the line already
+# locked in the workspace lockfile through winit's dependency.
+x11rb = { version = "0.13", default-features = false }
 
 # Windows transport and the single approved Windows FFI root
 # (src/pipe_win.rs): popular maintained tokio pipe API plus the reviewed

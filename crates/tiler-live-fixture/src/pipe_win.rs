@@ -35,6 +35,8 @@
 //! the precise owner-only boundary. The per-run nonce still guards every
 //! request on top.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::marker::PhantomData;
@@ -53,7 +55,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsWindow, SetForegroundWindow,
+};
 
 /// Encode an `OsStr` as NUL-terminated UTF-16 for Win32 `PCWSTR` parameters.
 fn wide_nul(s: &OsStr) -> Vec<u16> {
@@ -258,6 +263,179 @@ pub fn set_foreground(raw: isize) -> bool {
     // SAFETY: non-null caller handle; a dead handle is a no-op failure
     // inside Win32, reported as `false`.
     unsafe { SetForegroundWindow(raw as *mut core::ffi::c_void) != 0 }
+}
+
+/// Live Win32 handle of a fixture window as a positive raw integer.
+fn win32_hwnd(window: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => {
+            let raw = handle.hwnd.get();
+            (raw > 0).then_some(raw)
+        }
+        _ => None,
+    }
+}
+
+/// Checked live-window predicate over a raw handle (0 is never live).
+fn win32_is_window(raw: isize) -> bool {
+    // SAFETY: `IsWindow` is total over handle values; stale handles
+    // simply read as not-a-window.
+    unsafe { raw > 0 && IsWindow(raw as *mut core::ffi::c_void) != 0 }
+}
+
+/// Set the owner of a to-be-created window: the winit 0.30.13 Windows
+/// attributes hook (`WindowAttributesExtWindows::with_owner_window`,
+/// whose `HWND` is `isize`). Owned windows sit above their owner in
+/// z-order, hide when the owner minimizes, and are destroyed by the
+/// system when the owner is destroyed (so the fixture's
+/// descendants-before-parent close stays consistent, never load-bearing
+/// for the child). Returns `None` when the owner has no live Win32
+/// handle; the caller must refuse the dialog spawn rather than fall
+/// back to an unowned window. Owner and parent-window attributes are
+/// mutually exclusive in winit (an explicit parent window wins), so
+/// callers must not set both.
+pub fn with_owner_window(
+    attrs: winit::window::WindowAttributes,
+    owner: &winit::window::Window,
+) -> Option<winit::window::WindowAttributes> {
+    use winit::platform::windows::WindowAttributesExtWindows;
+    let hwnd = win32_hwnd(owner)?;
+    if !win32_is_window(hwnd) {
+        return None;
+    }
+    Some(attrs.with_owner_window(hwnd))
+}
+
+/// Enable or disable input to a live HWND and verify by readback
+/// (`EnableWindow` + `IsWindowEnabled`). `false` when the window is
+/// dead or the readback disagrees; never assumed from the call alone.
+/// Private: external callers go through [`acquire_modal_lease`], so
+/// enable/disable stays paired with the lease count.
+fn set_enabled_hwnd(hwnd: isize, enabled: bool) -> bool {
+    if !win32_is_window(hwnd) {
+        return false;
+    }
+    // SAFETY: `hwnd` passed the live-window check in this call on the
+    // fixture UI thread; the window cannot be destroyed concurrently.
+    unsafe {
+        EnableWindow(hwnd as *mut core::ffi::c_void, enabled.into());
+        (IsWindowEnabled(hwnd as *mut core::ffi::c_void) != 0) == enabled
+    }
+}
+
+thread_local! {
+    /// Per-owner modal lease counts (positive HWND -> live leases).
+    /// Thread-local because winit window creation, lease acquisition,
+    /// and close all run on the fixture UI thread. An entry is removed
+    /// when its count reaches zero, so a destroyed owner's HWND cannot
+    /// alias a later window's count through a stale entry: entries
+    /// exist only while a lease lives, and every lease holds an
+    /// `Arc<Window>` of its owner (see [`ModalLease`]), so the HWND
+    /// cannot be recycled while its count entry exists.
+    static MODAL_LEASES: RefCell<HashMap<isize, u32>> = RefCell::new(HashMap::new());
+}
+
+fn modal_lease_count(hwnd: isize, delta: i32) -> u32 {
+    MODAL_LEASES.with(|leases| {
+        let mut leases = leases.borrow_mut();
+        let count = leases.entry(hwnd).or_insert(0);
+        if delta > 0 {
+            *count += 1;
+        } else {
+            *count = count.saturating_sub(1);
+        }
+        let live = *count;
+        if live == 0 {
+            leases.remove(&hwnd);
+        }
+        live
+    })
+}
+
+fn release_modal_count(hwnd: isize) -> bool {
+    if modal_lease_count(hwnd, -1) == 0 {
+        set_enabled_hwnd(hwnd, true)
+    } else {
+        // Another modal sibling still holds this owner disabled.
+        true
+    }
+}
+
+/// One modal lease on an owner window: acquiring disables the owner,
+/// releasing (explicitly or on drop) re-enables it. Multiple leases on
+/// the same owner compose by count, so sibling modal dialogs sharing
+/// one parent need no preflight rejection and no silent fallback:
+/// closing any but the last lease leaves the owner disabled. Thread-
+/// confined like [`PipeSecurity`] (`!Send`/`!Sync` via `PhantomData`).
+/// Store the lease in the dialog entry declared before its window
+/// field, or call [`ModalLease::release`] before destroying the
+/// dialog, so the owner is re-enabled before the dialog is destroyed
+/// (Win32 otherwise hands activation to an unrelated window).
+///
+/// The lease owns an `Arc` clone of the owner window, not just its
+/// HWND. Downside: the owner native window stays alive until the last
+/// lease releases, even if the app drops its own reference first -
+/// on an abnormal teardown that is a brief zombie owner inside the
+/// same drop sequence, which is strictly safer than the alternative
+/// (a stale HWND recycled by a new window aliasing the count). The
+/// cached HWND is only dereferenced by Win32 calls while that `Arc`
+/// is held, so it cannot go stale.
+pub struct ModalLease {
+    owner: Option<std::sync::Arc<winit::window::Window>>,
+    hwnd: isize,
+    _confined: PhantomData<Rc<()>>,
+}
+
+impl ModalLease {
+    /// Release now and report whether the owner read back enabled (or
+    /// stays correctly disabled under a remaining sibling lease). The
+    /// held `Arc` is dropped only after the Win32 calls, at the end
+    /// of this function.
+    pub fn release(mut self) -> bool {
+        let owner = self.owner.take();
+        let released = owner.is_some() && release_modal_count(self.hwnd);
+        self.hwnd = 0;
+        released
+    }
+}
+
+impl Drop for ModalLease {
+    fn drop(&mut self) {
+        if self.owner.is_some() {
+            let _ = release_modal_count(self.hwnd);
+            self.owner = None;
+            self.hwnd = 0;
+        }
+    }
+}
+
+/// Acquire a modal lease on `owner`, disabling its input when the
+/// first lease lands. The lease clones the owner's `Arc`, keeping the
+/// native window (and thus the HWND) alive until release. `None` (no
+/// lease taken, count rolled back) when the owner is dead or does not
+/// read back disabled afterwards.
+pub fn acquire_modal_lease(owner: &std::sync::Arc<winit::window::Window>) -> Option<ModalLease> {
+    let hwnd = win32_hwnd(owner)?;
+    if !win32_is_window(hwnd) {
+        return None;
+    }
+    // SAFETY (readback only): `IsWindowEnabled` is a scalar query.
+    let first = modal_lease_count(hwnd, 1) == 1;
+    let disabled = if first {
+        set_enabled_hwnd(hwnd, false)
+    } else {
+        unsafe { IsWindowEnabled(hwnd as *mut core::ffi::c_void) == 0 }
+    };
+    if !disabled {
+        let _ = release_modal_count(hwnd);
+        return None;
+    }
+    Some(ModalLease {
+        owner: Some(std::sync::Arc::clone(owner)),
+        hwnd,
+        _confined: PhantomData,
+    })
 }
 
 /// Fixture-only Win32 gap helpers for `win-probe` (checked exstyle read,

@@ -195,6 +195,50 @@ impl ModalDialogs {
         self.state.wm_dialog.is_some()
     }
 
+    fn guest_toplevel(&self, window: &Window) -> Result<XdgToplevel, ModalError> {
+        let toplevel_ptr = window
+            .xdg_toplevel()
+            .ok_or(ModalError::UnsupportedPlatform)?
+            .as_ptr();
+        // SAFETY: the borrowed Window owns this live proxy on this event
+        // loop's display. The callee verifies its interface; we only use
+        // it to marshal a request, never to manage or destroy the proxy.
+        let object_id =
+            unsafe { ObjectId::from_ptr(XdgToplevel::interface(), toplevel_ptr.cast()) }
+                .map_err(|_| ModalError::UnsupportedPlatform)?;
+        let guest = self.guest.as_ref().ok_or(ModalError::UnsupportedPlatform)?;
+        XdgToplevel::from_id(&guest.connection, object_id)
+            .map_err(|_| ModalError::UnsupportedPlatform)
+    }
+
+    pub fn preflight_modal(&mut self) -> Result<(), ModalError> {
+        self.pump();
+        if self.guest.is_none() {
+            return Err(ModalError::UnsupportedPlatform);
+        }
+        if self.state.wm_dialog.is_none() {
+            return Err(ModalError::NoGlobal);
+        }
+        Ok(())
+    }
+
+    pub fn apply_dialog(
+        &mut self,
+        window: &Window,
+        id: &str,
+        parent: &Window,
+        modal: bool,
+    ) -> Result<(), ModalError> {
+        let toplevel = self.guest_toplevel(window)?;
+        let parent = self.guest_toplevel(parent)?;
+        toplevel.set_parent(Some(&parent));
+        self.flush();
+        if modal {
+            self.set_modal(window, id, true)?;
+        }
+        Ok(())
+    }
+
     /// Apply one modal request for a live window. UI-thread only (the
     /// caller is the winit event-loop thread that owns the window).
     /// Every accepted path - including no-ops and unsets on an existing
@@ -238,29 +282,9 @@ impl ModalDialogs {
                 Ok(())
             }
             ModalAction::CreateAndSetModal => {
-                let manager = self.state.wm_dialog.clone().expect("checked above");
-                let toplevel_ptr = window
-                    .xdg_toplevel()
-                    .ok_or(ModalError::UnsupportedPlatform)?
-                    .as_ptr();
-                // SAFETY: `toplevel_ptr` is the `wl_proxy*` of this live
-                // window's `xdg_toplevel`, obtained from winit moments
-                // ago on this (the event-loop) thread while the caller
-                // still holds the owning `Arc<Window>` in its storage,
-                // so the proxy outlives this call. The interface is
-                // `XdgToplevel::interface()`, which the callee verifies
-                // against `wl_proxy_get_class`. The resulting id is only
-                // borrowed to marshal one `get_xdg_dialog` request: the
-                // toplevel object itself is never managed, queued or
-                // mutated here - winit remains its sole owner, and the
-                // dialog created from it is destroyed before the window
-                // on every teardown path (see module docs).
-                let object_id =
-                    unsafe { ObjectId::from_ptr(XdgToplevel::interface(), toplevel_ptr.cast()) }
-                        .map_err(|_| ModalError::UnsupportedPlatform)?;
+                let manager = self.state.wm_dialog.as_ref().expect("checked above");
+                let toplevel = self.guest_toplevel(window)?;
                 let guest = self.guest.as_ref().expect("checked above");
-                let toplevel = XdgToplevel::from_id(&guest.connection, object_id)
-                    .map_err(|_| ModalError::UnsupportedPlatform)?;
                 let queue_handle = guest.queue.handle();
                 let dialog = manager.get_xdg_dialog(&toplevel, &queue_handle, ());
                 // Creation failure surfaces as an inert proxy; refusing

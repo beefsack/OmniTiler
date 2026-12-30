@@ -560,7 +560,7 @@ and `wait:failed` both exit nonzero), `0` when the completion rule is met.
 
 | Op | Required fields | Notes |
 | --- | --- | --- |
-| `spawn` | `windows`: nonempty list of `{id, ...fields}` | Many windows in one request. Defaults fill `mode:windowed`, `visible:true`, `x11_window_type:normal`. |
+| `spawn` | `windows`: nonempty list of `{id, ...fields}` | Many windows in one request, in list order. Use `parent` and `modal` for an owned dialog. Defaults fill `mode:windowed`, `visible:true`, `x11_window_type:normal`. |
 | `set` | `ids`: nonempty id list; `patch`: field subset | `ids` may name unknown windows; those entries fail per-window. A merged min/max contradiction is rejected before reaching the host. |
 | `set_modal` | `ids`: nonempty id list; `modal`: boolean | Changes the modal hint on existing Wayland toplevels without recreating them. Unknown ids fail per-window. |
 | `get` | `ids`: nonempty id list | Returns snapshots. Unknown ids fail per-window. |
@@ -571,6 +571,53 @@ and `wait:failed` both exit nonzero), `0` when the completion rule is met.
 | `unsubscribe` | - | Removes this connection's subscription. |
 | `pause_ui` | `duration_ms`: integer in the short band 200..=500 or the long band 3000..=10000 | Windows only. Queues the ack to its IO thread, then the UI thread blocks; fixture-side start/end evidence is stamped around the sleep. Rejected inside `batch`. See below. |
 | `shutdown` | - | Closes windows, removes the owned socket, exits 0. |
+
+### Opening and closing owned dialogs
+
+Use `spawn` with the caller ID of an open fixture window as `parent`.
+An earlier item in the same `spawn` request or `batch` counts. A dialog
+can itself own a dialog. `modal` defaults to `false` for a dialog, and
+cannot be supplied without `parent`. Both fields are creation-only;
+a refused dialog spawn does not open an ordinary window.
+
+```sh
+run '{"v":1,"request_id":"owner","op":"spawn","windows":[{"id":"owner"}]}'
+run '{"v":1,"request_id":"nonmodal","op":"spawn","windows":[{"id":"palette","parent":"owner"}]}'
+run '{"v":1,"request_id":"modal","op":"spawn","windows":[{"id":"dialog","parent":"owner","modal":true}]}'
+run '{"v":1,"request_id":"nested","op":"spawn","windows":[{"id":"nested","parent":"dialog","modal":true}]}'
+run '{"v":1,"request_id":"dialog-state","op":"get","ids":["owner","dialog","nested"]}'
+run '{"v":1,"request_id":"close-dialog","op":"close","ids":["dialog"]}'
+run '{"v":1,"request_id":"close-owner","op":"close","ids":["owner"]}'
+```
+
+Dialogs keep the normal fixture sentinel identity. `requested` records the
+supplied fields, while `configured.parent` and `configured.modal` describe
+the relationship the fixture configured, not native readback. On surviving
+dialogs, closing the parent removes `configured.parent` without rewriting
+`requested.parent`. A surviving dialog remains open even if the native
+window manager changes its dialog classification or focus. To close a Linux
+family explicitly, list its members deepest first in `close.ids`.
+
+| Backend | Non-modal | Modal | What happens when the parent closes |
+| --- | --- | --- | --- |
+| Wayland | `xdg_toplevel.set_parent`; requires a mapped parent | Same, plus `xdg_wm_dialog_v1`; refused without that global | The fixture destroys only the parent. xdg-shell specifies clearing the link or reparenting to a grandparent on unmap; Mutter may still report the old parent. |
+| X11 / XWayland | `WM_TRANSIENT_FOR` and `_NET_WM_WINDOW_TYPE_DIALOG` | Same, plus `_NET_WM_STATE_MODAL`, set before mapping | The fixture destroys only the parent and leaves the child open with `WM_TRANSIENT_FOR` still naming the destroyed XID. The WM decides how to treat it. |
+| Windows | Owned top-level HWND (`GW_OWNER`) | Same, with owner input disabled until the last modal child closes | Win32 destroys owned windows with their owner. The fixture closes descendants first, restoring each owner before destroying its last modal child so activation can return. |
+| macOS | Unsupported: winit cannot create an `NSPanel` | AppKit `beginSheet`; sheets must start visible and windowed. A second sheet on the same parent is refused. Nesting attaches a sheet to a sheet, not a floating panel. | The fixture ends attached sheets before their parent closes. |
+
+Closing only a dialog leaves its owner open. If the dialog itself owns a
+nested dialog, apply the parent-close rule above to that nested dialog.
+Modal owners may refuse a desktop close gesture; the fixture `close` command
+still works. `shutdown` closes all windows, descendants first.
+
+On private headless Mutter 51.1, non-modal dialogs had the requested native
+parent and were classified `NORMAL` on Wayland and `DIALOG` on XWayland.
+Modal dialogs (including nested ones) were `MODAL_DIALOG` on both.
+After closing the root or the middle dialog, surviving children still
+reported the closed window as their transient parent in Mutter, even
+though the fixture dropped that ID from `configured.parent`. An X11 hidden
+owner also illustrates the readback distinction: the fixture wrote a
+transient hint, but Mutter did not report a parent for that dialog.
 
 ### Toggling a Wayland modal dialog (`set_modal`)
 
@@ -587,7 +634,7 @@ Windows, macOS and Wayland compositors without the global return a
 per-window `ok:false` with `modal` marked `unsupported` in `fields`.
 Repeating the current state succeeds without reissuing the hint. The
 operation doesn't set a parent or create a non-modal dialog. A successful
-reply is not compositor readback, and snapshots do not report modal state.
+reply is not compositor readback.
 
 On Mutter 51.2, setting the hint changes the window type to `MODAL_DIALOG`;
 unsetting restores `NORMAL` ([`meta-wayland-xdg-dialog.c:69-108`](https://gitlab.gnome.org/GNOME/mutter/-/blob/51.2/src/wayland/meta-wayland-xdg-dialog.c#L69-108)).
@@ -777,6 +824,8 @@ effective creation behavior.
 | `description` | string, max 65536 bytes | absent -> none. Local-only: stays in `requested`, never `configured`; rendered wrapped in-window. |
 | `title` | string suffix, no `\n`/`\r`; length bounded by the 1 MiB frame | absent or empty -> no suffix. Appended to the server-controlled `sentinel/id/run-tag` prefix. No Linux title readback; `snapshot.title` is constructed, not observed. |
 | `x11_window_type` | `normal` (requested default) / `dialog` / `utility` / `splash`, creation-only | X11 creation attr; Wayland accepts `normal` as a no-op and reports other values unsupported. Runtime changes report unsupported, never recreate. Windows/macOS likewise report non-normal types unsupported. |
+| `parent` | caller ID of an open fixture window, creation-only | Absent -> ordinary window; present -> owned dialog. See backend table above. |
+| `modal` | bool, creation-only with `parent` | Absent -> non-modal with a parent; otherwise no dialog hint. `set_modal` is a separate Wayland-only action. |
 | `override_redirect` | bool, creation-only | absent -> winit default `false` (managed window). `true` off X11 reports unsupported; runtime changes never recreate. |
 | `window_level` | `always_on_top` / `normal` / `always_on_bottom` | absent -> winit default `Normal`. X11/Windows/macOS hint; Wayland non-normal unsupported, normal accepted as default no-op. |
 | `focus` | bool, one-shot, never stored | absent -> no request. `false` does nothing; `true` requests raise/focus where supported. Wayland `focus_window` is a winit no-op, so true reports unsupported; use real `observed.focused`. |
@@ -816,7 +865,7 @@ compositor support and valid activation-token/input context.
   device capture/grab/warp, drag-resize/window menus: rendering/input-toolkit
   concerns or require physical input, not background tiler-test controls.
 - Content protection: Linux winit no-op, not a useful Linux test witness.
-- Windows follow-ups: owner/menu/taskbar identity, skip-taskbar, enable/disable,
+- Windows follow-ups: menu/taskbar identity, skip-taskbar, general enable/disable,
   shadow/backdrop/corner/border/title styles. They need native compile/live
   coverage rather than a speculative Linux-only extension surface.
 - macOS follow-ups: titlebar/full-size-content variants, shadow, first-mouse,

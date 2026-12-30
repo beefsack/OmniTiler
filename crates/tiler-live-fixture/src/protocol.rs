@@ -175,6 +175,16 @@ pub struct Fields {
     /// Creation-only X11 override-redirect flag. Runtime changes are
     /// reported as unsupported; the window is never recreated.
     pub override_redirect: Option<bool>,
+    /// Creation-only id of an existing window (spawned earlier in the same
+    /// request, or already live) that this window is parented to. Runtime
+    /// changes are reported as unsupported. The accepted relationship is
+    /// reported in `configured` only, never echoed in `observed`.
+    pub parent: Option<String>,
+    /// Creation-only modal flag for a parented window. Absent means
+    /// non-modal (`false`) when a parent is accepted; an explicit value
+    /// requires `parent`. Runtime changes via `set` are reported as
+    /// unsupported; toggling at runtime is `set_modal`'s job.
+    pub modal: Option<bool>,
 }
 
 /// A window creation entry inside a `spawn` request.
@@ -328,6 +338,9 @@ pub fn validate_fields(fields: &Fields) -> Result<(), String> {
     }
     if let Some(increments) = fields.resize_increments_px {
         validate_size_pair("resize_increments_px", increments)?;
+    }
+    if let Some(parent) = &fields.parent {
+        validate_id(parent).map_err(|e| format!("parent: {e}"))?;
     }
     Ok(())
 }
@@ -1003,6 +1016,47 @@ mod tests {
         assert!(validate_id("../escape").is_err());
         assert!(validate_id("with space").is_err());
         assert!(validate_id(&"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn spawn_parent_and_modal_parse() {
+        let req = parse_request(
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"spawn","windows":[{"id":"child","parent":"root","modal":true}]}"#,
+        )
+        .unwrap();
+        let Op::Spawn { windows } = req.op else {
+            panic!("expected spawn")
+        };
+        assert_eq!(windows[0].fields.parent.as_deref(), Some("root"));
+        assert_eq!(windows[0].fields.modal, Some(true));
+        // Absent parent/modal stay absent: only the server/host may turn
+        // an accepted parent into a configured non-modal relationship.
+        let req = parse_request(
+            r#"{"v":1,"request_id":"r","nonce":"n","op":"spawn","windows":[{"id":"solo"}]}"#,
+        )
+        .unwrap();
+        let Op::Spawn { windows } = req.op else {
+            panic!("expected spawn")
+        };
+        assert_eq!(windows[0].fields.parent, None);
+        assert_eq!(windows[0].fields.modal, None);
+    }
+
+    #[test]
+    fn parent_id_shape_is_validated() {
+        for parent in ["", "bad/id", "with space"] {
+            let fields = Fields {
+                parent: Some(parent.to_string()),
+                ..Fields::default()
+            };
+            assert!(validate_fields(&fields).is_err(), "{parent:?}");
+        }
+        let fields = Fields {
+            parent: Some("root-1.a".to_string()),
+            modal: Some(false),
+            ..Fields::default()
+        };
+        assert!(validate_fields(&fields).is_ok());
     }
 
     #[test]

@@ -8,6 +8,8 @@
 mod client;
 #[cfg(target_os = "linux")]
 mod dialog_wayland;
+#[cfg(target_os = "linux")]
+mod dialog_x11;
 #[cfg(target_os = "macos")]
 mod menu_macos;
 mod platform;

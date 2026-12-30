@@ -34,7 +34,7 @@ use crate::protocol::{
     X11WindowType,
 };
 use crate::state::{
-    ApplyReport, Capabilities, CreatedWindow, Host, HostEvent, Server, capabilities_for_backend,
+    ApplyReport, Capabilities, CreatedWindow, Host, Server, capabilities_for_backend,
     logical_size_for, restore_blocked,
 };
 
@@ -108,10 +108,19 @@ impl MainSender {
     }
 }
 
+type PixelContext = softbuffer::Context<winit::event_loop::OwnedDisplayHandle>;
+type PixelSurface = softbuffer::Surface<winit::event_loop::OwnedDisplayHandle, Arc<Window>>;
+
 struct LiveWindow {
     caller_id: String,
+    #[cfg(windows)]
+    modal_lease: Option<tiler_live_fixture::pipe_win::ModalLease>,
     window: Arc<Window>,
-    surface: Option<softbuffer::Surface<winit::event_loop::OwnedDisplayHandle, Arc<Window>>>,
+    surface: Option<PixelSurface>,
+    #[cfg(target_os = "macos")]
+    parent: Option<WindowId>,
+    #[cfg(target_os = "linux")]
+    presented: bool,
     scroll_rows: usize,
     requested: Fields,
     /// Last accepted minimize request. Drives the shared restore gate;
@@ -131,6 +140,8 @@ struct Windows {
     /// first.
     #[cfg(target_os = "linux")]
     modal_dialogs: crate::dialog_wayland::ModalDialogs,
+    #[cfg(target_os = "linux")]
+    x11_dialogs: crate::dialog_x11::X11Dialogs,
     windows: HashMap<WindowId, LiveWindow>,
     ids: HashMap<String, WindowId>,
     /// Set when the pixel context fails: spawns are then refused honestly
@@ -317,6 +328,7 @@ impl Windows {
     fn create_window(
         &mut self,
         event_loop: &ActiveEventLoop,
+        context: Option<&PixelContext>,
         id: &str,
         title: &str,
         requested: &Fields,
@@ -337,6 +349,76 @@ impl Windows {
         let mut unsupported = Vec::new();
         let mut outcomes: Vec<FieldOutcome> = Vec::new();
         let mut attrs = winit::window::WindowAttributes::default().with_title(title);
+        let parent_id = requested
+            .parent
+            .as_ref()
+            .map(|parent| {
+                self.ids.get(parent).copied().ok_or_else(|| {
+                    format!("dialog parent `{parent}` is not an open fixture window")
+                })
+            })
+            .transpose()?;
+        let modal = requested.modal == Some(true);
+        #[cfg(not(target_os = "linux"))]
+        let _ = context;
+
+        #[cfg(target_os = "linux")]
+        if let Some(parent_id) = parent_id
+            && backend == "wayland"
+        {
+            if modal {
+                self.modal_dialogs
+                    .preflight_modal()
+                    .map_err(|err| err.to_string())?;
+            }
+            let parent = self.windows.get_mut(&parent_id).expect("live parent");
+            // xdg-shell treats an unmapped parent as null. In an ordered
+            // batch the event loop may not have drawn the parent yet.
+            if !parent.presented {
+                let context = context.ok_or("Wayland dialog parent has no pixel context")?;
+                let size = parent.window.inner_size();
+                let width =
+                    NonZeroU32::new(size.width).ok_or("Wayland dialog parent has no size")?;
+                let height =
+                    NonZeroU32::new(size.height).ok_or("Wayland dialog parent has no size")?;
+                let mut surface = PixelSurface::new(context, Arc::clone(&parent.window))
+                    .map_err(|err| format!("mapping Wayland dialog parent: {err}"))?;
+                surface
+                    .resize(width, height)
+                    .map_err(|err| format!("mapping Wayland dialog parent: {err}"))?;
+                let mut buffer = surface
+                    .buffer_mut()
+                    .map_err(|err| format!("mapping Wayland dialog parent: {err}"))?;
+                buffer.fill(0x001a_1a1a);
+                buffer
+                    .present()
+                    .map_err(|err| format!("mapping Wayland dialog parent: {err}"))?;
+                parent.surface = Some(surface);
+                parent.presented = true;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if parent_id.is_some() && backend == "x11" {
+            self.x11_dialogs.connect()?;
+        }
+
+        #[cfg(windows)]
+        if let Some(parent) = parent_id {
+            attrs = tiler_live_fixture::pipe_win::with_owner_window(
+                attrs,
+                &self.windows[&parent].window,
+            )
+            .ok_or("Windows dialog owner has no live HWND")?;
+        }
+
+        #[cfg(target_os = "macos")]
+        if parent_id.is_some()
+            && (requested.visible == Some(false)
+                || !matches!(requested.mode, None | Some(WindowMode::Windowed)))
+        {
+            return Err("macOS modal sheets must start visible and windowed".to_string());
+        }
 
         // Identity: exact sentinel class on X11, exact app_id on Wayland.
         #[cfg(target_os = "linux")]
@@ -345,7 +427,11 @@ impl Windows {
             use winit::platform::x11::{ActiveEventLoopExtX11, WindowAttributesExtX11};
             if event_loop.is_x11() {
                 attrs = WindowAttributesExtX11::with_name(attrs, APP_ID, APP_ID);
-                let kind = requested.x11_window_type.unwrap_or(X11WindowType::Normal);
+                let kind = if parent_id.is_some() {
+                    X11WindowType::Dialog
+                } else {
+                    requested.x11_window_type.unwrap_or(X11WindowType::Normal)
+                };
                 attrs = attrs.with_x11_window_type(crate::platform::winit_x11_types(kind));
                 if requested.x11_window_type.is_some() {
                     accept(&mut outcomes, "x11_window_type");
@@ -628,9 +714,39 @@ impl Windows {
             }
         }
 
+        let defer_dialog_show = parent_id.is_some() && backend != "wayland";
+        if defer_dialog_show {
+            attrs = attrs.with_visible(false);
+        }
         let window = event_loop
             .create_window(attrs)
             .map_err(|e| format!("window creation failed: {e}"))?;
+        #[cfg(windows)]
+        let mut modal_lease = None;
+        if let Some(parent) = parent_id {
+            let parent = &self.windows[&parent].window;
+            #[cfg(target_os = "linux")]
+            {
+                if backend == "wayland" {
+                    self.modal_dialogs
+                        .apply_dialog(&window, id, parent, modal)
+                        .map_err(|err| err.to_string())?;
+                } else {
+                    self.x11_dialogs.apply_dialog(&window, parent, modal)?;
+                }
+            }
+            #[cfg(windows)]
+            if modal {
+                modal_lease = Some(
+                    tiler_live_fixture::pipe_win::acquire_modal_lease(parent)
+                        .ok_or("Windows modal dialog could not disable its owner")?,
+                );
+            }
+            #[cfg(target_os = "macos")]
+            crate::menu_macos::begin_modal_sheet(&window, parent)?;
+            accept(&mut outcomes, "parent");
+            accept(&mut outcomes, "modal");
+        }
         // All-desktops attachment: the still-hidden window gets
         // `CanJoinAllSpaces` on its owned `NSWindow` before any showing
         // below (the deferred-position show, the staging show, or a later
@@ -652,10 +768,13 @@ impl Windows {
         // that asked to stay hidden keeps the placement and stays hidden.
         if let Some(pos) = deferred_position {
             window.set_outer_position(PhysicalPosition::new(pos[0], pos[1]));
-            if requested.visible != Some(false) {
-                window.set_visible(true);
-            }
-        } else if all_desktops && requested.visible != Some(false) {
+        }
+        if (deferred_position.is_some()
+            || all_desktops
+            || (defer_dialog_show && backend != "macos"))
+            && !(parent_id.is_some() && backend == "macos")
+            && requested.visible != Some(false)
+        {
             // Hidden staging deferred the first showing until after the
             // attachment above; show now. Deferred-position spawns took
             // the show in the branch above, after the same attachment.
@@ -727,21 +846,34 @@ impl Windows {
             window.id(),
             LiveWindow {
                 caller_id: id.to_string(),
+                #[cfg(windows)]
+                modal_lease,
                 window: Arc::clone(&window),
                 surface: None,
+                #[cfg(target_os = "macos")]
+                parent: parent_id,
+                #[cfg(target_os = "linux")]
+                presented: false,
                 scroll_rows: 0,
                 requested: requested.clone(),
                 minimized: mode == WindowMode::Minimized,
             },
         );
         drop(window);
+        let mut configured = requested.clone();
+        if parent_id.is_some() {
+            configured.modal = Some(modal);
+            if backend == "x11" {
+                configured.x11_window_type = Some(X11WindowType::Dialog);
+            }
+        }
         Ok(CreatedWindow {
             key: id.to_string(),
             backend,
             native_handle,
             title: title.to_string(),
             observed,
-            configured: requested.clone(),
+            configured,
             unsupported,
             outcomes,
         })
@@ -1031,8 +1163,22 @@ impl Windows {
         #[cfg(target_os = "linux")]
         self.modal_dialogs.destroy_window(id);
         if let Some(wid) = self.ids.remove(id) {
-            // Dropping the window and its surface closes the host window;
-            // `WM_NCDESTROY` removes the receipt witness itself.
+            #[cfg(target_os = "macos")]
+            if let Some(child) = self.windows.get(&wid)
+                && let Some(parent) = child.parent.and_then(|parent| self.windows.get(&parent))
+                && let Err(err) = crate::menu_macos::end_modal_sheet(&child.window, &parent.window)
+            {
+                eprintln!("tiler-live-fixture: {err}");
+            }
+            #[cfg(windows)]
+            if let Some(lease) = self
+                .windows
+                .get_mut(&wid)
+                .and_then(|live| live.modal_lease.take())
+                && !lease.release()
+            {
+                eprintln!("tiler-live-fixture: could not re-enable the owner of {id}");
+            }
             self.windows.remove(&wid);
         }
     }
@@ -1043,6 +1189,7 @@ impl Windows {
 struct LiveHost<'a> {
     windows: &'a mut Windows,
     event_loop: &'a ActiveEventLoop,
+    context: Option<&'a PixelContext>,
 }
 
 impl Host for LiveHost<'_> {
@@ -1053,7 +1200,7 @@ impl Host for LiveHost<'_> {
         requested: &Fields,
     ) -> Result<CreatedWindow, String> {
         self.windows
-            .create_window(self.event_loop, id, title, requested)
+            .create_window(self.event_loop, self.context, id, title, requested)
     }
 
     fn apply(&mut self, key: &str, patch: &Fields, full_title: Option<&str>) -> ApplyReport {
@@ -1082,7 +1229,7 @@ struct App {
     windows: Windows,
     shutdown: Arc<AtomicBool>,
     jobs: mpsc::Receiver<MainJob>,
-    context: Option<softbuffer::Context<winit::event_loop::OwnedDisplayHandle>>,
+    context: Option<PixelContext>,
 }
 
 impl App {
@@ -1099,6 +1246,7 @@ impl App {
                     let mut host = LiveHost {
                         windows: &mut self.windows,
                         event_loop,
+                        context: self.context.as_ref(),
                     };
                     self.server
                         .handle_line(&mut host, &line, conn, Some(&events_tx))
@@ -1190,9 +1338,16 @@ impl App {
         match surface.buffer_mut() {
             Ok(mut buffer) => {
                 buffer.copy_from_slice(&pixels);
-                if let Err(e) = buffer.present() {
-                    self.server
-                        .note_error(Some(&caller), format!("present failed: {e}"));
+                match buffer.present() {
+                    Ok(()) => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            live.presented = true;
+                        }
+                    }
+                    Err(e) => self
+                        .server
+                        .note_error(Some(&caller), format!("present failed: {e}")),
                 }
             }
             Err(e) => {
@@ -1552,21 +1707,19 @@ impl ApplicationHandler<()> for App {
         }
     }
 
-    fn window_event(
-        &mut self,
-        _event_loop: &ActiveEventLoop,
-        window: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
         let caller = match self.windows.windows.get(&window) {
             Some(live) => live.caller_id.clone(),
             None => return,
         };
         match event {
-            WindowEvent::CloseRequested => {
-                self.windows.destroy(&caller);
-                self.server
-                    .note_host_event(&caller, HostEvent::ClosedByUser);
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                let mut host = LiveHost {
+                    windows: &mut self.windows,
+                    event_loop,
+                    context: self.context.as_ref(),
+                };
+                self.server.close_one(&mut host, &caller);
             }
             WindowEvent::Resized(_) => {
                 // Full fresh observation: a resize may also carry a mode or
@@ -1640,11 +1793,6 @@ impl ApplicationHandler<()> for App {
                     live.window.request_redraw();
                 }
             }
-            WindowEvent::Destroyed => {
-                self.windows.destroy(&caller);
-                self.server
-                    .note_host_event(&caller, HostEvent::ClosedByUser);
-            }
             _ => {}
         }
     }
@@ -1667,6 +1815,8 @@ pub(crate) fn run(
             backend_shared,
             #[cfg(target_os = "linux")]
             modal_dialogs: crate::dialog_wayland::ModalDialogs::new(),
+            #[cfg(target_os = "linux")]
+            x11_dialogs: crate::dialog_x11::X11Dialogs::default(),
             windows: HashMap::new(),
             ids: HashMap::new(),
             renderer_error: None,

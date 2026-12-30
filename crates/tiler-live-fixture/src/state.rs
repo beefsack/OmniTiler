@@ -51,6 +51,14 @@ pub struct Capabilities {
     /// Runtime modal hints (`set_modal`; Wayland only, and even there the
     /// compositor must actually advertise the dialog global at runtime).
     pub modal: bool,
+    /// Creation-only parent relationship (`parent` field). The accepted
+    /// relationship is reported in `configured` only.
+    pub parent: bool,
+    /// Creation `modal:true` for a parented window. Supported on every
+    /// known backend (Wayland additionally needs the dialog global at
+    /// runtime). Distinct from runtime `set_modal`, which stays
+    /// Wayland-only.
+    pub modal_creation: bool,
 }
 
 /// Backend-name to capability mapping shared by every host implementation.
@@ -74,6 +82,8 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             blur: false,
             override_redirect: ext("x11_override_redirect"),
             modal: ext("set_modal"),
+            parent: ext("parent_window"),
+            modal_creation: true,
         },
         "windows" => Capabilities {
             position: true,
@@ -90,6 +100,8 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             blur: false,
             override_redirect: false,
             modal: ext("set_modal"),
+            parent: ext("parent_window"),
+            modal_creation: true,
         },
         "macos" => Capabilities {
             position: true,
@@ -105,6 +117,8 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             blur: true,
             override_redirect: false,
             modal: ext("set_modal"),
+            parent: ext("parent_window"),
+            modal_creation: true,
         },
         // Wayland: no global position, no generic unminimize, exclusive
         // fullscreen is a no-op in the windowing library, visibility
@@ -125,6 +139,8 @@ pub fn capabilities_for_backend(backend: &str) -> Capabilities {
             blur: true,
             override_redirect: false,
             modal: ext("set_modal"),
+            parent: ext("parent_window"),
+            modal_creation: ext("set_modal"),
         },
     }
 }
@@ -145,21 +161,13 @@ pub fn logical_size_for(size_px: [u32; 2], scale_factor: f64) -> [u32; 2] {
     ]
 }
 
-/// A host notification originating from the windowing system itself.
-///
-/// The live backend reports these through full re-observations; the
-/// variants remain the vocabulary tests and embedders construct.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEvent {
     Resized {
         size_px: [u32; 2],
         scale_factor: f64,
     },
-    Moved {
-        position_outer_px: [i32; 2],
-    },
-    ClosedByUser,
 }
 
 /// Window created by the host: opaque key plus first observations.
@@ -413,10 +421,7 @@ impl Server {
                 }
             }
             Op::Close { ids } => {
-                let mut results = Vec::with_capacity(ids.len());
-                for id in ids {
-                    results.push(self.close_one(host, id));
-                }
+                let results = self.close_many(host, ids);
                 let ok = results.iter().all(|r: &WindowResult| r.ok);
                 Reply {
                     v: 1,
@@ -506,10 +511,12 @@ impl Server {
                 Err(message) => Reply::fail(&req.request_id, message),
             },
             Op::Shutdown => {
+                let open_windows = self.window_count();
+                self.close_all(host);
                 self.shutting_down = true;
                 Reply::ok(
                     &req.request_id,
-                    json!({ "shutting_down": true, "open_windows": self.window_count() }),
+                    json!({ "shutting_down": true, "open_windows": open_windows }),
                 )
             }
         }
@@ -540,6 +547,69 @@ impl Server {
         if let Err(message) = validate_fields(&spec.fields) {
             return fail(message);
         }
+        // Creation-only relationship checks, all before the host is touched:
+        // an explicit modal flag needs a parent, a parent cannot be the
+        // window itself, and the parent must already be live (spawned
+        // earlier in this same request counts, because earlier successes
+        // are inserted before later specs run; a later spec does not).
+        // A parented X11 window must be a dialog: an explicit non-dialog
+        // type, or override-redirect, conflicts with transience.
+        if let Some(parent) = &spec.fields.parent {
+            if parent == &spec.id {
+                return fail("parent must not be the window itself".to_string());
+            }
+            let Some(parent_entry) = self.windows.get(parent) else {
+                return fail(format!("unknown parent window id '{parent}'"));
+            };
+            // The parent's backend is the run's backend (one host per
+            // server), so backend-specific relationship rules can be
+            // enforced here, before the host is touched.
+            let parent_backend = parent_entry.backend.clone();
+            if !crate::platform::parent_creation_supported(&parent_backend, spec.fields.modal) {
+                return fail(
+                    "macOS supports only modal sheet windows: winit cannot create an NSPanel for a non-modal parented window"
+                        .to_string(),
+                );
+            }
+            if parent_backend == "wayland" {
+                // A Wayland dialog can never genuinely hide, and a dialog
+                // on a hidden parent cannot be shown honestly either:
+                // refuse both instead of reporting a hidden dialog that
+                // the compositor still shows. Unparented Wayland spawns
+                // keep the existing visible policy.
+                if spec.fields.visible == Some(false) {
+                    return fail(
+                        "cannot hide a Wayland dialog window: visible:false is not supported for parented Wayland windows"
+                            .to_string(),
+                    );
+                }
+                if parent_entry.configured.visible == Some(false)
+                    || parent_entry.requested.visible == Some(false)
+                {
+                    return fail(
+                        "cannot spawn a Wayland dialog on a hidden parent window".to_string(),
+                    );
+                }
+            }
+            // The non-dialog type conflict is X11-only: off X11 the type
+            // field is simply an unsupported field of its own, never a
+            // reason to refuse the parent relationship.
+            if parent_backend == "x11"
+                && spec
+                    .fields
+                    .x11_window_type
+                    .is_some_and(|t| t != X11WindowType::Dialog)
+            {
+                return fail(
+                    "parent window conflicts with explicit non-dialog x11_window_type".to_string(),
+                );
+            }
+            if spec.fields.override_redirect == Some(true) {
+                return fail("parent window conflicts with override_redirect".to_string());
+            }
+        } else if spec.fields.modal.is_some() {
+            return fail("modal requires a parent window".to_string());
+        }
         if self.all_desktops && !self.windows.is_empty() {
             return fail("all-desktops mode allows at most one window at a time".to_string());
         }
@@ -558,6 +628,25 @@ impl Server {
                 created.configured.description = None;
                 created.configured.focus = None;
                 created.configured.attention = None;
+                // The accepted relationship lives in `configured` only,
+                // never in `observed`. Trust the host's per-field verdict:
+                // an accepted parent records the relationship, and absent
+                // modal beside an accepted parent means non-modal.
+                let accepted_field = |name: &str| {
+                    created.outcomes.iter().any(|o| {
+                        o.field == name
+                            && matches!(o.status, crate::protocol::FieldStatus::Accepted)
+                    })
+                };
+                if spec.fields.parent.is_some() && accepted_field("parent") {
+                    created.configured.parent = spec.fields.parent.clone();
+                    if spec.fields.modal.is_none() {
+                        created.configured.modal = Some(false);
+                    }
+                }
+                if spec.fields.modal.is_some() && accepted_field("modal") {
+                    created.configured.modal = spec.fields.modal;
+                }
                 let entry = LiveEntry {
                     host_key: created.key,
                     title: created.title.clone(),
@@ -631,7 +720,33 @@ impl Server {
             .title
             .as_deref()
             .map(|suffix| self.title_for_suffix(id, Some(suffix)));
-        let report = host.apply(&host_key, patch, full_title.as_deref());
+        let mut report = host.apply(&host_key, patch, full_title.as_deref());
+        // Creation-only relationship fields are refused here, in the
+        // server, so every host (live and fake alike) reports them the
+        // same way without each backend re-implementing the refusal: a
+        // host that already answered for the field keeps its verdict.
+        for (field, value) in [
+            ("parent", patch.parent.as_deref().map(|p| p.to_string())),
+            ("modal", patch.modal.map(|m| m.to_string())),
+        ] {
+            let Some(value) = value else { continue };
+            if report.outcomes.iter().any(|o| o.field == field) {
+                continue;
+            }
+            let detail = if field == "parent" {
+                format!(
+                    "creation-only (requested parent {value:?}); close and spawn again to change it"
+                )
+            } else {
+                format!(
+                    "creation-only (requested modal {value:?}); use set_modal to toggle at runtime, or close and spawn again to change it"
+                )
+            };
+            report
+                .outcomes
+                .push(FieldOutcome::unsupported(field, detail));
+            report.unsupported.push(field.to_string());
+        }
         let Some(entry) = self.windows.get_mut(id) else {
             return WindowResult {
                 id: id.to_string(),
@@ -720,6 +835,17 @@ impl Server {
         };
         match host.set_modal(&host_key, modal) {
             Ok(()) => {
+                // The accepted relationship is what toggles: a parented
+                // window's configured modal follows the runtime toggle,
+                // and so does a detached survivor's (parent gone, but a
+                // configured modal value exists). Legacy ordinary
+                // windows - never parented, no configured modal - keep
+                // the old behavior (accepted outcome, untouched).
+                if let Some(entry) = self.windows.get_mut(id)
+                    && (entry.configured.parent.is_some() || entry.configured.modal.is_some())
+                {
+                    entry.configured.modal = Some(modal);
+                }
                 let snapshot = self.snapshot(id);
                 self.broadcast(&Event::State {
                     id: id.to_string(),
@@ -777,27 +903,175 @@ impl Server {
         }
     }
 
-    fn close_one(&mut self, host: &mut impl Host, id: &str) -> WindowResult {
-        let Some(entry) = self.windows.remove(id) else {
-            return WindowResult {
-                id: id.to_string(),
-                ok: false,
-                error: Some("unknown window id".to_string()),
-                snapshot: None,
-                fields: vec![],
-            };
+    /// Direct children in the accepted (`configured`) relationship,
+    /// in id order (the registry is a `BTreeMap`).
+    fn direct_children(&self, id: &str) -> Vec<String> {
+        self.windows
+            .iter()
+            .filter(|(_, e)| e.configured.parent.as_deref() == Some(id))
+            .map(|(child, _)| child.clone())
+            .collect()
+    }
+
+    /// Subtree ids descendant-first (`root` last). Parenthood is a
+    /// spawn-validated acyclic tree (a parent must already exist when a
+    /// child spawns), so a plain iterative collect ordered by depth
+    /// suffices - no recursion, no cycle guards.
+    fn subtree_descendant_first(&self, root: &str) -> Vec<String> {
+        let mut out = vec![root.to_string()];
+        let mut i = 0;
+        while i < out.len() {
+            let current = out[i].clone();
+            i += 1;
+            out.extend(self.direct_children(&current));
+        }
+        let depths: BTreeMap<String, usize> = out
+            .iter()
+            .map(|id| (id.clone(), self.parent_depth(id)))
+            .collect();
+        out.sort_by(|a, b| depths[b].cmp(&depths[a]).then_with(|| a.cmp(b)));
+        out
+    }
+
+    /// Depth in the accepted parent chain (0 = no accepted parent).
+    /// The chain is acyclic by spawn validation.
+    fn parent_depth(&self, id: &str) -> usize {
+        let mut depth = 0;
+        let mut current = id.to_string();
+        while let Some(parent) = self
+            .windows
+            .get(&current)
+            .and_then(|e| e.configured.parent.clone())
+        {
+            depth += 1;
+            current = parent;
+        }
+        depth
+    }
+
+    /// Plan one removal under the target backend's
+    /// [`crate::platform::ParentClosePolicy`]: the ids to close
+    /// (descendant-first where the policy cascades) and the direct
+    /// children that survive and lose their accepted parent.
+    /// `requested.parent` stays historical on survivors.
+    fn close_plan(&self, id: &str, backend: &str) -> (Vec<String>, Vec<String>) {
+        use crate::platform::ParentClosePolicy;
+        match crate::platform::parent_close_policy(backend) {
+            ParentClosePolicy::LeaveDescendants => (vec![id.to_string()], self.direct_children(id)),
+            ParentClosePolicy::CascadeSubtree => (self.subtree_descendant_first(id), vec![]),
+        }
+    }
+
+    /// Drop the accepted parent link of surviving direct children and
+    /// broadcast their new state (`requested` keeps the history).
+    fn forget_closed_parent(&mut self, survivors: &[String]) {
+        for child in survivors {
+            if let Some(entry) = self.windows.get_mut(child) {
+                entry.configured.parent = None;
+            }
+        }
+        for child in survivors {
+            if self.windows.contains_key(child) {
+                let snapshot = self.snapshot(child);
+                self.broadcast(&Event::State {
+                    id: child.clone(),
+                    snapshot,
+                });
+            }
+        }
+    }
+
+    /// The one close route for every caller: explicit `close` ops, batch
+    /// close items, native close requests reported by the live backend
+    /// (CloseRequested/Destroyed), and shutdown teardown via
+    /// [`Server::close_all`]. The target's backend policy decides whether
+    /// descendants cascade or survive detached; closing a descendant
+    /// directly works the same way, with
+    /// its own subtree. Returns the target's result plus every id this
+    /// call closed, so a multi-id close can report already-cascaded
+    /// descendants as closed instead of unknown.
+    pub(crate) fn close_one(&mut self, host: &mut dyn Host, id: &str) -> WindowResult {
+        self.close_one_inner(host, id).0
+    }
+
+    fn close_one_inner(&mut self, host: &mut dyn Host, id: &str) -> (WindowResult, Vec<String>) {
+        let Some(backend) = self.windows.get(id).map(|e| e.backend.clone()) else {
+            return (
+                WindowResult {
+                    id: id.to_string(),
+                    ok: false,
+                    error: Some("unknown window id".to_string()),
+                    snapshot: None,
+                    fields: vec![],
+                },
+                vec![],
+            );
         };
-        host.destroy(&entry.host_key);
-        self.broadcast(&Event::Closed { id: id.to_string() });
-        // Closing the selected windows never exits the server while other
+        let (closed, survivors) = self.close_plan(id, &backend);
+        for closed_id in &closed {
+            if let Some(entry) = self.windows.remove(closed_id) {
+                host.destroy(&entry.host_key);
+                self.broadcast(&Event::Closed {
+                    id: closed_id.clone(),
+                });
+            }
+        }
+        self.forget_closed_parent(&survivors);
+        // Closing selected windows never exits the server while other
         // windows remain, and not even when none remain: only `shutdown`
         // (or process termination) ends the run.
-        WindowResult {
-            id: id.to_string(),
-            ok: true,
-            error: None,
-            snapshot: None,
-            fields: vec![],
+        (
+            WindowResult {
+                id: id.to_string(),
+                ok: true,
+                error: None,
+                snapshot: None,
+                fields: vec![],
+            },
+            closed,
+        )
+    }
+
+    /// Close several ids through [`Server::close_one`]; an id already
+    /// closed by an earlier cascade in the same list reports ok.
+    pub(crate) fn close_many(&mut self, host: &mut dyn Host, ids: &[String]) -> Vec<WindowResult> {
+        let mut closed_by_cascade = std::collections::HashSet::new();
+        let mut results = Vec::with_capacity(ids.len());
+        for id in ids {
+            if closed_by_cascade.contains(id) {
+                results.push(WindowResult {
+                    id: id.clone(),
+                    ok: true,
+                    error: None,
+                    snapshot: None,
+                    fields: vec![],
+                });
+                continue;
+            }
+            let (result, closed) = self.close_one_inner(host, id);
+            // Only cascaded descendants count as already closed; the
+            // target itself does not, so a repeated id in one list
+            // keeps the legacy unknown-id result.
+            closed_by_cascade.extend(closed.into_iter().filter(|c| c.as_str() != id.as_str()));
+            results.push(result);
+        }
+        results
+    }
+
+    /// Close every window descendant-first, regardless of backend
+    /// policy: shutdown teardown, where nothing survives. The live
+    /// backend destroys natives through the same host router.
+    pub(crate) fn close_all(&mut self, host: &mut dyn Host) {
+        let mut order: Vec<(usize, String)> = self
+            .windows
+            .keys()
+            .map(|id| (self.parent_depth(id), id.clone()))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, id) in order {
+            if let Some(entry) = self.windows.remove(&id) {
+                host.destroy(&entry.host_key);
+            }
         }
     }
 
@@ -834,9 +1108,8 @@ impl Server {
                 json!({ "op": "get", "ok": ok, "windows": results })
             }
             Op::Close { ids } => {
-                let results: Vec<WindowResult> =
-                    ids.iter().map(|id| self.close_one(host, id)).collect();
-                let ok = results.iter().all(|r| r.ok);
+                let results = self.close_many(host, &ids);
+                let ok = results.iter().all(|r: &WindowResult| r.ok);
                 json!({ "op": "close", "ok": ok, "windows": results })
             }
             Op::SetModal { ids, modal } => {
@@ -855,44 +1128,27 @@ impl Server {
         }
     }
 
-    /// Apply a host-originated notification (resize, move, close). Resize and
-    /// move report geometry feedback, so they settle a pending geometry set;
-    /// they never claim anything about mode or visibility.
+    #[cfg(test)]
     pub fn note_host_event(&mut self, id: &str, event: HostEvent) {
+        let Some(entry) = self.windows.get_mut(id) else {
+            return;
+        };
         match event {
-            HostEvent::ClosedByUser => {
-                if self.windows.remove(id).is_some() {
-                    self.broadcast(&Event::Closed { id: id.to_string() });
-                }
-            }
-            _ => {
-                let Some(entry) = self.windows.get_mut(id) else {
-                    return;
-                };
-                match event {
-                    HostEvent::Resized {
-                        size_px,
-                        scale_factor,
-                    } => {
-                        entry.observed.size_px = Some(size_px);
-                        entry.observed.scale_factor = Some(scale_factor);
-                        entry.observed.logical_size_px =
-                            Some(logical_size_for(size_px, scale_factor));
-                        entry.settled = true;
-                    }
-                    HostEvent::Moved { position_outer_px } => {
-                        entry.observed.position_outer_px = Some(position_outer_px);
-                        entry.settled = true;
-                    }
-                    HostEvent::ClosedByUser => unreachable!(),
-                }
-                let snapshot = self.snapshot(id);
-                self.broadcast(&Event::State {
-                    id: id.to_string(),
-                    snapshot,
-                });
+            HostEvent::Resized {
+                size_px,
+                scale_factor,
+            } => {
+                entry.observed.size_px = Some(size_px);
+                entry.observed.scale_factor = Some(scale_factor);
+                entry.observed.logical_size_px = Some(logical_size_for(size_px, scale_factor));
+                entry.settled = true;
             }
         }
+        let snapshot = self.snapshot(id);
+        self.broadcast(&Event::State {
+            id: id.to_string(),
+            snapshot,
+        });
     }
 
     /// Apply a full fresh observation from the live backend (read after a
@@ -1000,6 +1256,11 @@ fn with_defaults(fields: &Fields) -> Fields {
     if full.x11_window_type.is_none() {
         full.x11_window_type = Some(X11WindowType::Normal);
     }
+    if full.parent.is_some() && full.modal.is_none() {
+        // Absent modal beside a parent is an explicit non-modal default,
+        // like the mode/visible defaults above.
+        full.modal = Some(false);
+    }
     full.focus = None;
     full.attention = None;
     full
@@ -1072,6 +1333,12 @@ pub(crate) fn merge_for_host(into: &mut Fields, patch: &Fields) {
     if patch.override_redirect.is_some() {
         into.override_redirect = patch.override_redirect;
     }
+    if patch.parent.is_some() {
+        into.parent = patch.parent.clone();
+    }
+    if patch.modal.is_some() {
+        into.modal = patch.modal;
+    }
 }
 
 /// Caller suffix for the server-controlled title: empty means none.
@@ -1119,6 +1386,9 @@ fn accepted_config_subset(patch: &Fields, outcomes: &[FieldOutcome]) -> Fields {
         transparent: patch.transparent.filter(|_| accepted("transparent")),
         blur: patch.blur.filter(|_| accepted("blur")),
         override_redirect: None,
+        // Creation-only relationship: a `set` never rewrites it.
+        parent: None,
+        modal: None,
     }
 }
 
@@ -1225,6 +1495,12 @@ fn persistent_unsupported(
     if requested.override_redirect == Some(true) && !caps.override_redirect {
         out.push("override_redirect".to_string());
     }
+    if requested.parent.is_some() && !caps.parent {
+        out.push("parent".to_string());
+    }
+    if requested.modal == Some(true) && !caps.modal_creation {
+        out.push("modal".to_string());
+    }
     out
 }
 
@@ -1292,6 +1568,12 @@ fn strip_unsupported_from_fields(fields: &mut Fields, unsupported: &[String]) {
     if unsupported.contains(&"override_redirect".to_string()) {
         fields.override_redirect = None;
     }
+    if unsupported.contains(&"parent".to_string()) {
+        fields.parent = None;
+    }
+    if unsupported.contains(&"modal".to_string()) {
+        fields.modal = None;
+    }
     if unsupported.contains(&"cursor_hittest".to_string()) {
         fields.cursor_hittest = None;
     }
@@ -1336,6 +1618,8 @@ pub mod test_host {
         pub modal_global: bool,
         /// Every accepted `set_modal` call, in order.
         pub modal_calls: Vec<(String, bool)>,
+        /// Every `destroy` call, in order (host keys).
+        pub destroyed: Vec<String>,
         state: std::collections::HashMap<String, Observed>,
     }
 
@@ -1358,6 +1642,7 @@ pub mod test_host {
                 pauses: vec![],
                 modal_global: true,
                 modal_calls: vec![],
+                destroyed: vec![],
                 state: Default::default(),
             }
         }
@@ -1573,6 +1858,10 @@ pub mod test_host {
                 unsupported.push("override_redirect".to_string());
             }
         }
+        if !runtime && fields.parent.is_some() {
+            outcomes.push(FieldOutcome::accepted("parent"));
+            outcomes.push(FieldOutcome::accepted("modal"));
+        }
         (outcomes, unsupported)
     }
 
@@ -1585,6 +1874,9 @@ pub mod test_host {
         ) -> Result<CreatedWindow, String> {
             if self.fail_create {
                 return Err("fake host refuses creation".to_string());
+            }
+            if self.backend == "wayland" && requested.modal == Some(true) && !self.modal_global {
+                return Err(crate::platform::ModalError::NoGlobal.detail());
             }
             let caps = capabilities_for_backend(&self.backend);
             self.live.insert(id.to_string());
@@ -1713,6 +2005,7 @@ pub mod test_host {
         }
 
         fn destroy(&mut self, key: &str) {
+            self.destroyed.push(key.to_string());
             self.live.remove(key);
             self.state.remove(key);
         }
@@ -2206,9 +2499,9 @@ mod tests {
         );
         assert!(reply_of(&out)["ok"].as_bool().unwrap());
         // Host-originated teardown (the live backend destroys the native
-        // window, then reports the close) frees the slot, exactly like an
+        // window through close_one) frees the slot, exactly like an
         // explicit close.
-        server.note_host_event("a", HostEvent::ClosedByUser);
+        server.close_one(&mut host, "a");
         assert_eq!(server.window_count(), 0);
         let out = server.handle_line(
             &mut host,
@@ -2542,7 +2835,7 @@ mod tests {
             1,
             None,
         );
-        server.note_host_event("a", HostEvent::ClosedByUser);
+        server.close_one(&mut host, "a");
         assert_eq!(server.window_count(), 0);
     }
 
@@ -3938,5 +4231,388 @@ mod tests {
         };
         server.note_full_observation("a", known, false);
         assert!(server.snapshot("a").settled);
+    }
+
+    fn spawn_json(server: &mut Server, host: &mut FakeHost, windows: &str) -> serde_json::Value {
+        let line = format!(
+            r#"{{"v":1,"request_id":"r","nonce":"secret","op":"spawn","windows":{windows}}}"#
+        );
+        reply_of(&server.handle_line(host, &line, 1, None))["result"]["windows"].clone()
+    }
+    fn op_json(server: &mut Server, host: &mut FakeHost, body: &str) -> serde_json::Value {
+        reply_of(&server.handle_line(host, body, 1, None))["result"].clone()
+    }
+    fn close_json(server: &mut Server, host: &mut FakeHost, ids: &str) -> serde_json::Value {
+        let line =
+            format!(r#"{{"v":1,"request_id":"r","nonce":"secret","op":"close","ids":{ids}}}"#);
+        op_json(server, host, &line)["windows"].clone()
+    }
+    fn set_modal_json(
+        server: &mut Server,
+        host: &mut FakeHost,
+        id: &str,
+        modal: bool,
+    ) -> serde_json::Value {
+        let line = format!(
+            r#"{{"v":1,"request_id":"r","nonce":"secret","op":"set_modal","ids":["{id}"],"modal":{modal}}}"#
+        );
+        op_json(server, host, &line)["windows"][0].clone()
+    }
+    fn backend_server(backend: &str) -> (Server, FakeHost) {
+        (
+            Server::new(4242, "run1".to_string(), "secret".to_string()),
+            FakeHost::for_backend(backend),
+        )
+    }
+
+    fn has_status(entry: &serde_json::Value, field: &str, status: &str) -> bool {
+        field_statuses(entry).contains(&(field.to_string(), status.to_string()))
+    }
+
+    fn rejected(window: &serde_json::Value, needle: &str) {
+        assert_eq!(window["ok"], false, "{window}");
+        assert!(
+            window["error"].as_str().unwrap().contains(needle),
+            "{window}"
+        );
+    }
+
+    fn destroyed(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    fn chain(backend: &str, extra: &str) -> (Server, FakeHost) {
+        let (mut srv, mut fake) = backend_server(backend);
+        spawn_json(
+            &mut srv,
+            &mut fake,
+            &format!(
+                r#"[{{"id":"root"}},{{"id":"child","parent":"root"}},{{"id":"grand","parent":"child"}}{extra}]"#
+            ),
+        );
+        (srv, fake)
+    }
+
+    #[test]
+    fn spawn_rejects_bad_parent_relationships_before_host() {
+        let (mut server, mut host) = server();
+        for (windows, needle) in [
+            (r#"[{"id":"a","parent":"a"}]"#, "itself"),
+            (r#"[{"id":"a","parent":"ghost"}]"#, "unknown parent"),
+            (r#"[{"id":"a","modal":true}]"#, "modal requires a parent"),
+            (r#"[{"id":"a","modal":false}]"#, "modal requires a parent"),
+        ] {
+            let windows = spawn_json(&mut server, &mut host, windows);
+            rejected(&windows[0], needle);
+            assert!(!host.live.contains("a"), "host must not be touched");
+        }
+        // A later spec in the same spawn is not yet an existing parent.
+        let windows = spawn_json(
+            &mut server,
+            &mut host,
+            r#"[{"id":"c","parent":"root"},{"id":"root"}]"#,
+        );
+        rejected(&windows[0], "unknown parent");
+        assert_eq!(windows[1]["ok"], true, "{windows}");
+        assert!(!host.live.contains("c"));
+        for (windows, needle) in [
+            (
+                r#"[{"id":"c","parent":"root","x11_window_type":"splash"}]"#,
+                "non-dialog",
+            ),
+            (
+                r#"[{"id":"c","parent":"root","x11_window_type":"normal"}]"#,
+                "non-dialog",
+            ),
+            (
+                r#"[{"id":"c","parent":"root","override_redirect":true}]"#,
+                "override_redirect",
+            ),
+        ] {
+            let windows = spawn_json(&mut server, &mut host, windows);
+            rejected(&windows[0], needle);
+            assert!(!host.live.contains("c"), "rejected before host");
+        }
+        let windows = spawn_json(
+            &mut server,
+            &mut host,
+            r#"[{"id":"c","parent":"root","x11_window_type":"dialog"}]"#,
+        );
+        assert_eq!(windows[0]["ok"], true, "{windows}");
+    }
+
+    #[test]
+    fn parent_same_spawn_earlier_is_accepted_in_configured_only() {
+        let (mut server, mut host) = server();
+        let windows = spawn_json(
+            &mut server,
+            &mut host,
+            r#"[{"id":"root"},{"id":"child","parent":"root"}]"#,
+        );
+        assert_eq!(windows[1]["ok"], true, "{windows}");
+        let snap = &windows[1]["snapshot"];
+        // Absent modal beside an accepted parent means non-modal.
+        assert_eq!(snap["configured"]["parent"], json!("root"));
+        assert_eq!(snap["configured"]["modal"], json!(false));
+        assert_eq!(snap["requested"]["parent"], json!("root"));
+        assert_eq!(snap["requested"]["modal"], json!(false));
+        // Never echoed as observed: Observed has no such fields at all.
+        assert!(
+            snap["observed"].get("parent").is_none() && snap["observed"].get("modal").is_none()
+        );
+        assert!(has_status(&windows[1], "parent", "accepted"), "{windows}");
+        assert!(
+            !snap["unsupported"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == "parent" || t == "modal"),
+            "{snap}"
+        );
+    }
+
+    #[test]
+    fn creation_modal_backend_combinations() {
+        // Creation modal works on every backend; Wayland needs the global.
+        for (backend, global, modal_ok) in [
+            ("x11", true, true),
+            ("wayland", true, true),
+            ("wayland", false, false),
+            ("windows", true, true),
+            ("macos", true, true),
+        ] {
+            let (mut srv, mut fake) = backend_server(backend);
+            fake.modal_global = global;
+            let windows = spawn_json(
+                &mut srv,
+                &mut fake,
+                r#"[{"id":"root"},{"id":"child","parent":"root","modal":true}]"#,
+            );
+            if !modal_ok {
+                rejected(&windows[1], "xdg_wm_dialog_v1");
+                assert!(!fake.live.contains("child"));
+                let fallback = spawn_json(
+                    &mut srv,
+                    &mut fake,
+                    r#"[{"id":"child","parent":"root","modal":false}]"#,
+                );
+                assert_eq!(fallback[0]["snapshot"]["configured"]["parent"], "root");
+                assert_eq!(fallback[0]["snapshot"]["configured"]["modal"], false);
+                continue;
+            }
+            assert_eq!(windows[1]["ok"], true, "{backend}: {windows}");
+            let snap = &windows[1]["snapshot"];
+            assert_eq!(snap["configured"]["parent"], json!("root"), "{backend}");
+            assert_eq!(snap["configured"]["modal"], json!(true), "{backend}");
+            assert!(has_status(&windows[1], "parent", "accepted"), "{backend}");
+            assert!(has_status(&windows[1], "modal", "accepted"), "{backend}");
+        }
+    }
+
+    #[test]
+    fn parent_and_modal_are_creation_only_on_set() {
+        let (mut server, mut host) = server();
+        spawn_json(
+            &mut server,
+            &mut host,
+            r#"[{"id":"root"},{"id":"child","parent":"root"}]"#,
+        );
+        for (patch, field) in [
+            (r#"{"parent":"root"}"#, "parent"),
+            (r#"{"modal":true}"#, "modal"),
+        ] {
+            let line = format!(
+                r#"{{"v":1,"request_id":"r","nonce":"secret","op":"set","ids":["child"],"patch":{patch}}}"#
+            );
+            let entry = op_json(&mut server, &mut host, &line)["windows"][0].clone();
+            assert!(has_status(&entry, field, "unsupported"), "{patch}: {entry}");
+            let detail = entry["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["field"] == field)
+                .unwrap()["detail"]
+                .as_str()
+                .unwrap();
+            assert!(detail.contains("creation-only"), "{detail}");
+            let snap = &entry["snapshot"];
+            assert_eq!(snap["configured"]["parent"], json!("root"));
+            assert_eq!(snap["configured"]["modal"], json!(false));
+            assert!(
+                snap["unsupported"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field)),
+                "{snap}"
+            );
+        }
+        assert_eq!(server.snapshot("child").requested.modal, Some(true));
+    }
+
+    #[test]
+    fn linux_closes_only_the_requested_window() {
+        for backend in ["wayland", "x11"] {
+            let (mut server, mut host) = chain(backend, "");
+            assert!(server.close_one(&mut host, "child").ok);
+            assert_eq!(host.destroyed, destroyed(&["child"]));
+            assert!(host.live.contains("root"));
+            assert!(host.live.contains("grand"));
+            let grand = server.snapshot("grand");
+            assert_eq!(grand.configured.parent, None);
+            assert_eq!(grand.requested.parent.as_deref(), Some("child"));
+
+            let (mut server, mut host) = chain(backend, "");
+            let windows = close_json(&mut server, &mut host, r#"["root"]"#);
+            assert_eq!(windows[0]["ok"], true, "{windows}");
+            let child = server.snapshot("child");
+            assert_eq!(child.configured.parent, None);
+            assert_eq!(child.requested.parent.as_deref(), Some("root"));
+            assert_eq!(
+                server.snapshot("grand").configured.parent.as_deref(),
+                Some("child")
+            );
+            assert!(server.close_one(&mut host, "grand").ok);
+            assert_eq!(host.destroyed, destroyed(&["root", "grand"]));
+            assert_eq!(server.window_count(), 1);
+        }
+    }
+
+    #[test]
+    fn cascade_backends_close_subtree_descendant_first() {
+        // Windows cascades owned subtrees; valid macOS windows are modal
+        // sheets and take the same cascade.
+        for (backend, frag) in [("windows", ""), ("macos", r#","modal":true"#)] {
+            let (mut srv, mut fake) = backend_server(backend);
+            spawn_json(
+                &mut srv,
+                &mut fake,
+                &format!(
+                    r#"[{{"id":"root"}},{{"id":"child","parent":"root"{frag}}},{{"id":"grand","parent":"child"{frag}}}]"#
+                ),
+            );
+            let windows = close_json(&mut srv, &mut fake, r#"["root"]"#);
+            assert_eq!(windows[0]["ok"], true, "{backend}: {windows}");
+            assert_eq!(
+                fake.destroyed,
+                destroyed(&["grand", "child", "root"]),
+                "{backend}"
+            );
+            assert_eq!(srv.window_count(), 0, "{backend}");
+        }
+    }
+
+    #[test]
+    fn duplicate_close_ids_keep_legacy_semantics() {
+        // The target itself is not a cascade: repeating it is unknown.
+        let (mut server, mut host) = chain("x11", "");
+        let windows = close_json(&mut server, &mut host, r#"["root","root"]"#);
+        assert_eq!(windows[0]["ok"], true, "{windows}");
+        assert_eq!(windows[1]["ok"], false, "{windows}");
+        assert_eq!(windows[1]["error"], json!("unknown window id"));
+        // A cascaded descendant listed after its parent reports ok.
+        let (mut server, mut host) = chain("windows", "");
+        let windows = close_json(&mut server, &mut host, r#"["root","child"]"#);
+        assert_eq!(windows[0]["ok"], true, "{windows}");
+        assert_eq!(windows[1]["ok"], true, "{windows}");
+    }
+
+    #[test]
+    fn parent_with_explicit_x11_type_is_allowed_off_x11() {
+        // Off X11 the type is just an unsupported field, not a conflict.
+        let (mut srv, mut fake) = backend_server("wayland");
+        let windows = spawn_json(
+            &mut srv,
+            &mut fake,
+            r#"[{"id":"root"},{"id":"child","parent":"root","x11_window_type":"splash"}]"#,
+        );
+        assert_eq!(windows[1]["ok"], true, "{windows}");
+        assert_eq!(
+            windows[1]["snapshot"]["configured"]["parent"],
+            json!("root")
+        );
+        assert!(
+            has_status(&windows[1], "x11_window_type", "unsupported"),
+            "{windows}"
+        );
+    }
+
+    #[test]
+    fn macos_rejects_non_modal_parented_spawn_before_host() {
+        let (mut srv, mut fake) = backend_server("macos");
+        for child in [
+            r#"{"id":"c","parent":"root"}"#,
+            r#"{"id":"c","parent":"root","modal":false}"#,
+        ] {
+            let windows = spawn_json(
+                &mut srv,
+                &mut fake,
+                &format!(r#"[{{"id":"root"}},{child}]"#),
+            );
+            assert_eq!(windows[0]["ok"], true, "{windows}");
+            rejected(&windows[1], "NSPanel");
+            assert!(!fake.live.contains("c"), "rejected before host");
+            close_json(&mut srv, &mut fake, r#"["root"]"#);
+        }
+    }
+
+    #[test]
+    fn wayland_dialog_spawn_refuses_hidden_dialog_and_hidden_parent() {
+        let (mut srv, mut fake) = backend_server("wayland");
+        // Unparented hidden Wayland spawns keep the existing policy.
+        let windows = spawn_json(&mut srv, &mut fake, r#"[{"id":"root","visible":false}]"#);
+        assert_eq!(windows[0]["ok"], true, "{windows}");
+        let windows = spawn_json(&mut srv, &mut fake, r#"[{"id":"c","parent":"root"}]"#);
+        rejected(&windows[0], "hidden");
+        assert!(!fake.live.contains("c"));
+        let windows = spawn_json(&mut srv, &mut fake, r#"[{"id":"shown"}]"#);
+        assert_eq!(windows[0]["ok"], true, "{windows}");
+        let windows = spawn_json(
+            &mut srv,
+            &mut fake,
+            r#"[{"id":"c","parent":"shown","visible":false}]"#,
+        );
+        rejected(&windows[0], "visible:false");
+        assert!(!fake.live.contains("c"));
+    }
+
+    #[test]
+    fn close_all_is_descendant_first_on_linux_too() {
+        let (mut server, mut host) = chain("x11", r#",{"id":"other"}"#);
+        server.close_all(&mut host);
+        assert_eq!(server.window_count(), 0);
+        assert_eq!(host.destroyed.len(), 4);
+        let pos = |id: &str| host.destroyed.iter().position(|d| d == id).unwrap();
+        assert!(pos("grand") < pos("child") && pos("child") < pos("root"));
+    }
+
+    #[test]
+    fn set_modal_updates_configured_modal_only_for_parented_windows() {
+        let (mut srv, mut fake) = backend_server("wayland");
+        spawn_json(
+            &mut srv,
+            &mut fake,
+            r#"[{"id":"root"},{"id":"child","parent":"root"}]"#,
+        );
+        assert_eq!(srv.snapshot("child").configured.modal, Some(false));
+        assert_eq!(
+            set_modal_json(&mut srv, &mut fake, "child", true)["ok"],
+            true
+        );
+        assert_eq!(srv.snapshot("child").configured.modal, Some(true));
+        // Legacy: a never-parented window's configured modal is untouched.
+        assert_eq!(
+            set_modal_json(&mut srv, &mut fake, "root", true)["ok"],
+            true
+        );
+        assert_eq!(srv.snapshot("root").configured.modal, None);
+        // A detached survivor (parent closed, modal retained) still toggles.
+        close_json(&mut srv, &mut fake, r#"["root"]"#);
+        assert_eq!(srv.snapshot("child").configured.parent, None);
+        assert_eq!(srv.snapshot("child").configured.modal, Some(true));
+        assert_eq!(
+            set_modal_json(&mut srv, &mut fake, "child", false)["ok"],
+            true
+        );
+        assert_eq!(srv.snapshot("child").configured.modal, Some(false));
     }
 }
