@@ -459,8 +459,7 @@ pub(crate) fn hid_key_post(
 /// location stamps the live cursor). `None` when non-finite or off-macOS.
 /// Pointer-restore baseline only: restoring uses the eventless
 /// [`crate::ffi::warp_cursor_position`], never a synthesized move.
-/// (Live macOS legs call this; the off-macOS stub never does.)
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// (Also read for off-mode point-only reports; off-macOS returns `None`.)
 pub(crate) fn cursor_position() -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {

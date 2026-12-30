@@ -3025,6 +3025,190 @@ fn cursor_hit_withheld_when_the_window_is_not_emitted() {
     );
 }
 
+fn fake_off_point() -> Option<(i32, i32)> {
+    Some((900, 10))
+}
+
+fn absent_off_point() -> Option<(i32, i32)> {
+    None
+}
+
+#[test]
+fn focus_follows_off_builds_carry_point_without_hit() {
+    let domain = domain_key();
+    let retained = retained_with_window(1001, 1, &domain);
+    let mut session = cursor_session();
+    assert!(!session.engine_mut().focus_follows_cursor());
+    // Off: one cheap read rides point-only on this already-running
+    // report; no hit is ever attributed.
+    session.set_off_point_reader(fake_off_point);
+    let report = next_report(&mut session, &retained, 1);
+    assert_eq!(report.cursor, Some((900, 10)));
+    assert_eq!(report.cursor_hit, None);
+    assert!(session.cursor_off_point_sent());
+    // An absent read preserves the absent cursor, never a guess.
+    session.set_off_point_reader(absent_off_point);
+    let report = next_report(&mut session, &retained, 2);
+    assert_eq!(report.cursor, None);
+    assert_eq!(report.cursor_hit, None);
+    // The report point also rides during a drag, separately from
+    // the gesture ingress cursor.
+    session.set_off_point_reader(fake_off_point);
+    let gesture = tiler_core::gesture::GestureIngress {
+        id: 7,
+        window: WindowId("1001_1".to_owned()),
+        kind: tiler_core::gesture::GestureKind::Move,
+        cursor: Some((150, 50)),
+        start_cursor: Some((150, 50)),
+        phase: tiler_core::gesture::GesturePhase::Started,
+        esc: false,
+        modal_move: true,
+        start_frame: Rect {
+            x: 0,
+            y: 25,
+            w: 1440,
+            h: 875,
+        },
+    };
+    let report = build_dispatch_report(
+        &mut session,
+        &retained,
+        &DispatchContext::native(std::sync::Arc::new(cursor_ctx())),
+        &[],
+        3,
+        3,
+        None,
+        None,
+        Some(gesture),
+        "req-drag",
+    )
+    .expect("native context reports");
+    assert_eq!(report.cursor, Some((900, 10)));
+    assert_eq!(report.gesture.unwrap().cursor, Some((150, 50)));
+    assert_eq!(report.cursor_hit, None);
+}
+
+#[test]
+fn focus_follows_enable_arms_null_gap_only_after_an_off_mode_point() {
+    let domain = domain_key();
+    let retained = retained_with_window(1001, 1, &domain);
+    let mut session = cursor_session();
+    session.set_off_point_reader(fake_off_point);
+    session.sync_focus_follows_edge(false);
+    let off = next_report(&mut session, &retained, 1);
+    assert_eq!(accepted_reply(&mut session, &off).focus_request, None);
+    assert!(session.cursor_off_point_sent());
+    set_focus_follows(&mut session, 2, true);
+    session.sync_focus_follows_edge(true);
+    assert!(session.cursor_gap_pending(), "enable arms the null gap");
+    // The null rides until core accepts a report at a newer revision.
+    let null = next_report(&mut session, &retained, 2);
+    assert_eq!(null.cursor, None);
+    assert_eq!(null.cursor_hit, None);
+    accepted_reply(&mut session, &null);
+    assert!(
+        !session.cursor_gap_pending(),
+        "accepted null spends the gap"
+    );
+    // The next picking report only seeds: the same-window hit mints
+    // no focus, exactly like the core missing-sample reappearance.
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (901, 10),
+        hit: Some(WindowId("1001_1".to_owned())),
+    }));
+    let seed = next_report(&mut session, &retained, 3);
+    assert_eq!(seed.cursor, Some((901, 10)));
+    let reply = accepted_reply(&mut session, &seed);
+    assert!(
+        reply.focus_request.is_none(),
+        "seed report must not focus: {reply:?}"
+    );
+}
+
+#[test]
+fn focus_follows_rapid_toggle_preserves_pending_null_until_accepted() {
+    let domain = domain_key();
+    let retained = retained_with_window(1001, 1, &domain);
+    let mut session = cursor_session();
+    session.set_off_point_reader(fake_off_point);
+    session.sync_focus_follows_edge(false);
+    let off = next_report(&mut session, &retained, 1);
+    accepted_reply(&mut session, &off);
+    assert!(session.cursor_off_point_sent());
+    // First enable arms the null; disabling before any report carries
+    // it must not lose the history. The 2/3/4 below are settings
+    // request revisions (test IDs), not core `state_revision`, which
+    // advances only on accepted reports - none lands between toggles.
+    set_focus_follows(&mut session, 2, true);
+    session.sync_focus_follows_edge(true);
+    assert!(session.cursor_gap_pending(), "first enable arms the null");
+    assert!(session.cursor_enable_gap_armed());
+    set_focus_follows(&mut session, 3, false);
+    session.sync_focus_follows_edge(false);
+    assert!(
+        session.cursor_off_point_sent(),
+        "disable preserves the unaccepted off-point history"
+    );
+    assert!(!session.cursor_enable_gap_armed());
+    // Re-enable re-arms the null at the new revision.
+    set_focus_follows(&mut session, 4, true);
+    session.sync_focus_follows_edge(true);
+    assert!(
+        session.cursor_gap_pending(),
+        "rapid re-enable re-arms the pending null"
+    );
+    assert!(session.cursor_enable_gap_armed());
+    let null = next_report(&mut session, &retained, 2);
+    assert_eq!(null.cursor, None);
+    accepted_reply(&mut session, &null);
+    assert!(
+        !session.cursor_gap_pending(),
+        "accepted null spends the gap"
+    );
+    // The next publish (steady enabled) spends the history too, so a
+    // later clear cannot resurrect a repeated null: the next picking
+    // report carries its point directly and only seeds in core.
+    session.sync_focus_follows_edge(true);
+    assert!(!session.cursor_off_point_sent());
+    assert!(!session.cursor_enable_gap_armed());
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (901, 10),
+        hit: Some(WindowId("1001_1".to_owned())),
+    }));
+    let seed = next_report(&mut session, &retained, 3);
+    assert_eq!(seed.cursor, Some((901, 10)), "no repeated null after spend");
+    assert!(accepted_reply(&mut session, &seed).focus_request.is_none());
+}
+
+#[test]
+fn focus_follows_enable_without_off_point_and_startup_on_arm_no_gap() {
+    let domain = domain_key();
+    let retained = retained_with_window(1001, 1, &domain);
+    // Enable with no off-mode point ever sent: no null is owed.
+    let mut session = cursor_session();
+    session.set_off_point_reader(fake_off_point);
+    session.sync_focus_follows_edge(false);
+    set_focus_follows(&mut session, 2, true);
+    session.sync_focus_follows_edge(true);
+    assert!(!session.cursor_gap_pending());
+    // Startup with FFC already on: the first edge only records the
+    // state, and the first picking report seeds directly (unchanged).
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    session.sync_focus_follows_edge(true);
+    assert!(!session.cursor_gap_pending());
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (40, 50),
+        hit: Some(WindowId("1001_1".to_owned())),
+    }));
+    let report = next_report(&mut session, &retained, 1);
+    assert_eq!(report.cursor, Some((40, 50)));
+    assert_eq!(report.cursor_hit, Some(WindowId("1001_1".to_owned())));
+}
+
 fn set_focus_follows(session: &mut WorldSession, revision: u64, enabled: bool) {
     let reply = session
         .engine_mut()

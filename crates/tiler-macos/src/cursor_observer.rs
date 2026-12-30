@@ -17,7 +17,10 @@
 //!   The live thread parks 250 ms between ticks and never blocks beyond the
 //!   bounded AX call. With focus-follows off or fullscreen pause it parks
 //!   indefinitely on the gate condvar without touching any host state, and
-//!   the serving edge (or stop) wakes it promptly.
+//!   the serving edge (or stop) wakes it promptly. The off-mode point-only
+//!   cursor is not sampled here: already-running reports take one cheap
+//!   read at build time (see `world_runtime::read_off_cursor_point`), so
+//!   this thread stays parked and untouched while off.
 //!
 //! The decision state machine is separated from the live thread so unit
 //! tests drive it with fake position/hit/post closures (no live AX, no
@@ -44,7 +47,6 @@ const HIT_REFRESH_MS: u64 = 1000;
 
 /// Core carried-point bound (`valid_carried_point`): samples outside this
 /// inclusive range are skipped rather than emitted unvalidated.
-#[cfg(any(target_os = "macos", test))]
 const CURSOR_LIMIT: f64 = 32768.0;
 
 /// Adapter-shared core cursor state: the effective core
@@ -314,7 +316,6 @@ impl CursorObserver {
 /// Convert one CG point into the report's carried integer space, refusing
 /// non-finite and out-of-bound samples (the core's `valid_carried_point`
 /// bound is inclusive, so a rounded edge value stays valid).
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn carried_point((x, y): (f64, f64)) -> Option<(i32, i32)> {
     if !x.is_finite() || !y.is_finite() || x.abs() > CURSOR_LIMIT || y.abs() > CURSOR_LIMIT {
         return None;
@@ -640,6 +641,12 @@ mod tests {
         assert_eq!(carried_point((0.0, 0.0)), Some((0, 0)));
         assert_eq!(carried_point((-32768.0, 32768.0)), Some((-32768, 32768)));
         assert_eq!(carried_point((10.5, -10.5)), Some((11, -11)));
+        // Negative-display origins (secondary displays left/above the
+        // primary): halves round away from zero, sub-half magnitudes
+        // round to zero, never toward the primary-side neighbour.
+        assert_eq!(carried_point((-1920.4, -1080.6)), Some((-1920, -1081)));
+        assert_eq!(carried_point((-0.5, -0.4)), Some((-1, 0)));
+        assert_eq!(carried_point((-0.6, 0.4)), Some((-1, 0)));
         assert_eq!(carried_point((f64::INFINITY, 0.0)), None);
         assert_eq!(carried_point((f64::NAN, 0.0)), None);
         assert_eq!(carried_point((32768.5, 0.0)), None);

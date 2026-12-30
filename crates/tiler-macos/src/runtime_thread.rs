@@ -2673,12 +2673,14 @@ fn publish_cursor_gate(
     cell: &crate::runtime_shared::NativeContextCell,
     session: &mut WorldSession,
 ) {
-    let engine = session.engine_mut();
-    let game_paused = engine.cursor_game_paused();
-    let enabled = engine.focus_follows_cursor();
+    let (enabled, game_paused) = {
+        let engine = session.engine_mut();
+        (engine.focus_follows_cursor(), engine.cursor_game_paused())
+    };
     if !enabled || game_paused {
         session.clear_cursor_sample();
     }
+    session.sync_focus_follows_edge(enabled);
     cursor_gate.publish(enabled, game_paused);
     cell.publish_game_paused(game_paused);
 }
@@ -3013,11 +3015,15 @@ pub(crate) fn process_job(
             if point.is_none() {
                 session.clear_cursor_sample();
             }
-            let engine = session.engine_mut();
-            if !engine.focus_follows_cursor() || engine.cursor_game_paused() {
+            let (enabled, game_paused) = {
+                let engine = session.engine_mut();
+                (engine.focus_follows_cursor(), engine.cursor_game_paused())
+            };
+            if !enabled || game_paused {
                 return;
             }
             // Until a report carries the gap, send it instead of a resumed sample.
+            let enable_gap = session.cursor_enable_gap_armed();
             if let Some(point) = point.filter(|_| !session.cursor_gap_pending()) {
                 let hit = crate::world_runtime::attribute_cursor_hit(retained, owner);
                 let sample = crate::world_runtime::CursorSample { seq, point, hit };
@@ -3043,6 +3049,38 @@ pub(crate) fn process_job(
                 0,
                 seq,
             );
+            // Enable-transition follow-up: state_revision advances only
+            // when core accepts a report, so !cursor_gap_pending()
+            // proves the null landed, even on a post-accept Refused.
+            // NoReport/Rejected/Duplicate leave both flags for the
+            // next sample; a pointless job has nothing to seed.
+            if enable_gap && !session.cursor_gap_pending() {
+                session.disarm_cursor_enable_gap();
+                if let Some(point) = point {
+                    let hit = crate::world_runtime::attribute_cursor_hit(retained, owner);
+                    let sample = crate::world_runtime::CursorSample { seq, point, hit };
+                    if session.note_cursor_sample(sample) {
+                        let dispatch = dispatch_context(shared, session);
+                        let _ = dispatch_report(
+                            session,
+                            retained,
+                            shared,
+                            inbox,
+                            focus_queue,
+                            focus_capacity,
+                            dispatch,
+                            Vec::new(),
+                            None,
+                            None,
+                            false,
+                            OP_CURSOR,
+                            0,
+                            0,
+                            seq,
+                        );
+                    }
+                }
+            }
         }
         EngineJob::Observation {
             pid,
@@ -7036,6 +7074,395 @@ mod trailing_join_tests {
             .map(|(_, count)| *count)
             .sum();
         assert_eq!(cursor_replies, 0, "no OP_CURSOR report: {replies:?}");
+    }
+
+    fn fake_off_point() -> Option<(i32, i32)> {
+        Some((100, 150))
+    }
+
+    #[test]
+    fn focus_follows_enable_after_off_point_seeds_without_same_window_focus() {
+        let (mut session, mut retained, shared, inbox, focus_queue) = enable_ffc_after_off_point();
+        let mut send = |seq, point, owner| {
+            process_job(
+                EngineJob::CursorSample { seq, point, owner },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            (
+                lock_shared(&shared).cursor_ack_seq,
+                session.cursor_sample().map(|sample| sample.seq),
+            )
+        };
+        // First picking sample after enabling: the null rides, is
+        // accepted, and the seed report stores this very sample in
+        // the same job - no focus from the move inside win-b.
+        assert_eq!(send(1, Some((110, 150)), Some((4242, 8))), (1, Some(1)));
+        assert!(
+            lock_shared(&shared).close_focus_current.is_none(),
+            "seed must not mint same-window focus"
+        );
+        // A later genuine crossing onto win-c focuses normally.
+        assert_eq!(send(2, Some((120, 150)), Some((4243, 9))), (2, Some(2)));
+        let request = session
+            .peek_close_feedback()
+            .expect("real entry requested focus");
+        assert_eq!(
+            request.target,
+            Some(tiler_core::directional::WindowId("4243_9".to_owned()))
+        );
+    }
+
+    /// Harness armed for the enable transition: an accepted off-mode
+    /// point report, then FFC enabled through settings and the gate
+    /// edge published, leaving the null gap armed.
+    #[allow(clippy::type_complexity)]
+    fn enable_ffc_after_off_point() -> (
+        WorldSession,
+        RetainedCore,
+        Arc<Mutex<Shared>>,
+        Arc<Inbox>,
+        Arc<Mutex<Vec<FocusRequest>>>,
+    ) {
+        let mut retained = RetainedCore::default();
+        for (pid, wid) in [(4241, 7), (4242, 8), (4243, 9)] {
+            let window = observed(wid);
+            retained.apps.insert(
+                pid,
+                RetainedApp {
+                    generation: 1,
+                    seq_last: 1,
+                    cmd_counter: 0,
+                    windows: vec![window],
+                    focused_wid: None,
+                    roster: std::collections::BTreeMap::from([(
+                        wid,
+                        roster_entry(window, vec![1]),
+                    )]),
+                    roster_incomplete: false,
+                    roster_cause: String::new(),
+                },
+            );
+            retained.window_domains.insert(
+                crate::runtime::window_id(pid, wid),
+                DomainKey {
+                    output: output(),
+                    workspace: WorkspaceId(crate::topology::workspace_key(1)),
+                },
+            );
+        }
+        retained.observed_focus = Some(tiler_core::directional::WindowId("4241_7".to_owned()));
+        retained.observed_focus_known = true;
+        // One clock for session and shared, as engine_main wires it.
+        let clock = Arc::new(ObservationClock::new());
+        let (mut session, mut retained, shared, inbox, focus_queue) = harness_with_session(
+            WorldSession::new(true, FocusRoute::Slps, Arc::clone(&clock), &[]),
+            ctx(),
+            retained,
+        );
+        lock_shared(&shared).clock = clock;
+        session.set_off_point_reader(fake_off_point);
+        assert!(!session.engine_mut().focus_follows_cursor());
+        publish_cursor_gate(
+            &Arc::new(CoreCursorGate::default()),
+            &crate::runtime_shared::NativeContextCell::new(),
+            &mut session,
+        );
+        let dispatch = dispatch_context(&shared, &session);
+        let verdict = dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            dispatch,
+            Vec::new(),
+            None,
+            None,
+            false,
+            OP_RECONCILE,
+            0,
+            0,
+            0,
+        );
+        assert!(
+            matches!(verdict, DispatchVerdict::Applied { .. }),
+            "off-mode point report accepted: {verdict:?}"
+        );
+        assert!(session.cursor_off_point_sent());
+        session
+            .engine_mut()
+            .apply_test_settings(
+                2,
+                vec![(
+                    "focusFollowsCursor".to_owned(),
+                    tiler_core::connection::RawSettingValue::Bool(true),
+                )],
+            )
+            .expect("enable accepted");
+        assert!(session.engine_mut().focus_follows_cursor());
+        publish_cursor_gate(
+            &Arc::new(CoreCursorGate::default()),
+            &crate::runtime_shared::NativeContextCell::new(),
+            &mut session,
+        );
+        assert!(session.cursor_gap_pending(), "enable arms the null gap");
+        assert!(session.cursor_enable_gap_armed());
+        (session, retained, shared, inbox, focus_queue)
+    }
+
+    fn cursor_replies(shared: &Arc<Mutex<Shared>>) -> u64 {
+        lock_shared(shared)
+            .diagnostics
+            .core_replies
+            .iter()
+            .filter(|(token, _)| token.starts_with("cursor-"))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    #[test]
+    fn focus_follows_enable_post_accept_stale_refusal_still_seeds_same_job() {
+        // The null is accepted by core, then refused stale mid-flight:
+        // the sample must still be stored and seeded in the same job,
+        // or the next crossing is swallowed as the seed.
+        let (mut session, mut retained, shared, inbox, focus_queue) = enable_ffc_after_off_point();
+        // Skew the topology revision for this job only: emission
+        // refuses post-accept and no deferred retry is worthwhile, so
+        // the verdict stays Refused even though core accepted.
+        let skewed = {
+            let mut skewed = (*ctx()).clone();
+            skewed.revision += 1;
+            Arc::new(skewed)
+        };
+        lock_shared(&shared).native_context = Some(skewed);
+        // One-shot: invalidate only the null's flight, so the same
+        // job's seed dispatch stamps a fresh watermark and lands core-side.
+        let clock = Arc::clone(&lock_shared(&shared).clock);
+        let fired = Arc::new(AtomicBool::new(false));
+        *lock_shared(&shared)
+            .midflight_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                clock.invalidate();
+            }
+        }));
+        process_job(
+            EngineJob::CursorSample {
+                seq: 1,
+                point: Some((110, 150)),
+                owner: Some((4242, 8)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        *lock_shared(&shared)
+            .midflight_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        lock_shared(&shared).native_context = Some(ctx());
+        // engine_main publishes the gate edge after the job.
+        publish_cursor_gate(
+            &Arc::new(CoreCursorGate::default()),
+            &crate::runtime_shared::NativeContextCell::new(),
+            &mut session,
+        );
+        assert_eq!(lock_shared(&shared).cursor_ack_seq, 1);
+        assert!(
+            lock_shared(&shared)
+                .diagnostics
+                .core_replies
+                .iter()
+                .any(|(token, _)| {
+                    token.starts_with("cursor-refused-") && token.contains("stale-observation")
+                }),
+            "null accepted then stale-refused: {:?}",
+            lock_shared(&shared).diagnostics.core_replies
+        );
+        assert_eq!(
+            session.cursor_sample().map(|sample| sample.seq),
+            Some(1),
+            "post-accept refusal must not drop the seed sample"
+        );
+        assert!(!session.cursor_gap_pending());
+        assert!(!session.cursor_enable_gap_armed());
+        assert!(
+            lock_shared(&shared).close_focus_current.is_none(),
+            "seed must not mint same-window focus"
+        );
+        process_job(
+            EngineJob::CursorSample {
+                seq: 2,
+                point: Some((120, 150)),
+                owner: Some((4243, 9)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        let request = session
+            .peek_close_feedback()
+            .expect("later crossing requested focus");
+        assert_eq!(
+            request.target,
+            Some(tiler_core::directional::WindowId("4243_9".to_owned()))
+        );
+    }
+
+    #[test]
+    fn focus_follows_enable_no_report_first_sample_preserves_gap_for_next() {
+        // Empty native domains build no report: nothing reaches core,
+        // so the gap and armed flag survive. The ack still advanced,
+        // so the observer reposts only on motion or HIT_REFRESH_MS;
+        // the next sample stands in for that retry.
+        let (mut session, mut retained, shared, inbox, focus_queue) = enable_ffc_after_off_point();
+        let revision = session.engine_mut().state_revision();
+        let native = ctx();
+        lock_shared(&shared).native_context = Some(Arc::new(NativeContext {
+            domains: Vec::new(),
+            ..(*native).clone()
+        }));
+        process_job(
+            EngineJob::CursorSample {
+                seq: 1,
+                point: Some((110, 150)),
+                owner: Some((4242, 8)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(lock_shared(&shared).cursor_ack_seq, 1, "ack still advances");
+        assert_eq!(session.engine_mut().state_revision(), revision);
+        assert!(session.cursor_sample().is_none());
+        assert!(session.cursor_gap_pending(), "no-report keeps the gap");
+        assert!(session.cursor_enable_gap_armed(), "no-report keeps armed");
+        lock_shared(&shared).native_context = Some(native);
+        // The retry sample sends the null, then seeds in the same job.
+        process_job(
+            EngineJob::CursorSample {
+                seq: 2,
+                point: Some((110, 150)),
+                owner: Some((4242, 8)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            session.cursor_sample().map(|sample| sample.seq),
+            Some(2),
+            "retry seeds after its null lands"
+        );
+        assert!(!session.cursor_gap_pending());
+        assert!(
+            lock_shared(&shared).close_focus_current.is_none(),
+            "seed must not mint same-window focus"
+        );
+        process_job(
+            EngineJob::CursorSample {
+                seq: 3,
+                point: Some((120, 150)),
+                owner: Some((4243, 9)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        let request = session
+            .peek_close_feedback()
+            .expect("later crossing requested focus");
+        assert_eq!(
+            request.target,
+            Some(tiler_core::directional::WindowId("4243_9".to_owned()))
+        );
+    }
+
+    #[test]
+    fn focus_follows_enable_non_cursor_report_spends_null_first_sample_seeds_once() {
+        // An accepted non-cursor report carries the null and advances
+        // the revision; the next publish spends the history, so the
+        // first cursor sample seeds directly with a single dispatch.
+        let (mut session, mut retained, shared, inbox, focus_queue) = enable_ffc_after_off_point();
+        let dispatch = dispatch_context(&shared, &session);
+        let verdict = dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            dispatch,
+            Vec::new(),
+            None,
+            None,
+            false,
+            OP_RECONCILE,
+            0,
+            0,
+            0,
+        );
+        assert!(
+            matches!(verdict, DispatchVerdict::Applied { .. }),
+            "{verdict:?}"
+        );
+        publish_cursor_gate(
+            &Arc::new(CoreCursorGate::default()),
+            &crate::runtime_shared::NativeContextCell::new(),
+            &mut session,
+        );
+        assert!(!session.cursor_gap_pending(), "accepted null spent the gap");
+        assert!(!session.cursor_enable_gap_armed());
+        let before = cursor_replies(&shared);
+        process_job(
+            EngineJob::CursorSample {
+                seq: 1,
+                point: Some((110, 150)),
+                owner: Some((4242, 8)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            session.cursor_sample().map(|sample| sample.seq),
+            Some(1),
+            "first sample seeds directly"
+        );
+        assert_eq!(
+            cursor_replies(&shared) - before,
+            1,
+            "exactly one cursor dispatch, no second null"
+        );
+        assert!(
+            lock_shared(&shared).close_focus_current.is_none(),
+            "seed must not mint same-window focus"
+        );
     }
 
     /// Fixture admission gate: the genuine handshake binds the session

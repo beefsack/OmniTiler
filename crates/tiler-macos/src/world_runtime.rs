@@ -407,6 +407,19 @@ pub(crate) struct WorldSession {
     /// Latest sample-time pointer observation, retained while sampling is enabled.
     cursor_sample: Option<CursorSample>,
     cursor_clear_revision: Option<u64>,
+    /// A built report carried an off-mode point-only cursor. Conservative
+    /// (build-time, not send-acked): an unbuilt enable owes no null, and
+    /// an over-armed null only costs one seed round.
+    cursor_off_point_sent: bool,
+    /// Last published focus-follows edge state (`None` before the first
+    /// publish, so startup-on arms nothing).
+    cursor_ffc_enabled: Option<bool>,
+    /// Whether the current cursor gap is the enable-transition null:
+    /// armed on the off->on edge, disarmed when a dispatch accepts it.
+    cursor_enable_gap_armed: bool,
+    /// One cheap current-pointer read for off-mode point-only reports:
+    /// carried point or absent. Never a hit test, never a wake.
+    off_point_reader: fn() -> Option<(i32, i32)>,
     /// Startup-resolved presentation style numbers for the report ingress.
     /// Synced from shared state on every dispatch (the engine thread owns
     /// this copy; the main thread publishes it once at startup).
@@ -595,6 +608,10 @@ impl WorldSession {
                 pending_closes: BTreeSet::new(),
                 cursor_sample: None,
                 cursor_clear_revision: None,
+                cursor_off_point_sent: false,
+                cursor_ffc_enabled: None,
+                cursor_enable_gap_armed: false,
+                off_point_reader: read_off_cursor_point,
                 presentation_style: crate::active_border::PresentationStylePx::default(),
                 connection_bound: false,
                 initial_settings: None,
@@ -671,6 +688,10 @@ impl WorldSession {
             pending_closes: BTreeSet::new(),
             cursor_sample: None,
             cursor_clear_revision: None,
+            cursor_off_point_sent: false,
+            cursor_ffc_enabled: None,
+            cursor_enable_gap_armed: false,
+            off_point_reader: read_off_cursor_point,
             presentation_style: crate::active_border::PresentationStylePx::default(),
             connection_bound,
             initial_settings,
@@ -1753,6 +1774,63 @@ impl WorldSession {
         self.cursor_clear_revision == Some(self.engine.state_revision())
     }
 
+    /// Install the off-mode point reader (tests substitute a fake).
+    #[cfg(test)]
+    pub(crate) fn set_off_point_reader(&mut self, reader: fn() -> Option<(i32, i32)>) {
+        self.off_point_reader = reader;
+    }
+
+    /// Whether any built report has carried an off-mode point.
+    #[cfg(test)]
+    pub(crate) fn cursor_off_point_sent(&self) -> bool {
+        self.cursor_off_point_sent
+    }
+
+    /// Record one published focus-follows state. On the off->on edge
+    /// after an off-mode point was built, arm the enable-transition
+    /// null: clear the sample and open the missing-sample gap at the
+    /// current revision, so the next accepted report carries `cursor`
+    /// absent and the first picking report after it only seeds. Every
+    /// other publish (steady republication, startup-on, enable with
+    /// no off-mode point) arms nothing. Disabling disarms the flag
+    /// but preserves the off-point history.
+    pub(crate) fn sync_focus_follows_edge(&mut self, enabled: bool) {
+        // Spend first: an armed gap at a moved revision was carried by
+        // an accepted report (revision advances only on acceptance).
+        // Gated on `enabled`: an off-mode point renews, never spends.
+        if enabled
+            && self.cursor_enable_gap_armed
+            && self.cursor_sample.is_none()
+            && self.cursor_clear_revision.is_some()
+            && !self.cursor_gap_pending()
+        {
+            self.cursor_enable_gap_armed = false;
+            self.cursor_off_point_sent = false;
+        }
+        let previous = self.cursor_ffc_enabled.replace(enabled);
+        if !enabled {
+            // History survives a disable, so re-enable re-arms.
+            self.cursor_enable_gap_armed = false;
+        } else if previous == Some(false) && self.cursor_off_point_sent {
+            self.cursor_sample = None;
+            self.cursor_clear_revision = Some(self.engine.state_revision());
+            self.cursor_enable_gap_armed = true;
+        }
+    }
+
+    /// Whether the pending cursor gap is the enable-transition null
+    /// still awaiting its accepted report.
+    pub(crate) fn cursor_enable_gap_armed(&self) -> bool {
+        self.cursor_enable_gap_armed && self.cursor_gap_pending()
+    }
+
+    /// Spend the enable-transition null once a dispatch accepted it:
+    /// only now is the off-point history consumed.
+    pub(crate) fn disarm_cursor_enable_gap(&mut self) {
+        self.cursor_enable_gap_armed = false;
+        self.cursor_off_point_sent = false;
+    }
+
     /// The stored pointer sample, if any.
     pub(crate) fn cursor_sample(&self) -> Option<&CursorSample> {
         self.cursor_sample.as_ref()
@@ -2272,6 +2350,17 @@ fn report_members(
     out
 }
 
+/// One cheap read for an off-mode point-only report: the carried
+/// point, or absent when the read itself yields nothing. This is the
+/// single read the report pays - no session/Secure Input probes, no
+/// AX hit test, no observer wake, no timer. The CGEvent location
+/// read is read-only, so the point rides even while locked or under
+/// Secure Input, exactly as a drag report's separate gesture ingress
+/// carries its own cursor. Off macOS the stub position is absent.
+pub(crate) fn read_off_cursor_point() -> Option<(i32, i32)> {
+    crate::cursor_observer::carried_point(crate::synth::cursor_position()?)
+}
+
 /// Attribute one AX hit owner `(pid, wid)` to a live retained member window.
 ///
 /// Both legs must be current: the window must be exactly homed
@@ -2458,18 +2547,32 @@ pub(crate) fn build_dispatch_report(
     // bare absence.
     let foreground_known = !focused_global.is_empty() || retained.observed_focus_known;
     let focused_fullscreen = is_focused_fullscreen(retained, &focused_global);
+    let ffc_enabled = session.engine.focus_follows_cursor();
+    let game_paused = session.engine.cursor_game_paused();
     // This capture can enter fullscreen before core publishes the pause.
-    if focused_fullscreen
-        || !session.engine.focus_follows_cursor()
-        || session.engine.cursor_game_paused()
-    {
+    if focused_fullscreen || !ffc_enabled || game_paused {
         session.clear_cursor_sample();
     }
-    // Reuse the sample without re-attributing it. The builder withholds
-    // the sample if its hit no longer resolves in the report.
-    let (cursor, cursor_hit) = match session.cursor_sample() {
-        Some(sample) => (Some(sample.point), sample.hit.clone()),
-        None => (None, None),
+    // With FFC off, report the point without a hit. Hover suppression
+    // doesn't prevent a read-only position sample, and gesture handling
+    // still uses the cursor from its own ingress.
+    // On: unchanged - the stored sample rides, withheld while a
+    // cursor gap (including the enable-transition null) awaits its
+    // accepted report. The builder still withholds a sample whose
+    // hit no longer resolves.
+    let (cursor, cursor_hit) = if !ffc_enabled {
+        let point = (session.off_point_reader)();
+        if point.is_some() {
+            session.cursor_off_point_sent = true;
+        }
+        (point, None)
+    } else if session.cursor_gap_pending() {
+        (None, None)
+    } else {
+        match session.cursor_sample() {
+            Some(sample) => (Some(sample.point), sample.hit.clone()),
+            None => (None, None),
+        }
     };
     match dispatch {
         DispatchContext::Native(ctx) => {
