@@ -464,6 +464,569 @@ fn gn4_live_empty_native_survives_until_complete_disappearance() {
 }
 
 #[test]
+fn unmanaged_fence_retains_identity_view_refusal() {
+    // Narrowing guard for the sticky-derived view waiver in
+    // `plan_shared_roster`: solely sticky-derived protection may let a
+    // baseline-matching identity view switch mint its plan, but an
+    // unmanaged occupant fencing the same native must retain the
+    // refusal. Under a waiver borrowing every protected cause, the
+    // selection below would mint a pending roster plan.
+    fn obs_counts(counts: [u32; 3]) -> NativeObservation {
+        let mut row = obs("out-a", &["native-1", "native-2", "native-3"], "native-1");
+        for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+            slot.count = Some(count);
+        }
+        row
+    }
+
+    // Shared-roster slots gate on host-owned + shared_native_roster +
+    // a per-output-local mode, unlike the AllOutputs helpers above;
+    // `p5b_engine` carries that capability set.
+    let mut engine = p5b_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        vec![host_fact("win-a", "out-a", "native-2", 8)],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![obs_counts([0, 1, 0])];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert!(ring.len() >= 2, "boot ring backs both natives: {ring:?}");
+
+    let mut unmanaged = report_at(&base, 2);
+    let mut win_u = host_fact("win-u", "out-a", "native-2", 60);
+    win_u.managed = Some(false);
+    unmanaged.windows.push(win_u);
+    unmanaged.native = vec![obs_counts([0, 2, 0])];
+    accepted(&mut engine, &unmanaged);
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "settled identity roster mints no plan: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+
+    let select = command_at(
+        &unmanaged,
+        3,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(ring[1].clone()),
+        },
+    );
+    let (_reply, _settlements) = accepted_with_settlements(&mut engine, &select);
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "no roster plan minted past the unmanaged fence: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+}
+
+fn pin_obs(output: &str, order: &[&str], counts: &[u32]) -> NativeObservation {
+    let mut row = obs(output, order, order[0]);
+    for (slot, count) in row.occupancy.iter_mut().zip(counts) {
+        slot.count = Some(*count);
+    }
+    row
+}
+
+/// Boot a shared-roster engine whose `win-p` is pinned (derived-sticky)
+/// on the second native, with `win-c` the ordinary sibling on the same
+/// native and `win-a` on the first. Returns the engine, the pinned
+/// report (seq 2, reusable as a command base), and the boot ring.
+fn pin_setup(
+    order: &[&str],
+    boot_counts: &[u32],
+    pinned_counts: &[u32],
+    tail_window: Option<&str>,
+) -> (WorldEngine, WorldReportV4, Vec<String>) {
+    let mut windows = vec![
+        host_fact("win-a", "out-a", order[0], 8),
+        host_fact("win-p", "out-a", order[1], 60),
+        host_fact("win-c", "out-a", order[1], 120),
+    ];
+    if let Some(tail) = tail_window {
+        windows.push(host_fact(tail, "out-a", order[order.len() - 1], 180));
+    }
+    let mut engine = p5b_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        windows,
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![pin_obs("out-a", order, boot_counts)];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+
+    let mut pinned = report_at(&base, 2);
+    let mut win_p = host_fact("win-p", "out-a", order[1], 60);
+    win_p.sticky = Some(true);
+    let mut pinned_windows: Vec<_> = pinned
+        .windows
+        .iter()
+        .map(|fact| {
+            if fact.window.0 == "win-p" {
+                win_p.clone()
+            } else {
+                fact.clone()
+            }
+        })
+        .collect();
+    pinned.windows = std::mem::take(&mut pinned_windows);
+    pinned.native = vec![pin_obs("out-a", order, pinned_counts)];
+    accepted(&mut engine, &pinned);
+    assert!(
+        engine
+            .world
+            .staged
+            .derived
+            .get(&WindowId("win-p".to_owned()))
+            .is_some_and(|derived| derived.sticky),
+        "win-p derives sticky after pinning"
+    );
+    assert_eq!(
+        staged_home(&engine, "win-p"),
+        Some(("out-a".to_owned(), ring[1].clone())),
+        "pinned window keeps its homing on the second native"
+    );
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "settled pinned identity roster mints no plan: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+    (engine, pinned, ring)
+}
+
+#[test]
+fn sticky_pin_last_ordinary_leaves_backing_unchanged() {
+    // Sending the last ordinary window off the pinned native must mint
+    // its member step. The pinned slot's backing must stay native-2
+    // (no removal, no relabel) meanwhile.
+    let (mut engine, pinned, ring) = pin_setup(
+        &["native-1", "native-2", "native-3"],
+        &[1, 2, 0],
+        &[1, 1, 0],
+        None,
+    );
+    let mut send_base = pinned.clone();
+    send_base.focused_global = "win-c".to_owned();
+    let send = command_at(
+        &send_base,
+        3,
+        WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-c".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(ring[0].clone()),
+            follow: false,
+        },
+    );
+    let (_reply, _settlements) = accepted_with_settlements(&mut engine, &send);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("trailing plan minted past the sticky fence");
+    assert_eq!(
+        plan.slots[1],
+        crate::world_roster::RosterSlot::Existing("native-2".to_owned()),
+        "pinned backing slot unchanged"
+    );
+    assert!(
+        plan.members.iter().any(|step| {
+            step.window.0 == "win-c"
+                && step.before.native == "native-2"
+                && step.target != crate::world_roster::RosterSlot::Existing("native-2".to_owned())
+        }),
+        "last ordinary member leaves the pinned native for the first slot: {:?}",
+        plan.members
+    );
+    assert!(
+        plan.removals.iter().all(|step| step.native != "native-2"),
+        "pinned native is never a removal: {:?}",
+        plan.removals
+    );
+}
+
+#[test]
+fn sticky_pin_shrink_removes_other_slot() {
+    // Five natives over a shrunken target once win-d and win-e close
+    // and win-c is sent into the pinned row from native-3: shrink
+    // must remove an empty surplus slot, never the sticky-protected
+    // pinned slot. Retaining the pinned native costs win-c's step
+    // into it, while removing it would let the emptied rows slide
+    // up for free; only its protection keeps it retained.
+    let order = ["native-1", "native-2", "native-3", "native-4", "native-5"];
+    let mut engine = p5b_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![screen("out-a", 0)],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-p", "out-a", "native-2", 60),
+            host_fact("win-c", "out-a", "native-2", 120),
+            host_fact("win-d", "out-a", "native-3", 140),
+            host_fact("win-e", "out-a", "native-4", 180),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![pin_obs("out-a", &order, &[1, 2, 1, 1, 0])];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring = ring_ids(&boot_reply, "out-a");
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "boot identity roster mints no shrink plan: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+
+    let mut pinned = report_at(&base, 2);
+    let mut win_p = host_fact("win-p", "out-a", "native-2", 60);
+    win_p.sticky = Some(true);
+    pinned.windows = pinned
+        .windows
+        .iter()
+        .map(|fact| {
+            if fact.window.0 == "win-p" {
+                win_p.clone()
+            } else {
+                fact.clone()
+            }
+        })
+        .collect();
+    pinned.native = vec![pin_obs("out-a", &order, &[1, 1, 1, 1, 0])];
+    accepted(&mut engine, &pinned);
+    assert!(
+        engine
+            .world
+            .staged
+            .derived
+            .get(&WindowId("win-p".to_owned()))
+            .is_some_and(|derived| derived.sticky),
+        "win-p derives sticky after pinning"
+    );
+
+    // Shrink report: win-d and win-e are gone and win-c is observed
+    // on native-3, but an explicit send homes it on the pinned row
+    // (ring[1]). The pinned native's ordinary backing is therefore
+    // empty apart from this incoming step: retaining it costs that
+    // step, removing it would not.
+    let mut shrink = report_at(&base, 3);
+    shrink.windows = vec![
+        host_fact("win-a", "out-a", "native-1", 8),
+        win_p.clone(),
+        host_fact("win-c", "out-a", "native-3", 120),
+    ];
+    shrink.native = vec![pin_obs("out-a", &order, &[1, 0, 1, 0, 0])];
+    shrink.focused_global = "win-c".to_owned();
+    let send = command_at(
+        &shrink,
+        3,
+        WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-c".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(ring[1].clone()),
+            follow: false,
+        },
+    );
+    let (_reply, _settlements) = accepted_with_settlements(&mut engine, &send);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("shrink plan minted past the sticky fence");
+    assert!(
+        plan.members.iter().any(|step| {
+            step.window.0 == "win-c"
+                && step.before.native == "native-3"
+                && step.target == crate::world_roster::RosterSlot::Existing("native-2".to_owned())
+        }),
+        "incoming member step lands on the retained pinned native: {:?}",
+        plan.members
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .any(|slot| *slot == crate::world_roster::RosterSlot::Existing("native-2".to_owned())),
+        "pinned slot retained under shrink: {:?}",
+        plan.slots
+    );
+    assert!(
+        plan.removals.iter().all(|step| step.native != "native-2"),
+        "shrink never removes the pinned slot: {:?}",
+        plan.removals
+    );
+    assert!(
+        !plan.removals.is_empty(),
+        "shrink removes some other surplus slot: {:?}",
+        plan.removals
+    );
+}
+
+#[test]
+fn sticky_pin_trailing_select_from_pinned() {
+    // Append destination: the command report occupies the backed
+    // spare on native-3 (win-a keeps ws-1 occupied, so no row
+    // prunes), and the trailing select then materializes a fresh
+    // row past the native order. The view step leaves the
+    // sticky-protected native-2 for that appended slot, so it can
+    // mint only through the solely-sticky waiver in step
+    // availability.
+    let (mut engine, pinned, _ring) = pin_setup(
+        &["native-1", "native-2", "native-3"],
+        &[1, 2, 0],
+        &[1, 1, 0],
+        None,
+    );
+    let mut on_pinned = pinned.clone();
+    on_pinned
+        .windows
+        .push(host_fact("win-d", "out-a", "native-3", 180));
+    let mut row = pin_obs("out-a", &["native-1", "native-2", "native-3"], &[1, 1, 1]);
+    row.current_native = Some("native-2".to_owned());
+    on_pinned.native = vec![row];
+    let select = command_at(
+        &on_pinned,
+        3,
+        WorldCommand::SelectTrailing {
+            output: Some(OutputId("out-a".to_owned())),
+        },
+    );
+    let (_reply, settlements) = accepted_with_settlements(&mut engine, &select);
+    assert_eq!(refusal(&settlements, 3), None, "trailing select accepted");
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("trailing select plan minted past the sticky fence");
+    assert!(
+        plan.views.iter().any(|step| {
+            step.output.0 == "out-a"
+                && step.before == "native-2"
+                && matches!(step.target, crate::world_roster::RosterSlot::Append(_))
+        }),
+        "view leaves the pinned native for the appended slot: {:?}",
+        plan.views
+    );
+}
+
+#[test]
+fn sticky_pin_trailing_send_from_pinned() {
+    // Append destination: the command report occupies the backed
+    // spare on native-3 (win-a keeps ws-1 occupied, so no row
+    // prunes), and SendNumbered(0) then sends win-c to a fresh row
+    // past the native order. The member step leaves the
+    // sticky-protected native-2 for that appended slot, so it can
+    // mint only through the solely-sticky waiver in step
+    // availability.
+    let (mut engine, pinned, _ring) = pin_setup(
+        &["native-1", "native-2", "native-3"],
+        &[1, 2, 0],
+        &[1, 1, 0],
+        None,
+    );
+    let mut send_base = pinned.clone();
+    send_base
+        .windows
+        .push(host_fact("win-d", "out-a", "native-3", 180));
+    send_base.native = vec![pin_obs(
+        "out-a",
+        &["native-1", "native-2", "native-3"],
+        &[1, 1, 1],
+    )];
+    send_base.focused_global = "win-c".to_owned();
+    let send = command_at(
+        &send_base,
+        3,
+        WorldCommand::SendNumbered {
+            window: WindowSubject::Window(WindowId("win-c".to_owned())),
+            source: SendSource::Explicit(OutputId("out-a".to_owned())),
+            index: 0,
+            follow: false,
+        },
+    );
+    let (_reply, settlements) = accepted_with_settlements(&mut engine, &send);
+    assert_eq!(refusal(&settlements, 3), None, "append send accepted");
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("append send plan minted past the sticky fence");
+    assert!(
+        plan.members.iter().any(|step| {
+            step.window.0 == "win-c"
+                && step.before.native == "native-2"
+                && matches!(step.target, crate::world_roster::RosterSlot::Append(_))
+        }),
+        "member leaves the pinned native for the appended slot: {:?}",
+        plan.members
+    );
+}
+
+#[test]
+fn sticky_pin_held_fence_refuses() {
+    // Held plus pinned: the fence is no longer solely sticky-derived,
+    // so selecting the pinned row must not mint a roster plan.
+    let (mut engine, pinned, ring) = pin_setup(
+        &["native-1", "native-2", "native-3"],
+        &[1, 2, 0],
+        &[1, 1, 0],
+        None,
+    );
+    // The pinned window arrives on a narrow held row this report:
+    // its retained homing (the pinned native's row) enters the held
+    // scopes, so the fence is held-plus-pinned, not solely
+    // sticky-derived. win-c's fact stays readable on that native but
+    // sticky, so it is no member at all: no member carries a missing
+    // before-home, and no raw fact on the native is unmanaged, so
+    // neither can fence the native on its own. (Counts exclude both
+    // sticky facts on native-2.)
+    let mut unreadable = pinned.clone();
+    unreadable.windows = unreadable
+        .windows
+        .iter()
+        .filter(|fact| fact.window.0 != "win-p")
+        .map(|fact| {
+            if fact.window.0 == "win-c" {
+                let mut fact = fact.clone();
+                fact.sticky = Some(true);
+                fact
+            } else {
+                fact.clone()
+            }
+        })
+        .collect();
+    unreadable.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-p".to_owned()),
+        ordinal: 1,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    unreadable.native = vec![pin_obs(
+        "out-a",
+        &["native-1", "native-2", "native-3"],
+        &[1, 0, 0],
+    )];
+    let send = command_at(
+        &unreadable,
+        3,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(ring[1].clone()),
+        },
+    );
+    let (_reply, _settlements) = accepted_with_settlements(&mut engine, &send);
+    assert!(
+        engine.desired_shared_roster_plan().is_none(),
+        "held-plus-pinned fence mints no roster plan: {:?}",
+        engine.desired_shared_roster_plan()
+    );
+}
+
+#[test]
+fn sticky_pin_two_outputs_share_desktop() {
+    // The pin is homed on out-b's domain for shared native-2; a member
+    // step on out-a leaving that native still mints, and both outputs
+    // keep their baseline identity on the pinned slot.
+    let order = ["native-1", "native-2", "native-3"];
+    let mut engine = p5b_engine();
+    let mut base = report_full(
+        1,
+        1,
+        vec![p5b_scr("out-a", 0, "SN-A"), p5b_scr("out-b", 1920, "SN-B")],
+        vec![
+            host_fact("win-a", "out-a", "native-1", 8),
+            host_fact("win-c", "out-a", "native-2", 60),
+            host_fact("win-c2", "out-a", "native-2", 120),
+            host_fact("win-b", "out-b", "native-1", 1928),
+            host_fact("win-p", "out-b", "native-2", 1980),
+        ],
+        vec![],
+        "win-a",
+        None,
+        None,
+    );
+    base.native = vec![
+        pin_obs("out-a", &order, &[2, 3, 0]),
+        pin_obs("out-b", &order, &[2, 3, 0]),
+    ];
+    let boot_reply = accepted(&mut engine, &base);
+    let ring_a = ring_ids(&boot_reply, "out-a");
+    assert!(
+        ring_a.len() >= 2,
+        "boot ring backs both natives: {ring_a:?}"
+    );
+
+    let mut pinned = report_at(&base, 2);
+    let mut win_p = host_fact("win-p", "out-b", "native-2", 1980);
+    win_p.sticky = Some(true);
+    pinned.windows = pinned
+        .windows
+        .iter()
+        .map(|fact| {
+            if fact.window.0 == "win-p" {
+                win_p.clone()
+            } else {
+                fact.clone()
+            }
+        })
+        .collect();
+    pinned.native = vec![
+        pin_obs("out-a", &order, &[2, 2, 0]),
+        pin_obs("out-b", &order, &[2, 2, 0]),
+    ];
+    accepted(&mut engine, &pinned);
+    assert!(
+        engine
+            .world
+            .staged
+            .derived
+            .get(&WindowId("win-p".to_owned()))
+            .is_some_and(|derived| derived.sticky),
+        "win-p derives sticky after pinning"
+    );
+
+    let mut send_base = pinned.clone();
+    send_base.focused_global = "win-c".to_owned();
+    let send = command_at(
+        &send_base,
+        3,
+        WorldCommand::Send {
+            window: WindowSubject::Window(WindowId("win-c".to_owned())),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: crate::directional::WorkspaceId(ring_a[0].clone()),
+            follow: false,
+        },
+    );
+    let (_reply, _settlements) = accepted_with_settlements(&mut engine, &send);
+    let plan = engine
+        .desired_shared_roster_plan()
+        .expect("cross-output plan minted past the sticky fence");
+    assert_eq!(
+        plan.slots[1],
+        crate::world_roster::RosterSlot::Existing("native-2".to_owned()),
+        "shared pinned backing slot unchanged"
+    );
+    assert!(
+        plan.members.iter().any(|step| {
+            step.window.0 == "win-c" && step.output.0 == "out-a" && step.before.native == "native-2"
+        }),
+        "out-a member step leaves the shared pinned native: {:?}",
+        plan.members
+    );
+    assert!(
+        plan.removals.iter().all(|step| step.native != "native-2"),
+        "pinned shared native is never a removal: {:?}",
+        plan.removals
+    );
+}
+
+#[test]
 fn gn4_static_secondary_keeps_view_output_precedence() {
     let mut engine = gn4_engine(NativeSelectorScope::PrimaryOnly);
     let mut base = report_full(

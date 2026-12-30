@@ -1067,4 +1067,875 @@ describe("world retained focus requests genuine producer", () => {
             await h.stop();
         }
     });
+
+    // Selection around a workspace whose remembered focus is pinned:
+    // win-b is made active on ws2 and pinned there (KDE natively, or as
+    // an OmniTiler sticky float), then selection commands move onto ws2
+    // from another desktop, and away from ws2 while the pinned window is
+    // focused. Onto selections actuate the native view onto ws2 and the
+    // retained focus request names win-b; selecting away actuates onto
+    // ws1 and names its remembered ordinary window win-a.
+    //
+    // Focus characterisation (shared with the populated-selection journey
+    // in world-producer-journeys.test.ts): the core grant is evaluated
+    // `deferred/not-ready` on the issuing capture - the adapter's own
+    // selector echo is not an arrival witness, so no native focus setter
+    // fires in this harness and the fake surface never re-focuses by
+    // itself. The durable obligation is the retained `focusRequest`
+    // survived in later replies; that is what these legs assert. The
+    // actual fake focused window therefore stays the pre-switch window
+    // after a selection lands - unlike real KWin, whose native desktop
+    // switch itself focuses the remembered window (native fallback the
+    // fake selector does not emulate); legs assert that stale actual
+    // focus explicitly where it matters.
+    //
+    // Post-landing legs: commands issued straight after the switch lands
+    // complete while the selection focus grant is still unproven -
+    // numbered selection, directional focus, directional MoveWindow
+    // inside the shown workspace, and ordinary membership moves into
+    // and out of the sticky-backed workspace (with and without a
+    // selection beforehand; see the move-in-with-selection leg for the
+    // one fixture-proven refusal). Baseline evidence for the member
+    // legs (pre-waiver): the move was inline `ready` but its transfer
+    // stayed held with no roster plan, and the next numbered command
+    // then failed `transfer-in-flight` - the held move wedged later
+    // commands until the fence lifted.
+    async function preparePinnedSelection(
+        h: Harness,
+        pinMode: "none" | "kde" | "omnitiler",
+        fromNative: "ws1" | "ws2" | "ws3",
+    ): Promise<{ v0: number; f0: number }> {
+        winById(h, "win-b").desktops = [deskById(h, "ws2")];
+        winById(h, "win-c").desktops = [deskById(h, "ws2")];
+        const extra = h.wins.find((w) => w.internalId === "win-d");
+        if (extra !== undefined) {
+            extra.desktops = [deskById(h, "ws2")];
+        }
+        await discover(h);
+        await h.settle();
+        const nativeSwitch = (id: string): void => {
+            (h.workspace["setCurrentDesktopForScreen"] as (d: FakeDesktop, s: { name: string }) => void)(
+                deskById(h, id), { name: "out" },
+            );
+        };
+        const activate = async (id: string): Promise<void> => {
+            h.activeRef = winById(h, id);
+            h.fire("windowActivated", h.activeRef);
+            h.runTimers();
+            await h.settle();
+        };
+        nativeSwitch("ws2");
+        await activate("win-b");
+        if (pinMode === "kde") {
+            winById(h, "win-b").desktops = [];
+            for (const changed of winById(h, "win-b").__signals.desktopsChanged.handlers) changed();
+            h.fire("desktopsChanged");
+            h.runTimers();
+            await h.settle();
+        } else if (pinMode === "omnitiler") {
+            const from = h.calls.length;
+            h.handle.requestSticky();
+            await h.flushAt(await awaitDispatch(h, from));
+            h.runTimers();
+            await h.settle();
+        }
+        if (pinMode !== "none") {
+            assert.equal(winById(h, "win-b").onAllDesktops, true, "win-b is pinned on ws2");
+        }
+        if (fromNative === "ws2") {
+            assert.equal(h.activeRef?.internalId, "win-b", "pinned window focused on ws2 before selecting away");
+        } else {
+            nativeSwitch(fromNative);
+            await activate("win-a");
+            assert.equal(h.activeRef?.internalId, "win-a", "ordinary window active after leaving ws2");
+        }
+        const current = (h.workspace["currentDesktopForScreen"] as (s: { name: string }) => FakeDesktop)({ name: "out" });
+        assert.equal(current.id, fromNative, "native view staged for the selection leg");
+        return { v0: h.viewWrites.length, f0: h.focused.length };
+    }
+
+    function nativeCurrentOf(h: Harness): string {
+        return (h.workspace["currentDesktopForScreen"] as (s: { name: string }) => FakeDesktop)({ name: "out" }).id;
+    }
+
+    async function selectAndDrain(h: Harness, select: () => void): Promise<number> {
+        const from = h.calls.length;
+        select();
+        const dispatch = await awaitDispatch(h, from);
+        await h.flushAt(dispatch);
+        await h.settle();
+        return dispatch;
+    }
+
+    function assertViewSelection(
+        h: Harness,
+        marks: { v0: number; f0: number },
+        native: string,
+        focusTarget: string,
+        focusWs: string,
+    ): void {
+        assert.deepEqual(h.viewWrites.slice(marks.v0), [`out->${native}`], `selection actuates the native view onto ${native}`);
+        assert.equal(nativeCurrentOf(h), native, `native view shows ${native} after selection`);
+        assert.deepEqual(h.focused.slice(marks.f0), [], "no native focus setter dispatched: the selection grant stays unproven");
+        const focus = lastDescribeReply(h)["focusRequest"] as Record<string, unknown> | null;
+        assert.equal(focus?.["target"], focusTarget, "remembered window follows focus");
+        assert.equal(focus?.["ws"], focusWs, "focus request names the selected logical workspace");
+    }
+
+    async function assertCapturesSettled(h: Harness): Promise<void> {
+        const before = h.calls.length;
+        h.runTimers();
+        await h.settle();
+        assert.equal(h.calls.length, before, "no further captures dispatch once settled (no loop)");
+        assert.ok(
+            h.calls.every((call, index) => call.method !== "DescribeWorld" || h.answered.has(index)),
+            "no DescribeWorld capture is left unanswered",
+        );
+    }
+
+    async function makeSelectionHarness(pinMode: "none" | "kde" | "omnitiler", wide = false): Promise<Harness> {
+        const ids = wide ? ["win-a", "win-b", "win-c", "win-d"] : ["win-a", "win-b", "win-c"];
+        return makeHarness("win-a", ids, pinMode === "omnitiler"
+            ? { desktops: ["ws1", "ws2", "ws3"], withIntentStore: true, withNativePreimage: true }
+            : { desktops: ["ws1", "ws2", "ws3"] });
+    }
+
+    // Two occupied desktops and no spare: the trailing leg must append a
+    // fresh native desktop (the harness's faithful creation lane mints the
+    // next ordinal id, `ws-3`).
+    async function makeTrailingHarness(pinMode: "none" | "kde" | "omnitiler"): Promise<Harness> {
+        return makeHarness("win-a", ["win-a", "win-b", "win-c", "win-d"], pinMode === "omnitiler"
+            ? { desktops: ["ws1", "ws2"], withIntentStore: true, withNativePreimage: true, withNativeCreation: true }
+            : { desktops: ["ws1", "ws2"], withNativeCreation: true });
+    }
+
+    it("unpinned trailing selection on an occupied spare appends a fresh native desktop (control)", async () => {
+        const h = await makeTrailingHarness("none");
+        try {
+            assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2"], "no trailing spare native desktop at harness construction");
+            const marks = await preparePinnedSelection(h, "none", "ws2");
+            assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2", "ws-3"], "the staging appends the trailing native desktop");
+            winById(h, "win-a").desktops = [deskById(h, "ws-3")];
+            // Keep ws1 occupied (win-d natively there, not the later
+            // sender win-c): vacating ws1 would leave a prunable
+            // empty leading row and the core would relabel existing
+            // natives instead of appending a fresh one.
+            winById(h, "win-d").desktops = [deskById(h, "ws1")];
+            const selectDispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(0));
+            assert.equal(inlineOutcomeOf(h, selectDispatch)["outcome"], "ready", "trailing selection is ready");
+            assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2", "ws-3", "ws-4"], "trailing selection appends a fresh native desktop when the spare is occupied");
+            assert.deepEqual(h.viewWrites.slice(marks.v0), ["out->ws-4"], "trailing selection actuates the view onto the appended desktop");
+            assert.equal(nativeCurrentOf(h), "ws-4", "native view shows the appended desktop");
+            await userFocus(h, "win-c");
+            const moveDispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(0, false));
+            assert.equal(inlineOutcomeOf(h, moveDispatch)["outcome"], "ready", "ordinary send to the trailing workspace is ready");
+            assert.deepEqual(winById(h, "win-c").desktops.map((d) => d.id), ["ws-4"], "ordinary sibling membership lands on the appended desktop");
+            const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+            assert.ok(transfers.every((t) => t["win"] !== "win-c"), "no transfer for the sent sibling remains held");
+            await assertSubsequentNumbered(h, 1, "ws1");
+            await assertCapturesSettled(h);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("unpinned remembered tile follows a numbered selection to its workspace (control)", async () => {
+        const h = await makeSelectionHarness("none");
+        try {
+            const marks = await preparePinnedSelection(h, "none", "ws1");
+            await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
+            assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+        } finally {
+            await h.stop();
+        }
+    });
+
+    async function userFocus(h: Harness, id: string): Promise<void> {
+        h.activeRef = winById(h, id);
+        h.fire("windowActivated", h.activeRef);
+        h.runTimers();
+        await h.settle();
+    }
+
+    function inlineOutcomeOf(h: Harness, dispatch: number): Record<string, unknown> {
+        const reply = JSON.parse(h.replies.get(dispatch) as string) as Record<string, unknown>;
+        const inline = reply["inlineResults"] as Array<Record<string, unknown>>;
+        assert.equal(inline.length, 1, "command rides exactly one inline result");
+        return inline[0] as Record<string, unknown>;
+    }
+
+    async function assertSubsequentNumbered(h: Harness, index: number, native: string): Promise<void> {
+        const before = h.viewWrites.length;
+        const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(index));
+        assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "subsequent numbered command is ready");
+        assert.deepEqual(h.viewWrites.slice(before), [`out->${native}`], "subsequent numbered command writes its view");
+        assert.equal(nativeCurrentOf(h), native, "native view shows the subsequent target");
+    }
+
+    async function landPinnedSelection(h: Harness, pinMode: "kde" | "omnitiler"): Promise<{ v0: number; f0: number }> {
+        const marks = await preparePinnedSelection(h, pinMode, "ws1");
+        await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
+        assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+        assert.equal(h.activeRef?.internalId, "win-a", "actual fake focus stays the pre-switch window (no native fallback in the fake selector)");
+        return marks;
+    }
+
+    async function unpinWinB(h: Harness, pinMode: "kde" | "omnitiler"): Promise<void> {
+        if (pinMode === "kde") {
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
+            for (const changed of winById(h, "win-b").__signals.desktopsChanged.handlers) changed();
+            h.fire("desktopsChanged");
+            h.runTimers();
+            await h.settle();
+        } else {
+            await userFocus(h, "win-b");
+            const from = h.calls.length;
+            h.handle.requestSticky();
+            await h.flushAt(await awaitDispatch(h, from));
+            h.runTimers();
+            await h.settle();
+        }
+        assert.equal(winById(h, "win-b").onAllDesktops, false, "win-b unpinned");
+        assert.deepEqual(winById(h, "win-b").desktops.map((d) => d.id), ["ws2"], "win-b back on its ws2 native home");
+    }
+
+    it("unpinned follow move into a populated workspace completes with a faithful hit test (control)", async () => {
+        // Harness correction, isolated: the fake workspace has no
+        // windowAt by default, so the production visibility reader
+        // rides visible:null and every frozen shown proof defers.
+        // Real KWin provides workspace.windowAt(point, -1) (repo
+        // KDE port notes); installing the frame-containment hit test
+        // this suite already uses for the cursor lane lets the
+        // unpinned follow grant prove and the transfer retire. The
+        // pinned twin still defers on the pinned member's strictly
+        // null live membership (exact cause in the move-in legs).
+        const h = await makeSelectionHarness("none");
+        try {
+            await preparePinnedSelection(h, "none", "ws1");
+            (h.workspace as Record<string, unknown>)["windowAt"] = (point: { x: number; y: number }) =>
+                h.wins.filter((w) => {
+                    const f = w.frameGeometry as { x: number; y: number; width: number; height: number };
+                    return point.x >= f.x && point.x < f.x + f.width && point.y >= f.y && point.y < f.y + f.height;
+                });
+            try {
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(2));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "control follow move in is ready");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "win-a membership lands on ws2");
+                assert.equal(nativeCurrentOf(h), "ws2", "follow view shows ws2");
+                for (let round = 0; round < 3; round += 1) {
+                    h.runTimers();
+                    await h.settle();
+                }
+                const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+                assert.ok(transfers.every((t) => t["win"] !== "win-a"), "control follow transfer retires once arrival is witnessed");
+                const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+                assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "subsequent numbered command is ready after retirement");
+            } finally {
+                delete (h.workspace as Record<string, unknown>)["windowAt"];
+            }
+            await assertCapturesSettled(h);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    for (const pinMode of ["kde", "omnitiler"] as const) {
+        it(`${pinMode}-pinned remembered window follows a numbered selection onto its workspace`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws1");
+                await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
+                assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned remembered window follows a Previous selection onto its workspace`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws1");
+                await selectAndDrain(h, () => h.handle.requestWorkspacePrevious());
+                assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned remembered window follows a relative-next selection onto its workspace`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws1");
+                await selectAndDrain(h, () => h.handle.requestWorkspaceRelative(1));
+                assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned remembered window follows a reverse relative selection onto its workspace`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws3");
+                await selectAndDrain(h, () => h.handle.requestWorkspaceRelative(-1));
+                assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned focused window stays behind when selecting away from its workspace`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws2");
+                await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+                assertViewSelection(h, marks, "ws1", "win-a", "ws-1");
+                assert.equal(winById(h, "win-b").onAllDesktops, true, "pinned window remains pinned after selecting away");
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned selection leaves the next numbered command ready and writing the view`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws1");
+                await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
+                assertViewSelection(h, marks, "ws2", "win-b", "ws-2");
+                const before = h.viewWrites.length;
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+                const reply = JSON.parse(h.replies.get(dispatch) as string) as Record<string, unknown>;
+                const inline = reply["inlineResults"] as Array<Record<string, unknown>>;
+                assert.equal(inline.length, 1, "subsequent selection rides exactly one inline command");
+                assert.equal(inline[0]?.["outcome"], "ready", "subsequent numbered command is ready");
+                assert.deepEqual(h.viewWrites.slice(before), ["out->ws1"], "subsequent numbered command writes the ws1 view");
+                assert.equal(nativeCurrentOf(h), "ws1", "native view shows ws1 after the subsequent selection");
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned post-landing directional focus and MoveWindow complete on the shown workspace`, async () => {
+            const h = await makeSelectionHarness(pinMode, true);
+            try {
+                const marks = await landPinnedSelection(h, pinMode);
+                await userFocus(h, "win-c");
+                const focusedBefore = h.focused.length;
+                const focusDispatch = await selectAndDrain(h, () => h.handle.requestFocus("right"));
+                assert.equal(inlineOutcomeOf(h, focusDispatch)["outcome"], "ready", "directional focus is ready straight after landing");
+                assert.deepEqual(h.focused.slice(focusedBefore), ["win-d"], "directional focus lands on the tile right of win-c");
+                assert.equal(h.activeRef?.internalId, "win-d", "win-d is actually focused");
+                await assertCapturesSettled(h);
+                await userFocus(h, "win-c");
+                const geoBefore = h.geometryWrites.length;
+                const cFrameBefore = { ...winById(h, "win-c").frameGeometry };
+                const moveDispatch = await selectAndDrain(h, () => h.handle.requestMove("right"));
+                assert.equal(inlineOutcomeOf(h, moveDispatch)["outcome"], "ready", "directional MoveWindow is ready straight after landing");
+                assert.ok(h.geometryWrites.length > geoBefore, "MoveWindow reapplies geometry inside ws2");
+                assert.notDeepEqual({ ...winById(h, "win-c").frameGeometry }, cFrameBefore, "win-c frame moves/resizes toward win-d");
+                assert.deepEqual(winById(h, "win-c").desktops.map((d) => d.id), ["ws2"], "MoveWindow keeps win-c membership on ws2");
+                assert.deepEqual(h.focused.slice(marks.f0), ["win-d"], "the pinned win-b grant never dispatched a focus setter");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned ordinary move out of the sticky-backed workspace completes without a selection beforehand`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                await preparePinnedSelection(h, pinMode, "ws2");
+                await userFocus(h, "win-c");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(1));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "move out is ready");
+                assert.deepEqual(winById(h, "win-c").desktops.map((d) => d.id), ["ws1"], "win-c membership lands on ws1");
+                assert.equal(nativeCurrentOf(h), "ws1", "follow view shows ws1");
+                const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+                assert.ok(transfers.every((t) => t["win"] !== "win-c"), "no window transfer for win-c remains held");
+                await assertSubsequentNumbered(h, 2, "ws2");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned ordinary move out completes with the selection grant still outstanding`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await landPinnedSelection(h, pinMode);
+                await userFocus(h, "win-c");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(1));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "move out is ready with the grant outstanding");
+                assert.deepEqual(winById(h, "win-c").desktops.map((d) => d.id), ["ws1"], "win-c membership lands on ws1");
+                assert.equal(nativeCurrentOf(h), "ws1", "follow view shows ws1");
+                assert.deepEqual(h.focused.slice(marks.f0), [], "the pinned win-b grant never dispatched a focus setter");
+                await assertSubsequentNumbered(h, 2, "ws2");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned ordinary non-follow move into the sticky-backed workspace completes without a selection beforehand`, async () => {
+            // Non-follow separates member/roster settlement from the
+            // follow selection: membership lands and no transfer stays
+            // held. (Follow move-in lands membership too, but its
+            // frozen shown proof never proves on a sticky board: the
+            // pinned member's strict live membership is legitimately
+            // null (empty native desktops) and the arrival bracket
+            // never consults the pinned-membership lane, so the home
+            // check defers forever and the transfer stays held. The
+            // unpinned control with the faithful windowAt installed
+            // completes, isolating the pinned member as the cause;
+            // characterised as a known contract limit in the
+            // follow-move leg below.)
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                await preparePinnedSelection(h, pinMode, "ws1");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(2, false));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "non-follow move in is ready");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "win-a membership lands on ws2");
+                assert.equal(nativeCurrentOf(h), "ws1", "non-follow keeps the origin view");
+                const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+                assert.deepEqual(transfers, [], "no transfer remains held after non-follow move-in");
+                await assertSubsequentNumbered(h, 2, "ws2");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned move into the sticky-backed workspace with the grant outstanding is refused at the subject, without wedging`, async () => {
+            // Fixture evidence: after landing, the only windows homed to
+            // the shown ws2 are the pinned win-b (sticky, unsendable)
+            // and win-c (already there); the actually focused win-a is
+            // homed to ws1, off the shown workspace, so the mover
+            // subject is refused before any roster step. No independent
+            // subject exists in this harness for a move-in here.
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await landPinnedSelection(h, pinMode);
+                assert.equal(h.activeRef?.internalId, "win-a", "actual fake focus is the stale win-a");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(2));
+                const outcome = inlineOutcomeOf(h, dispatch);
+                assert.equal(outcome["outcome"], "failed", "move-in subject is refused");
+                assert.equal(outcome["kind"], "send-refused", "refusal is the send subject fence");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "win-a membership unchanged");
+                assert.deepEqual(h.focused.slice(marks.f0), [], "no focus setter dispatched");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned plain numbered destination with a pinned sibling accepts later commands`, async () => {
+            // The pinned win-b is merely a sibling on the destination:
+            // the remembered target is ordinary win-c. The view switch
+            // lands and later numbered commands stay accepted, even
+            // though the selection grant itself defers forever on the
+            // pinned member's strictly null live membership (the
+            // contract limit below). Prepared on ws2, away to ws1,
+            // then numbered back onto the sticky-backed workspace.
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                await preparePinnedSelection(h, pinMode, "ws2");
+                await userFocus(h, "win-c");
+                await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+                assert.equal(nativeCurrentOf(h), "ws1", "away view shows ws1");
+                const v0 = h.viewWrites.length;
+                const f0 = h.focused.length;
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "numbered onto the pinned-sibling destination is ready");
+                assert.deepEqual(h.viewWrites.slice(v0), ["out->ws2"], "view switch onto ws2 actuates");
+                assert.equal(nativeCurrentOf(h), "ws2", "native view shows ws2");
+                const focus = lastDescribeReply(h)["focusRequest"] as Record<string, unknown> | null;
+                assert.equal(focus?.["target"], "win-c", "remembered ordinary target retained");
+                assert.deepEqual(h.focused.slice(f0), [], "grant deferred on the pinned sibling member: no focus setter");
+                assert.deepEqual(lastDescribeReply(h)["transfers"], [], "no transfer held by a plain selection");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned follow move into the sticky-backed workspace hits the known contract limit`, async () => {
+            // KNOWN CONTRACT LIMIT (will flip when the arrival bracket
+            // consults the pinned-membership lane): with the faithful
+            // windowAt installed, the member write and follow view
+            // switch land, but the frozen shown proof can never prove
+            // while a member is pinned - its strict live membership
+            // is legitimately null and the bracket never reads the
+            // pinned lane - so the grant stays deferred, the follow
+            // transfer stays held, and the next numbered command
+            // fails transfer-in-flight. Baseline (pre-waiver) differed
+            // one step earlier: no member write landed at all, and
+            // the same held transfer wedged the next command.
+            // Clearing, probed step-by-step identically at baseline
+            // phase and now: kde-native unpin does not clear (not
+            // even after mover refocus); omnitiler unpin clears at
+            // once; closing the pinned window clears only after a
+            // mover refocus. None of that is asserted here.
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                await preparePinnedSelection(h, pinMode, "ws1");
+                (h.workspace as Record<string, unknown>)["windowAt"] = (point: { x: number; y: number }) =>
+                    h.wins.filter((w) => {
+                        const f = w.frameGeometry as { x: number; y: number; width: number; height: number };
+                        return point.x >= f.x && point.x < f.x + f.width && point.y >= f.y && point.y < f.y + f.height;
+                    });
+                try {
+                    const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(2));
+                    assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "follow move in is ready");
+                    assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "member write lands on ws2");
+                    assert.equal(nativeCurrentOf(h), "ws2", "follow view switch lands on ws2");
+                    for (let round = 0; round < 3; round += 1) {
+                        h.runTimers();
+                        await h.settle();
+                    }
+                    const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+                    assert.ok(
+                        transfers.some((t) => t["win"] === "win-a" && t["held"] === true),
+                        "contract limit: follow transfer for win-a stays held",
+                    );
+                    const focus = lastDescribeReply(h)["focusRequest"] as Record<string, unknown> | null;
+                    assert.equal(focus?.["target"], "win-a", "contract limit: mover grant stays retained");
+                    const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+                    const outcome = inlineOutcomeOf(h, after);
+                    assert.equal(outcome["outcome"], "failed", "contract limit: later numbered command refused");
+                    assert.equal(outcome["kind"], "transfer-in-flight", "contract limit: refusal is the held follow transfer");
+                } finally {
+                    delete (h.workspace as Record<string, unknown>)["windowAt"];
+                }
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned trailing selection from the pinned workspace appends, sends the ordinary sibling, and the next selection actuates`, async () => {
+            const h = await makeTrailingHarness(pinMode);
+            try {
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2"], "no trailing spare native desktop at harness construction");
+                const marks = await preparePinnedSelection(h, pinMode, "ws2");
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2", "ws-3"], "the pinned staging appends the trailing native desktop");
+                winById(h, "win-a").desktops = [deskById(h, "ws-3")];
+                // Keep ws1 occupied (win-d natively there, not the later
+                // sender win-c): vacating ws1 would leave a prunable
+                // empty leading row and the core would relabel existing
+                // natives instead of appending a fresh one.
+                winById(h, "win-d").desktops = [deskById(h, "ws1")];
+                const selectDispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(0));
+                assert.equal(inlineOutcomeOf(h, selectDispatch)["outcome"], "ready", "trailing selection is ready from the pinned workspace");
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2", "ws-3", "ws-4"], "trailing selection appends a fresh native desktop when the spare is occupied");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), ["out->ws-4"], "trailing selection actuates the view onto the appended desktop");
+                assert.equal(nativeCurrentOf(h), "ws-4", "native view shows the appended desktop");
+                await userFocus(h, "win-c");
+                const moveDispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(0, false));
+                assert.equal(inlineOutcomeOf(h, moveDispatch)["outcome"], "ready", "ordinary send to the trailing workspace is ready");
+                assert.deepEqual(winById(h, "win-c").desktops.map((d) => d.id), ["ws-4"], "ordinary sibling membership lands on the appended desktop");
+                assert.equal(winById(h, "win-b").onAllDesktops, true, "pinned window stays pinned");
+                const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+                assert.ok(transfers.every((t) => t["win"] !== "win-c"), "no transfer for the sent sibling remains held");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned direct trailing send from the pinned workspace appends its destination and lands membership`, async () => {
+            const h = await makeTrailingHarness(pinMode);
+            try {
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2"], "no trailing spare native desktop at harness construction");
+                await preparePinnedSelection(h, pinMode, "ws2");
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id), ["ws1", "ws2", "ws-3"], "the pinned staging appends the trailing native desktop");
+                winById(h, "win-a").desktops = [deskById(h, "ws-3")];
+                // Keep ws1 occupied (win-d natively there, not the later
+                // sender win-c): vacating ws1 would leave a prunable
+                // empty leading row and the core would relabel existing
+                // natives instead of appending a fresh one.
+                winById(h, "win-d").desktops = [deskById(h, "ws1")];
+                h.activeRef = winById(h, "win-c");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(0, false));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "direct trailing send is ready from the pinned workspace");
+                const desktopIds = ((h.workspace["desktops"] as FakeDesktop[] | undefined) ?? []).map((d) => d.id);
+                assert.ok(desktopIds.includes("ws-4"), `direct trailing send appends its destination desktop, got ${desktopIds.join(",")}`);
+                assert.deepEqual(winById(h, "win-c").desktops.map((d) => d.id), ["ws-4"], "sent sibling membership lands on the appended desktop");
+                assert.equal(nativeCurrentOf(h), "ws2", "non-follow send keeps the pinned origin view");
+                assert.equal(winById(h, "win-b").onAllDesktops, true, "pinned window stays pinned");
+                const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+                assert.ok(transfers.every((t) => t["win"] !== "win-c"), "no transfer for the sent sibling remains held");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned user focus elsewhere then unpin never dispatches the old grant`, async () => {
+            const h = await makeSelectionHarness(pinMode);
+            try {
+                const marks = await landPinnedSelection(h, pinMode);
+                assert.equal((lastDescribeReply(h)["focusRequest"] as Record<string, unknown> | null)?.["target"], "win-b", "grant outstanding at landing");
+                await userFocus(h, "win-c");
+                assert.equal(lastDescribeReply(h)["focusRequest"], null, "user focus retires the outstanding grant");
+                assert.deepEqual(h.focused.slice(marks.f0), [], "old win-b request never dispatches after refocus elsewhere");
+                await unpinWinB(h, pinMode);
+                assert.deepEqual(h.focused.slice(marks.f0), [], "unpin dispatches no win-b focus setter");
+                assert.equal(lastDescribeReply(h)["focusRequest"], null, "no grant outstanding after unpin");
+                await userFocus(h, "win-c");
+                const before = h.viewWrites.length;
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "selection away after unpin is ready");
+                assert.deepEqual(h.viewWrites.slice(before), ["out->ws1"], "selection away writes ws1");
+                assert.deepEqual(h.focused.slice(marks.f0), [], "old win-b request never dispatches after switch-away");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        // Sole-ordinary-ws1 prune characterisation. REQ-WS-10 orders
+        // ordinary empty leading rows pruned once nothing shows them
+        // and protects only sticky homes; it does not classify the
+        // vacated predecessor (ws-1) as held. With ws2 backed by the
+        // pinned win-b, pruning ws-1 would relabel the sticky slot,
+        // the planner publishes no roster plan, and the follow/view
+        // transfer stays held: the inline command is ready but no
+        // membership or view write lands, and every later numbered
+        // command fails transfer-in-flight. Destination is never the
+        // pinned ws2 (that arrival bracket is a separate limit).
+        // Unpinned controls below complete by the prune relabel.
+        async function stageSoleWs1(h: Harness, pinMode: "kde" | "omnitiler"): Promise<{ v0: number; f0: number }> {
+            const marks = await preparePinnedSelection(h, pinMode, "ws1");
+            winById(h, "win-d").desktops = [deskById(h, "ws3")];
+            h.fire("desktopsChanged");
+            h.runTimers();
+            await h.settle();
+            assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "sole ordinary window on ws1");
+            assert.equal(winById(h, "win-b").onAllDesktops, true, "win-b pinned backing ws2");
+            assert.equal(nativeCurrentOf(h), "ws1", "native view on ws1");
+            assert.equal(h.activeRef?.internalId, "win-a", "sole ws1 window active");
+            return marks;
+        }
+
+        async function nativeSwitchTo(h: Harness, id: string): Promise<void> {
+            (h.workspace["setCurrentDesktopForScreen"] as (d: FakeDesktop, s: { name: string }) => void)(deskById(h, id), { name: "out" });
+            h.runTimers();
+            await h.settle();
+        }
+
+        async function kdeUnpinWinB(h: Harness): Promise<void> {
+            winById(h, "win-b").desktops = [deskById(h, "ws2")];
+            for (const changed of winById(h, "win-b").__signals.desktopsChanged.handlers) changed();
+            h.fire("desktopsChanged");
+            h.runTimers();
+            await h.settle();
+            assert.equal(winById(h, "win-b").onAllDesktops, false, "win-b unpinned natively");
+        }
+
+        async function closeWindowNative(h: Harness, id: string, fallback: string): Promise<void> {
+            const at = h.wins.findIndex((w) => w.internalId === id);
+            assert.ok(at >= 0, `${id} present before native close`);
+            const [removed] = h.wins.splice(at, 1);
+            h.activeRef = winById(h, fallback);
+            h.fire("windowRemoved", removed);
+            h.fire("windowActivated", h.activeRef);
+            h.runTimers();
+            await h.settle();
+        }
+
+        function heldTransfers(h: Harness): Array<Record<string, unknown>> {
+            return lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
+        }
+
+        async function expectLaterSelectRefused(h: Harness, index: number): Promise<void> {
+            const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(index));
+            const outcome = inlineOutcomeOf(h, dispatch);
+            assert.equal(outcome["outcome"], "failed", "later numbered command refused while transfer held");
+            assert.equal(outcome["kind"], "transfer-in-flight", "refusal is the held transfer");
+        }
+
+        it(`${pinMode}-pinned sole-ws1 follow move to existing ordinary ws3 hits the prune known limit`, async () => {
+            const h = await makeSelectionHarness(pinMode, true);
+            try {
+                const marks = await stageSoleWs1(h, pinMode);
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(3));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "follow move inline is ready");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "known limit: no membership lands");
+                assert.equal(nativeCurrentOf(h), "ws1", "known limit: follow view does not land");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), [], "known limit: no view write");
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[]) ?? []).map((d) => d.id), ["ws1", "ws2", "ws3"], "known limit: no desktop created or removed");
+                const transfers = heldTransfers(h);
+                assert.ok(transfers.some((t) => t["win"] === "win-a" && t["ws"] === "ws-3" && t["held"] === true), "known limit: follow transfer for win-a stays held");
+                await expectLaterSelectRefused(h, 1);
+                h.runTimers();
+                await h.settle();
+                assert.ok(heldTransfers(h).some((t) => t["win"] === "win-a"), "further captures do not clear the held transfer");
+                await expectLaterSelectRefused(h, 2);
+                await nativeSwitchTo(h, "ws3");
+                assert.ok(heldTransfers(h).some((t) => t["win"] === "win-a"), "native switch to the destination does not clear the held transfer");
+                await expectLaterSelectRefused(h, 1);
+                if (pinMode === "kde") {
+                    await kdeUnpinWinB(h);
+                } else {
+                    await unpinWinB(h, pinMode);
+                }
+                assert.deepEqual(heldTransfers(h), [], "unpin clears the held transfer");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "prune relabel lands win-a on ws2 once unpinned");
+                const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
+                assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready after unpin");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned sole-ws1 follow move to a new trailing workspace hits the prune known limit`, async () => {
+            const h = await makeTrailingHarness(pinMode);
+            try {
+                const marks = await preparePinnedSelection(h, pinMode, "ws1");
+                winById(h, "win-d").desktops = [deskById(h, "ws-3")];
+                h.fire("desktopsChanged");
+                h.runTimers();
+                await h.settle();
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "sole ordinary window on ws1");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(0));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "trailing follow move inline is ready");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "known limit: no membership lands");
+                assert.equal(nativeCurrentOf(h), "ws1", "known limit: follow view does not land");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), [], "known limit: no view write");
+                const transfers = heldTransfers(h);
+                assert.ok(transfers.some((t) => t["win"] === "win-a" && t["ws"] === "ws-4" && t["held"] === true), "known limit: trailing follow transfer stays held");
+                await expectLaterSelectRefused(h, 1);
+                await nativeSwitchTo(h, "ws2");
+                assert.ok(heldTransfers(h).some((t) => t["win"] === "win-a"), "native switch does not clear the held transfer");
+                await expectLaterSelectRefused(h, 2);
+                await closeWindowNative(h, "win-b", "win-c");
+                assert.equal(h.wins.find((w) => w.internalId === "win-b"), undefined, "pinned window closed");
+                assert.deepEqual(heldTransfers(h), [], "closing the pin clears the held transfer");
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws-3"], "prune relabel lands win-a once the pin is gone");
+                assert.equal(nativeCurrentOf(h), "ws-3", "follow view lands once the pin is gone");
+                const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
+                assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready after pin close");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+
+        it(`${pinMode}-pinned native close of the sole ws1 window then selecting away hits the prune known limit`, async () => {
+            const h = await makeSelectionHarness(pinMode, true);
+            try {
+                const marks = await stageSoleWs1(h, pinMode);
+                await closeWindowNative(h, "win-a", "win-c");
+                assert.deepEqual(heldTransfers(h), [], "no transfer held right after the native close");
+                const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
+                assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "selection away inline is ready");
+                assert.equal(nativeCurrentOf(h), "ws1", "known limit: view does not land on ws3");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), [], "known limit: no view write");
+                const transfers = heldTransfers(h);
+                assert.ok(transfers.some((t) => t["win"] === "" && t["ws"] === "ws-3" && t["held"] === true), "known limit: view transfer to ws-3 stays held");
+                await expectLaterSelectRefused(h, 2);
+                await nativeSwitchTo(h, "ws3");
+                assert.ok(heldTransfers(h).some((t) => t["ws"] === "ws-3"), "native switch to the destination does not clear the held view transfer");
+                await expectLaterSelectRefused(h, 1);
+                if (pinMode === "kde") {
+                    await nativeSwitchTo(h, "ws1");
+                    await kdeUnpinWinB(h);
+                } else {
+                    await unpinWinB(h, pinMode);
+                }
+                assert.deepEqual(heldTransfers(h), [], "unpin clears the held view transfer");
+                const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
+                assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "selection away is ready after unpin");
+                assert.equal(nativeCurrentOf(h), "ws3", "view lands on ws3 after unpin");
+                await assertCapturesSettled(h);
+            } finally {
+                await h.stop();
+            }
+        });
+    }
+
+    async function stageSoleWs1Unpinned(h: Harness): Promise<void> {
+        await preparePinnedSelection(h, "none", "ws1");
+        winById(h, "win-d").desktops = [deskById(h, "ws3")];
+        h.fire("desktopsChanged");
+        h.runTimers();
+        await h.settle();
+        assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "sole ordinary window on ws1");
+        assert.equal(winById(h, "win-b").onAllDesktops, false, "win-b ordinary on ws2");
+        assert.equal(nativeCurrentOf(h), "ws1", "native view on ws1");
+    }
+
+    it("unpinned sole-ws1 follow move to existing ordinary ws3 completes by prune relabel (control)", async () => {
+        const h = await makeSelectionHarness("none", true);
+        try {
+            await stageSoleWs1Unpinned(h);
+            const v0 = h.viewWrites.length;
+            const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(3));
+            assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "follow move is ready");
+            assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "prune relabel binds logical ws-3 to native ws2");
+            assert.equal(nativeCurrentOf(h), "ws2", "follow view shows the relabelled destination");
+            assert.deepEqual(h.viewWrites.slice(v0), ["out->ws2"], "follow view actuates");
+            assert.deepEqual(lastDescribeReply(h)["transfers"], [], "no transfer remains held");
+            const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+            assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready");
+            assert.equal(nativeCurrentOf(h), "ws1", "later selection shows ws1");
+            await assertCapturesSettled(h);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("unpinned sole-ws1 follow move to a new trailing workspace completes by prune relabel (control)", async () => {
+        const h = await makeTrailingHarness("none");
+        try {
+            await preparePinnedSelection(h, "none", "ws1");
+            winById(h, "win-d").desktops = [deskById(h, "ws-3")];
+            h.fire("desktopsChanged");
+            h.runTimers();
+            await h.settle();
+            assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "sole ordinary window on ws1");
+            const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(0));
+            assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "trailing follow move is ready");
+            assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws-3"], "prune relabel binds the trailing destination to native ws-3");
+            assert.equal(nativeCurrentOf(h), "ws-3", "follow view shows the trailing destination");
+            assert.deepEqual(lastDescribeReply(h)["transfers"], [], "no transfer remains held");
+            const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+            assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready");
+            assert.equal(nativeCurrentOf(h), "ws1", "later selection shows ws1");
+            await assertCapturesSettled(h);
+        } finally {
+            await h.stop();
+        }
+    });
+
+    it("unpinned native close of the sole ws1 window then selecting away completes by prune relabel (control)", async () => {
+        const h = await makeSelectionHarness("none", true);
+        try {
+            await stageSoleWs1Unpinned(h);
+            const at = h.wins.findIndex((w) => w.internalId === "win-a");
+            const [removed] = h.wins.splice(at, 1);
+            h.activeRef = winById(h, "win-c");
+            h.fire("windowRemoved", removed);
+            h.fire("windowActivated", h.activeRef);
+            h.runTimers();
+            await h.settle();
+            const v0 = h.viewWrites.length;
+            const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
+            assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "selection away is ready");
+            assert.equal(nativeCurrentOf(h), "ws2", "prune relabel binds logical ws-3 to native ws2");
+            assert.deepEqual(h.viewWrites.slice(v0), ["out->ws2"], "selection actuates");
+            assert.deepEqual(lastDescribeReply(h)["transfers"], [], "no view transfer remains held");
+            const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
+            assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready");
+            assert.equal(nativeCurrentOf(h), "ws1", "later selection shows ws1");
+            await assertCapturesSettled(h);
+        } finally {
+            await h.stop();
+        }
+    });
 });

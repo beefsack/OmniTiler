@@ -1067,6 +1067,11 @@ impl WorldTransaction<'_> {
             })
             .collect();
         let mut protected = vec![false; order.len()];
+        // Solely sticky-derived protection: no unmanaged/unknown-output
+        // fence and no held domain fences this native; only a sticky
+        // window's retained homing does. Tracked separately so the view
+        // waiver below cannot borrow fences with other causes.
+        let mut sticky_protected = vec![false; order.len()];
         let mut output_unwritable: Vec<BTreeSet<OutputId>> = vec![BTreeSet::new(); order.len()];
         for (index, native) in order.iter().enumerate() {
             let mut global_fence = false;
@@ -1092,20 +1097,26 @@ impl WorldTransaction<'_> {
                 }
             }
             if !global_fence {
-                global_fence =
-                    baseline.projections.keys().any(|out| {
-                        let Some(logical) = baseline.logical(out, native) else {
-                            return false;
-                        };
-                        let key = DomainKey {
-                            output: out.clone(),
-                            workspace: WorkspaceId(logical.to_owned()),
-                        };
-                        held.contains(&key)
-                            || self.world.staged.homing.iter().any(|(window, home)| {
-                                home == &key && self.derived_for(window).sticky
-                            })
-                    });
+                let mut held_fence = false;
+                let mut sticky_fence = false;
+                for out in baseline.projections.keys() {
+                    let Some(logical) = baseline.logical(out, native) else {
+                        continue;
+                    };
+                    let key = DomainKey {
+                        output: out.clone(),
+                        workspace: WorkspaceId(logical.to_owned()),
+                    };
+                    held_fence |= held.contains(&key);
+                    sticky_fence |= self
+                        .world
+                        .staged
+                        .homing
+                        .iter()
+                        .any(|(window, home)| home == &key && self.derived_for(window).sticky);
+                }
+                global_fence = held_fence || sticky_fence;
+                sticky_protected[index] = sticky_fence && !held_fence;
             }
             protected[index] = global_fence;
         }
@@ -1145,8 +1156,12 @@ impl WorldTransaction<'_> {
             })
             .collect();
         let index_of = |native: &str| order.iter().position(|id| id == native);
-        let available_for = |out: &OutputId, index: usize| {
-            known[index] && !protected[index] && !output_unwritable[index].contains(out)
+        // Member/view steps may cross a solely sticky-derived fence;
+        // relabel and removal fences below keep full protection.
+        let step_available_for = |out: &OutputId, index: usize| {
+            known[index]
+                && (!protected[index] || sticky_protected[index])
+                && !output_unwritable[index].contains(out)
         };
         let available =
             |index: usize| known[index] && !protected[index] && output_unwritable[index].is_empty();
@@ -1163,8 +1178,8 @@ impl WorldTransaction<'_> {
                     continue;
                 }
                 if !member.writes_allowed
-                    || !available_for(&before.output, old)
-                    || native.is_some_and(|index| !available_for(&member.home.output, index))
+                    || !step_available_for(&before.output, old)
+                    || native.is_some_and(|index| !step_available_for(&member.home.output, index))
                 {
                     return None;
                 }
@@ -1178,8 +1193,8 @@ impl WorldTransaction<'_> {
                 if Some(old) == native {
                     continue;
                 }
-                if !available_for(out, old)
-                    || native.is_some_and(|index| !available_for(out, index))
+                if !step_available_for(out, old)
+                    || native.is_some_and(|index| !step_available_for(out, index))
                 {
                     return None;
                 }
