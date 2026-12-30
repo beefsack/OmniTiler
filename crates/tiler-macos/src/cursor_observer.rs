@@ -6,17 +6,16 @@
 //! - Sample-time attribution: the hit owner is read here and resolved by the
 //!   engine against live retained truth at job time. Nothing re-reads AX at
 //!   report-build time, so a resting pointer keeps its hover memory.
-//! - Paired emission: the builder carries `cursor`/`cursor_hit` together,
-//!   and only when the sampled hit names a window row emitted in that same
-//!   report. An unpaired or unresolved hit is withheld, never guessed.
+//! - A valid point with no attributed hit rides as a miss. An attributed
+//!   hit that no longer resolves makes that sample unknown.
 //! - No focus claim: hover is observation. The report's `focused_global`,
 //!   `foreground_known`, and `focus_changes` never derive from this sample.
 //! - Bounded retry: exactly one sample is in flight at a time. A refused or
 //!   unacknowledged post is reposted verbatim on the next tick (same
 //!   sequence, point, and owner), and no new sample is taken until the
-//!   engine acks that sequence. While sampling the live thread parks 250 ms
-//!   between ticks and never blocks beyond the bounded AX call; while
-//!   focus-follows is off or a focused fullscreen game is paused it parks
+//!   engine acks that sequence or suspension replaces it with a clear.
+//!   The live thread parks 250 ms between ticks and never blocks beyond the
+//!   bounded AX call. With focus-follows off or fullscreen pause it parks
 //!   indefinitely on the gate condvar without touching any host state, and
 //!   the serving edge (or stop) wakes it promptly.
 //!
@@ -172,22 +171,22 @@ impl SamplingGate {
     }
 
     /// True only when sampling may run: focus-follows is on and nothing
-    /// suspends it. While false the observer takes no hit test and posts no
-    /// sample (including a pending retry).
+    /// suspends it. While false the observer takes no hit test and can
+    /// only post a host-suspension clear.
     pub(crate) fn allowed(self) -> bool {
         self.focus_follows_cursor && !self.suspended()
     }
 }
 
-/// One sampled pointer observation: the point in carried integer space
-/// plus the AX hit owner read at the same instant (`None` = honest miss).
+/// One sampled pointer observation or suspension clear. A sample pairs
+/// its carried point with the AX hit owner read at the same instant.
 /// `seq` is this observer's monotonic delivery identity, not a report
 /// sequence; retries repeat it.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CursorObservation {
     pub seq: u64,
-    pub point: (i32, i32),
+    pub point: Option<(i32, i32)>,
     /// Raw AX hit owner `(pid, wid)` at sample time; the engine attributes
     /// it against live retained truth, never this thread.
     pub owner: Option<(u32, u32)>,
@@ -223,8 +222,8 @@ impl CursorObserver {
     ///
     /// - `now_ms`: process monotonic clock (ms).
     /// - `gate`: whether sampling is allowed right now (core setting plus
-    ///   host suspend conditions). A disallowed tick takes no hit test and
-    ///   posts nothing; the pending sample (if any) stays pending.
+    ///   host suspend conditions). A suspended tick takes no hit test and
+    ///   clears the previous sample once, retrying until acknowledged.
     /// - `position`: the current pointer point, `None` when unreadable.
     /// - `hit`: AX hit test for one point, called only when a new sample is
     ///   due (an `Err` honest miss becomes `None`).
@@ -243,20 +242,31 @@ impl CursorObserver {
         Hit: FnOnce((f64, f64)) -> Option<(u32, u32)>,
         Post: FnOnce(CursorObservation),
     {
-        // Resolve the in-flight sample first: the ack is per sequence, so a
+        let allowed = gate.allowed();
+        if !allowed
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.observation.point.is_some())
+        {
+            self.next_seq += 1;
+            self.live = Some(LiveSample {
+                observation: CursorObservation {
+                    seq: self.next_seq,
+                    point: None,
+                    owner: None,
+                },
+                hit_ms: now_ms,
+                acked: false,
+            });
+        }
+        // Resolve the in-flight sample: the ack is per sequence, so a
         // later ack (or a duplicate delivery of this one) clears it too.
         if let Some(live) = self.live.as_mut()
             && !live.acked
             && acked_seq >= live.observation.seq
         {
             live.acked = true;
-        }
-        // Sampling disallowed (focus-follows off, locked/unknown session,
-        // Secure Input, or a focused fullscreen game): no AX hit test and no
-        // report, including a pending retry. The pending sample survives so
-        // the next allowed tick resumes it.
-        if !gate.allowed() {
-            return;
         }
         // Bounded retry: one pending sample is reposted verbatim and no new
         // sample is taken until it is acknowledged.
@@ -266,6 +276,10 @@ impl CursorObserver {
             post(live.observation);
             return;
         }
+        if !allowed {
+            self.live = None;
+            return;
+        }
         let Some((x, y)) = position else { return };
         let Some(point) = carried_point((x, y)) else {
             return;
@@ -273,7 +287,7 @@ impl CursorObserver {
         // Resting pointer: nothing to say until the hit refresh elapses, so
         // a still pointer costs one report per refresh, not one per tick.
         if let Some(live) = self.live.as_ref()
-            && live.observation.point == point
+            && live.observation.point == Some(point)
             && now_ms.saturating_sub(live.hit_ms) < HIT_REFRESH_MS
         {
             return;
@@ -285,7 +299,7 @@ impl CursorObserver {
         self.next_seq += 1;
         let observation = CursorObservation {
             seq: self.next_seq,
-            point,
+            point: Some(point),
             owner,
         };
         post(observation);
@@ -368,10 +382,9 @@ pub(crate) fn spawn(handle: crate::runtime::RuntimeHandle) -> std::io::Result<Ob
 /// The order is the contract: a disabled setting or a paused game returns
 /// `None` before ANY closure runs, so no host state is touched (no
 /// session/Secure Input read, no pointer read, no ack mutex, no AX hit
-/// test, no post). When only the host gate suspends (locked/unknown
-/// session or Secure Input) the session probes run but position/ack/hit/post
-/// do not, so a pending sample is retained and retries verbatim on the first
-/// allowed cycle, still on the plain tick.
+/// test, no post). Host suspension (locked/unknown session or Secure
+/// Input) replaces the sample with one clear and retries until acknowledged
+/// without reading the pointer or running a hit test.
 #[cfg(any(target_os = "macos", test))]
 #[allow(clippy::too_many_arguments)]
 fn cycle<S, E, P, Hit, A, Post>(
@@ -395,6 +408,7 @@ where
     Post: FnOnce(CursorObservation),
 {
     if !focus_follows_cursor || game_paused {
+        observer.live = None;
         return None;
     }
     let gate = SamplingGate {
@@ -403,10 +417,10 @@ where
         secure_input: secure_input(),
         game_paused,
     };
-    // Host suspension: the pending sample (if any) stays pending and none
-    // of the position/hit/ack/post closures below is reached.
     if gate.allowed() {
         observer.tick(now_ms, gate, position(), hit, acked_seq(), post);
+    } else if observer.live.is_some() {
+        observer.tick(now_ms, gate, None, hit, acked_seq(), post);
     }
     Some(TICK)
 }
@@ -414,7 +428,7 @@ where
 /// Live loop: one cycle per wake, then park as the cycle decided
 /// (indefinitely while not serving, one tick while serving). Every AX
 /// read is bounded; the only other work is the non-blocking inbox submit,
-/// and a disabled or suspended cycle does neither. The gate waits recheck
+/// and a suspended cycle only submits a pending clear. The gate waits recheck
 /// serving/stop under the gate mutex, so a publish or stop that lands
 /// between the gate read above and the park is never lost.
 #[cfg(target_os = "macos")]
@@ -511,7 +525,7 @@ mod tests {
             fake.posts(),
             vec![CursorObservation {
                 seq: 1,
-                point: (10, 21),
+                point: Some((10, 21)),
                 owner: Some((7, 9)),
             }]
         );
@@ -539,7 +553,7 @@ mod tests {
             vec![
                 CursorObservation {
                     seq: 1,
-                    point: (10, 20),
+                    point: Some((10, 20)),
                     owner: Some((7, 9)),
                 };
                 3
@@ -551,7 +565,7 @@ mod tests {
         let posts = fake.posts();
         assert_eq!(posts.len(), 4);
         assert_eq!(posts[3].seq, 2);
-        assert_eq!(posts[3].point, (300, 400));
+        assert_eq!(posts[3].point, Some((300, 400)));
         assert_eq!(posts[3].owner, Some((8, 10)));
     }
 
@@ -570,7 +584,7 @@ mod tests {
             fake.posts(),
             vec![CursorObservation {
                 seq: 1,
-                point: (10, 20),
+                point: Some((10, 20)),
                 owner: Some((7, 9)),
             }]
         );
@@ -596,7 +610,7 @@ mod tests {
         let posts = fake.posts();
         assert_eq!(posts.len(), 3);
         assert_eq!(posts[2].seq, 3);
-        assert_eq!(posts[2].point, (11, 20));
+        assert_eq!(posts[2].point, Some((11, 20)));
         assert_eq!(fake.hit_reads.get(), 3);
     }
 
@@ -933,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn host_suspension_reads_the_gate_probes_only_and_retains_the_pending_sample() {
+    fn host_suspension_retries_one_clear_and_resamples_after_its_ack() {
         for (session_unlocked, secure_input) in [(false, false), (true, true)] {
             let probes = Probes::new();
             probes.accept.set(false);
@@ -945,35 +959,55 @@ mod tests {
             probes.reset();
             probes.session_unlocked.set(session_unlocked);
             probes.secure_input.set(secure_input);
-            probes.accept.set(true);
             probes.position_value.set(Some((300.0, 400.0)));
             probes.owner.set(Some((8, 10)));
             assert_eq!(probes.run(&mut observer, 1_250, true, false), Some(TICK));
             assert_eq!(
                 probes.counts(),
-                [1, 1, 0, 0, 0, 0],
-                "session/secure consulted; position/ack/hit/post not"
+                [1, 1, 0, 1, 0, 1],
+                "the refused clear performs no pointer or hit read"
             );
-            assert!(probes.posts().is_empty(), "suspension posts nothing");
+            assert!(probes.posts().is_empty());
 
-            probes.reset();
-            probes.session_unlocked.set(true);
-            probes.secure_input.set(false);
+            probes.accept.set(true);
             assert_eq!(probes.run(&mut observer, 1_500, true, false), Some(TICK));
+            let clear = CursorObservation {
+                seq: 2,
+                point: None,
+                owner: None,
+            };
+            assert_eq!(probes.posts(), vec![clear]);
+            assert_eq!(probes.run(&mut observer, 1_750, true, false), Some(TICK));
             assert_eq!(
                 probes.posts(),
-                vec![CursorObservation {
-                    seq: 1,
-                    point: (10, 20),
-                    owner: Some((7, 9)),
-                }],
-                "the retained sample retries verbatim on the first allowed cycle"
+                vec![clear, clear],
+                "unacknowledged clear retries verbatim"
             );
+
+            probes.acked.set(2);
+            assert_eq!(probes.run(&mut observer, 2_000, true, false), Some(TICK));
+            probes.reset();
+            for now in [2_250, 2_500, 2_750] {
+                assert_eq!(probes.run(&mut observer, now, true, false), Some(TICK));
+            }
+            assert_eq!(probes.counts(), [3, 3, 0, 0, 0, 0]);
+            probes.session_unlocked.set(true);
+            probes.secure_input.set(false);
+            assert_eq!(probes.run(&mut observer, 3_000, true, false), Some(TICK));
             assert_eq!(
-                probes.hit_reads.get(),
-                0,
-                "suspension never re-reads the hit"
+                probes.posts(),
+                vec![
+                    clear,
+                    clear,
+                    CursorObservation {
+                        seq: 3,
+                        point: Some((300, 400)),
+                        owner: Some((8, 10)),
+                    }
+                ],
+                "the first allowed cycle takes a fresh sample"
             );
+            assert_eq!(probes.hit_reads.get(), 1);
         }
     }
 
@@ -1023,37 +1057,5 @@ mod tests {
         assert_eq!(fake.hit_reads.get(), 1);
         assert_eq!(fake.posts().len(), 1);
         assert_eq!(fake.posts()[0].seq, 1);
-    }
-
-    #[test]
-    fn pending_sample_survives_suspension_and_retries_when_clear() {
-        let fake = Fake::new(Some((10.0, 20.0)), Some((7, 9)));
-        fake.accept.set(false);
-        let mut observer = CursorObserver::default();
-        fake.tick(&mut observer, 1_000, 0);
-        assert!(fake.posts().is_empty());
-        // Pointer moves while suspended; the pending sample is not re-read
-        // or posted, and the movement is not taken as a new sample.
-        fake.gate.set(SamplingGate {
-            session_unlocked: false,
-            ..gate()
-        });
-        fake.position.set(Some((300.0, 400.0)));
-        fake.accept.set(true);
-        fake.tick(&mut observer, 1_250, 0);
-        assert_eq!(fake.hit_reads.get(), 1);
-        assert!(fake.posts().is_empty());
-        // Clear: the SAME pending sample (seq 1, old point) retries verbatim.
-        fake.gate.set(gate());
-        fake.tick(&mut observer, 1_500, 0);
-        assert_eq!(
-            fake.posts(),
-            vec![CursorObservation {
-                seq: 1,
-                point: (10, 20),
-                owner: Some((7, 9)),
-            }]
-        );
-        assert_eq!(fake.hit_reads.get(), 1, "retry never re-reads the hit");
     }
 }

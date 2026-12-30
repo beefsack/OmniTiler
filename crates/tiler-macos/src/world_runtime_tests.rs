@@ -2942,6 +2942,7 @@ fn stored_cursor_sample_persists_across_reports_without_claiming_focus() {
     let retained = retained_with_window(1001, 1, &domain);
     let hit = WindowId("1001_1".to_owned());
     let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
     assert!(session.note_cursor_sample(CursorSample {
         seq: 7,
         point: (40, 50),
@@ -2993,9 +2994,10 @@ fn cursor_hit_withheld_when_the_window_is_not_emitted() {
     let domain = domain_key();
     let retained = retained_with_window(1001, 1, &domain);
     let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
     // Attribution happened at sample time for a window that is no longer
-    // part of the report's emitted rows (e.g. closed since): the pair is
-    // withheld, but the stored sample survives for the next report.
+    // part of the report's emitted rows (e.g. closed since): the report
+    // withholds the point and hit, but the sample survives on the session.
     assert!(session.note_cursor_sample(CursorSample {
         seq: 3,
         point: (5, 6),
@@ -3021,6 +3023,221 @@ fn cursor_hit_withheld_when_the_window_is_not_emitted() {
         session.cursor_sample().is_some(),
         "sample is never consumed"
     );
+}
+
+fn set_focus_follows(session: &mut WorldSession, revision: u64, enabled: bool) {
+    let reply = session
+        .engine_mut()
+        .apply_test_settings(
+            revision,
+            vec![(
+                "focusFollowsCursor".to_owned(),
+                tiler_core::connection::RawSettingValue::Bool(enabled),
+            )],
+        )
+        .expect("bound settings reply");
+    assert_eq!(
+        reply.status,
+        tiler_core::connection::SettingsStatus::Accepted
+    );
+    assert_eq!(session.engine_mut().focus_follows_cursor(), enabled);
+}
+
+#[test]
+fn cursor_no_owner_then_window_entry_focuses_through_core() {
+    assert_cursor_gap_then_window_entry_focuses(None);
+}
+
+#[test]
+fn cursor_foreign_owner_then_window_entry_focuses_through_core() {
+    assert_cursor_gap_then_window_entry_focuses(Some((9000, 99)));
+}
+
+fn assert_cursor_gap_then_window_entry_focuses(owner: Option<(u32, u32)>) {
+    use tiler_core::world_report::FocusRequestCause;
+
+    let hit = WindowId("1001_1".to_owned());
+    let mut retained = retained_with_tiled(
+        1001,
+        1,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    let foreground = retained_with_tiled(
+        1002,
+        1,
+        Rect {
+            x: 100,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    retained.apps.extend(foreground.apps);
+    retained.window_domains.extend(foreground.window_domains);
+    retained.observed_focus = Some(WindowId("1002_1".to_owned()));
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    let report = next_report(&mut session, &retained, 1);
+    accepted_reply(&mut session, &report);
+
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (500, 500),
+        hit: attribute_cursor_hit(&retained, owner),
+    }));
+    let gap = next_report(&mut session, &retained, 2);
+    accepted_reply(&mut session, &gap);
+
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 2,
+        point: (10, 20),
+        hit: Some(hit.clone()),
+    }));
+    let entry = next_report(&mut session, &retained, 3);
+    let reply = accepted_reply(&mut session, &entry);
+    assert!(
+        reply.focus_request.as_ref().is_some_and(|request| {
+            request.cause == FocusRequestCause::FocusFollowsCursor
+                && request.target.window_id() == Some(&hit)
+        }),
+        "window entry after a sampled gap must focus: {:?}",
+        reply.focus_request
+    );
+}
+
+#[test]
+fn cursor_withheld_then_restored_hit_does_not_focus_on_one_pixel_of_motion() {
+    assert_cursor_withheld_hit_does_not_focus(false);
+}
+
+#[test]
+fn cursor_closed_hit_does_not_focus_exposed_window_on_one_pixel_of_motion() {
+    assert_cursor_withheld_hit_does_not_focus(true);
+}
+
+fn assert_cursor_withheld_hit_does_not_focus(closed: bool) {
+    use tiler_core::world_report::FocusRequestCause;
+
+    let frame = Rect {
+        x: 0,
+        y: 0,
+        w: 100,
+        h: 100,
+    };
+    let a = WindowId("1001_1".to_owned());
+    let b = WindowId("1002_1".to_owned());
+    let mut retained = retained_with_tiled(1001, 1, frame);
+    for pid in [1002, 1003] {
+        let other = retained_with_tiled(pid, 1, frame);
+        retained.apps.extend(other.apps);
+        retained.window_domains.extend(other.window_domains);
+    }
+    retained.observed_focus = Some(WindowId("1003_1".to_owned()));
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (10, 20),
+        hit: Some(a.clone()),
+    }));
+    let first = next_report(&mut session, &retained, 1);
+    accepted_reply(&mut session, &first);
+
+    let app = retained.apps.remove(&1001).unwrap();
+    if closed {
+        session.pending_closes.insert(a.clone());
+    }
+    let withheld = next_report(&mut session, &retained, 2);
+    assert!(withheld.cursor_hit.is_none());
+    assert_eq!(withheld.closed.contains(&a), closed);
+    accepted_reply(&mut session, &withheld);
+    session.pending_closes.clear();
+
+    if !closed {
+        retained.apps.insert(1001, app);
+    }
+    let hit = if closed { b } else { a };
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 2,
+        point: (11, 20),
+        hit: Some(hit.clone()),
+    }));
+    let moved = next_report(&mut session, &retained, 3);
+    assert_eq!(moved.cursor_hit.as_ref(), Some(&hit));
+    let reply = accepted_reply(&mut session, &moved);
+    assert!(
+        !reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|request| { request.cause == FocusRequestCause::FocusFollowsCursor }),
+        "one pixel of motion after a withheld hit must not focus (closed={closed}): {:?}",
+        reply.focus_request
+    );
+}
+
+#[test]
+fn cursor_sample_is_not_reused_after_disabling_focus_follows() {
+    let retained = retained_with_window(1001, 1, &domain_key());
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (10, 20),
+        hit: Some(WindowId("1001_1".to_owned())),
+    }));
+    assert_eq!(
+        next_report(&mut session, &retained, 1).cursor,
+        Some((10, 20))
+    );
+
+    set_focus_follows(&mut session, 3, false);
+    let report = next_report(&mut session, &retained, 2);
+    assert_eq!((report.cursor, report.cursor_hit), (None, None));
+    set_focus_follows(&mut session, 4, true);
+    let resumed = next_report(&mut session, &retained, 3);
+    assert_eq!((resumed.cursor, resumed.cursor_hit), (None, None));
+}
+
+#[test]
+fn cursor_sample_is_not_reused_after_focused_fullscreen() {
+    let (pid, wid) = (1001, 1);
+    let hit = WindowId(window_id(pid, wid));
+    let mut retained = retained_with_tiled(
+        pid,
+        wid,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (10, 20),
+        hit: Some(hit.clone()),
+    }));
+    assert_eq!(
+        next_report(&mut session, &retained, 1).cursor,
+        Some((10, 20))
+    );
+
+    retained.observed_focus = Some(hit);
+    let roster = &mut retained.apps.get_mut(&pid).unwrap().roster;
+    roster.get_mut(&wid).unwrap().fullscreen_meta = true;
+    let paused = next_report(&mut session, &retained, 2);
+    assert_eq!((paused.cursor, paused.cursor_hit), (None, None));
+
+    retained.observed_focus = None;
+    let resumed = next_report(&mut session, &retained, 3);
+    assert_eq!((resumed.cursor, resumed.cursor_hit), (None, None));
 }
 
 fn accepted_reply(
@@ -3620,7 +3837,7 @@ fn feedback_completion(cmd_id: u64, readback: Rect) -> EngineJob {
 fn feedback_cursor(seq: u64, owner: Option<(u32, u32)>) -> EngineJob {
     EngineJob::CursorSample {
         seq,
-        point: (5, 6),
+        point: Some((5, 6)),
         owner,
     }
 }

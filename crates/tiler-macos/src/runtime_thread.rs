@@ -58,13 +58,13 @@ pub(crate) enum EngineJob {
     /// sequence, and dispatches one report so focus-follows-cursor can
     /// mint. Hover is observation, never a focus claim. Data lane (drops
     /// counted when full, never blocking); the observer retries one pending
-    /// sample until the ack reaches its sequence. The variant is constructed
-    /// only by the macOS observer, while the portable engine and its tests
+    /// sample until delivery is acknowledged. A missing point clears the
+    /// sample. Only the macOS observer submits this on a live host; tests
     /// still match/construct it, so the non-macOS lib gets a scoped allowance.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     CursorSample {
         seq: u64,
-        point: (i32, i32),
+        point: Option<(i32, i32)>,
         owner: Option<(u32, u32)>,
     },
     Observation {
@@ -2662,8 +2662,8 @@ fn handle_drag_gesture(
 // -- Thread bodies -------------------------------------------------------------
 
 /// Publish the effective core cursor state to the shared observer gate.
-/// Read-only over the session's engine; the observer never infers either
-/// value itself. The focused-fullscreen game pause also lands in the
+/// Clear the stored sample when the core stops sampling. The
+/// focused-fullscreen game pause also lands in the
 /// native-context cell (sticky, edge-waking registered owners): while
 /// it is active owners suspend periodic scoped recovery deadlines and
 /// park without polling; the falling edge wakes them to resume overdue
@@ -2675,7 +2675,11 @@ fn publish_cursor_gate(
 ) {
     let engine = session.engine_mut();
     let game_paused = engine.cursor_game_paused();
-    cursor_gate.publish(engine.focus_follows_cursor(), game_paused);
+    let enabled = engine.focus_follows_cursor();
+    if !enabled || game_paused {
+        session.clear_cursor_sample();
+    }
+    cursor_gate.publish(enabled, game_paused);
     cell.publish_game_paused(game_paused);
 }
 
@@ -2999,47 +3003,46 @@ pub(crate) fn process_job(
             );
         }
         EngineJob::CursorSample { seq, point, owner } => {
-            // Ack every delivery, including a duplicate/older sequence: the
-            // observer's bounded retry ends on the ack, not on acceptance.
             {
                 let mut guard = lock_shared(shared);
-                guard.cursor_ack_seq = guard.cursor_ack_seq.max(seq);
+                if seq <= guard.cursor_ack_seq {
+                    return;
+                }
+                guard.cursor_ack_seq = seq;
             }
-            // Defense in depth for the observer's gate: a sample that raced
-            // a setting/game-pause change never becomes an OP_CURSOR report.
-            // The ack above already stands, so no retry churn follows.
+            if point.is_none() {
+                session.clear_cursor_sample();
+            }
             let engine = session.engine_mut();
-            let sampling_allowed = engine.focus_follows_cursor() && !engine.cursor_game_paused();
-            if !sampling_allowed {
+            if !engine.focus_follows_cursor() || engine.cursor_game_paused() {
                 return;
             }
-            // Sample-time attribution: the hit is resolved exactly once,
-            // here, and the stored sample is never re-attributed at build
-            // time — a resting pointer keeps its hover memory.
-            let hit = crate::world_runtime::attribute_cursor_hit(retained, owner);
-            let sample = crate::world_runtime::CursorSample { seq, point, hit };
-            if session.note_cursor_sample(sample) {
-                // A stored sample dispatches one report so the core can mint
-                // focus-follows-cursor; hover never claims focus itself.
-                let dispatch = dispatch_context(shared, session);
-                dispatch_report(
-                    session,
-                    retained,
-                    shared,
-                    inbox,
-                    focus_queue,
-                    focus_capacity,
-                    dispatch,
-                    Vec::new(),
-                    None,
-                    None,
-                    false,
-                    OP_CURSOR,
-                    0,
-                    0,
-                    seq,
-                );
+            // Until a report carries the gap, send it instead of a resumed sample.
+            if let Some(point) = point.filter(|_| !session.cursor_gap_pending()) {
+                let hit = crate::world_runtime::attribute_cursor_hit(retained, owner);
+                let sample = crate::world_runtime::CursorSample { seq, point, hit };
+                if !session.note_cursor_sample(sample) {
+                    return;
+                }
             }
+            let dispatch = dispatch_context(shared, session);
+            dispatch_report(
+                session,
+                retained,
+                shared,
+                inbox,
+                focus_queue,
+                focus_capacity,
+                dispatch,
+                Vec::new(),
+                None,
+                None,
+                false,
+                OP_CURSOR,
+                0,
+                0,
+                seq,
+            );
         }
         EngineJob::Observation {
             pid,
@@ -6829,7 +6832,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::CursorSample {
                 seq: 1,
-                point: (10, 20),
+                point: Some((10, 20)),
                 owner: Some((4243, 9)),
             },
             &mut session,
@@ -6867,6 +6870,97 @@ mod trailing_join_tests {
     }
 
     #[test]
+    fn cursor_suspension_clear_seeds_resume_and_ignores_older_delivery() {
+        let mut retained = RetainedCore::default();
+        for (pid, wid) in [(4241, 7), (4242, 8), (4243, 9)] {
+            let window = observed(wid);
+            retained.apps.insert(
+                pid,
+                RetainedApp {
+                    generation: 1,
+                    seq_last: 1,
+                    cmd_counter: 0,
+                    windows: vec![window],
+                    focused_wid: None,
+                    roster: std::collections::BTreeMap::from([(
+                        wid,
+                        roster_entry(window, vec![1]),
+                    )]),
+                    roster_incomplete: false,
+                    roster_cause: String::new(),
+                },
+            );
+            retained.window_domains.insert(
+                crate::runtime::window_id(pid, wid),
+                DomainKey {
+                    output: output(),
+                    workspace: WorkspaceId(crate::topology::workspace_key(1)),
+                },
+            );
+        }
+        retained.observed_focus = Some(tiler_core::directional::WindowId("4241_7".to_owned()));
+        retained.observed_focus_known = true;
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness_with_session(focus_follows_session(), ctx(), retained);
+
+        let mut send = |seq, point, owner| {
+            process_job(
+                EngineJob::CursorSample { seq, point, owner },
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            (
+                lock_shared(&shared).cursor_ack_seq,
+                session.cursor_sample().map(|sample| sample.seq),
+                session.engine_mut().state_revision(),
+            )
+        };
+        // Native attribution of a foreign owner is a sampled miss.
+        let (ack, stored, sampled_revision) = send(1, Some((10, 20)), Some((9000, 99)));
+        assert_eq!((ack, stored), (1, Some(1)));
+        let native = ctx();
+        lock_shared(&shared).native_context = Some(Arc::new(NativeContext {
+            domains: Vec::new(),
+            ..(*native).clone()
+        }));
+        assert_eq!(send(2, None, None), (2, None, sampled_revision));
+        lock_shared(&shared).native_context = Some(native);
+        assert_eq!(send(2, None, None), (2, None, sampled_revision));
+        assert_eq!(
+            send(1, Some((10, 20)), Some((9000, 99))),
+            (2, None, sampled_revision),
+        );
+        let (ack, stored, cleared_revision) = send(3, Some((100, 150)), Some((4242, 8)));
+        assert_eq!(
+            (ack, stored),
+            (3, None),
+            "resume must report the unadopted gap"
+        );
+        assert!(cleared_revision > sampled_revision);
+        let (ack, stored, _) = send(4, Some((100, 150)), Some((4242, 8)));
+        assert_eq!((ack, stored), (4, Some(4)));
+        assert!(
+            lock_shared(&shared).close_focus_current.is_none(),
+            "resume must only seed"
+        );
+
+        let (ack, stored, _) = send(5, Some((200, 150)), Some((4243, 9)));
+        assert_eq!((ack, stored), (5, Some(5)));
+        assert!(lock_shared(&shared).close_focus_current.is_some());
+        let request = session
+            .peek_close_feedback()
+            .expect("real entry requested focus");
+        assert_eq!(
+            request.target,
+            Some(tiler_core::directional::WindowId("4243_9".to_owned()))
+        );
+    }
+
+    #[test]
     fn cursor_sample_with_focus_follows_off_acks_without_storing_or_reporting() {
         // Default core setting is off: the observer would not have posted,
         // but a sample racing a settings change (or any stray submit) still
@@ -6876,7 +6970,7 @@ mod trailing_join_tests {
         process_job(
             EngineJob::CursorSample {
                 seq: 1,
-                point: (10, 20),
+                point: Some((10, 20)),
                 owner: Some((4243, 9)),
             },
             &mut session,

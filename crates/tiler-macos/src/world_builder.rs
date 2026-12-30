@@ -126,7 +126,7 @@ pub(crate) struct FocusEligibilityFacts {
 ///   Pager frames carry one live row per live member with a positively-sized
 ///   rect: float/tile snapshots are not retained adapter-side, so members
 ///   with no live frame render no miniature, never a guess.
-/// - Cursor rides unsampled (core falls back through focused output).
+/// - When the pointer is unsampled, core falls back through focused output.
 pub(crate) fn build_presentation_ingress(
     focused_global: &str,
     members: &BTreeMap<DomainKey, Vec<(u32, ObservedWindow)>>,
@@ -320,16 +320,13 @@ pub(crate) struct ReportInput<'a> {
     /// Adapter monotonic clock in milliseconds (arbitrary process epoch).
     /// `0` means unreported (stage 1: no clock source claimed).
     pub monotonic_ms: u64,
-    /// Sampled pointer point in integer CG top-left points. Paired emission
-    /// only: the pair rides when [`Self::cursor_hit`] is also set AND that
-    /// window appears in this same report's `windows` rows; otherwise both
-    /// omit (core refuses an unpaired or unresolved hit). The sample is
-    /// produced by the engine thread's stored cursor sample, never
-    /// re-attributed here.
+    /// Sampled pointer point in integer CG top-left points. A valid point
+    /// rides with an emitted hit or an original miss. A withheld hit makes
+    /// the sample unknown rather than turning it into a miss.
     pub cursor: Option<(i32, i32)>,
     /// Window attributed to the pointer at SAMPLE time (engine thread).
     /// The builder never re-reads AX or re-attributes: it only withholds a
-    /// stale hit that no longer resolves to an emitted window row.
+    /// hit if there is no valid point or the window is not emitted.
     pub cursor_hit: Option<WindowId>,
     /// Presentation ingress facts for the reply presentation shapes (see
     /// [`build_presentation_ingress`]). Built by the dispatcher from
@@ -673,14 +670,9 @@ pub(crate) fn build_report(input: &mut ReportInput<'_>) -> WorldReportV4 {
         && input.ctx.skipped.is_empty()
         && !input.roster_incomplete;
 
-    // Cursor/hover is observation, never a focus claim (focus truth rides
-    // `focused_global`/`foreground_known` untouched). Paired emission only:
-    // both halves present AND the sample-time hit still names a window row
-    // emitted in THIS report. A hit that no longer resolves (closed,
-    // minimized, foreign, or otherwise withheld) omits the pair rather than
-    // naming a window the core cannot join; the sample itself stays on the
-    // session, so a resting pointer keeps its hover memory across reports.
+    // A missing point is an observation gap, not an observed miss.
     let (cursor, cursor_hit) = match (input.cursor, input.cursor_hit.as_ref()) {
+        (Some(point), None) if valid_cursor_point(point) => (Some(point), None),
         (Some(point), Some(hit))
             if valid_cursor_point(point) && windows.iter().any(|row| &row.window == hit) =>
         {
@@ -4404,22 +4396,25 @@ mod tests {
     }
 
     #[test]
-    fn cursor_pair_rides_only_with_a_hit_emitted_in_the_same_report() {
+    fn cursor_point_rides_independently_of_an_emitted_hit() {
         let hit = WindowId("1001_1".to_owned());
         let report = cursor_report(Some((10, 20)), Some(hit.clone()));
         assert_eq!(report.cursor, Some((10, 20)));
         assert_eq!(report.cursor_hit, Some(hit));
         assert!(validate_report_v4_reason(&report).is_none());
 
-        // Hit names a window this report does not emit: both halves are
-        // withheld rather than emitting an unjoinable pair.
+        // An unresolved hit cannot become an observed miss.
         let report = cursor_report(Some((10, 20)), Some(WindowId("1001_2".to_owned())));
         assert_eq!(report.cursor, None);
         assert_eq!(report.cursor_hit, None);
         assert!(validate_report_v4_reason(&report).is_none());
 
-        // A half-set pair never rides.
         let report = cursor_report(Some((10, 20)), None);
+        assert_eq!(report.cursor, Some((10, 20)));
+        assert_eq!(report.cursor_hit, None);
+        assert!(validate_report_v4_reason(&report).is_none());
+
+        let report = cursor_report(None, Some(WindowId("1001_1".to_owned())));
         assert_eq!(report.cursor, None);
         assert_eq!(report.cursor_hit, None);
 

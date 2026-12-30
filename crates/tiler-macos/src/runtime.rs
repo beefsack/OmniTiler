@@ -917,8 +917,8 @@ impl RuntimeHandle {
     /// `owner` is the AX hit owner read at sample time or `None` for an
     /// honest miss (chrome/desk, foreign app, unreadable). The engine
     /// attributes the owner against live retained truth at job time and
-    /// stores the sample on the session — the observer never touches
-    /// retained state.
+    /// stores the sample on the session, or clears it when the point is
+    /// absent. The observer never touches retained state.
     ///
     /// Data lane: a saturated queue refuses as `EngineQueueFull` (counted)
     /// and the observer keeps the sample pending for a bounded retry. The
@@ -929,7 +929,7 @@ impl RuntimeHandle {
     pub(crate) fn submit_cursor_sample(
         &self,
         seq: u64,
-        point: (i32, i32),
+        point: Option<(i32, i32)>,
         owner: Option<(u32, u32)>,
     ) -> SubmitOutcome {
         if !engine_alive(&self.shared) {

@@ -404,11 +404,9 @@ pub(crate) struct WorldSession {
     /// Staged on covering roster prune and terminate; drained only on an
     /// applied or duplicate reply, never on NoReport or refusal.
     pub(crate) pending_closes: BTreeSet<WindowId>,
-    /// Latest pointer sample (sample-time attributed hit). Persists across
-    /// dispatches: a build never clears it, so a resting pointer keeps its
-    /// hover memory and every report re-pairs the same sample until the
-    /// observer posts a newer one.
+    /// Latest sample-time pointer observation, retained while sampling is enabled.
     cursor_sample: Option<CursorSample>,
+    cursor_clear_revision: Option<u64>,
     /// Startup-resolved presentation style numbers for the report ingress.
     /// Synced from shared state on every dispatch (the engine thread owns
     /// this copy; the main thread publishes it once at startup).
@@ -596,6 +594,7 @@ impl WorldSession {
                 coverage_gap: false,
                 pending_closes: BTreeSet::new(),
                 cursor_sample: None,
+                cursor_clear_revision: None,
                 presentation_style: crate::active_border::PresentationStylePx::default(),
                 connection_bound: false,
                 initial_settings: None,
@@ -671,6 +670,7 @@ impl WorldSession {
             coverage_gap: false,
             pending_closes: BTreeSet::new(),
             cursor_sample: None,
+            cursor_clear_revision: None,
             presentation_style: crate::active_border::PresentationStylePx::default(),
             connection_bound,
             initial_settings,
@@ -1728,9 +1728,8 @@ impl WorldSession {
     /// sample was accepted: a repeated or older observer sequence is ignored
     /// (the observer retries one pending sample until the engine acks it, so
     /// a duplicate delivery carries no new truth), while the newest sample
-    /// always replaces the stored one. The sample is never cleared by a
-    /// build: reports re-pair the stored sample, so a resting pointer keeps
-    /// its hover memory.
+    /// always replaces the stored one. Reports reuse it while sampling is
+    /// enabled, so a resting pointer keeps its hover memory.
     pub(crate) fn note_cursor_sample(&mut self, sample: CursorSample) -> bool {
         if self
             .cursor_sample
@@ -1739,11 +1738,22 @@ impl WorldSession {
         {
             return false;
         }
+        self.cursor_clear_revision = None;
         self.cursor_sample = Some(sample);
         true
     }
 
-    /// The stored pointer sample, if any (read-only; never consumed).
+    pub(crate) fn clear_cursor_sample(&mut self) {
+        if self.cursor_sample.take().is_some() {
+            self.cursor_clear_revision = Some(self.engine.state_revision());
+        }
+    }
+
+    pub(crate) fn cursor_gap_pending(&self) -> bool {
+        self.cursor_clear_revision == Some(self.engine.state_revision())
+    }
+
+    /// The stored pointer sample, if any.
     pub(crate) fn cursor_sample(&self) -> Option<&CursorSample> {
         self.cursor_sample.as_ref()
     }
@@ -2447,10 +2457,16 @@ pub(crate) fn build_dispatch_report(
     // genuine windowless proof, otherwise unknown. Never invent known from
     // bare absence.
     let foreground_known = !focused_global.is_empty() || retained.observed_focus_known;
-    // Stored pointer sample (sample-time attribution): never consumed here,
-    // so a resting pointer keeps its hover memory across reports. The
-    // builder withholds the pair unless the hit still names a window row
-    // emitted below, and a missing sample omits the pair entirely.
+    let focused_fullscreen = is_focused_fullscreen(retained, &focused_global);
+    // This capture can enter fullscreen before core publishes the pause.
+    if focused_fullscreen
+        || !session.engine.focus_follows_cursor()
+        || session.engine.cursor_game_paused()
+    {
+        session.clear_cursor_sample();
+    }
+    // Reuse the sample without re-attributing it. The builder withholds
+    // the sample if its hit no longer resolves in the report.
     let (cursor, cursor_hit) = match session.cursor_sample() {
         Some(sample) => (Some(sample.point), sample.hit.clone()),
         None => (None, None),
@@ -2565,7 +2581,6 @@ pub(crate) fn build_dispatch_report(
             let owned_command = ticket_command.clone();
             let owned_request = request_id.to_owned();
             let minimized = minimized_entries(retained);
-            let focused_fullscreen = is_focused_fullscreen(retained, &focused_global);
             let eligibility = focus_eligibility_facts(retained, ctx, &memory, &focused_global);
             let style = session.presentation_style;
             let presentation = crate::world_builder::build_presentation_ingress(
@@ -2694,7 +2709,6 @@ pub(crate) fn build_dispatch_report(
             // rows and the retained fullscreen bit ride truthfully here
             // too, never empty minimized/false fullscreen.
             let minimized = minimized_entries(retained);
-            let focused_fullscreen = is_focused_fullscreen(retained, &focused_global);
             let eligibility = focus_eligibility_facts(retained, &ctx, &memory, &focused_global);
             let style = session.presentation_style;
             let bound_generation = session.sequencer().bound_generation();
