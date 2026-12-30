@@ -939,3 +939,30 @@ Screenshots showed end states; nothing here shows whether a flash is visible.
   welcome dialog in the private settings.
 - Mutter ignores `move_to_monitor` on an already minimised Wayland window; X11
   honours it.
+
+### 2026-12-30: Two-output real session, lock, sleep and per-display workspaces
+
+GNOME 51.1 Wayland, two outputs, physical user input, unscoped build of
+[`80dd16c1`](https://github.com/beefsack/OmniTiler/commit/80dd16c1157c9460da147453ec38646bf4c316ab)
+with ordinary applications as well as fixtures. Results are the user's
+observations; resumes, fresh handshakes and timings come from the logs.
+
+| Leg | Result |
+| --- | --- |
+| M4.1 lock/unlock | Pass for layout and focus, with a resumed session. The border was missing after one unlock; it did not recur and the cause is unknown. |
+| M4.1 with a pinned window | Pass when no empty workspace had been visited: the session resumed and the window stayed floating and pinned. After visiting an empty workspace, the resume proof failed and a fresh handshake retiled everything, losing the pinned float and the layout. |
+| Dialog whose parent closed, across a lock | Pass: it stayed floating in place and kept focus and border. |
+| M4.2 close while locked | Pass: the resume proof failed, a fresh handshake followed and the survivors filled the gap. The gap stayed visible for about half a second. |
+| M4.3 sleep/wake | The session rebound, but a floating window came back tiled. The adapter drops its session before sleep, so floats, pins and layout are not kept. |
+| Print dialog | Pass: directional focus and move worked from the dialog and its parent, and closing it returned focus and border to the parent. |
+| Per-display workspaces on | Pass for switching each display on its own, and for a quick minimise and restore. |
+| Per-display workspaces off | Pass: windows on two occupied workspaces of one display gathered onto its single workspace and tiled, with none lost. |
+| Alt+Tab to a window on a hidden workspace | Pass, including to an open print dialog, for windows opened after per-display workspaces was turned on. Failed for windows already open: the pick did nothing. |
+| Per-display toggle in full Settings | Failed: the toggle is not shown. The legs above set the key with `gsettings`. |
+| Unpin after GNOME's own shortcut | Failed: after pinning with OmniTiler and then unsticking with GNOME's move-to-workspace shortcut, the OmniTiler unpin did nothing. |
+
+Each fresh handshake took about 0.5 to 0.65 s to reach its first settings
+snapshot, against about 10 ms for a resume. The gap seen after unlock lasted
+about as long, but the two were not measured together.
+
+M4.10 and M4.11 are still not run.
