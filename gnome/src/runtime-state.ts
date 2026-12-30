@@ -661,13 +661,16 @@ export interface RuntimeState {
     // progress is an identical repeating receipt does not wake
     // again (the sync path's once-only member follow-up bound).
     ownedPhase2ReceiptKey: string | null;
-    // Owned hotplug pause (section 7, display removed or
-    // returned): monitors-changed pauses capture locally
-    // instead of retiring the session; the pause lifts only on
-    // a successful fresh capture in the current hotplug epoch.
+    // Shared hotplug pause: monitors-changed gates capture without
+    // retiring the session. A fresh accepted capture, deadline
+    // fallback, sleep/wake retirement or teardown clears the gate.
     // The epoch fences captures begun before the latest signal.
-    ownedHotplugPaused: boolean;
-    ownedHotplugEpoch: number;
+    hotplugPaused: boolean;
+    hotplugEpoch: number;
+    // Absolute one-shot fallback for the shared monitors-changed
+    // gate: armed on the first signal only, cancelled on success,
+    // sleep retirement, disable and disposal. Null when unarmed.
+    hotplugGateTimerId: number | null;
     // Owned intent-store construction retry (set by the
     // extension entry when the first construction fails closed):
     // re-attempted from requestBind on existing bind events
@@ -800,8 +803,9 @@ export function createState(): RuntimeState {
         ownedPhase2Cancel: null,
         ownedFocusDeadline: { wait: null, late: new Map(), expiryCount: 0 },
         ownedPhase2ReceiptKey: null,
-        ownedHotplugPaused: false,
-        ownedHotplugEpoch: 0,
+        hotplugPaused: false,
+        hotplugEpoch: 0,
+        hotplugGateTimerId: null,
         intentRetry: null,
         carryFamilies: new Map<WindowLike, OwnedCarryRecord>(),
         carrySkipReasons: new Map<WindowLike, string>(),

@@ -24,7 +24,7 @@
 
 import Gio from "gi://Gio";
 import type { DBusConnectionLike } from "gi://Gio";
-import { retireAuthority } from "./capture-loop";
+import { clearHotplugGate, retireAuthority } from "./capture-loop";
 import { beginRecoveryDisplayConfig } from "./display-config";
 import type { RuntimeState } from "./runtime-state";
 
@@ -90,6 +90,9 @@ export function watchPrepareForSleep(state: RuntimeState): () => void {
             return;
         }
         state.sleeping = true;
+        // Sleep supersedes any hotplug gate: the wake runs the
+        // plain baseline.
+        clearHotplugGate(state);
         retireAuthority(state, "prepare-for-sleep", { awaitFreshDisplayConfig: true });
     };
     const noteSleepEnd = (): void => {
@@ -104,6 +107,7 @@ export function watchPrepareForSleep(state: RuntimeState): () => void {
             // this enable: anything bound from pre-sleep facts is
             // stale, so retire here exactly like the sleep-start
             // edge before the fresh DisplayConfig fetch.
+            clearHotplugGate(state);
             retireAuthority(state, "prepare-for-sleep-wake", { awaitFreshDisplayConfig: true });
         }
         beginRecoveryDisplayConfig(state);

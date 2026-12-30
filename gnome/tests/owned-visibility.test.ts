@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import type { WorldIntentDesire, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
-import { buildLiveIndex, fenceLocalAuthority, pauseOwnedHotplug, requestBind, structuralInvalid } from "../src/capture-loop";
+import { buildLiveIndex, fenceLocalAuthority, pauseHotplug, requestBind, structuralInvalid } from "../src/capture-loop";
 import { createOmnitilerLogger } from "../src/log";
 import { finishOwnedFocusApply, noteOwnedFocusLateReadiness } from "../src/owned-focus-deadline";
 import type { RuntimeState } from "../src/runtime-state";
@@ -3868,7 +3868,7 @@ describe("owned hidden-window activation (section 6)", () => {
                         GLibFake.source_remove = remove;
                     }
                 }
-                if (cancel === "hotplug") pauseOwnedHotplug(rig.state);
+                if (cancel === "hotplug") pauseHotplug(rig.state);
                 if (cancel === "sleep") __firePrepareForSleep(true);
                 if (cancel === "disable") rig.ext.disable();
                 assert.equal(gjsFake.glueQueue.some(entry => entry.id === source), false);

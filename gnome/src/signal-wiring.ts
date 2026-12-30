@@ -16,11 +16,10 @@ import {
     connectSafe,
     noteInvalid,
     noteSettingsChanged,
-    pauseOwnedHotplug,
+    pauseHotplug,
     raiseInvalidFloor,
     releaseShowSettleCapture,
     requestBind,
-    retireAuthority,
     runCapture,
     structuralInvalid,
     wireWindow,
@@ -29,7 +28,6 @@ import {
 import { APPEARANCE_EXTENSION_KEYS } from "./appearance";
 import { createStateActivation } from "./activation";
 import { EXTENSION_SETTINGS_KEYS, PER_DISPLAY_WORKSPACES_KEY, armOwnedVisibility, cancelShowSettleWait, clearRetained, extensionBoolTriIn, gnomeCapabilities, gnomeIdentity, gnomeOwnedCapabilities, noteLiveFocusTransition, ownedModeSource, readExtensionBool, readWorkspaceGates, refreshStateAppearance, resolveOwnedMode, updateFullscreenSuspension, type RuntimeState } from "./runtime-state";
-import { beginRecoveryDisplayConfig } from "./display-config";
 import { backendMonitorManager } from "./shell-host";
 import { noteShowSettlePending, noteShowSettleTransition } from "./show-settle";
 
@@ -397,28 +395,9 @@ export function wireSignals(state: RuntimeState): void {
     const monitorManager = backendMonitorManager();
     if (monitorManager !== null) {
         connectSafe(monitorManager, "monitors-changed", (): void => {
-            if (state.disposed) {
-                return;
-            }
-            // Owned mode (section 7, "Display removed or
-            // returned"): pause capture locally instead of
-            // retiring the session - the session stands, capture
-            // waits for a fresh DisplayConfig, and the first
-            // successful capture in the pause epoch resumes it.
-            if (state.ownedMode === true) {
-                pauseOwnedHotplug(state);
-                return;
-            }
-            // Monitor hotplug is a confirmed disruptive edge: the
-            // old roster's authority retires synchronously (no
-            // capture may apply through it), then a fresh positive
-            // DisplayConfig gates the owed fresh handshake.
-            // While sleeping the fetch waits for the wake edge;
-            // duplicates coalesce through the fetch epoch.
-            retireAuthority(state, "monitors-changed", { awaitFreshDisplayConfig: true });
-            if (!state.sleeping) {
-                beginRecoveryDisplayConfig(state);
-            }
+            // The shared gate fences in-flight work and waits for
+            // fresh DisplayConfig without retiring the session.
+            pauseHotplug(state);
         }, bag);
     }
     // Lock cancels pending activation work; the deferred-turn

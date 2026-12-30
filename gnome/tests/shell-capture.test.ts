@@ -2968,7 +2968,7 @@ describe("workspace activation show-settle gate", () => {
         }
     });
 
-    it("retains the settle wait through disruptive-edge rebind and gates the early bind until the pass", async () => {
+    it("retains the settle wait through the hotplug gate and gates the early capture until the pass", async () => {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
@@ -2982,11 +2982,15 @@ describe("workspace activation show-settle gate", () => {
             assert.equal(display.laters.pendingCount(), 1);
             fireMonitorsChanged();
             await flushMicrotasks();
-            assert.equal(display.laters.pendingCount(), 1, "authority retirement retains the generation-independent wait");
+            assert.equal(display.laters.pendingCount(), 1, "the hotplug gate retains the generation-independent wait");
             completeDisplayConfig();
             await flushMicrotasks();
-            await acceptPlannerBind();
-            assert.equal(captureCount(), booted, "rebound generation does not observe before the pass");
+            assert.equal(
+                gjsFake.plannerCalls.some((call) => call.method === "DiscoverWorld" && !call.completed),
+                false,
+                "fresh config resumes in place: no early rebind flight",
+            );
+            assert.equal(captureCount(), booted, "gated generation does not observe before the pass");
             display.modelShowPass();
             await flushMicrotasks();
             assert.equal(reportRow("961").hostHidden, false);

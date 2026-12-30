@@ -18,9 +18,9 @@ import assert from "node:assert/strict";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import type { WorldIntentDesire, WorldReply } from "../../ts/world-client/src/index";
 import OmnitilerExtension from "../src/extension";
-import { submitInlineCommand } from "../src/capture-loop";
+import { retireAuthority, submitInlineCommand } from "../src/capture-loop";
 import type { RuntimeState } from "../src/runtime-state";
-import { __flushGlue } from "./gjs/GLib";
+import { __flushGlue as flushAllGlue } from "./gjs/GLib";
 import { __completeNextPlannerCall, __firePrepareForSleep } from "./gjs/Gio";
 import { __resetMain, layoutManager } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
@@ -122,6 +122,23 @@ function assertModalInvariant(rig: Rig, step: string): void {
         }
     }
     assert.deepEqual(rig.display.inhibitViolations, [], `${step}: inhibit of the focus or its ancestor`);
+}
+
+// Generic rig flush: runs every queued source except the 5 s
+// deadlines (visibility release + hotplug gate), whose fake
+// interval the coarse glue flush must not elapse spuriously -
+// in real time a loop turn is not 5 s. Tests whose subject is
+// the deadline expiry flush everything explicitly.
+function __flushGlue(): number {
+    const queue = gjsFake.glueQueue as unknown as Array<{ id: number; kind: string; interval: number; callback: () => boolean }>;
+    const held = queue.filter((entry) => entry.kind === "timeout" && entry.interval >= 5000);
+    const due = queue.filter((entry) => !(entry.kind === "timeout" && entry.interval >= 5000));
+    (gjsFake.glueQueue as unknown as typeof held).length = 0;
+    (gjsFake.glueQueue as unknown as typeof held).push(...held);
+    for (const entry of due) {
+        entry.callback();
+    }
+    return due.length;
 }
 
 function glueTimeout(interval: number): { id: number } | null {
@@ -334,7 +351,7 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true, "pause stands after the signal");
+            assert.equal(rig.state.hotplugPaused, true, "pause stands after the signal");
             await poke(rig);
             await poke(rig);
             assert.equal(captures(), settled, "no capture while the pause stands");
@@ -342,12 +359,12 @@ describe("owned hotplug pause (section 7)", () => {
 
             completeFresh();
             await untilPending(rig);
-            assert.equal(rig.state.ownedHotplugPaused, true, "pause lifts only on a successful capture");
+            assert.equal(rig.state.hotplugPaused, true, "pause lifts only on a successful capture");
             await answer(rig, [
                 visRow("71", rig.out, rig.ws, true, null),
                 visRow("73", rig.out, rig.ws, false, null),
             ]);
-            assert.equal(rig.state.ownedHotplugPaused, false, "successful fresh capture lifts the pause");
+            assert.equal(rig.state.hotplugPaused, false, "successful fresh capture lifts the pause");
             assert.equal(handshakes(), shakes, "same session: no fresh handshake on resume");
             await quiesce(rig);
             assert.equal(rig.depP.mappedInhibitCount, 1, "departing family re-hidden by the resume reply");
@@ -388,14 +405,14 @@ describe("owned hotplug pause (section 7)", () => {
             await answer(rig, [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300])]);
             assert.deepEqual(rig.arrP.moveCalls, [], "stale-epoch reply never applied");
             assert.equal(rig.arrP.mappedInhibitCount, 1, "stale-epoch reply did not show the family");
-            assert.equal(rig.state.ownedHotplugPaused, true, "stale-epoch reply does not lift the pause");
+            assert.equal(rig.state.hotplugPaused, true, "stale-epoch reply does not lift the pause");
             assert.equal(glueTimeout(5000)?.id, deadline1.id, "deadline still anchored at the first signal");
             assertModalInvariant(rig, "stale reply fenced");
 
             completeFresh();
             await untilPending(rig);
             await answer(rig, [visRow("71", rig.out, rig.ws, true, null)]);
-            assert.equal(rig.state.ownedHotplugPaused, false, "current-epoch capture lifts the pause");
+            assert.equal(rig.state.hotplugPaused, false, "current-epoch capture lifts the pause");
             assert.equal(rig.arrP.mappedInhibitCount, 0, "current-epoch reply applies");
             assert.equal(glueTimeout(5000), null, "successful capture cancels the deadline");
             await quiesce(rig);
@@ -415,7 +432,7 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assertModalInvariant(rig, "displayconfig failed");
             assert.equal(rig.state.displayConfig.kind, "unavailable");
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
 
             const fetches = configFetches();
             rig.manager.fire("workspaces-reordered");
@@ -431,7 +448,7 @@ describe("owned hotplug pause (section 7)", () => {
             completeFresh();
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false, "recovered config plus capture lifts the pause");
+            assert.equal(rig.state.hotplugPaused, false, "recovered config plus capture lifts the pause");
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -449,7 +466,7 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assertModalInvariant(rig, "zero-row displayconfig");
             assert.equal(rig.state.displayConfig.kind, "ready");
-            assert.equal(rig.state.ownedHotplugPaused, true, "zero displays prove nothing");
+            assert.equal(rig.state.hotplugPaused, true, "zero displays prove nothing");
             await poke(rig);
             assert.equal(captures(), settled, "zero-row config never captures");
 
@@ -459,7 +476,7 @@ describe("owned hotplug pause (section 7)", () => {
             completeFresh();
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -477,7 +494,7 @@ describe("owned hotplug pause (section 7)", () => {
             setMonitorConnectorIndex("HDMI-1", -1);
             completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"]]);
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             await poke(rig);
             assert.equal(captures(), settled, "index-less roster never captures");
 
@@ -490,7 +507,7 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true, "distinct-index count mismatch withholds");
+            assert.equal(rig.state.hotplugPaused, true, "distinct-index count mismatch withholds");
             await poke(rig);
             assert.equal(captures(), settled, "mismatched roster never captures");
 
@@ -503,7 +520,7 @@ describe("owned hotplug pause (section 7)", () => {
             completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"]]);
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false, "proved roster lifts the pause");
+            assert.equal(rig.state.hotplugPaused, false, "proved roster lifts the pause");
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -519,24 +536,100 @@ describe("owned hotplug pause (section 7)", () => {
             assert.equal(rig.arrP.mappedInhibitCount, 1, "pause alone hides nothing new");
             assert.ok(glueTimeout(5000) !== null, "deadline armed");
 
-            __flushGlue();
+            flushAllGlue();
             await flushMicrotasks();
             assert.equal(rig.arrP.mappedInhibitCount, 0, "deadline released the hidden parent");
             assert.equal(rig.arrD.mappedInhibitCount, 0, "deadline released the modal child with its family");
             assertModalInvariant(rig, "deadline release");
-            assert.equal(rig.state.ownedHotplugPaused, true, "release does not lift the pause");
+            // The same 5 s also expires the gate: the fallback
+            // retires through the existing path (preserving the
+            // pending-config debt) instead of pausing forever.
+            assert.equal(rig.state.hotplugPaused, false, "gate expiry clears the pause into the retire fallback");
 
             const settled = captures();
             await poke(rig);
-            assert.equal(captures(), settled, "still paused after the deadline fired");
+            assert.equal(captures(), settled, "still flat after the gate fired: recovery debt stands");
 
             completeFresh();
-            await untilPending(rig);
+            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+                await flushMicrotasks();
+                rig.display.modelShowPass();
+                __flushGlue();
+                await flushMicrotasks();
+                assertModalInvariant(rig, "rebind loop flush");
+                const bindPending = gjsFake.plannerCalls.some(
+                    (call) => call.method === "DiscoverWorld" && !call.completed,
+                );
+                if (bindPending) {
+                    await acceptPlannerBind();
+                }
+            }
+            assert.equal(hasPendingCapture(), true, "fallback rebind reaches a capture");
+            scopeFromPending(rig);
             await answer(rig, [visRow("71", rig.out, rig.ws, false, null)]);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             assert.equal(rig.arrP.mappedInhibitCount, 1, "fresh reply re-hides through the normal apply");
             assert.equal(rig.arrD.mappedInhibitCount, 1, "modal child re-hidden with its parent");
             assertModalInvariant(rig, "re-hide after resume");
+            await quiesce(rig);
+        } finally {
+            await teardown(rig);
+        }
+    });
+
+    it("B4: an intervening proof-retirement rebind keeps the original gate deadline", async () => {
+        const rig = await setup();
+        try {
+            fireMonitorsChanged();
+            assertModalInvariant(rig, "monitors-changed");
+            await flushMicrotasks();
+            assert.equal(rig.state.hotplugPaused, true);
+            const timer0 = rig.state.hotplugGateTimerId;
+            assert.ok(timer0 !== null, "gate timer armed on the first signal");
+
+            // Fresh config lands and the recovery capture is in
+            // flight, still unaccepted. A resume-proof retirement
+            // (the exact production entry) rebinds mid-recovery:
+            // the original absolute gate deadline must survive it.
+            completeFresh();
+            await untilPending(rig);
+            retireAuthority(rig.state, "resume-proof-retired");
+            await flushMicrotasks();
+            assertModalInvariant(rig, "proof retirement");
+            assert.equal(rig.state.hotplugPaused, true, "rebind does not lift the gate");
+            assert.equal(rig.state.hotplugGateTimerId, timer0, "intervening rebind keeps the original gate timer");
+
+            // A repeat then re-fetches; a ready-but-short config
+            // (zero rows) proves nothing, so only the preserved
+            // deadline can expire the gate into the retire path.
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            completeDisplayConfig([]);
+            await flushMicrotasks();
+            assert.equal(rig.state.hotplugPaused, true, "ready-short config holds the gate");
+            assert.equal(rig.state.hotplugGateTimerId, timer0, "repeat does not re-arm or drop the deadline");
+
+            flushAllGlue();
+            await flushMicrotasks();
+            assertModalInvariant(rig, "gate expiry after rebind");
+            assert.equal(rig.state.hotplugPaused, false, "preserved deadline expires the gate");
+
+            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+                await flushMicrotasks();
+                rig.display.modelShowPass();
+                __flushGlue();
+                await flushMicrotasks();
+                assertModalInvariant(rig, "rebind loop flush");
+                const bindPending = gjsFake.plannerCalls.some(
+                    (call) => call.method === "DiscoverWorld" && !call.completed,
+                );
+                if (bindPending) {
+                    await acceptPlannerBind();
+                }
+            }
+            assert.equal(hasPendingCapture(), true, "expiry rebind reaches a capture");
+            scopeFromPending(rig);
+            await answer(rig, []);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -553,14 +646,14 @@ describe("owned hotplug pause (section 7)", () => {
             await answer(rig, [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300])]);
             assert.deepEqual(rig.arrP.moveCalls, [], "in-flight reply never framed the window");
             assert.equal(rig.arrP.mappedInhibitCount, 1, "in-flight reply never showed the family");
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             assertModalInvariant(rig, "in-flight reply fenced");
 
             completeFresh();
             await untilPending(rig);
             await answer(rig, [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300])]);
             assert.equal(rig.arrP.mappedInhibitCount, 0, "recovery reply applies normally");
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -588,11 +681,28 @@ describe("owned hotplug pause (section 7)", () => {
             assertModalInvariant(rig, "intent settle flush");
             assert.deepEqual(rig.arrP.moveCalls, [], "held apply dropped at the pause fence");
             assert.equal(hasPendingCapture(), false, "no capture driven while paused");
+            // The harness settle flush elapsed the gate bound, so
+            // recovery here rides the retire fallback's rebind.
+            assert.equal(rig.state.hotplugPaused, false, "gate expiry retired the fenced session");
 
             completeFresh();
-            await untilPending(rig);
+            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+                await flushMicrotasks();
+                rig.display.modelShowPass();
+                __flushGlue();
+                await flushMicrotasks();
+                assertModalInvariant(rig, "rebind loop flush");
+                const bindPending = gjsFake.plannerCalls.some(
+                    (call) => call.method === "DiscoverWorld" && !call.completed,
+                );
+                if (bindPending) {
+                    await acceptPlannerBind();
+                }
+            }
+            assert.equal(hasPendingCapture(), true, "fallback rebind reaches a capture");
+            scopeFromPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -624,7 +734,7 @@ describe("owned hotplug pause (section 7)", () => {
             const body = pendingPlannerBody("DescribeWorld") as Record<string, unknown>;
             assert.equal(JSON.stringify(body).includes("tok-before"), false, "dropped send never reaches the wire");
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -715,13 +825,13 @@ describe("owned hotplug pause (section 7)", () => {
         }
     });
 
-    it("sleep during the pause: pause survives the fence, wake recovers on a fresh config", async () => {
+    it("sleep during the pause: sleep clears the gate, wake recovers on a fresh config", async () => {
         const rig = await setup();
         try {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
 
             __firePrepareForSleep(true);
             await flushMicrotasks();
@@ -730,10 +840,16 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assertModalInvariant(rig, "sleep start flush");
             assert.equal(rig.state.sleeping, true);
-            assert.equal(rig.state.ownedHotplugPaused, true, "pause survives the sleep fence until a successful capture");
+            assert.equal(rig.state.hotplugPaused, false, "sleep clears the gate pause");
+            assert.equal(rig.state.hotplugGateTimerId, null, "sleep clears the gate timer");
             const settled = captures();
             await poke(rig);
             assert.equal(captures(), settled, "no capture while asleep");
+            const fetchesAsleep = configFetches();
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            assert.equal(rig.state.hotplugPaused, false, "monitor signal while asleep raises no gate");
+            assert.equal(configFetches(), fetchesAsleep, "monitor signal while asleep starts no fetch");
 
             const fetches = configFetches();
             __firePrepareForSleep(false);
@@ -771,13 +887,13 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             assert.equal(rig.arrP.mappedInhibitCount, 1);
 
             const notifyLost = (rig.state.client as unknown as { onSessionLost?: (reason: string) => void }).onSessionLost;
             notifyLost?.("planner-vanished");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true, "pause lifts only on a successful capture, never at the fence");
+            assert.equal(rig.state.hotplugPaused, true, "pause lifts only on a successful capture, never at the fence");
             assert.equal(rig.arrP.mappedInhibitCount, 0, "broker loss releases hidden windows at once");
             assert.equal(rig.arrD.mappedInhibitCount, 0);
             assertModalInvariant(rig, "broker loss release");
@@ -799,7 +915,7 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
 
             rig.ext.disable();
             assertModalInvariant(rig, "disable");
@@ -836,14 +952,14 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             await acceptCapture({ ready: false });
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true, "replayed reply fenced by the pause");
+            assert.equal(rig.state.hotplugPaused, true, "replayed reply fenced by the pause");
             assert.equal(rig.state.settingsGeneration, gen0, "no ambiguous retirement under the pause");
             assert.equal(rig.state.client?.bound, true, "session still bound after the fenced replay");
 
             completeFresh();
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -885,12 +1001,12 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assert.equal(captures(), settled, "fenced settings flight sends no capture");
             assert.equal(hasPendingCapture(), false);
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
 
             completeFresh();
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -908,7 +1024,7 @@ describe("owned hotplug pause (section 7)", () => {
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false, "mirrored rows cover the one logical monitor");
+            assert.equal(rig.state.hotplugPaused, false, "mirrored rows cover the one logical monitor");
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -928,7 +1044,7 @@ describe("owned hotplug pause (section 7)", () => {
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false, "disabled row ignored by the distinct cover");
+            assert.equal(rig.state.hotplugPaused, false, "disabled row ignored by the distinct cover");
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -948,7 +1064,7 @@ describe("owned hotplug pause (section 7)", () => {
             assertModalInvariant(rig, "zero displays displayconfig");
             await poke(rig);
             assert.equal(captures(), settled, "zero displays capture nothing");
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
         } finally {
             await teardown(rig);
         }
@@ -965,13 +1081,13 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             assert.equal(glueTimeout(5000)?.id, deadline.id, "pause does not re-arm a pending deadline");
 
             completeFresh();
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             assert.equal(glueTimeout(5000), null, "successful capture cancels the original deadline");
             await quiesce(rig);
         } finally {
@@ -1001,19 +1117,19 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assert.equal(win.mappedInhibitCount, 0, "hold released by its own timers during the pause");
             assertModalInvariant(rig, "newcomer timer fired");
-            assert.equal(rig.state.ownedHotplugPaused, true, "still paused: timers are not captures");
+            assert.equal(rig.state.hotplugPaused, true, "still paused: timers are not captures");
 
             completeFresh();
             await untilPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
         }
     });
 
-    it("DisplayConfig that never returns: capture stays flat indefinitely", async () => {
+    it("DisplayConfig that never returns in time: gate expiry retires once, debt preserved, then rebinds", async () => {
         const rig = await setup();
         try {
             fireMonitorsChanged();
@@ -1026,12 +1142,36 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assertModalInvariant(rig, "never-returns flush");
             assert.equal(captures(), settled, "no capture while the config never lands");
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
+
+            // The absolute gate bound: expiry retires (one fresh
+            // handshake owed) but the still-pending config keeps
+            // capture flat - no fetch or reset churn beyond the
+            // existing retirement path.
+            flushAllGlue();
+            await flushMicrotasks();
+            assertModalInvariant(rig, "gate expiry");
+            assert.equal(rig.state.hotplugPaused, false, "expiry clears the gate into the retire fallback");
+            assert.equal(captures(), settled, "pending config still fences capture after expiry");
 
             completeFresh();
-            await untilPending(rig);
+            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
+                await flushMicrotasks();
+                rig.display.modelShowPass();
+                __flushGlue();
+                await flushMicrotasks();
+                assertModalInvariant(rig, "rebind loop flush");
+                const bindPending = gjsFake.plannerCalls.some(
+                    (call) => call.method === "DiscoverWorld" && !call.completed,
+                );
+                if (bindPending) {
+                    await acceptPlannerBind();
+                }
+            }
+            assert.equal(hasPendingCapture(), true, "fallback rebind reaches a capture");
+            scopeFromPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -1044,7 +1184,7 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             assert.equal(rig.arrP.mappedInhibitCount, 1);
 
             assert.equal(__completeNextPlannerCall(new Error("call timed out"), "WaitWorldWake"), true, "pending WaitWorldWake");
@@ -1055,7 +1195,7 @@ describe("owned hotplug pause (section 7)", () => {
             // A transport failure is not a session fence: the
             // pause survives it (and the rebind it queues) until
             // a fresh config plus a successful capture.
-            assert.equal(rig.state.ownedHotplugPaused, true, "pause survives a transport failure");
+            assert.equal(rig.state.hotplugPaused, true, "pause survives a transport failure");
 
             completeFresh();
             for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
@@ -1074,7 +1214,7 @@ describe("owned hotplug pause (section 7)", () => {
             assert.equal(hasPendingCapture(), true, "recovery reaches a capture");
             scopeFromPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -1106,9 +1246,15 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             const deadline = glueTimeout(5000);
             assert.ok(deadline !== null, "pause armed the deadline");
+            const armedIds = new Set(
+                (gjsFake.glueQueue as unknown as Array<{ id: number; kind: string; interval: number }>)
+                    .filter((entry) => entry.kind === "timeout" && entry.interval === 5000)
+                    .map((entry) => entry.id),
+            );
+            assert.equal(armedIds.size, 2, "visibility deadline and gate timer both armed");
 
             // The in-flight settings publication answers with a
             // causal generation mismatch (the setup-error
@@ -1127,13 +1273,13 @@ describe("owned hotplug pause (section 7)", () => {
             await flushMicrotasks();
             assertModalInvariant(rig, "mismatch settled");
 
-            assert.equal(rig.state.ownedHotplugPaused, true, "mismatch under pause keeps the pause");
+            assert.equal(rig.state.hotplugPaused, true, "mismatch under pause keeps the pause");
             // The mismatch reset's own fence may release (its
             // session-lane reason), but no fence may leave a
             // NEW deadline pending: either the original timer
             // or none at all.
             const after = glueTimeout(5000);
-            assert.ok(after === null || after.id === deadline.id, "mismatch never extends the deadline");
+            assert.ok(after === null || armedIds.has(after.id), "mismatch never extends either deadline");
             assert.equal(
                 gjsFake.plannerCalls.some((call) => call.method === "DiscoverWorld" && !call.completed),
                 false,
@@ -1158,7 +1304,7 @@ describe("owned hotplug pause (section 7)", () => {
             assert.equal(hasPendingCapture(), true, "recovery reaches a capture");
             scopeFromPending(rig);
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -1178,7 +1324,7 @@ describe("owned hotplug pause (section 7)", () => {
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
-            assert.equal(rig.state.ownedHotplugPaused, true);
+            assert.equal(rig.state.hotplugPaused, true);
             await poke(rig);
             assert.equal(captures(), settled, "no capture while the primary change is unproved");
 
@@ -1190,7 +1336,7 @@ describe("owned hotplug pause (section 7)", () => {
             const after = pendingPlannerBody("DescribeWorld").report as { primary?: string };
             assert.equal(after.primary, "o-HDMI-1", "recovery report names the new primary");
             await answer(rig, []);
-            assert.equal(rig.state.ownedHotplugPaused, false);
+            assert.equal(rig.state.hotplugPaused, false);
             assert.equal(await quiesce(rig), settled + 1, "exact capture count to quiescence");
         } finally {
             await teardown(rig);

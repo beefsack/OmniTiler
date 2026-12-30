@@ -52,6 +52,7 @@ import { boundLogicalWorkspaceId, isProvedStaticSecondaryRow } from "./workspace
 import {
     buildLiveIndex,
     cancelCaptureWake,
+    clearHotplugGate,
     fenceLocalAuthority,
     readGnomeAppMenuState,
     requestBind,
@@ -704,6 +705,7 @@ export default class OmnitilerExtension extends Extension {
             unwireWindow(state, win);
         }
         cancelCaptureWake(state);
+        clearHotplugGate(state);
         cancelShowSettleWait(state);
         try {
             state.shortcutBinder?.dispose();
