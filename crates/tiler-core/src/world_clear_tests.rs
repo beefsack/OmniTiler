@@ -4266,3 +4266,393 @@ fn born_collision_toggle_maximize_retires_born_with_clear_superseded_and_no_remi
         None
     );
 }
+
+#[test]
+fn modal_directional_clear_binds_root_and_resumes_on_dialog_focus() {
+    // Maximized root P with its modal dialog D focused: a directional
+    // move naming D binds the clear on P (meta.focus stays D), and
+    // settlement resumes on proof while focus remains D instead of
+    // abandoning as baseline-non-subject.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let maximized = || WindowFact {
+        maximized: Some(true),
+        transient: Some(true),
+        ..fact("win-max", "out-a", 100)
+    };
+    let cleared = || WindowFact {
+        maximized: Some(false),
+        ..maximized()
+    };
+    let dialog = || {
+        let mut dlg = float_fact("win-dlg", "out-a", 300, 100);
+        dlg.modal = Some(true);
+        dlg.owner = Some(WindowId("win-max".to_owned()));
+        dlg
+    };
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![maximized(), dialog()],
+            None,
+            None,
+        ),
+    );
+    let (reply, settlements) = accepted_with_settlements(
+        &mut engine,
+        &report_full(
+            2,
+            2,
+            vec![screen("out-a", 0)],
+            vec![maximized(), dialog()],
+            Vec::new(),
+            "win-dlg",
+            Some(13),
+            Some(WorldCommand::MoveDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+                direction: crate::directional::Direction::Right,
+                same_axis: crate::directional::SameAxisMove::default(),
+            }),
+        ),
+    );
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(
+        outcome_str(&settlements[0].disposition),
+        Some("move-maximize-clear"),
+        "maximized root mints the clear; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(retained_clears(&engine).len(), 1, "one binding");
+    assert_eq!(
+        retained_clears(&engine)[0].focus,
+        "win-dlg",
+        "baseline focus is the commanded dialog"
+    );
+    assert_eq!(
+        clear_op(desire(&reply, "win-max")).as_deref(),
+        Some("op-13"),
+        "clear desire publishes on the root"
+    );
+    let reply = accepted(
+        &mut engine,
+        &report_clears(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![cleared(), dialog()],
+            "win-dlg",
+            vec![clear_attempt(
+                "op-13",
+                "win-max",
+                crate::world_report::FrameSetter::Accepted,
+                Some(true),
+                Some(false),
+            )],
+        ),
+    );
+    assert!(
+        retained_clears(&engine).is_empty(),
+        "proof consumes the binding exactly once"
+    );
+    assert!(
+        reply.operation_settled.iter().any(|event| {
+            event.operation_id == "op-13"
+                && event.window.0 == "win-max"
+                && event.outcome == crate::world_report::OperationOutcome::ClearContinuedFloat
+        }),
+        "dialog focus does not abandon; the float resume continues, got {:?}",
+        reply.operation_settled
+    );
+    assert_eq!(engine.world.settlement.retained_floats.len(), 1);
+    assert_eq!(
+        engine.world.settlement.retained_floats[0].window.0, "win-max",
+        "resume places the root"
+    );
+}
+
+#[test]
+fn modal_directional_pending_clear_supersession_scoped() {
+    // Only the two directional variants supersede a root-keyed pending
+    // clear when naming its dialog. A dialog-named Focus acts on the
+    // dialog itself and must leave the root's deferred intent intact;
+    // a dialog-named MoveDirectional still supersedes (and re-mints).
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let maximized = || WindowFact {
+        maximized: Some(true),
+        transient: Some(true),
+        ..fact("win-max", "out-a", 100)
+    };
+    let dialog = || {
+        let mut dlg = float_fact("win-dlg", "out-a", 300, 100);
+        dlg.modal = Some(true);
+        dlg.owner = Some(WindowId("win-max".to_owned()));
+        dlg
+    };
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![maximized(), dialog()],
+            None,
+            None,
+        ),
+    );
+    let _bound = accepted_with_settlements(
+        &mut engine,
+        &report_full(
+            2,
+            2,
+            vec![screen("out-a", 0)],
+            vec![maximized(), dialog()],
+            Vec::new(),
+            "win-dlg",
+            Some(13),
+            Some(WorldCommand::MoveDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+                direction: crate::directional::Direction::Right,
+                same_axis: crate::directional::SameAxisMove::default(),
+            }),
+        ),
+    );
+    assert_eq!(retained_clears(&engine).len(), 1, "clear bound on the root");
+    let reply = accepted(
+        &mut engine,
+        &report_full(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![maximized(), dialog()],
+            Vec::new(),
+            "win-dlg",
+            Some(14),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+            }),
+        ),
+    );
+    assert_eq!(
+        retained_clears(&engine).len(),
+        1,
+        "dialog-named Focus must not supersede the root binding"
+    );
+    assert!(
+        !reply.operation_settled.iter().any(|event| {
+            event.operation_id == "op-13"
+                && event.outcome == crate::world_report::OperationOutcome::ClearSuperseded
+        }),
+        "no supersession event for the dialog-named Focus; got {:?}",
+        reply.operation_settled
+    );
+    let reply = accepted(
+        &mut engine,
+        &report_full(
+            4,
+            4,
+            vec![screen("out-a", 0)],
+            vec![maximized(), dialog()],
+            Vec::new(),
+            "win-dlg",
+            Some(15),
+            Some(WorldCommand::MoveDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+                direction: crate::directional::Direction::Right,
+                same_axis: crate::directional::SameAxisMove::default(),
+            }),
+        ),
+    );
+    assert!(
+        reply.operation_settled.iter().any(|event| {
+            event.operation_id == "op-13"
+                && event.window.0 == "win-max"
+                && event.outcome == crate::world_report::OperationOutcome::ClearSuperseded
+        }),
+        "dialog-named MoveDirectional supersedes the root binding; got {:?}",
+        reply.operation_settled
+    );
+    assert_eq!(
+        retained_clears(&engine)[0].operation_id,
+        "op-15",
+        "the fresh directional move re-mints under its own op"
+    );
+}
+
+#[test]
+fn modal_directional_tiled_clear_resumes_on_dialog_focus() {
+    // Tiled counterpart of `modal_directional_clear_binds_root_and_
+    // resumes_on_dialog_focus`: maximized tiled root P with tiled
+    // neighbour B and its modal dialog D focused. A directional move
+    // naming D binds the clear on the root P (not D, not the float
+    // route), and the commandless proof resumes the original move
+    // tiled-as-tiled - P and B swap slots - while D remains the
+    // observed focus throughout and no reply requests focus on P.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let maximized = || WindowFact {
+        maximized: Some(true),
+        ..fact("win-max", "out-a", 0)
+    };
+    let cleared = || WindowFact {
+        maximized: Some(false),
+        ..maximized()
+    };
+    let neighbor = || fact("win-b", "out-a", 100);
+    let dialog = || {
+        let mut dlg = float_fact("win-dlg", "out-a", 300, 100);
+        dlg.modal = Some(true);
+        dlg.owner = Some(WindowId("win-max".to_owned()));
+        dlg
+    };
+    let focus_target = |reply: &crate::world_report::WorldReplyV4| {
+        reply.focus_request.as_ref().map(|req| {
+            req.target
+                .window_id()
+                .expect("window focus target")
+                .0
+                .clone()
+        })
+    };
+    let baseline = accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            vec![screen("out-a", 0)],
+            vec![maximized(), neighbor(), dialog()],
+            None,
+            None,
+        ),
+    );
+    let (before_root, before_neighbor) = (
+        desire(&baseline, "win-max")
+            .allocation
+            .expect("root has a tiled slot before the move"),
+        desire(&baseline, "win-b")
+            .allocation
+            .expect("neighbor has a tiled slot before the move"),
+    );
+    assert_ne!(
+        before_root.x, before_neighbor.x,
+        "baseline slots are distinct: root {before_root:?} neighbor {before_neighbor:?}"
+    );
+    // Move the root toward its neighbor's slot, whichever side the
+    // admission layout placed it on.
+    let direction = if before_root.x < before_neighbor.x {
+        crate::directional::Direction::Right
+    } else {
+        crate::directional::Direction::Left
+    };
+    let (reply, settlements) = accepted_with_settlements(
+        &mut engine,
+        &report_full(
+            2,
+            2,
+            vec![screen("out-a", 0)],
+            vec![maximized(), neighbor(), dialog()],
+            Vec::new(),
+            "win-dlg",
+            Some(13),
+            Some(WorldCommand::MoveDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+                direction,
+                same_axis: crate::directional::SameAxisMove::SwapWithNeighbor,
+            }),
+        ),
+    );
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(
+        outcome_str(&settlements[0].disposition),
+        Some("move-maximize-clear"),
+        "maximized root mints the clear; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(retained_clears(&engine).len(), 1, "one binding");
+    assert!(
+        engine.world.settlement.retained_states.contains_key(&(
+            WindowId("win-max".to_owned()),
+            crate::world_report::StateProperty::Maximized
+        )),
+        "clear binds on the root P, not the dialog D"
+    );
+    assert!(
+        !retained_clears(&engine)[0].float_route,
+        "tiled root takes the tiled route, not the float route"
+    );
+    assert_eq!(
+        retained_clears(&engine)[0].focus,
+        "win-dlg",
+        "baseline focus is the commanded dialog"
+    );
+    assert_eq!(
+        clear_op(desire(&reply, "win-max")).as_deref(),
+        Some("op-13"),
+        "clear desire publishes on the root"
+    );
+    assert_eq!(
+        clear_op(desire(&reply, "win-dlg")),
+        None,
+        "no clear desire publishes on the dialog"
+    );
+    assert_ne!(
+        focus_target(&reply).as_deref(),
+        Some("win-max"),
+        "minting the clear must not request focus on the root while D is focused"
+    );
+    let reply = accepted(
+        &mut engine,
+        &report_clears(
+            3,
+            3,
+            vec![screen("out-a", 0)],
+            vec![cleared(), neighbor(), dialog()],
+            "win-dlg",
+            vec![clear_attempt(
+                "op-13",
+                "win-max",
+                crate::world_report::FrameSetter::Accepted,
+                Some(true),
+                Some(false),
+            )],
+        ),
+    );
+    assert!(
+        retained_clears(&engine).is_empty(),
+        "proof consumes the binding exactly once"
+    );
+    assert!(
+        reply.operation_settled.iter().any(|event| {
+            event.operation_id == "op-13"
+                && event.window.0 == "win-max"
+                && event.outcome == crate::world_report::OperationOutcome::ClearContinuedTiled
+        }),
+        "dialog focus does not abandon; the tiled resume continues, got {:?}",
+        reply.operation_settled
+    );
+    assert!(
+        engine.world.settlement.retained_floats.is_empty(),
+        "tiled resume retains no float placement"
+    );
+    let (after_root, after_neighbor) = (
+        desire(&reply, "win-max")
+            .allocation
+            .expect("root keeps a tiled slot after continuation"),
+        desire(&reply, "win-b")
+            .allocation
+            .expect("neighbor keeps a tiled slot after continuation"),
+    );
+    assert!(
+        after_root.x != before_root.x && after_neighbor.x != before_neighbor.x,
+        "tiled continuation moves both slots: root {before_root:?}->{after_root:?} neighbor {before_neighbor:?}->{after_neighbor:?}"
+    );
+    assert!(
+        (after_root.x > after_neighbor.x) != (before_root.x > before_neighbor.x),
+        "tiled continuation swaps P past its neighbor: root {before_root:?}->{after_root:?} neighbor {before_neighbor:?}->{after_neighbor:?}"
+    );
+    assert_ne!(
+        focus_target(&reply).as_deref(),
+        Some("win-max"),
+        "tiled continuation must not request focus on the root while D remains observed focused"
+    );
+}

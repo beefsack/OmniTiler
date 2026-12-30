@@ -41,6 +41,83 @@ type PairOperationInputs = (
 );
 
 impl WorldTransaction<'_> {
+    /// Transient-root subject: a strict known-modal dialog's root, the
+    /// window itself otherwise, `None` on a broken chain (refuse).
+    pub(crate) fn transient_subject(&self, window: &WindowId) -> Option<WindowId> {
+        match self.transient_root(window) {
+            crate::world_members::TransientRoot::Root(root) => Some(root),
+            crate::world_members::TransientRoot::NotTransient => Some(window.clone()),
+            crate::world_members::TransientRoot::Broken => None,
+        }
+    }
+
+    /// The root represents its dialog in tile navigation and tile recency.
+    /// A newer batch focus must win over the staged dialog.
+    pub(crate) fn modal_subject_focus(
+        &self,
+        observed: &WindowId,
+        subject: &WindowId,
+    ) -> Result<WindowId, CommandApplied> {
+        if observed == subject {
+            return Ok(observed.clone());
+        }
+        let global;
+        let candidate = if observed.0.is_empty() {
+            global = WindowId(self.world.staged.observation.focused_global.clone());
+            &global
+        } else {
+            observed
+        };
+        let roots_to_subject = matches!(
+            self.transient_root(candidate),
+            crate::world_members::TransientRoot::Root(root) if &root == subject
+        );
+        if !roots_to_subject {
+            return Ok(observed.clone());
+        }
+        if !self.world.focus.batch_command_focus.is_empty()
+            && !self
+                .world
+                .focus
+                .logical_focus_cursor
+                .as_ref()
+                .is_some_and(|focus| {
+                    focus == candidate
+                        || focus == subject
+                        || matches!(
+                            self.transient_root(focus),
+                            crate::world_members::TransientRoot::Root(root) if &root == subject
+                        )
+                })
+        {
+            return Err(CommandApplied::Rejected {
+                kind: RefusalKind::FocusMismatch.as_str(),
+                message: RefusalKind::FocusMismatch.message(),
+            });
+        }
+        Ok(subject.clone())
+    }
+
+    // Remembering the root as a tile must not count as moving focus to it.
+    fn reconcile_modal_root_batch_base(&mut self, root: &WindowId) {
+        if self.world.focus.batch_command_focus.contains(root) {
+            return;
+        }
+        for (key, base) in &mut self.world.focus.batch_base_focus {
+            if base.as_ref() != Some(root)
+                && self
+                    .world
+                    .layout
+                    .focus_leaf(key)
+                    .and_then(|leaf| self.world.layout.window_for_leaf(key, leaf))
+                    .as_ref()
+                    == Some(root)
+            {
+                *base = Some(root.clone());
+            }
+        }
+    }
+
     /// Effective operation focus for one internal command: the session's
     /// post-previous-command focus when a prior batch command established
     /// it (a session value change since the batch baseline snapshot, or
@@ -222,6 +299,19 @@ impl WorldTransaction<'_> {
             self.note_command(command_seq);
             return CommandApplied::NoEffect;
         }
+        // Modal dialog acts as its root; broken chain refuses stale.
+        let Some(resolved) = self.transient_subject(window) else {
+            self.world.command_result = Some(CommandResult::Directional {
+                outcome: DirectionalOutcome::FocusFloatRefusedStale,
+                target: Some(window.clone()),
+                rect: None,
+                cause: Some("unknown-window".to_owned()),
+            });
+            self.note_command(command_seq);
+            return CommandApplied::NoEffect;
+        };
+        let modal_swapped = resolved != *window;
+        let window = &resolved;
         let Some(source_row) = by_id.get(window) else {
             self.world.command_result = Some(CommandResult::Directional {
                 outcome: DirectionalOutcome::FocusFloatRefusedStale,
@@ -466,13 +556,16 @@ impl WorldTransaction<'_> {
             {
                 let local = self.run_local_focus_typed(command_seq, window, direction, held_scopes);
                 if matches!(local, CommandApplied::Effect(_)) {
+                    if modal_swapped {
+                        self.reconcile_modal_root_batch_base(window);
+                    }
                     return local;
                 }
             }
             // The cross path carries the float origin exactly when the
             // subject floats (only fullscreen/maximized floats reach here;
             // the lattice above returns for every other float).
-            return self.run_pair_focus_typed(
+            let applied = self.run_pair_focus_typed(
                 command_seq,
                 window,
                 direction,
@@ -480,6 +573,10 @@ impl WorldTransaction<'_> {
                 by_id,
                 held_scopes,
             );
+            if modal_swapped && matches!(applied, CommandApplied::Effect(_)) {
+                self.reconcile_modal_root_batch_base(window);
+            }
+            return applied;
         }
         // A fullscreen or maximized float with no adjacent output retains
         // with no staging, like a lattice miss. Tiled subjects (fullscreen,
@@ -495,7 +592,11 @@ impl WorldTransaction<'_> {
             self.note_command(command_seq);
             return CommandApplied::NoEffect;
         }
-        self.run_local_focus_typed(command_seq, window, direction, held_scopes)
+        let applied = self.run_local_focus_typed(command_seq, window, direction, held_scopes);
+        if modal_swapped && matches!(applied, CommandApplied::Effect(_)) {
+            self.reconcile_modal_root_batch_base(window);
+        }
+        applied
     }
 
     /// Direction-only focus with no focused window (empty window): start
@@ -670,6 +771,23 @@ impl WorldTransaction<'_> {
             DirectionalOutcome, DirectionalVerdict, early_verdict, effective_domain,
             float_half_snap_rect, half_snap_constraints_ok,
         };
+        // Hidden or broken-chain dialog refuses stale; commanded kept
+        // for the focus effect.
+        let commanded = window.clone();
+        let resolved = (!self.staged_hidden(window))
+            .then(|| self.transient_subject(window))
+            .flatten();
+        let Some(resolved) = resolved else {
+            self.world.command_result = Some(CommandResult::Directional {
+                outcome: DirectionalOutcome::MoveFloatRefusedStale,
+                target: Some(commanded),
+                rect: None,
+                cause: Some("unknown-window".to_owned()),
+            });
+            self.note_command(command_seq);
+            return CommandApplied::NoEffect;
+        };
+        let window = &resolved;
         let Some(source_row) = by_id.get(window) else {
             self.world.command_result = Some(CommandResult::Directional {
                 outcome: DirectionalOutcome::MoveFloatRefusedStale,
@@ -1021,13 +1139,21 @@ impl WorldTransaction<'_> {
         } else {
             self.run_local_move_typed(command_seq, window, direction, same_axis, held_scopes)
         };
+        if *window != commanded
+            && matches!(
+                applied,
+                CommandApplied::NoEffect | CommandApplied::Effect(_)
+            )
+        {
+            self.reconcile_modal_root_batch_base(window);
+        }
         if composed_overlay && matches!(applied, CommandApplied::Rejected { .. }) {
             self.world.runtime.composed_maximized.insert(window.clone());
         }
         match applied {
             CommandApplied::NoEffect => CommandApplied::Effect(OneShotEffect::explicit_focus(
                 command_seq,
-                window.clone(),
+                commanded,
                 self.world.state_revision + 1,
             )),
             CommandApplied::Effect(_)

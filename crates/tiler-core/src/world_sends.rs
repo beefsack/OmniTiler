@@ -310,22 +310,13 @@ impl WorldTransaction<'_> {
         self.world.focus.logical_focus_cursor = Some(window.clone());
         true
     }
-    /// Send subject for the four window-send commands (contract
-    /// amendment 2026-12-24): on a non-host-owned host, a modal dialog
-    /// whose chain resolves to a root sends that root instead; every
-    /// other window sends itself. A broken chain (cycle, or a held,
-    /// excluded, or unmanaged owner) resolves to no movable root:
-    /// `None`, and the send is refused so neither window moves.
-    /// Host-owned hosts never swap.
+    /// Send subject: transient root via [`Self::transient_subject`],
+    /// except host-owned hosts never swap.
     pub(crate) fn send_subject(&self, window: &WindowId) -> Option<WindowId> {
         if self.connection.host_owned_workspace_domains() {
             return Some(window.clone());
         }
-        match self.transient_root(window) {
-            crate::world_members::TransientRoot::Root(root) => Some(root),
-            crate::world_members::TransientRoot::NotTransient => Some(window.clone()),
-            crate::world_members::TransientRoot::Broken => None,
-        }
+        self.transient_subject(window)
     }
 
     /// Shared window-send path for [`WorldCommand::Send`],
@@ -1259,23 +1250,13 @@ impl WorldTransaction<'_> {
         if observed_focus.0.is_empty() {
             return Err(("absent-focus", "no focused window is observed"));
         }
-        // Modal-dialog focus exception (contract amendment
-        // 2026-12-24): sending a modal dialog swaps the subject to
-        // its root at dispatch, so the focused dialog is the only
-        // focus mismatch allowed here - and only when its chain
-        // resolves to exactly the window being sent. The pair
-        // operation then sees the root as its observed focus.
-        let observed_focus = if !self.connection.host_owned_workspace_domains()
-            && observed_focus != *window
-            && matches!(
-                self.transient_root(&observed_focus),
-                crate::world_members::TransientRoot::Root(root) if root == *window
-            ) {
-            window.clone()
-        } else {
-            observed_focus
-        };
-        if window != &observed_focus {
+        // A still-focused modal dialog authorises sending its root.
+        if window != &observed_focus
+            && (self.connection.host_owned_workspace_domains()
+                || !self
+                    .modal_subject_focus(&observed_focus, window)
+                    .is_ok_and(|focus| &focus == window))
+        {
             return Err((
                 RefusalKind::FocusMismatch.as_str(),
                 "the moved window is not the focused window",
@@ -1289,7 +1270,7 @@ impl WorldTransaction<'_> {
             target_domain: &inset_target,
             source_outer_gap,
             target_outer_gap: None,
-            observed_focus: &observed_focus,
+            observed_focus: window,
             observed: &combined,
             closed: &[],
         };

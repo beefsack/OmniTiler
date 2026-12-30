@@ -131,6 +131,65 @@ transient (no dialog flag) is a different fixture and is not claimed.
 - Then Ours Windows: same shared send subject; native outcome TBD.
 - Variant hook: modal-dialog send coupling and follow focus.
 
+#### R-SPC-01 directional variant: directional focus/move from a focused modal dialog
+
+- Given: as R-SPC-01, but modal dialog D for tiled parent P is mapped
+  and focused on a single output. P has tiled neighbour N to its
+  right; there are no other floating windows.
+- When: directional focus right once; fresh repeat with directional
+  move right.
+- Observe: whether focus reaches N or stays on D; whether the move
+  rearranges P in the tiling, moves D alone, or refuses, and which
+  window ends focused.
+- Then COSMIC (`epoch-1.11.0`): focus stays on D. For a non-tiled
+  focused element, `next_focus` searches only the sticky and floating
+  layers (tiled P is not a candidate), so with no other float it
+  returns `None`; the modal redirect to the deepest modal descendant
+  is never engaged because no tiled target is produced
+  (`src/shell/mod.rs:4244-4373`). Move acts on D alone through the
+  floating layer first, with the tiling layer only as the `or_else`
+  fallback: D snaps, quarter-tiles, maximizes, or moves further.
+  P is not rearranged
+  (`src/shell/mod.rs:4376-4420`; `src/shell/layout/floating/mod.rs:1171-1338`).
+- Then Hyprland/Dwindle (`v0.57.2`): focus stays on D. The query sets
+  `floatingPreference` from the focused window and, for an explicit
+  direction, skips every non-floating, non-fullscreen candidate, so
+  tiled P is excluded and no leader is found with no other float
+  (`src/desktop/state/WindowQuery.cpp:41-46,209-256`). Move
+  acts on D alone: the default floating algorithm snaps D to the
+  work-area edge in that direction, leaving P and D's floating
+  status untouched
+  (`src/layout/algorithm/floating/default/DefaultFloatingAlgorithm.cpp:247-264`).
+- Then bspwm: TBD; no source audit of this leg.
+- Then i3 (`4.25.1`): focus stays on D. From a floating container,
+  left/right selects the previous/next floating container (wrapping,
+  here to D itself as the sole float) and up/down returns `NULL`;
+  tiled P is never reached (`src/tree.c:528-546`). Move acts on D
+  alone: the floating branch repositions D's frame by the amount
+  (or percentage) and never calls `tree_move`, so P is not swapped
+  or rearranged (`src/commands.c:1562-1582`).
+- Then xmonad/Tall+Navigation2D: TBD; no source audit of this leg.
+- Then sway (`1.12`): focus stays on D. From a floating container,
+  `node_get_in_direction_floating` searches only the workspace's
+  floating list, so with no other float it returns `NULL` and
+  `seat_set_focus` is not called; tiled P is not considered
+  (`sway/commands/focus.c:226-257,458-460`). Move acts on D alone:
+  the floating branch moves D's pending position by the amount and
+  returns before the tiling `container_move_in_direction` path, so
+  P is not swapped or rearranged (`sway/commands/move.c:688-710`).
+- Then qtile/Columns: TBD; no source audit of this leg.
+- Then awesome/tile: TBD; no source audit of this leg.
+- Then niri: TBD; no source audit of this leg.
+- Then PaperWM: TBD; no source audit of this leg.
+- Then karousel/Lazy: TBD; no source audit of this leg.
+- Then paneru: TBD; no source audit of this leg.
+- Then Ours KDE: shared core uses P as the directional subject when
+  the adapter supplies D's modal status and owner. Focus selects N;
+  move rearranges P and retains focus on D. Native outcome TBD.
+- Then Ours Windows: owned dialogs are excluded before planning, so
+  this shared rule cannot take effect for D. Native outcome TBD.
+- Variant hook: directional focus/move fence and subject from a focused modal float.
+
 ### R-SPC-02: open a typed splash window; fresh utility variant
 
 - Given (tree profiles): `H[A*]`, no custom rules. U typed splash;

@@ -2675,3 +2675,71 @@ fn rapid_input_numbered_two_three_four_lands_on_fourth_desktop() {
         settled.transfers
     );
 }
+
+#[test]
+fn rapid_input_modal_move_stale_global_does_not_override_prior_batch_focus() {
+    // Blocker 3 (cross-domain batch): the capture's stale global focus is
+    // the modal dialog win-dlg, homed on out-b but owned by win-p on
+    // out-a (split home). win-x is the other tiled leaf on out-a. The
+    // batch first focuses win-c on out-b; that established in-batch
+    // focus must win over the immutable pre-batch global, so the later
+    // explicit modal move refuses instead of remapping to win-p, moving
+    // it right past win-x and pulling focus back to the dialog.
+    let mut engine = engine();
+    let modal_dlg = |window: &str, output: &str, x: i32, owner: &str| {
+        let mut dlg = fact(window, output, x);
+        dlg.transient = Some(true);
+        dlg.modal = Some(true);
+        dlg.owner = Some(WindowId(owner.to_owned()));
+        dlg
+    };
+    let roster = || {
+        vec![
+            fact("win-p", "out-a", 0),
+            fact("win-x", "out-a", 100),
+            fact("win-c", "out-b", 800),
+            modal_dlg("win-dlg", "out-b", 900, "win-p"),
+        ]
+    };
+    let capture = |seq: u64| {
+        let mut report = observe(seq, roster(), "win-dlg");
+        report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        report
+    };
+    let (boot, _) = run_batched(&mut engine, &capture(1), &[]);
+    assert_admitted_left_right(&boot, "win-p", "win-x");
+    let explicit_move = WorldCommand::MoveDirectional {
+        window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+        direction: crate::directional::Direction::Right,
+        same_axis: SameAxisMove::SwapWithNeighbor,
+    };
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &capture(2),
+        &[
+            BatchedCommand::new(1, focus_cmd("win-c")),
+            BatchedCommand::new(2, explicit_move),
+        ],
+    );
+    assert_ready_settlement(&settlements[0]);
+    assert!(
+        has_focus_effect(&reply, "win-c"),
+        "prior in-batch Focus(win-c) must retain focus; got {:?}",
+        reply.focus_request
+    );
+    assert!(
+        !has_focus_effect(&reply, "win-dlg"),
+        "stale global must not steal focus back to the dialog; got {:?}",
+        reply.focus_request
+    );
+    let (px, xx) = assert_admitted_left_right(&reply, "win-p", "win-x");
+    assert!(
+        px < xx,
+        "modal root win-p must not move right past win-x on out-a; got win-p x={px} win-x x={xx}; rows={:?}",
+        reply
+            .windows
+            .iter()
+            .map(|row| (row.lifetime.0.clone(), row.allocation, row.effective_frame))
+            .collect::<Vec<_>>()
+    );
+}

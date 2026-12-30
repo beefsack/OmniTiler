@@ -215,8 +215,23 @@ impl WorldTransaction<'_> {
         // same-window intent): old bindings supersede before continuation,
         // but correlated evidence still stages above. Consumed/replayed
         // commands never supersede.
+        // Only directional variants swap a named dialog to its root;
+        // others keep the plain same-window rule.
+        let directional_named: Option<&crate::directional::WindowId> = match current_command {
+            Some(WorldCommand::FocusDirectional {
+                window: crate::world_report::FocusDirectionalSubject::Window(named),
+                ..
+            }) => Some(named),
+            Some(WorldCommand::MoveDirectional {
+                window: crate::directional::WindowSubject::Window(named),
+                ..
+            }) => Some(named),
+            _ => None,
+        };
         let supersede_window: Option<crate::directional::WindowId> = if consumed {
             None
+        } else if let Some(named) = directional_named {
+            self.transient_subject(named)
         } else {
             current_command.and_then(crate::world_operations::command_window)
         };
@@ -386,6 +401,12 @@ impl WorldTransaction<'_> {
             // later under a focus that was never its subject.
             let current_focus = self.world.staged.observation.focused_global.as_str();
             let original_focus = retained.focus.as_str();
+            // Focus on the bound window's dialog counts as subject focus.
+            let modal_focus_names_subject = current_focus != window.0
+                && matches!(
+                    self.transient_root(&crate::directional::WindowId(current_focus.to_owned())),
+                    crate::world_members::TransientRoot::Root(root) if root == window
+                );
             if current_focus.is_empty() {
                 if original_focus.is_empty() {
                     // Unknown baseline plus unknown current: no
@@ -409,7 +430,7 @@ impl WorldTransaction<'_> {
                 // intent must not survive known wrong focus to resume
                 // later. Only the exact bound subject permits
                 // continuation with accepted proof.
-                if current_focus != window.0 {
+                if current_focus != window.0 && !modal_focus_names_subject {
                     self.emit_operation(
                         retained.operation_id.clone(),
                         window.clone(),
@@ -428,7 +449,7 @@ impl WorldTransaction<'_> {
                     );
                     continue;
                 }
-                if current_focus != window.0 {
+                if current_focus != window.0 && !modal_focus_names_subject {
                     self.emit_operation(
                         retained.operation_id.clone(),
                         window.clone(),

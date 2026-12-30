@@ -6285,3 +6285,1561 @@ fn batch_empty_click_selection_static_secondary_impl(clear_capable: bool) {
         "the static secondary is latched active"
     );
 }
+
+fn modal_dlg(window: &str, output: &str, x: i32, owner: &str) -> WindowFact {
+    let mut dlg = fact(window, output, x);
+    dlg.transient = Some(true);
+    dlg.modal = Some(true);
+    dlg.owner = Some(WindowId(owner.to_owned()));
+    dlg
+}
+
+fn float_root(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut root = fact(window, output, x);
+    root.transient = Some(true);
+    root.rect = Some(crate::world_v4_support_tests::rect(x, 0, 200, 200));
+    root
+}
+
+fn float_peer(window: &str, output: &str, x: i32) -> WindowFact {
+    let mut peer = fact(window, output, x);
+    peer.transient = Some(true);
+    peer.rect = Some(crate::world_v4_support_tests::rect(x, 0, 200, 200));
+    peer
+}
+
+fn modal_focus_dir_cmd(window: &str) -> WorldCommand {
+    WorldCommand::FocusDirectional {
+        window: crate::world_report::FocusDirectionalSubject::Window(WindowId(window.to_owned())),
+        direction: crate::directional::Direction::Right,
+    }
+}
+
+fn modal_move_dir_cmd(window: &str) -> WorldCommand {
+    WorldCommand::MoveDirectional {
+        window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
+        direction: crate::directional::Direction::Right,
+        same_axis: SameAxisMove::SwapWithNeighbor,
+    }
+}
+
+fn modal_move_dir_left_cmd(window: &str) -> WorldCommand {
+    WorldCommand::MoveDirectional {
+        window: crate::directional::WindowSubject::Window(WindowId(window.to_owned())),
+        direction: crate::directional::Direction::Left,
+        same_axis: SameAxisMove::SwapWithNeighbor,
+    }
+}
+
+fn focus_target_id(reply: &WorldReplyV4) -> Option<String> {
+    reply.focus_request.as_ref().map(|req| {
+        req.target
+            .window_id()
+            .expect("window focus target")
+            .0
+            .clone()
+    })
+}
+
+fn directional_outcome(
+    disposition: &CommandDisposition,
+) -> Option<crate::world_directional::DirectionalOutcome> {
+    match disposition {
+        CommandDisposition::Executed(Some(CommandResult::Directional { outcome, .. })) => {
+            Some(*outcome)
+        }
+        _ => None,
+    }
+}
+
+fn boot_modal(
+    engine: &mut WorldEngine,
+    roster: Vec<WindowFact>,
+    focused: &str,
+) -> (WorldReplyV4, Vec<BatchDisposition>) {
+    run_batched(engine, &observe(1, roster.clone(), focused), &[])
+}
+
+#[test]
+fn modal_directional_focus_tiled_local_from_dialog() {
+    let roster = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        modal_dlg("win-dlg", "out-a", 200, "win-a"),
+    ];
+    for command in [modal_focus_dir_cmd("win-dlg"), implicit_focus_dir("right")] {
+        let mut engine = engine();
+        let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+        let (reply, settlements) = run_batched(
+            &mut engine,
+            &observe(2, roster.clone(), "win-dlg"),
+            &[BatchedCommand::new(1, command)],
+        );
+        assert_not_rejected(&settlements[0].disposition, "modal directional focus");
+        assert_eq!(focus_target_id(&reply), Some("win-b".to_owned()));
+    }
+}
+
+#[test]
+fn modal_directional_focus_nested_chain() {
+    let mut engine = engine();
+    let roster = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        modal_dlg("win-mid", "out-a", 200, "win-a"),
+        modal_dlg("win-dlg", "out-a", 300, "win-mid"),
+    ];
+    let boot_reply = boot_modal(&mut engine, roster.clone(), "win-dlg").0;
+    let (a_before, b_before) = (
+        modal_frame(&boot_reply, "win-a"),
+        modal_frame(&boot_reply, "win-b"),
+    );
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "nested modal focus");
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-b".to_owned()),
+        "nested dialog resolves through the chain to win-a"
+    );
+    assert_eq!(
+        modal_frame(&reply, "win-a"),
+        a_before,
+        "focus does not reseat the root tile"
+    );
+    assert_eq!(
+        modal_frame(&reply, "win-b"),
+        b_before,
+        "focus does not reseat the target tile"
+    );
+}
+
+#[test]
+fn modal_directional_move_nested_chain_preserves_dialog_focus() {
+    let mut engine = engine();
+    let roster = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        modal_dlg("win-mid", "out-a", 200, "win-a"),
+        modal_dlg("win-dlg", "out-a", 300, "win-mid"),
+    ];
+    let boot_reply = boot_modal(&mut engine, roster.clone(), "win-dlg").0;
+    let (a_before, b_before) = (
+        modal_frame(&boot_reply, "win-a"),
+        modal_frame(&boot_reply, "win-b"),
+    );
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "nested modal move");
+    assert_eq!(focus_target_id(&reply), Some("win-dlg".to_owned()));
+    let (a_after, b_after) = (modal_frame(&reply, "win-a"), modal_frame(&reply, "win-b"));
+    let flipped = if a_before.x != b_before.x {
+        (a_after.x - b_after.x).signum() != (a_before.x - b_before.x).signum()
+    } else {
+        (a_after.y - b_after.y).signum() != (a_before.y - b_before.y).signum()
+    };
+    assert!(
+        flipped,
+        "nested move swaps win-a and win-b places: before a={a_before:?} b={b_before:?}, after a={a_after:?} b={b_after:?}"
+    );
+}
+
+#[test]
+fn modal_directional_broken_chain_refuses_without_focus() {
+    let mut engine = engine();
+    let roster = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        modal_dlg("win-dlg", "out-a", 200, "ghost-owner"),
+    ];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[
+            BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg")),
+            BatchedCommand::new(2, modal_move_dir_cmd("win-dlg")),
+        ],
+    );
+    assert_eq!(
+        directional_outcome(&settlements[0].disposition),
+        Some(crate::world_directional::DirectionalOutcome::FocusFloatRefusedStale),
+        "broken chain focus refuses stale; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(
+        directional_outcome(&settlements[1].disposition),
+        Some(crate::world_directional::DirectionalOutcome::MoveFloatRefusedStale),
+        "broken chain move refuses stale; got {:?}",
+        settlements[1].disposition
+    );
+    assert_eq!(
+        focus_target_id(&reply),
+        None,
+        "neither dialog nor absent owner takes focus"
+    );
+}
+
+#[test]
+fn modal_directional_held_owner_refuses_without_focus() {
+    let mut engine = engine();
+    let roster = || {
+        vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-a", 100),
+            modal_dlg("win-dlg", "out-a", 200, "win-a"),
+        ]
+    };
+    let _boot = boot_modal(&mut engine, roster(), "win-dlg");
+    let mut held = observe(
+        2,
+        vec![
+            fact("win-b", "out-a", 100),
+            modal_dlg("win-dlg", "out-a", 200, "win-a"),
+        ],
+        "win-dlg",
+    );
+    held.held_windows = vec![HeldWindowRow {
+        window: WindowId("win-a".to_owned()),
+        ordinal: 0,
+        output: None,
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::InvalidFact,
+    }];
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &held,
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_eq!(
+        directional_outcome(&settlements[0].disposition),
+        Some(crate::world_directional::DirectionalOutcome::FocusFloatRefusedStale),
+        "held owner breaks the chain and refuses stale; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(focus_target_id(&reply), None);
+}
+
+#[test]
+fn modal_directional_hidden_root_refuses_without_focus() {
+    let mut engine = engine();
+    let mut root = fact("win-a", "out-a", 0);
+    root.minimized = Some(true);
+    let roster = vec![
+        root,
+        fact("win-b", "out-a", 100),
+        modal_dlg("win-dlg", "out-a", 200, "win-a"),
+    ];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_eq!(
+        directional_outcome(&settlements[0].disposition),
+        Some(crate::world_directional::DirectionalOutcome::FocusFloatRefusedStale),
+        "hidden root refuses stale after the swap; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(focus_target_id(&reply), None);
+}
+
+#[test]
+fn modal_directional_no_owner_unchanged() {
+    let mut engine = engine();
+    let mut dlg = fact("win-dlg", "out-a", 200);
+    dlg.transient = Some(true);
+    dlg.modal = Some(true);
+    let roster = vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100), dlg];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_eq!(
+        directional_outcome(&settlements[0].disposition),
+        Some(crate::world_directional::DirectionalOutcome::FocusFloatRetained),
+        "ownerless modal keeps today's lattice retention; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(focus_target_id(&reply), None);
+}
+
+#[test]
+fn modal_directional_nonmodal_transient_unchanged() {
+    let mut engine = engine();
+    let mut dlg = fact("win-dlg", "out-a", 200);
+    dlg.transient = Some(true);
+    dlg.modal = Some(false);
+    dlg.owner = Some(WindowId("win-a".to_owned()));
+    let roster = vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100), dlg];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_eq!(
+        directional_outcome(&settlements[0].disposition),
+        Some(crate::world_directional::DirectionalOutcome::FocusFloatRetained),
+        "nonmodal transient never swaps; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(focus_target_id(&reply), None);
+}
+
+#[test]
+fn modal_directional_floating_root_focus() {
+    let mut engine = engine();
+    let roster = vec![
+        float_root("win-a", "out-a", 0),
+        float_peer("win-b", "out-a", 300),
+        modal_dlg("win-dlg", "out-a", 500, "win-a"),
+    ];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "floating root focus");
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-b".to_owned()),
+        "floating root's lattice neighbour wins, computed from the root"
+    );
+}
+
+#[test]
+fn modal_directional_floating_root_move_half_snap() {
+    let mut engine = engine();
+    let roster = vec![
+        float_root("win-a", "out-a", 0),
+        float_peer("win-b", "out-a", 300),
+        modal_dlg("win-dlg", "out-a", 500, "win-a"),
+    ];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (_reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "floating root move");
+    let rect = match &settlements[0].disposition {
+        CommandDisposition::Executed(Some(CommandResult::Directional { rect, .. })) => *rect,
+        other => panic!("expected directional half-snap result, got {other:?}"),
+    }
+    .expect("floating root move carries the half-snap rect");
+    assert!(
+        rect.x >= 400 && rect.w >= 300 && rect.w <= 400 && rect.x + rect.w <= 800,
+        "half-snap rect is the constrained right half of the 800px output, got {rect:?}"
+    );
+}
+
+#[test]
+fn modal_directional_fullscreen_root_move_refuses() {
+    let mut engine = engine();
+    let mut root = fact("win-a", "out-a", 0);
+    root.fullscreen = Some(true);
+    let roster = vec![root, modal_dlg("win-dlg", "out-a", 200, "win-a")];
+    let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+    );
+    assert_eq!(
+        directional_outcome(&settlements[0].disposition),
+        Some(crate::world_directional::DirectionalOutcome::MoveRefusedFullscreen),
+        "fullscreen root fence applies after the swap; got {:?}",
+        settlements[0].disposition
+    );
+    assert_eq!(focus_target_id(&reply), None);
+}
+
+#[test]
+fn modal_directional_maximized_root_cross_output_focus() {
+    let mut engine = engine();
+    let mut root = fact("win-a", "out-a", 0);
+    root.maximized = Some(true);
+    let roster = vec![
+        root,
+        fact("win-b", "out-b", 800),
+        modal_dlg("win-dlg", "out-a", 100, "win-a"),
+    ];
+    let mut boot = observe(1, roster.clone(), "win-dlg");
+    boot.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    let _ = run_batched(&mut engine, &boot, &[]);
+    let mut next = observe(2, roster, "win-dlg");
+    next.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &next,
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "maximized root cross focus");
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-b".to_owned()),
+        "maximized root crosses in all directions from the root"
+    );
+}
+
+#[test]
+fn modal_directional_host_owned_cross_output_split_home() {
+    // Host-owned mode: the dialog's observed home is on out-b while
+    // its root and the root's neighbour live on out-a. The swap must
+    // still happen (no host-owned exemption) and navigate in the
+    // root's home.
+    let mut engine =
+        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("host-owned engine");
+    let host_fact = |window: &str, output: &str, native: &str, x: i32| {
+        let mut row = fact(window, output, x);
+        row.suppression_available = Some(true);
+        row.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+        row
+    };
+    let mut dlg = modal_dlg("win-dlg", "out-b", 900, "win-a");
+    dlg.suppression_available = Some(true);
+    dlg.native_workspace = crate::world_report::NativeWorkspaceFact::Value("native-b1".to_owned());
+    let roster = vec![
+        host_fact("win-a", "out-a", "native-a1", 0),
+        host_fact("win-b", "out-b", "native-b1", 800),
+        dlg,
+    ];
+    let native_obs = |output: &str, native: &str| crate::world_report::NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: vec![native.to_owned()],
+        current_native: Some(native.to_owned()),
+        occupancy: vec![crate::world_report::NativeOccupancy {
+            native: native.to_owned(),
+            count: Some(0),
+        }],
+        current_known: true,
+        detached_current: None,
+    };
+    let mut boot = observe(1, roster.clone(), "win-dlg");
+    boot.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    boot.native = vec![
+        native_obs("out-a", "native-a1"),
+        native_obs("out-b", "native-b1"),
+    ];
+    let _ = run_batched(&mut engine, &boot, &[]);
+    let mut next = observe(2, roster, "win-dlg");
+    next.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    next.native = vec![
+        native_obs("out-a", "native-a1"),
+        native_obs("out-b", "native-b1"),
+    ];
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &next,
+        &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "host-owned modal focus");
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-b".to_owned()),
+        "host-owned hosts swap too, from the root's home despite the split dialog home"
+    );
+}
+
+#[test]
+fn modal_directional_host_owned_batch_provenance_no_global_alias() {
+    // Split-home batch: FocusDirectional(D) focuses B locally (win-a
+    // and win-b share out-a), an explicit Focus(B) re-establishes B
+    // in-batch, then MoveDirectional(D)
+    // must see the in-batch B by provenance - never re-admit the
+    // pre-batch global dialog D (which would let the root move and
+    // refocus D).
+    let mut engine =
+        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("host-owned engine");
+    let host_fact = |window: &str, output: &str, native: &str, x: i32| {
+        let mut row = fact(window, output, x);
+        row.suppression_available = Some(true);
+        row.native_workspace = crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+        row
+    };
+    let mut dlg = modal_dlg("win-dlg", "out-b", 900, "win-a");
+    dlg.suppression_available = Some(true);
+    dlg.native_workspace = crate::world_report::NativeWorkspaceFact::Value("native-b1".to_owned());
+    let roster = vec![
+        host_fact("win-a", "out-a", "native-a1", 0),
+        host_fact("win-b", "out-a", "native-a1", 100),
+        host_fact("win-c", "out-b", "native-b1", 800),
+        dlg,
+    ];
+    let native_obs = |output: &str, native: &str| crate::world_report::NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: vec![native.to_owned()],
+        current_native: Some(native.to_owned()),
+        occupancy: vec![crate::world_report::NativeOccupancy {
+            native: native.to_owned(),
+            count: Some(0),
+        }],
+        current_known: true,
+        detached_current: None,
+    };
+    let mut boot = observe(1, roster.clone(), "win-dlg");
+    boot.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    boot.native = vec![
+        native_obs("out-a", "native-a1"),
+        native_obs("out-b", "native-b1"),
+    ];
+    let _ = run_batched(&mut engine, &boot, &[]);
+    let mut next = observe(2, roster, "win-dlg");
+    next.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    next.native = vec![
+        native_obs("out-a", "native-a1"),
+        native_obs("out-b", "native-b1"),
+    ];
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &next,
+        &[
+            BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg")),
+            BatchedCommand::new(2, focus_cmd("win-b")),
+            BatchedCommand::new(3, modal_move_dir_cmd("win-dlg")),
+        ],
+    );
+    assert_not_rejected(&settlements[0].disposition, "focus directional to win-b");
+    assert_not_rejected(&settlements[1].disposition, "explicit focus win-b");
+    assert!(
+        command_was_rejected(&settlements[2].disposition),
+        "move directional sees in-batch win-b by provenance and refuses; got {:?}",
+        settlements[2].disposition
+    );
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-b".to_owned()),
+        "focus stays on the in-batch choice, never the obsolete global dialog"
+    );
+}
+
+#[test]
+fn modal_directional_batch_provenance_beats_stale_global() {
+    // The stale dialog must not override a newer same-domain focus.
+    let roster = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-a", 100),
+        fact("win-c", "out-a", 200),
+        modal_dlg("win-dlg", "out-a", 300, "win-a"),
+    ];
+    for first in [modal_focus_dir_cmd("win-dlg"), focus_cmd("win-b")] {
+        let mut engine = engine();
+        let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+        let home = engine
+            .world
+            .staged
+            .homing
+            .get(&WindowId("win-a".to_owned()))
+            .cloned()
+            .expect("win-a homed at boot");
+        let (reply, settlements) = run_batched(
+            &mut engine,
+            &observe(2, roster.clone(), "win-dlg"),
+            &[
+                BatchedCommand::new(1, first),
+                BatchedCommand::new(2, modal_move_dir_cmd("win-dlg")),
+            ],
+        );
+        assert_not_rejected(&settlements[0].disposition, "first batch command");
+        assert!(
+            command_was_rejected(&settlements[1].disposition),
+            "second command sees in-batch win-b, so the win-a move refuses; got {:?}",
+            settlements[1].disposition
+        );
+        assert_eq!(
+            focus_target_id(&reply),
+            Some("win-b".to_owned()),
+            "focus stays with the in-batch choice, never remapped to the dialog/root"
+        );
+        let leaf_window = engine
+            .world
+            .layout
+            .focus_leaf(&home)
+            .and_then(|leaf| engine.world.layout.window_for_leaf(&home, leaf));
+        assert_eq!(
+            leaf_window,
+            Some(WindowId("win-b".to_owned())),
+            "a refused move must not change the focus leaf"
+        );
+    }
+}
+
+fn modal_row<'a>(reply: &'a WorldReplyV4, window: &str) -> &'a crate::world_report::WindowDesire {
+    reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .unwrap_or_else(|| panic!("{window} row present"))
+}
+
+fn modal_frame(reply: &WorldReplyV4, window: &str) -> crate::geometry::Rect {
+    let row = modal_row(reply, window);
+    row.effective_frame
+        .or(row.allocation)
+        .unwrap_or_else(|| panic!("{window} frame present"))
+}
+
+/// Admits the tiled windows one report at a time (bulk admission
+/// order is not seating-stable), then the full roster including
+/// the dialog with `boot_focus` focused. Returns the next seq.
+fn modal_boot_sequential(
+    engine: &mut WorldEngine,
+    tiles: &[WindowFact],
+    roster: Vec<WindowFact>,
+    boot_focus: &str,
+) -> u64 {
+    let mut seq = 1;
+    for i in 1..=tiles.len() {
+        let focused = tiles[i - 1].window.0.clone();
+        let _ = run_batched(engine, &observe(seq, tiles[..i].to_vec(), &focused), &[]);
+        seq += 1;
+    }
+    let _ = run_batched(engine, &observe(seq, roster, boot_focus), &[]);
+    seq + 1
+}
+
+fn modal_local_roster() -> Vec<WindowFact> {
+    vec![
+        fact("win-a", "out-a", 0),
+        fact("win-x", "out-a", 100),
+        fact("win-b", "out-a", 200),
+        modal_dlg("win-dlg", "out-a", 300, "win-a"),
+    ]
+}
+
+#[test]
+fn modal_directional_obs_local_move_wire_focus_and_place() {
+    // (a) Local: win-x was last focused; the move acts on root win-a,
+    // the wire focus effect names the dialog (never the root), and
+    // win-a actually ends up right of win-x.
+    let mut engine = engine();
+    let roster = modal_local_roster();
+    let boot_reply = boot_modal(&mut engine, roster.clone(), "win-x").0;
+    let (a_before, x_before) = (
+        modal_frame(&boot_reply, "win-a"),
+        modal_frame(&boot_reply, "win-x"),
+    );
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(2, roster, "win-dlg"),
+        &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "modal local move");
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-dlg".to_owned()),
+        "wire focus after the move is the dialog, never win-a"
+    );
+    let (a_after, x_after) = (modal_frame(&reply, "win-a"), modal_frame(&reply, "win-x"));
+    let flipped = if a_before.x != x_before.x {
+        (a_after.x - x_after.x).signum() != (a_before.x - x_before.x).signum()
+    } else {
+        (a_after.y - x_after.y).signum() != (a_before.y - x_before.y).signum()
+    };
+    assert!(
+        flipped,
+        "win-a and win-x swapped places: before a={a_before:?} x={x_before:?}, after a={a_after:?} x={x_after:?}"
+    );
+}
+
+#[test]
+fn modal_directional_obs_cross_move_wire_focus_and_place() {
+    // (a) Across outputs: root win-a is rightmost on out-a; the move
+    // transfers win-a onto win-b's output/workspace while wire focus
+    // stays on the dialog.
+    let mut engine = engine();
+    let roster = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-b", 800),
+        fact("win-x", "out-b", 900),
+        modal_dlg("win-dlg", "out-a", 200, "win-a"),
+    ];
+    let mut boot = observe(1, roster.clone(), "win-x");
+    boot.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    let _ = run_batched(&mut engine, &boot, &[]);
+    let mut next = observe(2, roster, "win-dlg");
+    next.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &next,
+        &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+    );
+    assert_not_rejected(&settlements[0].disposition, "modal cross move");
+    assert_eq!(focus_target_id(&reply), Some("win-dlg".to_owned()));
+    assert_eq!(
+        modal_row(&reply, "win-a").workspace,
+        modal_row(&reply, "win-b").workspace,
+        "win-a transferred onto win-b's workspace"
+    );
+    assert_eq!(modal_row(&reply, "win-a").output.0, "out-b");
+}
+
+#[test]
+fn modal_directional_obs_next_batch_implicit_matches_p_control() {
+    // (b) Same-batch CurrentFocus after the move resolves through
+    // the dialog to the root, exactly as a P-focused control batch.
+    // The follow-on direction reverses the first swap (Up after
+    // Right in this stacked seating), so an actual neighbour
+    // exists on both paths.
+    let run = |modal: bool| {
+        let mut engine = engine();
+        let roster = modal_local_roster();
+        let tiles: Vec<WindowFact> = roster[..3].to_vec();
+        let (boot_focus, report_focus, subject) = if modal {
+            ("win-x", "win-dlg", "win-dlg")
+        } else {
+            ("win-x", "win-a", "win-a")
+        };
+        let seq = modal_boot_sequential(&mut engine, &tiles, roster.clone(), boot_focus);
+        run_batched(
+            &mut engine,
+            &observe(seq, roster, report_focus),
+            &[
+                BatchedCommand::new(1, modal_move_dir_cmd(subject)),
+                BatchedCommand::new(2, implicit_focus_dir("up")),
+            ],
+        )
+        .0
+    };
+    let modal_reply = run(true);
+    let control_reply = run(false);
+    assert_eq!(
+        focus_target_id(&modal_reply),
+        focus_target_id(&control_reply),
+        "modal batch observable equals the P-focused control batch"
+    );
+    let target = focus_target_id(&modal_reply).expect("final focus target");
+    assert_ne!(target, "win-dlg", "final target is never the dialog");
+    assert_ne!(target, "win-a", "final target is never the root");
+    // Geometry: the target is win-a's actual predecessor in the
+    // settled tile order (stacked neighbours sort by y, side-by-side
+    // by x), i.e. the tile the reversed direction selects.
+    let mut ordered: Vec<(&str, crate::geometry::Rect)> = ["win-a", "win-x", "win-b"]
+        .iter()
+        .map(|w| (*w, modal_frame(&modal_reply, w)))
+        .collect();
+    let stacked = ordered.windows(2).all(|pair| pair[0].1.x == pair[1].1.x);
+    ordered.sort_by_key(|(_, frame)| if stacked { frame.y } else { frame.x });
+    let root_index = ordered
+        .iter()
+        .position(|(window, _)| *window == "win-a")
+        .expect("root in tile order");
+    assert!(root_index > 0, "root has a predecessor after the swap");
+    assert_eq!(
+        target,
+        ordered[root_index - 1].0,
+        "final target is win-a's geometric predecessor"
+    );
+}
+
+fn modal_cross_roster() -> Vec<WindowFact> {
+    vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-b", 800),
+        fact("win-x", "out-b", 900),
+        modal_dlg("win-dlg", "out-a", 200, "win-a"),
+    ]
+}
+
+fn modal_cross_report(seq: u64, windows: Vec<WindowFact>, focused: &str) -> WorldReportV4 {
+    let mut report = observe(seq, windows, focused);
+    report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    report
+}
+
+#[test]
+fn modal_directional_obs_cross_move_followon_respects_transfer_fence() {
+    let run = |subject: &str, do_move: bool| {
+        let mut engine = engine();
+        let roster = modal_cross_roster();
+        let _ = run_batched(
+            &mut engine,
+            &modal_cross_report(1, roster.clone(), "win-x"),
+            &[],
+        );
+        let commands = if do_move {
+            vec![
+                BatchedCommand::new(1, modal_move_dir_cmd(subject)),
+                BatchedCommand::new(2, implicit_focus_dir("right")),
+            ]
+        } else {
+            vec![BatchedCommand::new(1, implicit_focus_dir("right"))]
+        };
+        let (reply, settlements) = run_batched(
+            &mut engine,
+            &modal_cross_report(2, roster, subject),
+            &commands,
+        );
+        (reply, settlements)
+    };
+    let (modal_reply, modal_settlements) = run("win-dlg", true);
+    assert_eq!(
+        modal_row(&modal_reply, "win-a").output.0,
+        "out-b",
+        "cross move transferred win-a to out-b"
+    );
+    let (_, control_settlements) = run("win-a", true);
+    let (separate_reply, _) = run("win-dlg", false);
+    let modal_last = &modal_settlements[1].disposition;
+    assert_eq!(modal_last, &control_settlements[1].disposition);
+    // An in-flight transfer fences a second directional operation.
+    assert!(
+        matches!(modal_last, CommandDisposition::Refused(_)),
+        "cross follow-on fenced by transfer staging: {modal_last:?}"
+    );
+    assert_eq!(
+        focus_target_id(&separate_reply),
+        Some("win-b".to_owned()),
+        "separate D-focused report crosses to win-b (actual={:?})",
+        focus_target_id(&separate_reply)
+    );
+    assert_eq!(
+        focus_target_id(&modal_reply),
+        Some("win-dlg".to_owned()),
+        "same-batch cross follow-on retains the dialog (actual={:?} separate={:?})",
+        focus_target_id(&modal_reply),
+        focus_target_id(&separate_reply)
+    );
+}
+
+#[test]
+fn modal_directional_obs_cross_close_dialog_after_move() {
+    // (d) cross: positive close of D after the cross move vs the
+    // matched no-move baseline (identical D observations). The
+    // move changes D's root domain to out-b, so survivor minting
+    // may legitimately differ - pin the actual emitted targets.
+    let run = |do_move: bool| {
+        let mut engine = engine();
+        let roster = modal_cross_roster();
+        let _ = run_batched(
+            &mut engine,
+            &modal_cross_report(1, roster.clone(), "win-x"),
+            &[],
+        );
+        if do_move {
+            let (_r, settlements) = run_batched(
+                &mut engine,
+                &modal_cross_report(2, roster.clone(), "win-dlg"),
+                &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+            );
+            assert_not_rejected(&settlements[0].disposition, "cross move step");
+        } else {
+            let _ = run_batched(
+                &mut engine,
+                &modal_cross_report(2, roster.clone(), "win-dlg"),
+                &[],
+            );
+        }
+        let _ = run_batched(
+            &mut engine,
+            &modal_cross_report(3, roster.clone(), "win-dlg"),
+            &[],
+        );
+        let survivors: Vec<WindowFact> = roster
+            .into_iter()
+            .filter(|f| f.window.0 != "win-dlg")
+            .collect();
+        let mut close = modal_cross_report(4, survivors, "");
+        close.closed = vec![WindowId("win-dlg".to_owned())];
+        close.foreground_known = true;
+        let (close_reply, _s) = run_batched(&mut engine, &close, &[]);
+        focus_target_id(&close_reply)
+    };
+    let modal_target = run(true);
+    let baseline_target = run(false);
+    // Observed domain limit: after the cross move, D's home
+    // workspace on out-a has no remaining tile (win-a transferred
+    // to out-b, D closing), so no survivor is minted there. The
+    // no-move baseline keeps win-a on out-a and mints win-a. An
+    // equivalent comparison inherently changes the modal's domain.
+    assert_eq!(
+        modal_target, None,
+        "cross dialog close mints no survivor on the emptied home workspace (actual={modal_target:?} baseline={baseline_target:?})"
+    );
+    assert_eq!(
+        baseline_target,
+        Some("win-a".to_owned()),
+        "no-move dialog close survivor is win-a (actual={baseline_target:?})"
+    );
+}
+
+#[test]
+fn modal_directional_obs_cross_workspace_switch_return() {
+    // (e) cross: switch away/back on out-a after the cross move vs
+    // the aligned no-move baseline (identical seq-2 D observation).
+    // The move transfers win-a (and D's root domain) to out-b, so
+    // the home workspace's remembered focus may legitimately
+    // differ - pin the actual minted return targets.
+    let run = |do_move: bool| {
+        let mut engine = engine();
+        let roster = modal_cross_roster();
+        let (boot, _s) = run_batched(
+            &mut engine,
+            &modal_cross_report(1, roster.clone(), "win-x"),
+            &[],
+        );
+        let home = boot
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "win-a")
+            .expect("win-a row")
+            .workspace
+            .clone();
+        let away = boot
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.id != home)
+            .expect("away workspace on out-a")
+            .id
+            .clone();
+        let select = |workspace: &str| WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        };
+        if do_move {
+            let (_r, settlements) = run_batched(
+                &mut engine,
+                &modal_cross_report(2, roster.clone(), "win-dlg"),
+                &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+            );
+            assert_not_rejected(&settlements[0].disposition, "cross move step");
+        } else {
+            let _ = run_batched(
+                &mut engine,
+                &modal_cross_report(2, roster.clone(), "win-dlg"),
+                &[],
+            );
+        }
+        let (away_reply, away_s) = run_batched(
+            &mut engine,
+            &modal_cross_report(3, roster.clone(), ""),
+            &[BatchedCommand::new(2, select(&away))],
+        );
+        assert_not_rejected(&away_s[0].disposition, "switch away");
+        assert!(
+            !matches!(away_s[0].disposition, CommandDisposition::AlreadyConsumed),
+            "switch away executed: {:?}",
+            away_s[0].disposition
+        );
+        let out_a_view = |reply: &WorldReplyV4| {
+            reply
+                .outputs
+                .iter()
+                .find(|row| row.output.0 == "out-a")
+                .expect("out-a row")
+                .logical_view
+                .clone()
+        };
+        assert_eq!(out_a_view(&away_reply), Some(away.clone()), "away lands");
+        let (back_reply, back_s) = run_batched(
+            &mut engine,
+            &modal_cross_report(4, roster, ""),
+            &[BatchedCommand::new(3, select(&home))],
+        );
+        assert_not_rejected(&back_s[0].disposition, "switch back");
+        assert!(
+            !matches!(back_s[0].disposition, CommandDisposition::AlreadyConsumed),
+            "switch back executed: {:?}",
+            back_s[0].disposition
+        );
+        assert_eq!(
+            out_a_view(&back_reply),
+            Some(home.clone()),
+            "return lands home"
+        );
+        focus_target_id(&back_reply)
+    };
+    let modal_focus = run(true);
+    let baseline_focus = run(false);
+    assert_eq!(
+        modal_focus, baseline_focus,
+        "cross return focus matches aligned no-move baseline (modal={modal_focus:?} baseline={baseline_focus:?})"
+    );
+}
+#[test]
+fn modal_directional_obs_toggle_maximise_after_move_matches_control() {
+    // (b) An implicit ToggleMaximize after the move matches a
+    // separate D-focused report (dialog focused, no move).
+    let run = |modal: bool| {
+        let mut engine = engine();
+        let roster = modal_local_roster();
+        let toggle = WorldCommand::ToggleMaximize {
+            window: crate::directional::WindowSubject::CurrentFocus,
+        };
+        if modal {
+            let _boot = boot_modal(&mut engine, roster.clone(), "win-x");
+            let (_reply, settlements) = run_batched(
+                &mut engine,
+                &observe(2, roster, "win-dlg"),
+                &[
+                    BatchedCommand::new(1, modal_move_dir_cmd("win-dlg")),
+                    BatchedCommand::new(2, toggle),
+                ],
+            );
+            settlements[1].disposition.clone()
+        } else {
+            let _boot = boot_modal(&mut engine, roster.clone(), "win-dlg");
+            let (_reply, settlements) = run_batched(
+                &mut engine,
+                &observe(2, roster, "win-dlg"),
+                &[BatchedCommand::new(1, toggle)],
+            );
+            settlements[0].disposition.clone()
+        }
+    };
+    let maximize_window = |disposition: &CommandDisposition| match disposition {
+        CommandDisposition::Executed(Some(CommandResult::Maximize { window, .. })) => {
+            Some(window.clone())
+        }
+        other => panic!("expected maximize settlement, got {other:?}"),
+    };
+    assert_eq!(
+        maximize_window(&run(true)),
+        Some(WindowId("win-dlg".to_owned())),
+        "modal batch maximises the focused dialog, as the D-focused baseline does"
+    );
+    assert_eq!(maximize_window(&run(true)), maximize_window(&run(false)));
+}
+
+#[test]
+fn modal_directional_obs_focus_then_close_survivor_matches_control() {
+    // (c) Focus D -> N, then close N: the survivor focus matches
+    // the P-focused control focusing the same N and closing it.
+    let run = |modal: bool| {
+        let mut engine = engine();
+        let roster = modal_local_roster();
+        let (boot_focus, report_focus, first_subject) = if modal {
+            ("win-x", "win-dlg", "win-dlg")
+        } else {
+            ("win-x", "win-a", "win-a")
+        };
+        let tiles: Vec<WindowFact> = roster[..3].to_vec();
+        let seq = modal_boot_sequential(&mut engine, &tiles, roster.clone(), boot_focus);
+        let (focus_reply, settlements) = run_batched(
+            &mut engine,
+            &observe(seq, roster.clone(), report_focus),
+            &[BatchedCommand::new(1, modal_focus_dir_cmd(first_subject))],
+        );
+        assert_not_rejected(&settlements[0].disposition, "focus step");
+        let landed = focus_target_id(&focus_reply).expect("focus step lands on a window");
+        assert_ne!(landed, "win-dlg", "focus step leaves the dialog");
+        // Confirm live N (native focus landed), then positive close
+        // with known-empty foreground: the reply mints the MRU
+        // survivor focus request.
+        let _ = run_batched(&mut engine, &observe(seq + 1, roster.clone(), &landed), &[]);
+        let survivors: Vec<WindowFact> = roster
+            .into_iter()
+            .filter(|f| f.window.0 != landed)
+            .collect();
+        let mut close = observe(seq + 2, survivors, "");
+        close.closed = vec![WindowId(landed.clone())];
+        close.foreground_known = true;
+        let (close_reply, _settlements) = run_batched(&mut engine, &close, &[]);
+        let survivor = focus_target_id(&close_reply);
+        (landed, survivor)
+    };
+    let (modal_landed, modal_survivor) = run(true);
+    let (control_landed, control_survivor) = run(false);
+    assert_eq!(modal_landed, control_landed, "D->N lands where P->N lands");
+    // Approved recency equivalence: each arm's survivor is its own
+    // next most recent foreground excluding N - the dialog in the
+    // modal arm, the root in the P arm.
+    assert_eq!(
+        modal_survivor,
+        Some("win-dlg".to_owned()),
+        "modal positive-close survivor is the dialog (actual={modal_survivor:?})"
+    );
+    assert_eq!(
+        control_survivor,
+        Some("win-a".to_owned()),
+        "P positive-close survivor is the root (actual={control_survivor:?})"
+    );
+}
+
+#[test]
+fn modal_directional_obs_cross_focus_then_close_survivor() {
+    // (c) cross-output: Focus D -> win-b on out-b, confirm live,
+    // positive close with known-empty foreground. Survivors follow
+    // each arm's recency (dialog modal, root P) unless the observed
+    // same-display recency minting says otherwise - actual values
+    // are asserted from the replies.
+    let run = |modal: bool| -> (String, Option<String>) {
+        let mut engine = engine();
+        let roster = vec![
+            fact("win-a", "out-a", 0),
+            fact("win-b", "out-b", 800),
+            fact("win-x", "out-b", 900),
+            modal_dlg("win-dlg", "out-a", 200, "win-a"),
+        ];
+        let report2 = |seq: u64, windows: Vec<WindowFact>, focused: &str| {
+            let mut report = observe(seq, windows, focused);
+            report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+            report
+        };
+        let _ = run_batched(&mut engine, &report2(1, roster.clone(), "win-x"), &[]);
+        let batch_focus = if modal { "win-dlg" } else { "win-a" };
+        let focus_cmd = if modal {
+            modal_focus_dir_cmd("win-dlg")
+        } else {
+            modal_focus_dir_cmd("win-a")
+        };
+        let (focus_reply, settlements) = run_batched(
+            &mut engine,
+            &report2(2, roster.clone(), batch_focus),
+            &[BatchedCommand::new(1, focus_cmd)],
+        );
+        assert_not_rejected(&settlements[0].disposition, "cross focus step");
+        let landed = focus_target_id(&focus_reply).expect("cross focus lands");
+        assert_eq!(landed, "win-b", "cross-output focus lands on win-b");
+        let _ = run_batched(&mut engine, &report2(3, roster.clone(), &landed), &[]);
+        let survivors: Vec<WindowFact> = roster
+            .into_iter()
+            .filter(|f| f.window.0 != landed)
+            .collect();
+        let mut close = report2(4, survivors, "");
+        close.closed = vec![WindowId(landed.clone())];
+        close.foreground_known = true;
+        let (close_reply, _settlements) = run_batched(&mut engine, &close, &[]);
+        (landed, focus_target_id(&close_reply))
+    };
+    let (modal_landed, modal_survivor) = run(true);
+    let (control_landed, control_survivor) = run(false);
+    assert_eq!(modal_landed, control_landed, "both arms land on win-b");
+    // Observed same-display recency minting: closing win-b on out-b
+    // survivors win-x (out-b's remaining tile) in both arms - not
+    // the dialog/root on out-a.
+    assert_eq!(
+        modal_survivor,
+        Some("win-x".to_owned()),
+        "modal cross-close survivor is win-x (actual={modal_survivor:?} control={control_survivor:?})"
+    );
+    assert_eq!(
+        control_survivor,
+        Some("win-x".to_owned()),
+        "P cross-close survivor is win-x (actual={control_survivor:?})"
+    );
+}
+
+#[test]
+fn modal_directional_obs_cross_focus_then_stale_explicit_move_refuses() {
+    // r2 blocker exact sequence: boot focus win-x (batch base),
+    // [FocusDirectional(win-dlg, Right) crosses to win-b,
+    //  MoveDirectional(win-dlg, Left)] - the stale explicit move
+    // must refuse FocusMismatch, never steal focus back.
+    let mut engine = engine();
+    let roster = vec![
+        fact("win-x", "out-a", 0),
+        fact("win-a", "out-a", 100),
+        fact("win-b", "out-b", 800),
+        modal_dlg("win-dlg", "out-a", 200, "win-a"),
+    ];
+    let report2 = |seq: u64, windows: Vec<WindowFact>, focused: &str| {
+        let mut report = observe(seq, windows, focused);
+        report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        report
+    };
+    // Sequential admission X then A (A last on out-a), boot focus
+    // win-x so batch_base_focus[out-a] = win-x.
+    let tiles = [roster[0].clone(), roster[1].clone(), roster[2].clone()];
+    for (i, tile) in tiles.iter().enumerate() {
+        let _ = run_batched(
+            &mut engine,
+            &report2(i as u64 + 1, tiles[..=i].to_vec(), &tile.window.0.clone()),
+            &[],
+        );
+    }
+    let _ = run_batched(&mut engine, &report2(4, roster.clone(), "win-x"), &[]);
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &report2(5, roster, "win-dlg"),
+        &[
+            BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg")),
+            BatchedCommand::new(2, modal_move_dir_left_cmd("win-dlg")),
+        ],
+    );
+    assert_not_rejected(&settlements[0].disposition, "cross focus to win-b");
+    assert!(
+        command_was_rejected(&settlements[1].disposition),
+        "stale explicit modal move refuses after in-batch focus win-b; got {:?}",
+        settlements[1].disposition
+    );
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-b".to_owned()),
+        "focus stays on win-b, never stolen back (actual={:?})",
+        focus_target_id(&reply)
+    );
+}
+
+#[test]
+fn modal_directional_obs_local_move_focus_then_stale_move_and_send_refuse() {
+    // r2 local variant: [Move(win-dlg, Right), Focus(win-c on
+    // out-b), stale Move/Send(win-dlg)] - the third command must
+    // refuse. Slot 2 focuses another output so out-a's focus_leaf
+    // keeps the root committed by the slot-1 local move.
+    let run = |send: bool| {
+        let mut engine = engine();
+        let mut roster = modal_local_roster();
+        roster.push(fact("win-c", "out-b", 800));
+        let report2 = |seq: u64, windows: Vec<WindowFact>, focused: &str| {
+            let mut report = observe(seq, windows, focused);
+            report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+            report
+        };
+        let tiles = roster[..4].to_vec();
+        for (i, tile) in tiles.iter().enumerate() {
+            let _ = run_batched(
+                &mut engine,
+                &report2(i as u64 + 1, tiles[..=i].to_vec(), &tile.window.0.clone()),
+                &[],
+            );
+        }
+        let mut seq = 5;
+        let _ = run_batched(&mut engine, &report2(seq, roster.clone(), "win-x"), &[]);
+        seq += 1;
+        let (boot_reply, _) =
+            run_batched(&mut engine, &report2(seq, roster.clone(), "win-dlg"), &[]);
+        seq += 1;
+        let home = modal_row(&boot_reply, "win-a").workspace.clone();
+        let away = boot_reply
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.id != home)
+            .expect("away workspace on out-a")
+            .id
+            .clone();
+        let third = if send {
+            WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("win-dlg".to_owned())),
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(away),
+                follow: false,
+            }
+        } else {
+            modal_move_dir_left_cmd("win-dlg")
+        };
+        let (reply, settlements) = run_batched(
+            &mut engine,
+            &report2(seq, roster, "win-dlg"),
+            &[
+                BatchedCommand::new(1, modal_move_dir_cmd("win-dlg")),
+                BatchedCommand::new(2, focus_cmd("win-c")),
+                BatchedCommand::new(3, third),
+            ],
+        );
+        assert_not_rejected(&settlements[0].disposition, "local modal move");
+        assert_not_rejected(&settlements[1].disposition, "in-batch focus win-c");
+        (reply, settlements)
+    };
+    for send in [false, true] {
+        let (reply, settlements) = run(send);
+        assert!(
+            command_was_rejected(&settlements[2].disposition),
+            "stale third command (send={send}) refuses; got {:?}",
+            settlements[2].disposition
+        );
+        assert_eq!(
+            focus_target_id(&reply),
+            Some("win-c".to_owned()),
+            "focus stays on win-c (send={send}, actual={:?})",
+            focus_target_id(&reply)
+        );
+    }
+}
+
+#[test]
+fn modal_directional_obs_repeated_modal_moves_succeed() {
+    // [Move(win-dlg, Right), Move(win-dlg, Left)] same batch: both
+    // succeed (cursor stays on the dialog) and the swap undoes.
+    let mut engine = engine();
+    let roster = modal_local_roster();
+    let tiles: Vec<WindowFact> = roster[..3].to_vec();
+    let mut seq = modal_boot_sequential(&mut engine, &tiles, roster.clone(), "win-x");
+    let (before_reply, _) = run_batched(&mut engine, &observe(seq, roster.clone(), "win-dlg"), &[]);
+    seq += 1;
+    let (a_before, x_before) = (
+        modal_frame(&before_reply, "win-a"),
+        modal_frame(&before_reply, "win-x"),
+    );
+    let (reply, settlements) = run_batched(
+        &mut engine,
+        &observe(seq, roster, "win-dlg"),
+        &[
+            BatchedCommand::new(1, modal_move_dir_cmd("win-dlg")),
+            BatchedCommand::new(2, modal_move_dir_left_cmd("win-dlg")),
+        ],
+    );
+    assert_not_rejected(&settlements[0].disposition, "first modal move");
+    assert_not_rejected(
+        &settlements[1].disposition,
+        "repeated modal move succeeds via dialog cursor",
+    );
+    assert_eq!(
+        focus_target_id(&reply),
+        Some("win-dlg".to_owned()),
+        "focus stays on the dialog after repeated moves"
+    );
+    let (a_after, x_after) = (modal_frame(&reply, "win-a"), modal_frame(&reply, "win-x"));
+    let same_order = if a_before.x != x_before.x {
+        (a_after.x - x_after.x).signum() == (a_before.x - x_before.x).signum()
+    } else {
+        (a_after.y - x_after.y).signum() == (a_before.y - x_before.y).signum()
+    };
+    assert!(
+        same_order,
+        "right then left restores win-a/win-x order: before a={a_before:?} x={x_before:?}, after a={a_after:?} x={x_after:?}"
+    );
+}
+#[test]
+fn modal_directional_obs_followon_send_and_float_match_d_baseline() {
+    // (b) Follow-ons after the modal move act on the dialog, exactly
+    // as in a separate D-focused report with no move: Send moves the
+    // dialog's row to the target workspace; ToggleFloat names the
+    // dialog in its result.
+    let run = |after_move: bool, send: bool| -> Vec<String> {
+        let mut engine = engine();
+        let roster = modal_local_roster();
+        let tiles: Vec<WindowFact> = roster[..3].to_vec();
+        let boot_focus = "win-x";
+        let mut seq = modal_boot_sequential(&mut engine, &tiles, roster.clone(), boot_focus);
+        let (boot_reply, _) =
+            run_batched(&mut engine, &observe(seq, roster.clone(), "win-dlg"), &[]);
+        seq += 1;
+        let home = modal_row(&boot_reply, "win-a").workspace.clone();
+        let away = boot_reply
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.id != home)
+            .expect("away workspace on out-a")
+            .id
+            .clone();
+        let follow_on = if send {
+            WorldCommand::Send {
+                window: crate::directional::WindowSubject::CurrentFocus,
+                target_output: OutputId("out-a".to_owned()),
+                target_workspace: crate::directional::WorkspaceId(away.clone()),
+                follow: false,
+            }
+        } else {
+            toggle_current_float()
+        };
+        let commands = if after_move {
+            vec![
+                BatchedCommand::new(1, modal_move_dir_cmd("win-dlg")),
+                BatchedCommand::new(2, follow_on),
+            ]
+        } else {
+            vec![BatchedCommand::new(1, follow_on)]
+        };
+        let (reply, settlements) =
+            run_batched(&mut engine, &observe(seq, roster, "win-dlg"), &commands);
+        if send {
+            let mut acted: Vec<String> = reply
+                .windows
+                .iter()
+                .filter(|row| row.workspace == away)
+                .map(|row| row.lifetime.0.clone())
+                .collect();
+            acted.sort();
+            acted
+        } else {
+            let disposition = &settlements[settlements.len() - 1].disposition;
+            match disposition {
+                CommandDisposition::Executed(Some(CommandResult::Float { window, .. })) => {
+                    vec![window.0.clone()]
+                }
+                other => panic!("expected float settlement, got {other:?}"),
+            }
+        }
+    };
+    for send in [true, false] {
+        let modal_acted = run(true, send);
+        let baseline_acted = run(false, send);
+        assert!(
+            !modal_acted.is_empty(),
+            "follow-on {send} acted on a window"
+        );
+        assert_eq!(
+            modal_acted, baseline_acted,
+            "follow-on send={send} after the modal move matches the D-focused baseline"
+        );
+    }
+    assert_eq!(
+        run(true, false),
+        vec!["win-dlg".to_owned()],
+        "toggle float after the move acts on the dialog"
+    );
+}
+#[test]
+fn modal_directional_obs_close_after_move_subject_matches_controls() {
+    // (d) Positive close of the dialog after the move: an
+    // observation first confirms D foreground in every arm, then
+    // the close report (known-empty foreground) mints the survivor
+    // focus request. Same as no-move: both survivors are win-x.
+    let run = |do_move: bool| {
+        let mut engine = engine();
+        let roster = modal_local_roster();
+        let mut seq = 1;
+        let _boot = boot_modal(&mut engine, roster.clone(), "win-x");
+        seq += 1;
+        if do_move {
+            let (_r, settlements) = run_batched(
+                &mut engine,
+                &observe(seq, roster.clone(), "win-dlg"),
+                &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+            );
+            assert_not_rejected(&settlements[0].disposition, "move step");
+        }
+        seq += 1;
+        let _ = run_batched(&mut engine, &observe(seq, roster.clone(), "win-dlg"), &[]);
+        let survivors: Vec<WindowFact> = roster
+            .into_iter()
+            .filter(|f| f.window.0 != "win-dlg")
+            .collect();
+        seq += 1;
+        let mut close = observe(seq, survivors, "");
+        close.closed = vec![WindowId("win-dlg".to_owned())];
+        close.foreground_known = true;
+        let (close_reply, _settlements) = run_batched(&mut engine, &close, &[]);
+        (
+            focus_target_id(&close_reply),
+            engine.tx(|tx| tx.execution_subject()),
+        )
+    };
+    let (modal_target, modal_subject) = run(true);
+    let (no_move_target, no_move_subject) = run(false);
+    assert_eq!(
+        modal_target,
+        Some("win-x".to_owned()),
+        "modal-move dialog-close survivor is win-x (actual={modal_target:?})"
+    );
+    assert_eq!(
+        no_move_target,
+        Some("win-x".to_owned()),
+        "no-move dialog-close survivor is win-x (actual={no_move_target:?})"
+    );
+    assert_eq!(
+        modal_subject, no_move_subject,
+        "post-close subject matches no-move control (modal={modal_subject:?} no_move={no_move_subject:?})"
+    );
+}
+
+#[test]
+fn modal_directional_obs_workspace_switch_return_matches_no_move() {
+    // (e) Switch away and back after the move, with unique
+    // increasing command seqs and known-empty foreground on both
+    // switch reports (no preselected return focus): both
+    // transitions land on the real replies, and the minted return
+    // focus matches the no-move control.
+    let run = |do_move: bool| {
+        let mut engine = engine();
+        let roster = modal_local_roster();
+        let boot = boot_modal(&mut engine, roster.clone(), "win-x").0;
+        let home = modal_row(&boot, "win-a").workspace.clone();
+        let away = boot
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a" && row.id != home)
+            .expect("away workspace on out-a")
+            .id
+            .clone();
+        let select = |workspace: &str| WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+        };
+        let logical_view = |reply: &WorldReplyV4| {
+            reply
+                .outputs
+                .iter()
+                .find(|row| row.output.0 == "out-a")
+                .expect("out-a row")
+                .logical_view
+                .clone()
+        };
+        let mut seq = 1;
+        seq += 1;
+        if do_move {
+            let (_r, settlements) = run_batched(
+                &mut engine,
+                &observe(seq, roster.clone(), "win-dlg"),
+                &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+            );
+            assert_not_rejected(&settlements[0].disposition, "move step");
+        } else {
+            // Identical seq-2 D-foreground observation, no command:
+            // both arms share the same foreground/recency stack.
+            let _ = run_batched(&mut engine, &observe(seq, roster.clone(), "win-dlg"), &[]);
+        }
+        seq += 1;
+        let (away_reply, away_settlements) = run_batched(
+            &mut engine,
+            &observe(seq, roster.clone(), ""),
+            &[BatchedCommand::new(2, select(&away))],
+        );
+        assert_not_rejected(&away_settlements[0].disposition, "switch away");
+        assert!(
+            !matches!(
+                away_settlements[0].disposition,
+                CommandDisposition::AlreadyConsumed
+            ),
+            "switch away executed, not consumed: {:?}",
+            away_settlements[0].disposition
+        );
+        assert_eq!(
+            logical_view(&away_reply),
+            Some(away.clone()),
+            "away transition lands on the away workspace"
+        );
+        seq += 1;
+        let (back_reply, back_settlements) = run_batched(
+            &mut engine,
+            &observe(seq, roster, ""),
+            &[BatchedCommand::new(3, select(&home))],
+        );
+        assert_not_rejected(&back_settlements[0].disposition, "switch back");
+        assert!(
+            !matches!(
+                back_settlements[0].disposition,
+                CommandDisposition::AlreadyConsumed
+            ),
+            "switch back executed, not consumed: {:?}",
+            back_settlements[0].disposition
+        );
+        assert_eq!(
+            logical_view(&back_reply),
+            Some(home.clone()),
+            "return transition lands back on the home workspace"
+        );
+        (
+            focus_target_id(&back_reply),
+            engine.tx(|tx| tx.execution_subject()),
+        )
+    };
+    let (modal_focus, modal_subject) = run(true);
+    let (control_focus, control_subject) = run(false);
+    assert_eq!(
+        modal_focus,
+        Some("win-dlg".to_owned()),
+        "workspace return remembers the dialog observed at seq 2 (actual={modal_focus:?} control={control_focus:?})"
+    );
+    assert_eq!(
+        modal_focus, control_focus,
+        "return focus matches the aligned no-move control (modal={modal_focus:?} control={control_focus:?})"
+    );
+    assert_eq!(
+        modal_subject, control_subject,
+        "return subject matches the no-move control (modal={modal_subject:?} control={control_subject:?})"
+    );
+}

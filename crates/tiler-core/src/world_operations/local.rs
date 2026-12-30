@@ -165,14 +165,28 @@ impl WorldTransaction<'_> {
             | CoreCommand::Resize { .. }
             | CoreCommand::ToggleFloat { .. }
             | CoreCommand::ToggleOrientation { .. } => {
+                // Move lane only: remap modal focus on the ctx copy (convergence saw raw focus).
+                let subject = match command {
+                    CoreCommand::Move { window, .. } => Some(window.clone()),
+                    _ => None,
+                };
                 match self.converge_local_observation(&domain_key, &domain_report) {
                     Err(rejected) => rejected,
                     Ok((focused_window, windows, preconverged)) => {
+                        let operation_focus = match &subject {
+                            Some(subject) => {
+                                match self.modal_subject_focus(&focused_window, subject) {
+                                    Ok(focus) => focus,
+                                    Err(rejected) => return rejected,
+                                }
+                            }
+                            None => focused_window.clone(),
+                        };
                         let ctx = LocalOperationContext {
                             domain: &inset,
                             outer_gap: domain_report.outer_gap,
                             resize: domain_report.resize,
-                            observed_focus: &focused_window,
+                            observed_focus: &operation_focus,
                             observed: &windows,
                             preconverged,
                         };
@@ -496,6 +510,7 @@ impl WorldTransaction<'_> {
         domain_key: &DomainKey,
         domain_report: &crate::world_engine::StagedDomain,
     ) -> Result<(WindowId, Vec<EngineWindow>, bool), CommandApplied> {
+        // Convergence sees raw focus; callers remap only their ctx copy.
         let focused_window = self.effective_operation_focus(domain_key, &domain_report.focused);
         self.converge_local_observation_with(
             domain_key,
@@ -639,11 +654,15 @@ impl WorldTransaction<'_> {
                 Ok(found) => found,
                 Err(rejected) => return rejected,
             };
+        let operation_focus = match self.modal_subject_focus(&focused_window, window) {
+            Ok(focus) => focus,
+            Err(rejected) => return rejected,
+        };
         let ctx = LocalOperationContext {
             domain: &inset,
             outer_gap: domain_report.outer_gap,
             resize: domain_report.resize,
-            observed_focus: &focused_window,
+            observed_focus: &operation_focus,
             observed: &windows,
             preconverged,
         };
@@ -668,11 +687,15 @@ impl WorldTransaction<'_> {
                 Ok(found) => found,
                 Err(rejected) => return rejected,
             };
+        let operation_focus = match self.modal_subject_focus(&focused_window, window) {
+            Ok(focus) => focus,
+            Err(rejected) => return rejected,
+        };
         let ctx = LocalOperationContext {
             domain: &inset,
             outer_gap: domain_report.outer_gap,
             resize: domain_report.resize,
-            observed_focus: &focused_window,
+            observed_focus: &operation_focus,
             observed: &windows,
             preconverged,
         };
