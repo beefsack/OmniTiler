@@ -140,6 +140,9 @@ pub struct HostCapabilities {
     /// must be able to act on a clear request or refuse it through the
     /// ordinary feedback lane.
     pub clear_focus: bool,
+    /// Host can keep modal dialogs attached to their parent window.
+    /// Required; no missing-key default.
+    pub attached_modal_dialogs: bool,
     pub unavailable_facts: Vec<FactName>,
 }
 
@@ -164,6 +167,7 @@ impl Default for HostCapabilities {
             native_dynamic_roster: false,
             non_overlay_pager: false,
             clear_focus: false,
+            attached_modal_dialogs: false,
             unavailable_facts: Vec::new(),
         }
     }

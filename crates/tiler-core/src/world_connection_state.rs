@@ -60,6 +60,13 @@ impl WorldConnectionState {
     }
 
     #[must_use]
+    pub(crate) fn attached_modal_dialogs(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.attached_modal_dialogs)
+    }
+
+    #[must_use]
     pub(crate) fn detached_fullscreen_view(&self) -> bool {
         self.capabilities
             .as_ref()

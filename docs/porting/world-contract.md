@@ -266,6 +266,7 @@ identical bare ID in a Desktop position remains a Desktop ID.
 | | `detachedFullscreenView` | bool | no | True requires `hostOwned:true` and `nativeSelectorScope:"per-output"`. No missing-key default. macOS declares true for [signed explicit single-window selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/macos-fullscreen-probe.md#signed-review-3-acceptance); KDE and Windows declare false. |
 | | `nonOverlayPager` | bool | no | Static OS-hosted pager surface that does not draw over fullscreen content. Required; no missing-key default. macOS, KDE (for the tray workspace list) and GNOME (when the top-bar pager is mounted) declare true; Windows declares false. |
 | | `clearFocus` | bool | no | Can explicitly clear native keyboard focus without activating another window. Required; no missing-key default. GNOME declares true in native and tiler-owned modes; KDE, Windows and macOS declare false. User 2026-12-29. |
+| | `attachedModalDialogs` | bool | no | The host locks a modal dialog to the window it blocks, so directional focus and move from the dialog act on that window. Required; no missing-key default. GNOME declares true in native and tiler-owned modes; KDE, Windows and macOS declare false. User 2026-12-30. |
 
 - `maximize` selects native actuation, not command availability: true uses the
   existing native overlay; false permits core-composed maximize through available

@@ -62,6 +62,7 @@ const HOST_CAPABILITIES: SharedWorldClient.HostCapabilities = {
     nonOverlayPager: true,
     nativeDynamicRoster: false,
     clearFocus: false,
+    attachedModalDialogs: false,
     unavailableFacts: ["executable"],
 };
 

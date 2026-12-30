@@ -314,6 +314,7 @@ function capabilities(): HostCapabilities {
         nonOverlayPager: false,
         nativeDynamicRoster: false,
         clearFocus: true,
+        attachedModalDialogs: true,
         // Catalogue-ordered union of every fact GNOME cannot
         // produce (encoder emits null; broker holds undeclared
         // null facts unreadable). See conformance suite note.

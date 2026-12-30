@@ -35,6 +35,7 @@ fn engine() -> WorldEngine {
             native_sticky: true,
             above: true,
             window_suppression: true,
+            attached_modal_dialogs: true,
             ..HostCapabilities::default()
         },
         Vec::<(String, RawSettingValue)>::new(),

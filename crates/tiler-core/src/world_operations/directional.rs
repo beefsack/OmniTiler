@@ -234,7 +234,7 @@ impl WorldTransaction<'_> {
             });
         };
         let observed_focus = self.effective_operation_focus(&source_key, &source_report.focused);
-        let observed_focus = self.modal_subject_focus(&observed_focus, window)?;
+        let observed_focus = self.directional_focus(observed_focus, window)?;
         Ok((
             inset_source,
             inset_target,

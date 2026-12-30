@@ -336,6 +336,7 @@ fn capabilities() -> HostCapabilities {
         non_overlay_pager: false,
         native_dynamic_roster: false,
         clear_focus: false,
+        attached_modal_dialogs: false,
     }
 }
 
@@ -349,7 +350,7 @@ fn handshake_json(adapter: &str, req: &str) -> String {
           \"nativeSelectorScope\":\"per-output\",\"windowSuppression\":false,\
           \"maximize\":true,\"fullscreen\":true,\"nativeSticky\":true,\"above\":false,\
           \"warp\":false,\"tiledFloatTransfer\":false,\"unavailableFacts\":[],\
-          \"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false}}}}"
+          \"detachedFullscreenView\":false,\"nonOverlayPager\":false,\"nativeDynamicRoster\":false,\"stateNeutralSuppression\":false,\"levelTriggeredVisibility\":false,\"clearFocus\":false,\"attachedModalDialogs\":false}}}}"
     )
 }
 

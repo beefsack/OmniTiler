@@ -41,6 +41,7 @@ fn caps(above: bool) -> HostCapabilities {
         native_dynamic_roster: false,
         non_overlay_pager: false,
         clear_focus: false,
+        attached_modal_dialogs: false,
     }
 }
 

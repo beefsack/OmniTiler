@@ -97,8 +97,11 @@ export interface HostCapabilities {
     readonly nativeDynamicRoster: boolean;
     // Required: a host must be able to spend a clear focus request
     // (unset the foreground without naming a window) or refuse it
-    // through the ordinary feedback lane; renders last, mirroring Rust.
+    // through the ordinary feedback lane.
     readonly clearFocus: boolean;
+    // Required: host can keep modal dialogs attached to their parent.
+    // Renders last, mirroring Rust.
+    readonly attachedModalDialogs: boolean;
     readonly unavailableFacts: ReadonlyArray<string>;
 }
 
@@ -323,7 +326,8 @@ function handshakeDeclarations(
             typeof capabilities.detachedFullscreenView !== "boolean") ||
         typeof capabilities.nonOverlayPager !== "boolean" ||
         typeof capabilities.nativeDynamicRoster !== "boolean" ||
-        typeof capabilities.clearFocus !== "boolean"
+        typeof capabilities.clearFocus !== "boolean" ||
+        typeof capabilities.attachedModalDialogs !== "boolean"
     ) {
         return null;
     }
@@ -358,7 +362,7 @@ function handshakeDeclarations(
         `"fullscreen":${capabilities.fullscreen},"nativeSticky":${capabilities.nativeSticky},` +
         `"above":${capabilities.above},"warp":${capabilities.warp},` +
         `"tiledFloatTransfer":${capabilities.tiledFloatTransfer},"unavailableFacts":[${facts}],` +
-        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster},"stateNeutralSuppression":${capabilities.stateNeutralSuppression},"levelTriggeredVisibility":${capabilities.levelTriggeredVisibility},"clearFocus":${capabilities.clearFocus}}`
+        `"detachedFullscreenView":${detachedFullscreenView},"nonOverlayPager":${capabilities.nonOverlayPager},"nativeDynamicRoster":${capabilities.nativeDynamicRoster},"stateNeutralSuppression":${capabilities.stateNeutralSuppression},"levelTriggeredVisibility":${capabilities.levelTriggeredVisibility},"clearFocus":${capabilities.clearFocus},"attachedModalDialogs":${capabilities.attachedModalDialogs}}`
     );
 }
 
@@ -1054,7 +1058,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
             "windowSuppression", "maximize", "fullscreen", "nativeSticky", "above", "warp",
             "tiledFloatTransfer", "unavailableFacts", "detachedFullscreenView", "nonOverlayPager",
             "nativeDynamicRoster", "stateNeutralSuppression", "levelTriggeredVisibility",
-            "clearFocus",
+            "clearFocus", "attachedModalDialogs",
         ])
     ) {
         return null;
@@ -1063,7 +1067,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         "hostOwned", "equalCount", "sharedNativeRoster", "birthClear", "windowSuppression",
         "maximize", "fullscreen", "nativeSticky", "above", "warp", "tiledFloatTransfer",
         "detachedFullscreenView", "nonOverlayPager", "nativeDynamicRoster",
-        "stateNeutralSuppression", "levelTriggeredVisibility", "clearFocus",
+        "stateNeutralSuppression", "levelTriggeredVisibility", "clearFocus", "attachedModalDialogs",
     ] as const;
     for (const key of booleanKeys) {
         if (typeof cm[key] !== "boolean") {
@@ -1128,6 +1132,7 @@ export function parseResumeRequest(text: string): ResumeRequest | null {
         stateNeutralSuppression,
         levelTriggeredVisibility,
         clearFocus: cm["clearFocus"] as boolean,
+        attachedModalDialogs: cm["attachedModalDialogs"] as boolean,
         unavailableFacts: cm["unavailableFacts"] as ReadonlyArray<string>,
     };
     const workspaceCount = r["workspaceCount"];

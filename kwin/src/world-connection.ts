@@ -83,6 +83,7 @@ export function defaultKwinCapabilities(nativePerOutput: boolean = false): HostC
         nonOverlayPager: true,
         nativeDynamicRoster: false,
         clearFocus: false,
+        attachedModalDialogs: false,
         unavailableFacts: [...KWIN_UNAVAILABLE_FACTS],
     };
 }

@@ -216,7 +216,8 @@ impl WorldTransaction<'_> {
         // but correlated evidence still stages above. Consumed/replayed
         // commands never supersede.
         // Only directional variants swap a named dialog to its root;
-        // others keep the plain same-window rule.
+        // others keep the plain same-window rule. Without attached
+        // dialogs there is no swap, as before the redirect existed.
         let directional_named: Option<&crate::directional::WindowId> = match current_command {
             Some(WorldCommand::FocusDirectional {
                 window: crate::world_report::FocusDirectionalSubject::Window(named),
@@ -231,7 +232,7 @@ impl WorldTransaction<'_> {
         let supersede_window: Option<crate::directional::WindowId> = if consumed {
             None
         } else if let Some(named) = directional_named {
-            self.transient_subject(named)
+            self.directional_subject(named)
         } else {
             current_command.and_then(crate::world_operations::command_window)
         };
@@ -402,7 +403,8 @@ impl WorldTransaction<'_> {
             let current_focus = self.world.staged.observation.focused_global.as_str();
             let original_focus = retained.focus.as_str();
             // Focus on the bound window's dialog counts as subject focus.
-            let modal_focus_names_subject = current_focus != window.0
+            let modal_focus_names_subject = self.connection.attached_modal_dialogs()
+                && current_focus != window.0
                 && matches!(
                     self.transient_root(&crate::directional::WindowId(current_focus.to_owned())),
                     crate::world_members::TransientRoot::Root(root) if root == window

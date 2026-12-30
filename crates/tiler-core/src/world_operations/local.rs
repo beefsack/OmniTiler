@@ -167,20 +167,20 @@ impl WorldTransaction<'_> {
             | CoreCommand::ToggleOrientation { .. } => {
                 // Move lane only: remap modal focus on the ctx copy (convergence saw raw focus).
                 let subject = match command {
-                    CoreCommand::Move { window, .. } => Some(window.clone()),
+                    CoreCommand::Move { window, .. } => Some(window),
                     _ => None,
                 };
                 match self.converge_local_observation(&domain_key, &domain_report) {
                     Err(rejected) => rejected,
                     Ok((focused_window, windows, preconverged)) => {
-                        let operation_focus = match &subject {
+                        let operation_focus = match subject {
                             Some(subject) => {
-                                match self.modal_subject_focus(&focused_window, subject) {
+                                match self.directional_focus(focused_window, subject) {
                                     Ok(focus) => focus,
                                     Err(rejected) => return rejected,
                                 }
                             }
-                            None => focused_window.clone(),
+                            None => focused_window,
                         };
                         let ctx = LocalOperationContext {
                             domain: &inset,
@@ -654,7 +654,7 @@ impl WorldTransaction<'_> {
                 Ok(found) => found,
                 Err(rejected) => return rejected,
             };
-        let operation_focus = match self.modal_subject_focus(&focused_window, window) {
+        let operation_focus = match self.directional_focus(focused_window, window) {
             Ok(focus) => focus,
             Err(rejected) => return rejected,
         };
@@ -687,7 +687,7 @@ impl WorldTransaction<'_> {
                 Ok(found) => found,
                 Err(rejected) => return rejected,
             };
-        let operation_focus = match self.modal_subject_focus(&focused_window, window) {
+        let operation_focus = match self.directional_focus(focused_window, window) {
             Ok(focus) => focus,
             Err(rejected) => return rejected,
         };

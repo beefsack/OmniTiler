@@ -205,6 +205,7 @@ function capabilities(overrides: Partial<HostCapabilities> = {}): HostCapabiliti
         nonOverlayPager: false,
         nativeDynamicRoster: true,
         clearFocus: true,
+        attachedModalDialogs: true,
         // Every fact the shared encoder emits null for must be
         // declared unavailable here: the broker holds a workspace
         // unreadable when a null window fact is neither produced

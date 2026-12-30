@@ -183,11 +183,14 @@ transient (no dialog flag) is a different fixture and is not claimed.
 - Then PaperWM: TBD; no source audit of this leg.
 - Then karousel/Lazy: TBD; no source audit of this leg.
 - Then paneru: TBD; no source audit of this leg.
-- Then Ours KDE: shared core uses P as the directional subject when
-  the adapter supplies D's modal status and owner. Focus selects N;
-  move rearranges P and retains focus on D. Native outcome TBD.
-- Then Ours Windows: owned dialogs are excluded before planning, so
-  this shared rule cannot take effect for D. Native outcome TBD.
+- Then Ours KDE: if D is managed, shared core treats it as an ordinary
+  float. Focus does not reach N; move acts on D alone. Native outcome TBD.
+- Then Ours Windows: owned dialogs are excluded before planning.
+  Native outcome TBD.
+- Then Ours GNOME: shared core uses P as the directional subject.
+  In a private GNOME 51.1 devkit in native mode, the down-arrow
+  callbacks focused N and, in a fresh run, swapped P and N while
+  retaining focus on D. Real-session outcome TBD.
 - Variant hook: directional focus/move fence and subject from a focused modal float.
 
 ### R-SPC-02: open a typed splash window; fresh utility variant

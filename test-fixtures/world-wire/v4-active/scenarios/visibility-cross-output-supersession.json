@@ -99,7 +99,7 @@
           },
           "capabilities": {
             "above": true,
-            "birthClear": true,"clearFocus":false,
+            "birthClear": true,"clearFocus":false,"attachedModalDialogs":false,
             "equalCount": false,
             "fullscreen": true,
             "hostOwned": false,

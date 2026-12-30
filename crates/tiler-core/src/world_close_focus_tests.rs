@@ -2903,6 +2903,7 @@ fn clear_capable_engine() -> WorldEngine {
         "adapter-1",
         crate::connection::HostCapabilities {
             clear_focus: true,
+            attached_modal_dialogs: false,
             native_sticky: true,
             maximize: true,
             ..crate::connection::HostCapabilities::default()

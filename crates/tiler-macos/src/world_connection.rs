@@ -92,6 +92,7 @@ pub(crate) fn macos_capabilities() -> HostCapabilities {
         non_overlay_pager: NON_OVERLAY_PAGER,
         native_dynamic_roster: false,
         clear_focus: false,
+        attached_modal_dialogs: false,
     }
 }
 
@@ -292,6 +293,13 @@ mod tests {
                 .expect("bound capabilities")
                 .non_overlay_pager,
             "the macOS menu-bar pager never overlays fullscreen content"
+        );
+        assert!(
+            !engine
+                .capabilities()
+                .expect("bound capabilities")
+                .attached_modal_dialogs,
+            "macOS does not declare attached modal dialogs"
         );
         let mut engine = WorldEngine::new("phase-1").expect("phase-1 generation token is valid");
         connect_with_detached_view(&mut engine, ADAPTER, &[], false).expect("test handshake binds");

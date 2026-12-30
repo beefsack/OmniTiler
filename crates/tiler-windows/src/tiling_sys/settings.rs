@@ -113,6 +113,7 @@ pub(super) fn windows_capabilities() -> HostCapabilities {
         non_overlay_pager: false,
         native_dynamic_roster: false,
         clear_focus: false,
+        attached_modal_dialogs: false,
     }
 }
 
@@ -1104,6 +1105,14 @@ mod tiling_sync_tests {
         cli: &CliOverrides,
     ) -> Vec<(String, RawSettingValue)> {
         crate::settings::core_setting_values(settings, cli)
+    }
+
+    #[test]
+    fn production_capabilities_do_not_declare_attached_modal_dialogs() {
+        assert!(
+            !super::windows_capabilities().attached_modal_dialogs,
+            "Windows does not keep modal dialogs attached to their parent window",
+        );
     }
 
     #[test]

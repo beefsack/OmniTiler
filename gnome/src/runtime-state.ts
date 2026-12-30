@@ -80,6 +80,7 @@ export function gnomeCapabilities(
         nonOverlayPager,
         nativeDynamicRoster: dynamicWorkspaces === true,
         clearFocus: true,
+        attachedModalDialogs: true,
         unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
     };
 }
@@ -112,6 +113,7 @@ export function gnomeOwnedCapabilities(nonOverlayPager = false): HostCapabilitie
         nonOverlayPager,
         nativeDynamicRoster: false,
         clearFocus: true,
+        attachedModalDialogs: true,
         unavailableFacts: [...GNOME_UNAVAILABLE_FACTS],
     };
 }

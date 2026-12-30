@@ -1635,6 +1635,7 @@ fn rehandshake_resets_intent_ledgers() {
             native_dynamic_roster: false,
             non_overlay_pager: false,
             clear_focus: false,
+            attached_modal_dialogs: false,
         },
     });
     assert!(reply.kind.is_none());

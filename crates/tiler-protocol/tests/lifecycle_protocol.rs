@@ -63,6 +63,7 @@ fn resume_capabilities() -> HostCapabilities {
         native_dynamic_roster: true,
         unavailable_facts: Vec::new(),
         clear_focus: false,
+        attached_modal_dialogs: false,
     }
 }
 

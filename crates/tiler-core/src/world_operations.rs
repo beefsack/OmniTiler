@@ -51,6 +51,31 @@ impl WorldTransaction<'_> {
         }
     }
 
+    /// Directional subject: the transient root when the host attaches
+    /// modal dialogs, the window itself otherwise. A broken chain
+    /// resolves to `None` only when attached; without attachment the
+    /// dialog is an ordinary float, as before the redirect existed.
+    /// Hidden-subject rules stay at the call sites, which differ.
+    pub(crate) fn directional_subject(&self, window: &WindowId) -> Option<WindowId> {
+        if self.connection.attached_modal_dialogs() {
+            self.transient_subject(window)
+        } else {
+            Some(window.clone())
+        }
+    }
+
+    fn directional_focus(
+        &self,
+        observed: WindowId,
+        subject: &WindowId,
+    ) -> Result<WindowId, CommandApplied> {
+        if self.connection.attached_modal_dialogs() {
+            self.modal_subject_focus(&observed, subject)
+        } else {
+            Ok(observed)
+        }
+    }
+
     /// The root represents its dialog in tile navigation and tile recency.
     /// A newer batch focus must win over the staged dialog.
     pub(crate) fn modal_subject_focus(
@@ -300,7 +325,7 @@ impl WorldTransaction<'_> {
             return CommandApplied::NoEffect;
         }
         // Modal dialog acts as its root; broken chain refuses stale.
-        let Some(resolved) = self.transient_subject(window) else {
+        let Some(resolved) = self.directional_subject(window) else {
             self.world.command_result = Some(CommandResult::Directional {
                 outcome: DirectionalOutcome::FocusFloatRefusedStale,
                 target: Some(window.clone()),
@@ -772,11 +797,14 @@ impl WorldTransaction<'_> {
             float_half_snap_rect, half_snap_constraints_ok,
         };
         // Hidden or broken-chain dialog refuses stale; commanded kept
-        // for the focus effect.
+        // for the focus effect. The hidden refusal is part of the
+        // redirect, so it applies only when dialogs are attached.
         let commanded = window.clone();
-        let resolved = (!self.staged_hidden(window))
-            .then(|| self.transient_subject(window))
-            .flatten();
+        let resolved = if self.connection.attached_modal_dialogs() && self.staged_hidden(window) {
+            None
+        } else {
+            self.directional_subject(window)
+        };
         let Some(resolved) = resolved else {
             self.world.command_result = Some(CommandResult::Directional {
                 outcome: DirectionalOutcome::MoveFloatRefusedStale,

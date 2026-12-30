@@ -4273,7 +4273,17 @@ fn modal_directional_clear_binds_root_and_resumes_on_dialog_focus() {
     // move naming D binds the clear on P (meta.focus stays D), and
     // settlement resumes on proof while focus remains D instead of
     // abandoning as baseline-non-subject.
-    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            attached_modal_dialogs: true,
+            ..crate::connection::HostCapabilities::default()
+        },
+    )
+    .expect("generation");
     let maximized = || WindowFact {
         maximized: Some(true),
         transient: Some(true),
@@ -4378,7 +4388,17 @@ fn modal_directional_pending_clear_supersession_scoped() {
     // clear when naming its dialog. A dialog-named Focus acts on the
     // dialog itself and must leave the root's deferred intent intact;
     // a dialog-named MoveDirectional still supersedes (and re-mints).
-    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            attached_modal_dialogs: true,
+            ..crate::connection::HostCapabilities::default()
+        },
+    )
+    .expect("generation");
     let maximized = || WindowFact {
         maximized: Some(true),
         transient: Some(true),
@@ -4489,7 +4509,17 @@ fn modal_directional_tiled_clear_resumes_on_dialog_focus() {
     // route), and the commandless proof resumes the original move
     // tiled-as-tiled - P and B swap slots - while D remains the
     // observed focus throughout and no reply requests focus on P.
-    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            native_sticky: true,
+            maximize: true,
+            attached_modal_dialogs: true,
+            ..crate::connection::HostCapabilities::default()
+        },
+    )
+    .expect("generation");
     let maximized = || WindowFact {
         maximized: Some(true),
         ..fact("win-max", "out-a", 0)

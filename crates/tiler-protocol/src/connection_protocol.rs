@@ -456,6 +456,7 @@ pub(crate) fn decode_host_capabilities(
         "stateNeutralSuppression",
         "levelTriggeredVisibility",
         "clearFocus",
+        "attachedModalDialogs",
     ];
     exact(v, &ck)?;
     let cm = object(v)?;
@@ -503,6 +504,7 @@ pub(crate) fn decode_host_capabilities(
         state_neutral_suppression: boolean(&cm["stateNeutralSuppression"])?,
         level_triggered_visibility: boolean(&cm["levelTriggeredVisibility"])?,
         clear_focus: boolean(&cm["clearFocus"])?,
+        attached_modal_dialogs: boolean(&cm["attachedModalDialogs"])?,
         unavailable_facts: unavailable,
     };
     if !capabilities.detached_fullscreen_view_valid()
@@ -889,7 +891,7 @@ pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{},\"stateNeutralSuppression\":{},\"levelTriggeredVisibility\":{},\"clearFocus\":{}}}",
+        "{{\"hostOwned\":{},\"equalCount\":{},\"sharedNativeRoster\":{},\"birthClear\":{},\"nativeSelectorScope\":{},\"windowSuppression\":{},\"maximize\":{},\"fullscreen\":{},\"nativeSticky\":{},\"above\":{},\"warp\":{},\"tiledFloatTransfer\":{},\"unavailableFacts\":[{}],\"detachedFullscreenView\":{},\"nonOverlayPager\":{},\"nativeDynamicRoster\":{},\"stateNeutralSuppression\":{},\"levelTriggeredVisibility\":{},\"clearFocus\":{},\"attachedModalDialogs\":{}}}",
         c.host_owned,
         c.equal_count,
         c.shared_native_roster,
@@ -908,7 +910,8 @@ pub(crate) fn encode_host_capabilities_json(c: &HostCapabilities) -> String {
         c.native_dynamic_roster,
         c.state_neutral_suppression,
         c.level_triggered_visibility,
-        c.clear_focus
+        c.clear_focus,
+        c.attached_modal_dialogs
     )
 }
 

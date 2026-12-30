@@ -161,6 +161,7 @@ fn fixture_caps() -> HostCapabilities {
         non_overlay_pager: false,
         native_dynamic_roster: false,
         clear_focus: false,
+        attached_modal_dialogs: false,
     }
 }
 
@@ -579,6 +580,7 @@ fn setting_name_utf8_bounds_and_unknown_name_diagnostics_round_trip() {
         non_overlay_pager: false,
         native_dynamic_roster: false,
         clear_focus: false,
+        attached_modal_dialogs: false,
     };
     let reply = SettingsState::default().process(&request, &capabilities);
     assert_eq!(reply.diagnostics.len(), 21);
@@ -676,6 +678,35 @@ fn native_dynamic_roster_is_a_required_capability_with_no_wire_default() {
 }
 
 #[test]
+fn attached_modal_dialogs_required_boolean_round_trips() {
+    let mut caps = fixture_caps();
+    caps.attached_modal_dialogs = true;
+    caps.unavailable_facts = vec![FactName::Executable];
+    let request = HandshakeRequest {
+        adapter: "adapter-a".to_owned(),
+        request: "handshake-a".to_owned(),
+        application_identity: ApplicationIdentity {
+            app_id: None,
+            executable: None,
+            process_id: Some("pid-own-1".to_owned()),
+        },
+        capabilities: caps,
+    };
+    let text = encode_handshake_request(&request).unwrap();
+    assert!(text.contains("\"clearFocus\":false,\"attachedModalDialogs\":true}"));
+    let decoded = decode_handshake_request(&text).unwrap();
+    assert!(decoded.capabilities.attached_modal_dialogs);
+    // Missing key refuses on shape; non-boolean refuses on type.
+    let missing = text.replace(",\"attachedModalDialogs\":true", "");
+    assert_eq!(decode_handshake_request(&missing), Err(CodecError("shape")));
+    let typed = text.replace(
+        "\"attachedModalDialogs\":true",
+        "\"attachedModalDialogs\":null",
+    );
+    assert_eq!(decode_handshake_request(&typed), Err(CodecError("type")));
+}
+
+#[test]
 fn native_dynamic_roster_requires_host_owned_approved_scope() {
     // handshake-native is host-owned per-output with a shared roster: true
     // refuses on the cross-field capability gate (per-output is not an
@@ -759,6 +790,7 @@ fn primary_only_selector_round_trips_typed_and_unknown_tokens_refuse() {
             native_dynamic_roster: false,
             unavailable_facts: vec![FactName::Executable],
             clear_focus: false,
+            attached_modal_dialogs: false,
         },
     };
     let wire = fixture_text("handshake-primary-only");
@@ -967,7 +999,8 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
             "warp": false,
             "tiledFloatTransfer": false,
             "unavailableFacts": [],
-            "clearFocus": false
+            "clearFocus": false,
+            "attachedModalDialogs": false
         }
     });
     let hs_reply: serde_json::Value = serde_json::from_str(

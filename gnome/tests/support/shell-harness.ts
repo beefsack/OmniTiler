@@ -276,6 +276,7 @@ export async function bootOwnedParked(ext: OmnitilerExtension): Promise<{
     assert.equal(caps.windowSuppression, true, "owned handshake declares windowSuppression");
     assert.equal(caps.stateNeutralSuppression, true);
     assert.equal(caps.levelTriggeredVisibility, true);
+    assert.equal(caps.attachedModalDialogs, true);
     assert.equal(caps.nativeSelectorScope, "per-output");
     await acceptPlannerBind();
     await completeIntentSeed();

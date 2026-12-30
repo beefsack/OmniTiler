@@ -30,7 +30,7 @@
           "capabilities": {
             "hostOwned": false,
             "equalCount": false,
-            "birthClear": true,"clearFocus":false,
+            "birthClear": true,"clearFocus":false,"attachedModalDialogs":false,
             "nativeSelectorScope": "per-output",
             "windowSuppression": true,
             "maximize": true,

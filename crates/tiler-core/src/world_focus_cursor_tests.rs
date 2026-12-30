@@ -29,6 +29,7 @@ fn engine() -> WorldEngine {
             native_sticky: true,
             above: true,
             window_suppression: true,
+            attached_modal_dialogs: true,
             ..HostCapabilities::default()
         },
         Vec::<(String, RawSettingValue)>::new(),
@@ -6360,6 +6361,106 @@ fn boot_modal(
     run_batched(engine, &observe(1, roster.clone(), focused), &[])
 }
 
+fn modal_host_owned_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            attached_modal_dialogs: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("host-owned engine")
+}
+
+fn modal_combo_engine(host_owned: bool, attached_modal_dialogs: bool) -> WorldEngine {
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            maximize: true,
+            fullscreen: true,
+            native_sticky: true,
+            above: true,
+            window_suppression: true,
+            host_owned,
+            attached_modal_dialogs,
+            ..HostCapabilities::default()
+        },
+        Vec::<(String, RawSettingValue)>::new(),
+    )
+    .expect("valid generation")
+}
+
+fn modal_combo_report(
+    seq: u64,
+    roster: Vec<WindowFact>,
+    focused: &str,
+    host_owned: bool,
+) -> WorldReportV4 {
+    let mut report = observe(seq, roster, focused);
+    report.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+    if host_owned {
+        let native_obs = |output: &str, native: &str| crate::world_report::NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: vec![native.to_owned()],
+            current_native: Some(native.to_owned()),
+            occupancy: vec![crate::world_report::NativeOccupancy {
+                native: native.to_owned(),
+                count: Some(0),
+            }],
+            current_known: true,
+            detached_current: None,
+        };
+        report.native = vec![
+            native_obs("out-a", "native-a1"),
+            native_obs("out-b", "native-b1"),
+        ];
+    }
+    report
+}
+
+fn modal_combo_roster(host_owned: bool) -> Vec<WindowFact> {
+    let host_fact = |window: &str, output: &str, native: &str, x: i32| {
+        let mut row = fact(window, output, x);
+        if host_owned {
+            row.suppression_available = Some(true);
+            row.native_workspace =
+                crate::world_report::NativeWorkspaceFact::Value(native.to_owned());
+        }
+        row
+    };
+    let mut dlg = modal_dlg("win-dlg", "out-a", 200, "win-a");
+    if host_owned {
+        dlg.suppression_available = Some(true);
+        dlg.native_workspace =
+            crate::world_report::NativeWorkspaceFact::Value("native-a1".to_owned());
+    }
+    vec![
+        host_fact("win-a", "out-a", "native-a1", 0),
+        host_fact("win-b", "out-a", "native-a1", 100),
+        host_fact("win-c", "out-b", "native-b1", 800),
+        dlg,
+    ]
+}
+
+fn modal_combo_boot(
+    host_owned: bool,
+    attached_modal_dialogs: bool,
+) -> (WorldEngine, WorldReplyV4, Vec<WindowFact>) {
+    let mut engine = modal_combo_engine(host_owned, attached_modal_dialogs);
+    let roster = modal_combo_roster(host_owned);
+    let (boot_reply, _) = run_batched(
+        &mut engine,
+        &modal_combo_report(1, roster.clone(), "win-dlg", host_owned),
+        &[],
+    );
+    (engine, boot_reply, roster)
+}
+
 #[test]
 fn modal_directional_focus_tiled_local_from_dialog() {
     let roster = vec![
@@ -6700,8 +6801,7 @@ fn modal_directional_host_owned_cross_output_split_home() {
     // its root and the root's neighbour live on out-a. The swap must
     // still happen (no host-owned exemption) and navigate in the
     // root's home.
-    let mut engine =
-        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("host-owned engine");
+    let mut engine = modal_host_owned_engine();
     let host_fact = |window: &str, output: &str, native: &str, x: i32| {
         let mut row = fact(window, output, x);
         row.suppression_available = Some(true);
@@ -6761,8 +6861,7 @@ fn modal_directional_host_owned_batch_provenance_no_global_alias() {
     // must see the in-batch B by provenance - never re-admit the
     // pre-batch global dialog D (which would let the root move and
     // refocus D).
-    let mut engine =
-        WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("host-owned engine");
+    let mut engine = modal_host_owned_engine();
     let host_fact = |window: &str, output: &str, native: &str, x: i32| {
         let mut row = fact(window, output, x);
         row.suppression_available = Some(true);
@@ -7842,4 +7941,172 @@ fn modal_directional_obs_workspace_switch_return_matches_no_move() {
         modal_subject, control_subject,
         "return subject matches the no-move control (modal={modal_subject:?} control={control_subject:?})"
     );
+}
+
+#[test]
+fn modal_combo_host_owned_x_attached_focus_move_send() {
+    // Four combos of host_owned x attached_modal_dialogs. Directional
+    // focus/move act on the dialog's root win-a only when attached;
+    // otherwise the dialog is an ordinary float. Send redirects to
+    // the root only when !host_owned, independent of attached.
+    for host_owned in [false, true] {
+        for attached_modal_dialogs in [false, true] {
+            let (mut engine, boot_reply, roster) =
+                modal_combo_boot(host_owned, attached_modal_dialogs);
+            let (a_before, b_before) = (
+                modal_frame(&boot_reply, "win-a"),
+                modal_frame(&boot_reply, "win-b"),
+            );
+            let (reply, settlements) = run_batched(
+                &mut engine,
+                &modal_combo_report(2, roster.clone(), "win-dlg", host_owned),
+                &[BatchedCommand::new(1, modal_focus_dir_cmd("win-dlg"))],
+            );
+            assert_not_rejected(
+                &settlements[0].disposition,
+                "combo directional focus (host_owned={host_owned} attached={attached_modal_dialogs})",
+            );
+            if attached_modal_dialogs {
+                assert_eq!(
+                    focus_target_id(&reply),
+                    Some("win-b".to_owned()),
+                    "attached focus acts on the root's tiled neighbour (host_owned={host_owned})"
+                );
+            } else {
+                assert_ne!(
+                    focus_target_id(&reply).as_deref(),
+                    Some("win-b"),
+                    "unattached focus stays off the parent's tiled neighbour (host_owned={host_owned})"
+                );
+            }
+            assert_eq!(
+                modal_frame(&reply, "win-a"),
+                a_before,
+                "focus never reseats the parent tile (host_owned={host_owned} attached={attached_modal_dialogs})"
+            );
+            assert_eq!(
+                modal_frame(&reply, "win-b"),
+                b_before,
+                "focus never reseats the neighbour tile (host_owned={host_owned} attached={attached_modal_dialogs})"
+            );
+        }
+        for attached_modal_dialogs in [false, true] {
+            let (mut engine, boot_reply, roster) =
+                modal_combo_boot(host_owned, attached_modal_dialogs);
+            let (a_before, b_before) = (
+                modal_frame(&boot_reply, "win-a"),
+                modal_frame(&boot_reply, "win-b"),
+            );
+            // The boot reply may publish no dialog frame at all; the
+            // move's effect is the settlement rect or the after frame.
+            let dlg_before = modal_row(&boot_reply, "win-dlg")
+                .effective_frame
+                .or(modal_row(&boot_reply, "win-dlg").allocation);
+            let (reply, settlements) = run_batched(
+                &mut engine,
+                &modal_combo_report(2, roster.clone(), "win-dlg", host_owned),
+                &[BatchedCommand::new(1, modal_move_dir_cmd("win-dlg"))],
+            );
+            assert_not_rejected(
+                &settlements[0].disposition,
+                "combo directional move (host_owned={host_owned} attached={attached_modal_dialogs})",
+            );
+            let (a_after, b_after) = (modal_frame(&reply, "win-a"), modal_frame(&reply, "win-b"));
+            if attached_modal_dialogs {
+                assert_eq!(
+                    focus_target_id(&reply),
+                    Some("win-dlg".to_owned()),
+                    "attached move keeps wire focus on the dialog (host_owned={host_owned})"
+                );
+                let flipped = if a_before.x != b_before.x {
+                    (a_after.x - b_after.x).signum() != (a_before.x - b_before.x).signum()
+                } else {
+                    (a_after.y - b_after.y).signum() != (a_before.y - b_before.y).signum()
+                };
+                assert!(
+                    flipped,
+                    "attached move swaps the parent and neighbour tiles (host_owned={host_owned}): before a={a_before:?} b={b_before:?}, after a={a_after:?} b={b_after:?}"
+                );
+            } else {
+                assert_eq!(
+                    a_after, a_before,
+                    "unattached move leaves the parent tile in place (host_owned={host_owned})"
+                );
+                assert_eq!(
+                    b_after, b_before,
+                    "unattached move leaves the neighbour tile in place (host_owned={host_owned})"
+                );
+                let dlg_rect = match &settlements[0].disposition {
+                    CommandDisposition::Executed(Some(CommandResult::Directional {
+                        rect, ..
+                    })) => *rect,
+                    other => panic!("expected directional result, got {other:?}"),
+                };
+                let dlg_after = modal_row(&reply, "win-dlg")
+                    .effective_frame
+                    .or(modal_row(&reply, "win-dlg").allocation)
+                    .or(dlg_rect);
+                assert!(
+                    dlg_after.is_some() && dlg_after != dlg_before,
+                    "unattached move changes the dialog's own frame (host_owned={host_owned}): before={dlg_before:?} after={dlg_after:?}"
+                );
+            }
+        }
+        for attached_modal_dialogs in [false, true] {
+            let (mut engine, boot_reply, roster) =
+                modal_combo_boot(host_owned, attached_modal_dialogs);
+            let (a_home, b_home, c_home, dlg_home) = (
+                modal_row(&boot_reply, "win-a").workspace.clone(),
+                modal_row(&boot_reply, "win-b").workspace.clone(),
+                modal_row(&boot_reply, "win-c").workspace.clone(),
+                modal_row(&boot_reply, "win-dlg").workspace.clone(),
+            );
+            let (reply, settlements) = run_batched(
+                &mut engine,
+                &modal_combo_report(2, roster, "win-dlg", host_owned),
+                &[BatchedCommand::new(
+                    1,
+                    WorldCommand::SendDirectional {
+                        window: crate::directional::WindowSubject::Window(WindowId(
+                            "win-dlg".to_owned(),
+                        )),
+                        direction: crate::directional::Direction::Right,
+                        follow: false,
+                    },
+                )],
+            );
+            assert_not_rejected(
+                &settlements[0].disposition,
+                "combo send (host_owned={host_owned} attached={attached_modal_dialogs})",
+            );
+            assert_eq!(
+                modal_row(&reply, "win-b").workspace,
+                b_home,
+                "send never moves the neighbour (host_owned={host_owned} attached={attached_modal_dialogs})"
+            );
+            if host_owned {
+                assert_eq!(
+                    modal_row(&reply, "win-dlg").workspace,
+                    c_home,
+                    "host-owned send moves the commanded dialog itself (attached={attached_modal_dialogs})"
+                );
+                assert_eq!(
+                    modal_row(&reply, "win-a").workspace,
+                    a_home,
+                    "host-owned send does not redirect to the root (attached={attached_modal_dialogs})"
+                );
+            } else {
+                assert_eq!(
+                    modal_row(&reply, "win-a").workspace,
+                    c_home,
+                    "non-host-owned send redirects to the root (attached={attached_modal_dialogs})"
+                );
+                assert_eq!(
+                    modal_row(&reply, "win-dlg").workspace,
+                    dlg_home,
+                    "non-host-owned send leaves the dialog homed behind the redirected root (attached={attached_modal_dialogs})"
+                );
+            }
+        }
+    }
 }
