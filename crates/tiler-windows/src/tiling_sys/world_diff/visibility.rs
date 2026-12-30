@@ -276,8 +276,11 @@ pub(super) fn scan_arrival(
             .as_ref()
             .is_some_and(|(out, ws)| out == &member.out.0 && ws == &member.ws)
             && affinity.as_deref() == Some(member.out.0.as_str())
-            && frame.is_some()
-            && member.frame.is_none_or(|target| frame == Some(target));
+            // A readable live frame is necessary; its value need not
+            // equal the frozen requested `member.frame` (that member
+            // field is wire-carried only; the bracket below still rides
+            // the observed live frame).
+            && frame.is_some();
         if !ready_state {
             all_ready = false;
         }

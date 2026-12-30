@@ -834,7 +834,9 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             const outcome = sendApply(reply1, liveWin, { out: home0.out, ws: home0.ws }, "out-a");
             assert.equal(outcome.members.length, 1);
             assert.deepEqual(outcome.members[0]?.disposition, { kind: "already-at-target" });
-            const reply2 = await captureWith(client, sendSnapshot("out-a"), outcome.members);
+            // Arrival member ledger-hidden this fresh capture, so
+            // arrival is unproven (foreground stays the target).
+            const reply2 = await captureWith(client, sendSnapshot("out-a", true, "win-a"), outcome.members);
             assert.equal(reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false);
             const request2 = reply2.focusRequest;
             assert.ok(request2 !== null && request2 !== undefined, "follow request persists unblocked after retirement");
@@ -927,19 +929,20 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
             assert.equal(liveWin.monitor, 1);
             assert.equal(outcome.members.length, 1);
             // Flight retires on the called receipt; the request
-            // survives retirement while arrival is unproven (the
-            // facts still carry pre-arrival frames, so the frozen
-            // frame equality cannot hold yet).
-            const reply2 = await captureWith(client, sendSnapshot("out-b", false, "win-a"), outcome.members);
+            // survives retirement while arrival is unproven
+            // because the arrival member is ledger-hidden here.
+            const reply2 = await captureWith(client, sendSnapshot("out-b", true, "win-a"), outcome.members);
             assert.equal(reply2.transfers.some((t) => t.kind === "window" && t.win === "win-a"), false, "send flight retires");
             const request2 = reply2.focusRequest;
             assert.ok(request2 !== null && request2 !== undefined, "follow request persists after retirement");
             assert.equal(request2?.kind === "window" ? request2.target : undefined, "win-a");
             assert.equal(request2?.out, "out-b");
             assert.equal(request2?.ws, flight.ws);
-            // Proven foreground at the destination, at the frozen
-            // frames, completes the binding: the request is spent
-            // exactly then, not before.
+            // Proven foreground at the destination completes the
+            // binding: the request is spent exactly then, not
+            // before. The fresh live rects still mismatch the
+            // frozen desired frames here (and remain mismatched);
+            // a readable live frame is the arrival requirement.
             const frozenFrames = new Map(
                 (request1?.afterShown?.members ?? []).flatMap((member) =>
                     member.frame !== null && member.frame !== undefined
@@ -952,16 +955,15 @@ describe("owned conformance against broker_world_eval --host gnome", () => {
                 [...frozenFrames.keys()].every((win) => arrivedBase.windows.some((entry) => entry.win === win)),
                 "fact for every frozen member",
             );
-            const arrived = {
-                ...arrivedBase,
-                windows: arrivedBase.windows.map((fact) => {
-                    const frame = frozenFrames.get(fact.win);
-                    return frame === undefined
-                        ? fact
-                        : { ...fact, rect: { x: frame[0], y: frame[1], w: frame[2], h: frame[3] } };
-                }),
-            };
-            const reply3 = await captureWith(client, arrived, []);
+            const moverFact = arrivedBase.windows.find((entry) => entry.win === "win-a");
+            const frozenMoverFrame = frozenFrames.get("win-a");
+            assert.ok(moverFact !== undefined && frozenMoverFrame !== undefined);
+            assert.notDeepEqual(
+                [moverFact.rect.x, moverFact.rect.y, moverFact.rect.w, moverFact.rect.h],
+                frozenMoverFrame,
+                "live rect still mismatches the frozen desired frame",
+            );
+            const reply3 = await captureWith(client, arrivedBase, []);
             assert.equal(reply3.focusRequest ?? null, null, `request spent on proven destination foreground: ${JSON.stringify(reply3.focusRequest)}`);
         } finally {
             await transport.close();
@@ -1463,7 +1465,10 @@ for (const shape of ["pick", "parent-pick", "move", "plain-float-move"]) it(`own
             const upReceipt = applyMemberFor(up, "calendar", 0, { out: "out-a", ws: rowOf(down, "calendar").ws }, "out-a").members;
             assert.equal(upReceipt.length, 1);
             here = {...here, windows: here.windows.map(w => ({...w, homeSeed: null}))};
-            const returned = await captureWith(client, here, upReceipt);
+            // Calendar ledger-hidden in this fresh capture, so
+            // arrival is unproven (foreground stays calendar).
+            const returnedSnap = {...here, windows: here.windows.map(w => w.win === "calendar" ? {...w, hidden: true, suppressedByUs: true} : w)};
+            const returned = await captureWith(client, returnedSnap, upReceipt);
             assert.equal(up.inlineResults?.[0]?.outcome, "ready");
             assert.equal(returned.focusRequest?.kind === "window" ? returned.focusRequest.target : null, "calendar");
             return;

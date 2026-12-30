@@ -397,6 +397,39 @@ fn staged_switch_second_arrival_cloaked_holds_all() {
     );
 }
 
+/// A readable live frame that differs from the frozen requested frame
+/// still proves ready: the second arrival's client-clamped live frame
+/// (400x300) never equals its frozen member frame (800x600), yet the
+/// healthy focus dispatches and departures hide. The arrival bracket
+/// rides the observed live frame, not the requested one.
+#[test]
+fn staged_switch_second_arrival_mismatched_live_frame_dispatches() {
+    let (fresh, mut native, staged) = staged_shapes_two_arrivals();
+    native.windows.get_mut("w3").expect("live w3").frame = Some(rect(0, 0, 400, 300));
+    let mut diff = diff_at(7);
+    let (stats, _, views) = staged_apply(&mut diff, &staged.reply, &fresh, &mut native);
+    assert_eq!(native.reveal_calls, vec!["w2", "w3"]);
+    assert_eq!(stats.focus_dispatch.len(), 1);
+    assert!(
+        stats.focus_dispatch[0].dispatched,
+        "mismatched live frame still dispatches"
+    );
+    assert!(stats.focus_dispatch[0].foreground);
+    assert_eq!(native.hide_calls, vec!["w1"]);
+    assert!(views.is_empty());
+    let feedback = diff.take_focus_feedback();
+    let bracket = feedback[0]
+        .arrival
+        .iter()
+        .find(|bracket| bracket.window.0 == "w3")
+        .expect("w3 bracket");
+    assert_eq!(
+        bracket.frame,
+        Some(rect(0, 0, 400, 300)),
+        "bracket rides the live frame"
+    );
+}
+
 /// A recycled second-arrival identity never proves ready: a live key
 /// that no longer equals its baseline key holds the whole target view
 /// with no focus and no departure hide.

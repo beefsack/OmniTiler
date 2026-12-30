@@ -14,8 +14,9 @@ use super::types::{
 impl WorldTransaction<'_> {
     /// Host-owned focus-bearing arrival snapshot: every managed member
     /// homed to the selected focus home, frozen with its final published
-    /// desire frame (`None` waives frame equality, never the need for a
-    /// readable live frame), independent of suppression targets (this lane
+    /// desire frame (carried for the wire projection; arrival readiness
+    /// never compares a readable live frame to it), independent of
+    /// suppression targets (this lane
     /// mints none). Gates, precisely: staged homing must equal the frozen
     /// selected home (departing homes never arrive); the published row must
     /// name the focus output and home; held, excluded (including
@@ -24,7 +25,8 @@ impl WorldTransaction<'_> {
     /// off-desktop `visibility.visible=false`, unknown suppression facts,
     /// and overlay/sticky carriage never exclude: the Native-arm proof
     /// still demands visible, non-minimized, non-host-hidden reads with a
-    /// matching translated home and frame. The minted focus target always
+    /// matching translated home and a readable live frame. The minted
+    /// focus target always
     /// freezes below with its ACTUAL staged home (a sticky focus stays
     /// homed away from the target, never fabricated onto it), except a
     /// follow mover, which freezes the retained target it relocates to;

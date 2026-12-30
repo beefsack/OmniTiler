@@ -3287,7 +3287,7 @@ describe("owned hidden-window activation (section 6)", () => {
     }
 
     // Core accepts focus{73}: dep family enters shown, arr exits.
-    async function answerSwitch(rig: Rig, retained?: NonNullable<WorldReply["focusRequest"]>, includeDialog = false, sourceEmpty = false): Promise<NonNullable<WorldReply["focusRequest"]>> {
+    async function answerSwitch(rig: Rig, retained?: NonNullable<WorldReply["focusRequest"]>, includeDialog = false, sourceEmpty = false, includeInline = false): Promise<NonNullable<WorldReply["focusRequest"]>> {
         const obs = String(actObs += 1);
         const focusRequest = retained ?? {
             kind: "window" as const, id: "focus-73", target: "73", rev: obs, cause: "explicit-command" as const, out: rig.out, ws: rig.ws, cmdSeq: obs,
@@ -3307,7 +3307,7 @@ describe("owned hidden-window activation (section 6)", () => {
             ],
             ...actWsRows(rig),
             obs,
-            ...(retained === undefined ? { inlineResults: [{ outcome: "ready", result: null }] } : {}),
+            ...(retained === undefined || includeInline ? { inlineResults: [{ outcome: "ready", result: null }] } : {}),
             focusRequest,
         });
         rig.display.modelShowPass();
@@ -3540,6 +3540,59 @@ describe("owned hidden-window activation (section 6)", () => {
         }
     });
 
+    // A client-constrained target (live height pinned at 180 while the
+    // frozen desired frame is 200 high) picked while unfocused: the
+    // Alt+Tab flavour raises it through Mutter first, the switch flavour
+    // arrives straight from a core workspace switch. Both must still
+    // land the pick once the clamped frame is the best achievable proof.
+    async function constrainedPickLands(viaAltTab: boolean): Promise<void> {
+        const rig = await setup();
+        try {
+            seedTimes(rig, 20000);
+            await convergeSettled(rig);
+            const logs: string[] = [];
+            rig.state.log = createOmnitilerLogger({ debugLogging: () => false, emit: line => logs.push(line) });
+            const originalMove = rig.depP.move_resize_frame.bind(rig.depP);
+            rig.depP.move_resize_frame = (userOp, x, y, w, h) => originalMove(userOp, x, y, w, Math.min(h, 180));
+            rig.depP.rect = { ...rig.depP.rect, height: 180 };
+            if (viaAltTab) {
+                assert.equal(mutterActivate(rig, rig.depP, 19000, 20000), "raised");
+                await awaitPendingCapture(rig);
+            } else {
+                await trigger(rig);
+            }
+            const obs = String(actObs + 1);
+            const request: NonNullable<WorldReply["focusRequest"]> = {
+                kind: "window", id: "focus-73", target: "73", rev: obs, cause: "explicit-command", out: rig.out, ws: rig.ws, cmdSeq: obs,
+                afterShown: {
+                    op: "op-73", obs,
+                    members: [{ win: "73", out: rig.out, ws: rig.ws, frame: [0, 300, 200, 200] }],
+                    views: [{ out: rig.out, ws: rig.ws }],
+                    selected: [{ out: rig.out, ws: rig.ws }],
+                    departing: [],
+                },
+            };
+            await answerSwitch(rig, request, false, false, viaAltTab);
+            assert.equal(rig.depP.activated, true, "the constrained pick still lands");
+            assert.deepEqual(rig.state.retained.focus.map(row => row.disposition),
+                [{ kind: "called", setter: "accepted" }], "core feedback is a landed pick");
+            assert.deepEqual(rig.state.retained.focus[0]?.arrival?.map(bracket => bracket.frame),
+                [[0, 300, 200, 180]], "arrival rides the clamped live frame on the wire");
+            assert.equal(logs.some(line => line.includes("event=owned-focus-readiness-expired ")), false);
+        } finally {
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    }
+
+    it("lands an unfocused Alt+Tab pick whose client constrains its frame", async () => {
+        await constrainedPickLands(true);
+    });
+
+    it("lands an unfocused workspace-switch pick whose client constrains its frame", async () => {
+        await constrainedPickLands(false);
+    });
+
     it("reschedules an early deadline source for only the remaining time", async () => {
         const rig = await setup();
         try {
@@ -3692,7 +3745,10 @@ describe("owned hidden-window activation (section 6)", () => {
                 const [original] = request.afterShown!.members;
                 const member = blocker === "output-unproven"
                     ? { ...original!, out: "mismatched-output" }
-                    : { ...original!, frame: [123, 456, 789, 100] as [number, number, number, number] };
+                    : { ...original! };
+                if (blocker === "frame-unproven") {
+                    rig.depP.get_frame_rect = (): never => { throw new Error("unreadable frame"); };
+                }
                 rig.depP.appId = "/private/bin/fixture";
                 // Drive diagnostics directly; the fake planner needn't publish synthetic member mismatches.
                 const pick = { ...request, id: "diagnostic", afterShown: { ...request.afterShown!, members: [member] } };

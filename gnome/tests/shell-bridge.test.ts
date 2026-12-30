@@ -2954,8 +2954,9 @@ describe("follow send view actuation", () => {
         assert.equal(rig.win.activated, false);
     });
 
-    it("defers focus when the frozen frame does not match the live frame", () => {
-        const rig = followRig({ viewAlreadyThere: true, memberFrame: [0, 0, 1, 1] });
+    it("defers focus when the live frame is unreadable", () => {
+        const rig = followRig({ viewAlreadyThere: true });
+        rig.win.get_frame_rect = (): never => { throw new Error("unreadable frame"); };
         const outcome = applyWorldReply(rig.host, rig.reply, rig.observed, false);
         assert.equal(outcome.focusFeedback, null);
         assert.equal(rig.win.activated, false);

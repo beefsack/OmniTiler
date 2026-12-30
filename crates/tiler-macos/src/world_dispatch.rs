@@ -4456,15 +4456,14 @@ pub(crate) fn proven_stamp_live(guard: &Shared, stamp: &ProvenArrivalStamp) -> b
 
 /// Frozen arrival-set proof for one bound selection intent: every frozen
 /// member must still home to its frozen scope, stay live/rostered/
-/// unhidden/unexcluded, sit under a non-held workspace row, and — when the
-/// frozen frame is non-null — match the latest roster-observed live frame
-/// exactly (a null frozen frame waives equality, never readable geometry:
-/// no observed rect at all still defers). The roster observed rect is the
-/// identity-bound live frame source — never the reply's desired rows (no
-/// `WindowDesire` output/workspace/frame reads: later rows are never
-/// validity requirements) — but equality alone never proves arrival: it
-/// only refuses nothing and defers on mismatch (staleness may resolve on a
-/// later publication). Arrival itself is proven only by the select
+/// unhidden/unexcluded, sit under a non-held workspace row, and carry a
+/// readable latest roster-observed live frame (its value need not equal
+/// the frozen requested frame; no observed rect at all still defers). The
+/// roster observed rect is the identity-bound live frame source — never
+/// the reply's desired rows (no `WindowDesire` output/workspace/frame
+/// reads: later rows are never validity requirements) — but readability
+/// alone never proves arrival: only the legs below authorize it. Arrival
+/// itself is proven only by the select
 /// completion's verified post plus the live native current/readable
 /// recheck at release, or by a same-id latest reevaluation under those
 /// same live legs. Frozen member scopes are core logical `(out, ws)`;
@@ -4541,21 +4540,11 @@ fn frozen_members_proof(
         if entry.minimized_meta || entry.hidden_meta || entry.excluded.is_some() {
             return FrozenProof::Refused;
         }
-        match (member.frame, entry.observed) {
-            // A null frozen frame waives equality (readability is
-            // satisfied by the observed `Some` here); an exact geometry
-            // match proves the live window still carries the frozen frame.
-            (None, Some(_)) => {}
-            (Some(frozen), Some(live))
-                if live.x == frozen.x
-                    && live.y == frozen.y
-                    && live.w == frozen.w
-                    && live.h == frozen.h => {}
-            // A mismatch or a missing live rect only proves not-ready (a
-            // stale capture may resolve later), never refusal.
-            _ => {
-                not_ready = true;
-            }
+        if entry.observed.is_none() {
+            // No readable live rect only proves not-ready (a stale
+            // capture may resolve later), never refusal; a readable
+            // frame need not equal the frozen requested frame.
+            not_ready = true;
         }
         let held = reply
             .workspaces
@@ -4568,9 +4557,9 @@ fn frozen_members_proof(
         // Owner-captured arrival bracket gate: every frozen member needs a
         // current capture (exact tuple, watermark, revision, lifetime, no
         // invalidation) with shown before/after legs, a singleton home
-        // matching this member's live binding SID, and a live frame (null
-        // frozen frame still needs readable live geometry; exact frames
-        // must match). One missing or stale capture defers, never refuses.
+        // matching this member's live binding SID, and a readable live
+        // frame (its value need not equal the frozen requested frame).
+        // One missing or stale capture defers, never refuses.
         {
             let guard = lock_shared(shared);
             let tuple = reply.focus_request.as_ref().map(|req| {
@@ -4625,16 +4614,8 @@ fn frozen_members_proof(
                 not_ready = true;
                 continue;
             }
-            match (member.frame, cap.frame) {
-                (None, Some(_)) => {}
-                (Some(frozen), Some(live))
-                    if live.x == frozen.x
-                        && live.y == frozen.y
-                        && live.w == frozen.w
-                        && live.h == frozen.h => {}
-                _ => {
-                    not_ready = true;
-                }
+            if cap.frame.is_none() {
+                not_ready = true;
             }
         }
     }
@@ -9768,10 +9749,10 @@ mod tests {
     }
 
     #[test]
-    fn exact_frozen_frame_mismatch_capture_stays_deferred() {
-        // The frozen frame is exact but the live frame disagrees: the
-        // readable capture is retained yet the proof still defers — mismatch
-        // alone never spends into a refusal or a release.
+    fn mismatched_readable_live_frame_releases_same_request() {
+        // The frozen frame is exact but the live frame disagrees: a readable
+        // live frame need not equal the frozen requested frame, so the
+        // proven capture releases the same request exactly once.
         let (mut session, mut retained, shared, focus_queue, mut reply) =
             strict_bind_parts_for("focus-3", 3, 3, "op-3");
         let slot = live_focus_app(&shared, CLOSE_PID, CLOSE_GEN);
@@ -9834,23 +9815,31 @@ mod tests {
             let pending = guard
                 .selection_focus_pending
                 .as_ref()
-                .expect("mismatch stays bound");
-            assert!(pending.proven_stamp.is_none(), "mismatch stays unstamped");
-            assert!(!pending.owner_queued);
+                .expect("readable mismatched frame keeps the queued intent");
+            assert!(
+                pending.proven_stamp.is_some(),
+                "readable mismatched frame stamps"
+            );
+            assert!(pending.owner_queued);
         }
-        assert!(lock_focus(&focus_queue).is_empty());
-        assert!(slot.take().is_none());
+        assert_eq!(
+            lock_focus(&focus_queue).len(),
+            1,
+            "readable mismatched frame releases exactly once"
+        );
+        assert!(slot.take().is_some(), "release sets the slot command");
         assert!(
             session.peek_close_feedback().is_none(),
-            "mismatch stages no feedback"
+            "release queues on the owner lane, no staged feedback"
         );
     }
 
     #[test]
-    fn frozen_frame_mismatch_defers_never_refuses() {
-        // The roster live frame disagrees with the frozen desire frame: the
-        // capture may be stale, so the intent binds and defers — mismatch
-        // alone never spends into a refusal no-call.
+    fn frozen_frame_mismatch_with_wrong_output_defers_never_refuses() {
+        // The roster live frame disagrees with the frozen desire frame, but
+        // that alone must not withhold: the independent wrong-output leg
+        // defers (no live binding for the frozen member scope), and the
+        // bind never spends into a refusal no-call.
         let (mut session, mut retained, shared, focus_queue, mut reply) = strict_bind_parts();
         let req = reply.focus_request.as_mut().expect("request");
         let after = req.after_shown.as_mut().expect("after");
@@ -9860,6 +9849,7 @@ mod tests {
             w: 50,
             h: 50,
         });
+        after.members[0].out = OutputId("macos-display-wrong".to_owned());
         consume_close(
             &mut session,
             &mut retained,
@@ -9871,7 +9861,7 @@ mod tests {
         let guard = lock_shared(&shared);
         assert!(
             guard.selection_focus_pending.is_some(),
-            "mismatch defers, never refuses"
+            "wrong output defers despite the readable mismatched frame, never refuses"
         );
         assert!(session.peek_close_feedback().is_none(), "no refusal row");
         assert_eq!(guard.diagnostics.focus_dispatched, 0);

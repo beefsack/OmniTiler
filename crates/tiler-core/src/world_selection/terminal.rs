@@ -220,7 +220,8 @@ pub(super) fn switch_confirms_target(
 
 /// Arrival proof over one frozen snapshot against one feedback row: every
 /// frozen required shown member needs a coherent bracket matching its
-/// retained logical home and output plus its frozen frame. The location
+/// retained logical home and output with a readable live frame (its
+/// value need not equal the frozen desired frame). The location
 /// arm is capability-exclusive: host-owned bindings demand the Native
 /// arm with the observed native home translated through this engine's
 /// own bindings on the carried output and compared to the frozen core
@@ -230,10 +231,10 @@ pub(super) fn switch_confirms_target(
 /// with visible, non-minimized, non-hidden state; the bracket watermark
 /// must equal its own before/after watermarks (never the later report
 /// watermark), must not predate the frozen issuing observation, and must
-/// not postdate the feedback report watermark. A null desired frame
-/// waives equality only, never the need for a readable live frame.
-/// Unknown facts, wrong homes/outputs/frames, mismatched watermarks,
-/// lifetime tags, and reused lifetimes never prove readiness.
+/// not postdate the feedback report watermark. A readable live frame
+/// is always required, whatever the frozen desired frame.
+/// Unknown facts, wrong homes/outputs, unreadable frames, mismatched
+/// watermarks, lifetime tags, and reused lifetimes never prove readiness.
 pub(super) fn prove_selection_arrival(
     members: &[FrozenArrivalMember],
     row: &FocusFeedback,
@@ -296,15 +297,7 @@ pub(super) fn prove_selection_arrival(
                     return false;
                 }
             }
-            let Some(live) = bracket.frame else {
-                return false;
-            };
-            if let Some(desired) = member.frame
-                && live != desired
-            {
-                return false;
-            }
-            true
+            bracket.frame.is_some()
         })
     })
 }

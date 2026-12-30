@@ -559,24 +559,35 @@ fn selection_arrival_proof_needs_every_frozen_shown_member() {
 
 #[test]
 fn selection_arrival_rejects_partial_or_mismatched_evidence() {
-    for (name, empty, wrong_frame, wrong_out) in [
-        ("empty", true, false, false),
-        ("null-frame", false, false, false),
-        ("wrong-frame", false, true, false),
-        ("wrong-output", false, false, true),
+    // Each case breaks exactly one necessary condition on the focus
+    // target; the readable-frame cases use a mismatched live frame to
+    // show the frame value is irrelevant while the other guards hold.
+    // Stale/future watermarks: `selection_arrival_rejects_watermark_violations`;
+    // wrong native home: `host_owned_focus_bearing_rejects_wrong_native_evidence`.
+    for name in [
+        "empty",
+        "null-frame",
+        "wrong-output",
+        "unmatched-lifetime",
+        "minimized-after",
+        "hidden-after",
     ] {
         let (mut engine, _home, away) = select_setup();
         let reply = select(&mut engine, 3, &away);
         let effect = reply.focus_request.clone().expect("retained focus request");
         let frame = row(&reply, "w2").effective_frame;
-        let arrival = if empty {
-            Vec::new()
-        } else if wrong_frame {
-            vec![bracket("w2", "out-a", 5, Some(rect(1, 2, 3, 4)))]
-        } else if wrong_out {
-            vec![bracket("w2", "out-b", 5, frame)]
-        } else {
-            vec![bracket("w2", "out-a", 5, None)]
+        let mutated = |after| {
+            let mut bad = bracket("w2", "out-a", 5, Some(rect(1, 2, 3, 4)));
+            bad.after = after;
+            vec![bad]
+        };
+        let arrival = match name {
+            "empty" => Vec::new(),
+            "wrong-output" => vec![bracket("w2", "out-b", 5, frame)],
+            "unmatched-lifetime" => mutated(sample(5, false, true, false, false)),
+            "minimized-after" => mutated(sample(5, true, true, true, false)),
+            "hidden-after" => mutated(sample(5, true, true, false, true)),
+            _ => vec![bracket("w2", "out-a", 5, None)],
         };
         let row = feedback_row(
             &effect.id,
@@ -648,6 +659,161 @@ fn selection_arrival_rejects_bad_lifetime_facts() {
         .get(&OutputId("out-a".to_owned()))
         .expect("binding");
     assert!(!binding.arrival_ready, "unmatched lifetime never proves");
+}
+
+fn grant_target(
+    granted: &crate::world_report::WorldReplyV4,
+) -> (crate::world_report::FocusRequest, String) {
+    let effect = granted
+        .focus_request
+        .clone()
+        .expect("retained focus request");
+    let target = effect
+        .target
+        .window_id()
+        .expect("window focus target")
+        .0
+        .clone();
+    (effect, target)
+}
+
+/// Single-member grant: w2 (the focus target, unfocused at issue) is
+/// selected at seq 3. `resolve_send` lands the stay-send receipt on the
+/// select report for the observed-arrival gate.
+fn single_target_grant(resolve_send: bool) -> (WorldEngine, crate::world_report::WorldReplyV4) {
+    let (mut engine, home, away) = select_setup();
+    let mut select_report = report(
+        3,
+        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![],
+        Some(3),
+        Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(away.clone()),
+        }),
+        vec![],
+        "",
+    );
+    if resolve_send {
+        select_report.member_attempts = vec![MemberAttempt {
+            operation_id: "op-2".to_owned(),
+            window: WindowId("w2".to_owned()),
+            target_output: OutputId("out-a".to_owned()),
+            target_workspace: away.clone(),
+            disposition: FrameSetter::Accepted.into(),
+            pre: Some(WorkspaceRef::Logical {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(home),
+            }),
+            post: Some(WorkspaceRef::Logical {
+                output: OutputId("out-a".to_owned()),
+                workspace: crate::directional::WorkspaceId(away),
+            }),
+            attempt_ms: 7,
+        }];
+    }
+    let granted = accepted(&mut engine, &select_report);
+    assert_eq!(grant_target(&granted).1, "w2", "w2 is the focus target");
+    (engine, granted)
+}
+
+#[test]
+fn selection_target_mismatched_readable_frame_settles_via_feedback() {
+    // The focus target itself (unfocused at issue) proves arrival by
+    // correlated feedback with a readable live frame differing from the
+    // frozen desired frame, and the switch settles Complete/Proven.
+    let (mut engine, granted) = single_target_grant(false);
+    let (effect, target) = grant_target(&granted);
+    assert_ne!(Some(rect(1, 2, 3, 4)), row(&granted, "w2").effective_frame);
+    let rev = granted.state_revision;
+    let feedback = feedback_row(
+        &effect.id,
+        &target,
+        effect.issued_revision,
+        true,
+        Some(&target),
+        vec![bracket("w2", "out-a", 4, Some(rect(1, 2, 3, 4)))],
+    );
+    let reply = accepted(
+        &mut engine,
+        &with_visibility(
+            report(
+                4,
+                vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+                vec![],
+                None,
+                None,
+                vec![feedback],
+                "",
+            ),
+            vec![
+                vis_confirmed("w2", true, rev, 4),
+                vis_confirmed("w1", false, rev, 4),
+            ],
+        ),
+    );
+    assert_eq!(reply.switch_settled.len(), 1, "one terminal: {reply:?}");
+    let event = &reply.switch_settled[0];
+    assert_eq!(event.outcome, SwitchOutcome::Complete);
+    assert_eq!(event.focus, SwitchFocus::Proven);
+    assert!(event.failed.is_empty());
+    assert!(
+        !engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "finite binding releases"
+    );
+}
+
+#[test]
+fn selection_target_mismatched_readable_frame_settles_via_observation() {
+    // Observed path for the same target: unfocused at issue, focused in
+    // the fresh capture, mismatched but readable live frame proves.
+    let (mut engine, granted) = single_target_grant(true);
+    let mut departed = sfact("w1", "out-a", 0);
+    departed.visibility.visible = Some(false);
+    departed.visibility.suppression_owned = Some(true);
+    let mut arrived = sfact("w2", "out-a", 100);
+    arrived.rect = Some(rect(1, 2, 3, 4));
+    assert_ne!(arrived.rect, row(&granted, "w2").effective_frame);
+    let reply = accepted(
+        &mut engine,
+        &report(4, vec![departed, arrived], vec![], None, None, vec![], "w2"),
+    );
+    assert_eq!(reply.switch_settled.len(), 1, "one terminal: {reply:?}");
+    let event = &reply.switch_settled[0];
+    assert_eq!(event.outcome, SwitchOutcome::Complete);
+    assert_eq!(event.focus, SwitchFocus::Proven);
+}
+
+#[test]
+fn selection_target_without_readable_live_frame_holds_via_observation() {
+    // Same target fixture: a missing live frame is the one necessary
+    // condition the feedback loop cannot show for the observed path.
+    let (mut engine, _granted) = single_target_grant(true);
+    let mut departed = sfact("w1", "out-a", 0);
+    departed.visibility.visible = Some(false);
+    departed.visibility.suppression_owned = Some(true);
+    let mut arrived = sfact("w2", "out-a", 100);
+    arrived.rect = None;
+    let reply = accepted(
+        &mut engine,
+        &report(4, vec![departed, arrived], vec![], None, None, vec![], "w2"),
+    );
+    assert!(
+        reply.switch_settled.is_empty(),
+        "unreadable live frame never proves observed arrival: {reply:?}"
+    );
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained_selection
+            .contains_key(&OutputId("out-a".to_owned())),
+        "binding holds"
+    );
 }
 
 #[test]
@@ -3466,9 +3632,13 @@ fn native_free_follow_source_echo_survives_then_proves() {
     // Membership proof: the window flight retires while the binding pends
     // with no terminal yet. (The legacy leg echoed the target here; the
     // retirement rides the member attempt, so the v4 leg is echoless.)
+    // Hidden mover keeps the binding pending on an independent guard
+    // while membership retires, so no terminal proves yet.
+    let mut hidden_mover = sfact("w1", "out-a", 0);
+    hidden_mover.visibility.visible = Some(false);
     let mut arrival_report = report(
         5,
-        vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100)],
+        vec![hidden_mover, sfact("w2", "out-a", 100)],
         vec![],
         None,
         None,
@@ -8153,7 +8323,7 @@ fn host_owned_focus_bearing_rejects_wrong_native_evidence() {
         "wrong-home",
         "null-home",
         "wrong-output",
-        "wrong-frame",
+        "hidden-after",
         "null-frame",
         "watermark-splay",
         "stale-bracket",
@@ -8177,8 +8347,8 @@ fn host_owned_focus_bearing_rejects_wrong_native_evidence() {
                     }),
                 };
             }
-            "wrong-frame" => {
-                bad = native_bracket("w1", "n1", 3, Some(rect(1, 2, 3, 4)));
+            "hidden-after" => {
+                bad.after.visibility.visible = Some(false);
             }
             "null-frame" => bad = native_bracket("w1", "n1", 3, None),
             "watermark-splay" => bad.before.obs = 2,
@@ -8188,7 +8358,7 @@ fn host_owned_focus_bearing_rejects_wrong_native_evidence() {
         }
         let arrival = if name == "partial-members" {
             vec![good("w2")]
-        } else if name == "wrong-frame" || name == "null-frame" {
+        } else if name == "null-frame" {
             vec![bad.clone(), native_bracket("w2", "n1", 3, bad.frame)]
         } else {
             vec![bad, good("w2")]
@@ -10231,9 +10401,19 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
             .unwrap_or_else(|| panic!("missing managed row {window}"))
             .effective_frame
     };
+    // Hidden members keep the binding open on an independent guard
+    // (shown-state), not on frame equality.
     let quiet = accepted_v4(
         &mut engine,
-        &host_v4(100, staged(), "n1", None, None, "w2", vec![]),
+        &host_v4(
+            100,
+            host_proof_windows(false),
+            "n1",
+            None,
+            None,
+            "w2",
+            vec![],
+        ),
     );
     assert!(quiet.switch_settled.is_empty());
     assert!(
@@ -10249,7 +10429,7 @@ fn host_owned_focus_bearing_open_binding_never_wedges_repeated_populated_switche
         &mut engine,
         &host_v4(
             101,
-            staged(),
+            host_proof_windows(false),
             "n1",
             Some(101),
             Some(WorldCommand::Operation(

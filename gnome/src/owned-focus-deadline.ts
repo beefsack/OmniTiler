@@ -88,7 +88,7 @@ function memberBlocker(state: RuntimeState, member: WorldAfterShown["members"][n
             return "output-unproven";
         }
         const frame = carriedRectTuple(readFrameRect(win));
-        if (frame === null || (member.frame !== null && frame.some((value, index) => value !== member.frame![index]))) {
+        if (frame === null) {
             return "frame-unproven";
         }
         return null;

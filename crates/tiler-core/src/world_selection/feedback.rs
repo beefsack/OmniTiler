@@ -675,8 +675,8 @@ impl WorldTransaction<'_> {
     }
 
     /// DC.1 observed arrival: every frozen focus-output member is readably
-    /// visible at its frozen home with the frozen frame exact, or with the
-    /// recorded clamp pair when the final desired frame was clamped.
+    /// visible at its frozen home with a readable live frame (its value
+    /// need not equal the frozen desired frame; no clamp pair is needed).
     fn observed_selection_arrival_ready(
         &self,
         binding: &RetainedSelection,
@@ -723,22 +723,7 @@ impl WorldTransaction<'_> {
             {
                 return false;
             }
-            let Some(live) = fact.rect else {
-                return false;
-            };
-            let Some(desired) = member.frame else {
-                return true;
-            };
-            if live == desired {
-                return true;
-            }
-            self.world
-                .settlement
-                .frames
-                .get(&member.window)
-                .is_some_and(|memory| {
-                    memory.clamped && memory.desired == desired && memory.observed == live
-                })
+            fact.rect.is_some()
         })
     }
 }

@@ -1867,8 +1867,9 @@ v2 presentation relay are unchanged.
   Reject duplicate keys, member lifetimes, scope pairs and native-view outputs.
   View targets must occur in `selected`; the view target output is its own `out`.
   Arrays may be empty. Existing Id, quoted-decimal Counter and Rect grammars apply.
-  Only `afterShown` itself and member `frame` may be null; null frame waives frame
-  equality, never readable live geometry. A non-null dependency requires
+  Only `afterShown` itself and member `frame` may be null; whether or not member
+  `frame` is null, arrival requires a readable live frame, which need not equal
+  it. A non-null dependency requires
   `explicit-command`, and `cmdSeq` is non-null exactly for that cause.
 - `members` has at most 10,000 rows (the existing window-inventory cap);
   `views`, `selected` and `departing` each have at most 16 rows (the output cap).
@@ -2564,10 +2565,10 @@ v2 presentation relay are unchanged.
   bracket. With hostOwned, translate the observed native home and compare it
   to the frozen core target. Without hostOwned, core compares its retained logical
   home and the bracket's observed output to that frozen target; no logical home
-  is returned by the adapter. A mismatched retained home/output, tag/lifetime,
-  watermark or frame cannot prove readiness. Frame must equal its target when non-null. A
-  null desired frame waives equality, never the requirement for a readable live
-  frame. Unknown never proves readiness. Suppression is unavailable without
+  is returned by the adapter. A mismatched retained home/output, tag/lifetime
+  or watermark cannot prove readiness. Arrival requires a readable live frame;
+  layout frame convergence is independent and does not gate focus readiness.
+  Unknown never proves readiness. Suppression is unavailable without
   both handshake support and
   per-window recoverable preimage support; never use native minimize/app-hide
   as a suppression substitute. [Evidence design](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#state-centric-visibility-direction-2026-10-30).
@@ -2632,9 +2633,9 @@ v2 presentation relay are unchanged.
   when the views and visibility obligations are satisfied and the same fresh
   observation proves arrival and known, unsuperseded target foreground.
   Arrival needs frozen destination homing, readable visible facts, and a
-  readable frame for each arrival member. A frozen frame must match exactly
-  or match a recorded clamp pair. A correlated focus refusal still produces
-  `completed-with-failures`; observed equality does not grant another setter.
+  readable frame for each arrival member. Exact frame equality is not required
+  for selection or focus completion. A correlated focus refusal still produces
+  `completed-with-failures`; observed target foreground does not grant another setter.
   [Per-member decision](../decisions/workspaces.md#selection-visibility-accounting).
   Later admissions enter the next target revision,
   not the old switch silently. There are no visibility work/group ids,

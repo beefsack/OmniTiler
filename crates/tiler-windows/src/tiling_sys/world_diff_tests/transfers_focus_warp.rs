@@ -700,6 +700,30 @@ fn warp_holds_on_newer_pointer_generation_without_spending() {
 }
 
 #[test]
+fn warp_acts_once_when_point_outside_smaller_live_frame() {
+    // The retained point is the centre of the frozen requested frame.
+    // A smaller live (client-clamped) frame that excludes that point
+    // does not veto the warp: with the exact target foreground, the
+    // warp still moves once to the original point, spends its id, and
+    // a repeat apply of the same reply never warps again.
+    let rig = rig();
+    let (mut diff, fresh, mut native) = warp_rig(&rig);
+    native.foreground = Some("w1".to_owned());
+    native.windows.get_mut("w1").expect("live w1").frame = Some(rect(0, 0, 800, 600));
+    let mut reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    reply.warp_request = Some(warp_request(&reply, (900, 300)));
+    let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(stats.cursor_warps, 1);
+    assert_eq!(native.warp_calls, vec![(900, 300)]);
+    assert_eq!(native.cursor, Some((900, 300)));
+    assert_eq!(diff.warp_spent().as_deref(), Some("warp-windows-test"));
+    let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(stats.cursor_warps, 0);
+    assert_eq!(native.warp_calls, vec![(900, 300)]);
+    assert_eq!(diff.warp_spent().as_deref(), Some("warp-windows-test"));
+}
+
+#[test]
 fn warp_refuses_an_overbound_point_without_a_call_or_spend() {
     let rig = rig();
     let (mut diff, fresh, mut native) = warp_rig(&rig);

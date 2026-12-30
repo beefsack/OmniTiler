@@ -93,8 +93,9 @@ type MoveFollowDirection = { seq: number; targetOut: string; targetWs: string; s
 
 function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection, early = true): void {
     // The mover is already the live foreground on its shown destination
-    // row, but its frozen arrival frame never matches, so the focus
-    // stays unspent (no feedback) forever. Departures must still hide
+    // row, but its frozen member names the wrong output while the
+    // live membership proves the target output, so the focus stays
+    // unspent (no feedback). Departures must still hide
     // this turn: focus sits on no departing window, so rule 5's
     // cleared-focus precondition already holds.
     {
@@ -149,7 +150,7 @@ function moveFollowHidesUnprovenDepartures(dir: MoveFollowDirection, early = tru
                 out: dir.targetOut, ws: dir.targetWs, cmdSeq: "1",
                 afterShown: {
                     op: `op-follow-${dir.seq}`, obs: "1",
-                    members: [{ win: String(dir.seq), out: dir.targetOut, ws: dir.targetWs, frame: [999, 999, 1, 1] }],
+                    members: [{ win: String(dir.seq), out: "o-wrong", ws: dir.targetWs, frame: [RECT.x, RECT.y, RECT.w, RECT.h] }],
                     views: [{ out: dir.targetOut, ws: dir.targetWs }],
                     selected: [{ out: dir.targetOut, ws: dir.targetWs }],
                     departing: [{ out: dir.sourceOut, ws: dir.sourceWs }],
@@ -333,7 +334,7 @@ describe("guard 2 / F5: afterShown raw proof and deferred-resize settle", () => 
             },
         });
 
-    it("defers resize until shown, then waits for the new frame before focusing", () => {
+    it("defers resize until shown, then focuses once the wrong-output arrival clears", () => {
         const { win, windows } = rig(140);
         const host = showingHost(windows);
         const reply = afterShownReply(140, tileRow("140"), TARGET);
@@ -348,12 +349,17 @@ describe("guard 2 / F5: afterShown raw proof and deferred-resize settle", () => 
         assert.equal(win.activated, false);
 
         hidden = false;
+        // Independent refusal: the frozen member names the wrong
+        // output this turn, so readiness defers while the frame write
+        // still lands (the live frame need not equal the target).
+        reply.focusRequest!.afterShown!.members[0]!.out = "o-wrong";
         const first = applyWorldReply(host, { ...reply, obs: "2", rev: "2" }, before, false);
         assert.equal(first.focusFeedback, null);
         assert.equal(win.activated, false);
         assert.equal(win.moveCalls.length, 1);
         assert.equal(first.frames.length, 1);
 
+        reply.focusRequest!.afterShown!.members[0]!.out = "o0";
         const second = applyWorldReply(
             host,
             { ...reply, obs: "3", rev: "3" },

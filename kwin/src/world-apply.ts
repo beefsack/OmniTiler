@@ -2781,9 +2781,9 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
     // member proves nothing and defers), bracket with a live home still
     // naming the frozen scope (translated through the reply's live
     // workspace bindings; an unbound scope never proves, never a
-    // literal fallback) and a live frame still carrying the frozen
-    // geometry (a null frozen frame still requires a readable live
-    // frame: no observed rect at all defers). Both bracket visibility
+    // literal fallback) and a readable live frame (its geometry need
+    // not equal the frozen member frame: no observed rect at all
+    // defers). Both bracket visibility
     // samples must prove the frozen shown state: a bound lifetime, no
     // minimized/hostHidden flag, and a positive shown witness (an
     // invisible, minimized, host-hidden, or unreadable member, or a
@@ -2817,15 +2817,7 @@ function runApply(env: ApplyEnv, stamp: string, frameStamp: string | null): Appl
             if (native === null || bracket.home === null || bracket.home.out !== m.out || bracket.home.ws !== native) {
                 return { status: "not-ready", arrival: [] };
             }
-            if (m.frame === null) {
-                if (bracket.frame === null) {
-                    return { status: "not-ready", arrival: [] };
-                }
-            } else if (
-                bracket.frame === null ||
-                bracket.frame[0] !== m.frame[0] || bracket.frame[1] !== m.frame[1] ||
-                bracket.frame[2] !== m.frame[2] || bracket.frame[3] !== m.frame[3]
-            ) {
+            if (bracket.frame === null) {
                 return { status: "not-ready", arrival: [] };
             }
             // Frozen shown proof: both samples must bind the expected

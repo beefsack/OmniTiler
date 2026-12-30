@@ -411,13 +411,9 @@ function makeSelectionLane(ctx: SelectionLaneContext) {
                     return notReady;
                 }
             }
-            if (member.frame === null) {
-                if (bracket.frame === null) {
-                    return notReady;
-                }
-            } else if (bracket.frame === null
-                || bracket.frame[0] !== member.frame[0] || bracket.frame[1] !== member.frame[1]
-                || bracket.frame[2] !== member.frame[2] || bracket.frame[3] !== member.frame[3]) {
+            // A readable live frame is necessary; it need not equal
+            // the frozen requested frame (a client may clamp it).
+            if (bracket.frame === null) {
                 return notReady;
             }
             if (bracket.before.lifetimeMatched !== true || bracket.before.minimized !== false

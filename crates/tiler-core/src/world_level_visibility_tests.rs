@@ -5030,11 +5030,15 @@ fn cross_output_follow_freezes_mover_at_destination_and_spends_there() {
         row(&sent, "w1").effective_frame,
         "frozen frame is the published destination frame"
     );
-    // Arrival settles membership; the request survives while the
-    // facts do not yet prove the frozen frames/foreground.
+    // Arrival settles membership; the request survives while a
+    // frozen arrival member is not yet shown.
+    // Hidden frozen sibling w3 keeps the request alive on an
+    // independent guard (shown-state) while membership settles.
+    let mut hidden_w3 = sfact("w3", "out-b", 900);
+    hidden_w3.visibility.visible = Some(false);
     let mut settle = report2(
         3,
-        vec![sfact("w1", "out-b", 800), sfact("w3", "out-b", 900)],
+        vec![sfact("w1", "out-b", 800), hidden_w3],
         None,
         None,
         "w1",
@@ -5692,11 +5696,15 @@ fn level_held_migration_disconnected_source_third_place_retires_pick() {
 #[test]
 fn level_unheld_follow_displaced_member_keeps_pick() {
     let (mut engine, _home_a, _dest_b) = cross_follow_boot();
+    // Hidden frozen sibling w3 keeps arrival unproven on an
+    // independent guard; w1 itself stays shown at the destination.
+    let mut hidden_w3 = sfact("w3", "out-b", 900);
+    hidden_w3.visibility.visible = Some(false);
     let mut gone = disconnected_report(
         3,
         vec![
             sfact("w1", "out-b", 800),
-            sfact("w3", "out-b", 900),
+            hidden_w3,
             sfact("w4", "out-c", 1700),
         ],
     );

@@ -898,16 +898,10 @@ pub(crate) fn close_arrival_brackets(
         if home_sid != expected_sid {
             continue;
         }
-        // Null frozen frame still needs readable live geometry: a missing
-        // live frame omits the row; an exact frame must match.
-        match (member.frame, cap.frame) {
-            (None, Some(_)) => {}
-            (Some(frozen), Some(live))
-                if live.x == frozen.x
-                    && live.y == frozen.y
-                    && live.w == frozen.w
-                    && live.h == frozen.h => {}
-            _ => continue,
+        // A readable live frame is necessary; its value need not equal
+        // the frozen requested frame (a client may clamp it).
+        if cap.frame.is_none() {
+            continue;
         }
         let Some(native) = tiler_core::ids::NativeWorkspaceId::parse(
             crate::topology::workspace_key(home_sid).as_str(),

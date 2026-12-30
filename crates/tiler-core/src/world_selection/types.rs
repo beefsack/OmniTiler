@@ -104,8 +104,9 @@ pub(crate) struct SwitchMember {
 }
 /// One frozen arrival member: a controlled desired-shown window on the
 /// focus effect output with its retained logical home and final published
-/// desire frame (`None` waives frame equality, never the need for a
-/// readable live frame).
+/// desire frame, carried for the `afterShown` wire projection only;
+/// arrival readiness requires a readable live frame but never compares
+/// its value to this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrozenArrivalMember {
     pub window: WindowId,

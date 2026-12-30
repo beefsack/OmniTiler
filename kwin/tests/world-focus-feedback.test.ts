@@ -1067,7 +1067,7 @@ describe("world selection readiness", () => {
         assert.equal(state.focusFeedbacksForReport().length, 1);
     });
 
-    it("withholds on a mismatched frozen frame until the live geometry converges", () => {
+    it("releases on a mismatched frozen frame, still withholding on an independent unshown view", () => {
         const state = setupState();
         const reply = acceptParsed(state, readyReply(afterShownFor([{ win: "win-b", frame: [10, 10, 200, 200] }])));
         assert.deepEqual(state.acceptReply(reply, "req-1", state.currentInvalid), { applied: true, reason: "accepted" });
@@ -1075,15 +1075,20 @@ describe("world selection readiness", () => {
         const observation = readyObs(refMap, ["win-b"]);
         const fg: FgModel = { current: "win-a" };
         const calls: string[] = [];
-        const stale = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls));
-        assert.equal(stale.effects, 0, "frame mismatch defers, never refuses");
+        // The live frame (0,0,100,100) never equals the frozen frame, but
+        // that alone must not withhold: an independent necessary
+        // condition (the frozen view not live) still defers unspent.
+        const hidden = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls, { view: null }));
+        assert.equal(hidden.effects, 0, "unshown frozen view defers, never refuses");
+        assert.deepEqual(calls, []);
         assert.deepEqual(state.focusFeedbacksForReport(), []);
-        const converged = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls, {
-            rect: { x: 10, y: 10, w: 200, h: 200 },
-        }));
-        assert.equal(converged.effects, 1);
+        // Once the view shows, the mismatched frozen frame releases.
+        const shown = applyWorldReply(readyEnv(state, observation, reply, refMap, fg, calls));
+        assert.equal(shown.effects, 1);
         assert.deepEqual(calls, ["win-b"]);
-        assert.equal(state.focusFeedbacksForReport().length, 1);
+        const rows = state.focusFeedbacksForReport();
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rows[0]?.arrival[0]?.frame, [0, 0, 100, 100], "arrival bracket rides the live frame");
     });
 
     it("withholds while a frozen view is not live, resumes once it shows", () => {
