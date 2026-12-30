@@ -700,9 +700,9 @@ export interface RuntimeState {
     // again (the sync path's once-only member follow-up bound).
     ownedPhase2ReceiptKey: string | null;
     // Shared hotplug pause: monitors-changed gates capture without
-    // retiring the session. A fresh accepted capture, deadline
-    // fallback, sleep/wake retirement or teardown clears the gate.
-    // The epoch fences captures begun before the latest signal.
+    // retiring the session. A fresh accepted capture, ready config
+    // after expiry, sleep or teardown clears the gate.
+    // The epoch fences captures begun before the latest signal or expiry.
     hotplugPaused: boolean;
     hotplugEpoch: number;
     // Absolute one-shot fallback for the shared monitors-changed

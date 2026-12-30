@@ -19,6 +19,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import { readGnomeAppMenuState } from "../src/capture-loop";
 import OmnitilerExtension from "../src/extension";
 import { silentLogger } from "../src/log";
 import type { RuntimeState } from "../src/runtime-state";
@@ -226,11 +227,8 @@ async function settleGated(boot: HotplugBoot, segmentStart: number): Promise<Rec
     return ready;
 }
 
-function glueTimeouts(): Array<{ id: number; interval: number }> {
-    return (gjsFake.glueQueue as unknown as Array<{ id: number; kind: string; interval: number }>)
-        .filter((entry) => entry.kind === "timeout");
-}
-
+// Safe restart: exactly one fresh handshake, no resume replay,
+// and the settled capture runs on a new generation.
 async function settleRebind(boot: HotplugBoot, segmentStart: number): Promise<Record<string, unknown>> {
     await drainPlannerToBroker(boot.transport, boot.replies);
     const segment = boot.replies.slice(segmentStart);
@@ -245,6 +243,11 @@ async function settleRebind(boot: HotplugBoot, segmentStart: number): Promise<Re
     assert.equal(ready["ready"], true, `rebind capture not ready: ${JSON.stringify(ready).slice(0, 400)}`);
     assert.notEqual(ready["gen"], boot.gen1);
     return ready;
+}
+
+function glueTimeouts(): Array<{ id: number; interval: number }> {
+    return (gjsFake.glueQueue as unknown as Array<{ id: number; kind: string; interval: number }>)
+        .filter((entry) => entry.kind === "timeout");
 }
 
 // Topology choreography shared by the gate regressions below. Each
@@ -311,6 +314,81 @@ async function replugBoth(boot: HotplugBoot): Promise<number> {
 }
 
 const BOTH_ROWS: Array<readonly [string, string, string, string]> = [["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]];
+
+function displayConfigFetches(): number {
+    return gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+}
+
+function workspaceModeOf(reply: Record<string, unknown>, out: string): string | undefined {
+    const rows = reply["workspaces"] as Array<Record<string, unknown>> | undefined;
+    return rows?.find((row) => row["out"] === out)?.["mode"] as string | undefined;
+}
+
+// Two live monitors and a running broker lease, then a
+// monitors-changed signal whose fetched config proves only the
+// surviving DP output: short of the two-monitor roster, so the
+// gate stands, the binder is truly unbound and the menu reads
+// Paused. The catch-up then drops the second monitor from
+// Mutter and Shell's layout WITHOUT delivering a second config,
+// so the very same held DP-only config now covers the proved
+// count and is fresh - yet nothing unpauses until a native event
+// or the gate timer spends the gate. Returns the segment and
+// the fetch count at the signal, for the endpoint assertions.
+async function bootPausedOnShortReadyGoneFresh(boot: HotplugBoot): Promise<{
+    readonly state: RuntimeState;
+    readonly segmentStart: number;
+    readonly fetchesAfterSignal: number;
+}> {
+    const { display, manager, winA, winB, winC, primary, scales } = boot;
+    // Test-only seam: the extension keeps its state private and rigs read it back.
+    const state = (boot.ext as unknown as { readonly _state: RuntimeState })._state;
+    bindShortcutLane();
+    await flushMicrotasks();
+    assert.equal(readGnomeAppMenuState(state).statusLabel, "Status: Running",
+        "broker lease not running before the signal");
+
+    const callsBefore = gjsFake.plannerCalls.length;
+    const segmentStart = boot.replies.length;
+    fireMonitorsChanged();
+    await flushMicrotasks();
+    const fetchesAfterSignal = displayConfigFetches();
+    completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"]]);
+    await flushMicrotasks();
+
+    assert.equal(state.hotplugPaused, true, "short ready config lifted the gate");
+    assert.equal(state.shortcutBinder?.isPaused, true, "binder not latched paused under the short-ready gate");
+    assert.equal(readGnomeAppMenuState(state).statusLabel, "Status: Paused",
+        "menu did not read Paused under the short-ready gate");
+    assert.equal(__pressWmAction("resize-grow-right"), false,
+        "shortcut still bound while the short-ready gate stands");
+    assert.equal(gjsFake.plannerCalls.length, callsBefore,
+        "planner traffic moved while the short-ready gate stands");
+
+    // Catch-up only: Mutter's logical count and Shell's layout
+    // roster drop to the lone DP output. No second config is
+    // delivered, so freshness can only come from the held
+    // DP-only config now covering the proved count.
+    const ws0 = manager.workspaces[0] as FakeManager["workspaces"][number];
+    display.monitorGeometries = [DP_RECT];
+    primary.value = 0;
+    scales.length = 0;
+    scales.push(1);
+    ws0.workAreas.delete(1);
+    ws0.workAreas.set(0, DP_WORK);
+    winA.monitor = 0;
+    winB.monitor = 0;
+    winC.monitor = 0;
+    layoutManager.monitors = [{}];
+    await flushMicrotasks();
+
+    assert.equal(state.hotplugPaused, true, "catch-up alone lifted the gate before any endpoint ran");
+    assert.equal(state.shortcutBinder?.isPaused, true, "catch-up alone unpaused the binder");
+    assert.equal(readGnomeAppMenuState(state).statusLabel, "Status: Paused",
+        "catch-up alone flipped the menu off Paused");
+    assert.equal(displayConfigFetches(), fetchesAfterSignal,
+        "catch-up refetched instead of reusing the held short config");
+    return { state, segmentStart, fetchesAfterSignal };
+}
 
 describe("monitor hotplug quieting", () => {
     it("disconnect: internal-phase captures read no out-of-range monitor and encode nothing refused", async () => {
@@ -558,23 +636,39 @@ describe("monitor hotplug quieting", () => {
         }
     });
 
-    it("gate timeout with the config still pending retires once to a fresh handshake", async () => {
-        const boot = await bootHotplug(true);
+    it("pending config at expiry keeps the gate standing with a spent timer and no bind; landing a fresh config retains the session", async () => {
+        const boot = await bootHotplug(true, { primaryOnly: false });
         const { oor } = boot;
+        // Test-only seam: the extension keeps its state private and rigs read it back.
+        const extInternals = boot.ext as unknown as { readonly _state: RuntimeState };
+        const state = extInternals._state;
         try {
             const callsBefore = gjsFake.plannerCalls.length;
             const segmentStart = boot.replies.length;
             fireMonitorsChanged();
             await flushMicrotasks();
             assert.equal(gjsFake.plannerCalls.length, callsBefore, "planner traffic moved while gated");
+            const fetchesBefore = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
 
             __flushGlue();
             await flushMicrotasks();
+            // The timer is spent but the gate still stands: with
+            // the config still pending the recovery debt stands,
+            // expiry starts no bind and no fetch of its own, and
+            // freshness is only judged when a config lands.
+            assert.equal(state.hotplugPaused, true, "pending-config expiry lifted the gate before any config landed");
+            assert.equal(state.hotplugGateTimerId, null, "pending-config expiry left a live gate timer");
+            assert.equal(state.awaitingRecoveryDisplayConfig, true, "pending-config expiry dropped the recovery debt");
             assert.equal(gjsFake.plannerCalls.length, callsBefore,
-                "timeout retire waits for the still-pending config (recovery debt preserved)");
+                "pending-config expiry started planner traffic instead of keeping the debt");
+            assert.equal(
+                gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length,
+                fetchesBefore,
+                "pending-config expiry started a fetch instead of keeping the debt",
+            );
 
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
-            await settleRebind(boot, segmentStart);
+            await settleGated(boot, segmentStart);
             assert.deepEqual(oor, []);
         } finally {
             boot.ext.disable();
@@ -583,27 +677,53 @@ describe("monitor hotplug quieting", () => {
         }
     });
 
-    it("gate timeout with a ready-but-short config retires using that config, no refetch", async () => {
-        const boot = await bootHotplug(true);
-        const { oor } = boot;
+    it("ready-but-short config at expiry restarts fresh exactly once, with no old-session capture and no displacement", async () => {
+        const boot = await bootHotplug(true, { primaryOnly: false });
+        const { winA, winB, winC, oor } = boot;
         try {
             const callsBefore = gjsFake.plannerCalls.length;
             const segmentStart = boot.replies.length;
             fireMonitorsChanged();
             await flushMicrotasks();
-            const fetchesBefore = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
-            // One proved row for two live monitors: not fresh, so
-            // the gate must hold (the old native path accepted this).
-            completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"]]);
+            // The sole proved row is the primary (HDMI): the
+            // secondary connector is the missing one, so the held
+            // config is persistently short of the live roster
+            // without changing the proved scope's identity. Not
+            // fresh, so the gate holds to the deadline; at expiry
+            // a ready-but-unmatched roster is not trusted in
+            // place - it takes the safe restart on the held
+            // config, exactly one fresh handshake.
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"]]);
             await flushMicrotasks();
+            const fetchesBeforeExpiry = displayConfigFetches();
             assert.equal(gjsFake.plannerCalls.length, callsBefore,
                 "short config captured through the gate before the timeout");
+            const movesBefore = [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length];
+            const rectsBefore = [winA, winB, winC].map((win) => ({ ...win.rect }));
+            const repliesBeforeExpiry = boot.replies.length;
             __flushGlue();
             await flushMicrotasks();
+            // No old-session capture and no displacement ride the
+            // expiry: the restart is parked at the broker, so no
+            // frame has been written by anything yet.
+            assert.deepEqual(
+                [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length],
+                movesBefore,
+                "ready-short expiry displaced a frame on the old session",
+            );
+            assert.deepEqual(
+                [winA, winB, winC].map((win) => ({ ...win.rect })),
+                rectsBefore,
+                "ready-short expiry moved a frame on the old session",
+            );
 
             await settleRebind(boot, segmentStart);
-            const fetchesAfter = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
-            assert.equal(fetchesAfter, fetchesBefore, "fallback refetched instead of using the held ready-short config");
+            assert.equal(displayConfigFetches(), fetchesBeforeExpiry,
+                "ready-short expiry refetched instead of using the held config");
+            const oldSessionCaptures = boot.replies.slice(repliesBeforeExpiry)
+                .filter((record) => record.method === "DescribeWorld" && record.reply["gen"] === boot.gen1).length;
+            assert.equal(oldSessionCaptures, 0,
+                "ready-short restart issued a capture on the old generation after expiry");
             assert.deepEqual(oor, []);
         } finally {
             boot.ext.disable();
@@ -612,9 +732,90 @@ describe("monitor hotplug quieting", () => {
         }
     });
 
-    it("gate timeout on unavailable config preserves the debt; a structural event refetches once", async () => {
+    it("pending config at expiry keeps the gate standing with a spent timer and no bind; a late short config takes the same safe restart", async () => {
+        const boot = await bootHotplug(true, { primaryOnly: false });
+        const { winA, winB, winC, oor } = boot;
+        // Test-only seam: the extension keeps its state private and rigs read it back.
+        const extInternals = boot.ext as unknown as { readonly _state: RuntimeState };
+        const state = extInternals._state;
+        try {
+            const callsBefore = gjsFake.plannerCalls.length;
+            const segmentStart = boot.replies.length;
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            assert.equal(gjsFake.plannerCalls.length, callsBefore, "planner traffic moved while gated");
+            const fetchesBefore = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+            const movesBefore = [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length];
+
+            __flushGlue();
+            await flushMicrotasks();
+            // Spent timer, standing gate, no bind: freshness is
+            // judged only when the pending config finally lands.
+            assert.equal(state.hotplugPaused, true, "pending-config expiry lifted the gate before any config landed");
+            assert.equal(state.hotplugGateTimerId, null, "pending-config expiry left a live gate timer");
+            assert.equal(state.awaitingRecoveryDisplayConfig, true, "pending-config expiry dropped the recovery debt");
+            assert.equal(gjsFake.plannerCalls.length, callsBefore,
+                "pending-config expiry started a bind instead of holding the gate");
+            assert.equal(
+                gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length,
+                fetchesBefore,
+                "pending-config expiry started a fetch instead of holding the gate",
+            );
+
+            // A repeat signal after the spent checkpoint gets no
+            // new grace: no new 5s timer, no bind and no handshake
+            // before the latest fetch finishes, and the old
+            // delivery is not revived. The short config is then
+            // landed on that latest fetch.
+            const fiveSecondTimersBeforeRepeat = glueTimeouts().filter((entry) => entry.interval === 5000).length;
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            assert.equal(state.hotplugPaused, true, "repeat signal lifted the held gate");
+            assert.equal(state.hotplugGateTimerId, null, "repeat signal revived a gate timer (new grace)");
+            assert.equal(
+                glueTimeouts().filter((entry) => entry.interval === 5000).length,
+                fiveSecondTimersBeforeRepeat,
+                "repeat signal armed a new 5s timer (new grace)",
+            );
+            assert.equal(gjsFake.plannerCalls.length, callsBefore,
+                "repeat signal started a bind before the latest fetch landed");
+            assert.equal(
+                boot.replies.slice(segmentStart).filter((record) => record.reply["type"] === "handshake-reply").length,
+                0,
+                "repeat signal handshook before the latest fetch landed",
+            );
+
+            // The late config lands short (secondary connector
+            // missing) on the latest fetch: the freshness branch
+            // taken at landing is the same safe restart as a
+            // ready-short at expiry.
+            completeDisplayConfig([["HDMI-1", "ACME", "Mon", "S1"]]);
+            await flushMicrotasks();
+            assert.deepEqual(
+                [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length],
+                movesBefore,
+                "late short config displaced a frame before the restart settled",
+            );
+            const repliesBeforeRestart = boot.replies.length;
+            await settleRebind(boot, segmentStart);
+            const oldSessionCaptures = boot.replies.slice(repliesBeforeRestart)
+                .filter((record) => record.method === "DescribeWorld" && record.reply["gen"] === boot.gen1).length;
+            assert.equal(oldSessionCaptures, 0,
+                "late-short restart issued a capture on the old generation");
+            assert.deepEqual(oor, []);
+        } finally {
+            boot.ext.disable();
+            cleanGlobal(boot.scope);
+            await boot.transport.close();
+        }
+    });
+
+    it("gate timeout on unavailable config stays held past the bound with the debt and writes nothing; one structural signal refetches once and a fresh config retains the session", async () => {
         const boot = await bootHotplug(true);
-        const { manager, oor } = boot;
+        const { manager, winA, winB, winC, oor } = boot;
+        // Test-only seam: the extension keeps its state private and rigs read it back.
+        const extInternals = boot.ext as unknown as { readonly _state: RuntimeState };
+        const state = extInternals._state;
         try {
             const callsBefore = gjsFake.plannerCalls.length;
             const segmentStart = boot.replies.length;
@@ -622,19 +823,46 @@ describe("monitor hotplug quieting", () => {
             await flushMicrotasks();
             failDisplayConfig();
             await flushMicrotasks();
+            const fetchesBefore = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+            const movesBefore = [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length];
+            const rectsBefore = [winA, winB, winC].map((win) => ({ ...win.rect }));
             __flushGlue();
             await flushMicrotasks();
+            // No positive config is held, so the gate remains
+            // held past the bound: timer spent, gate standing,
+            // recovery debt kept, no bind and no fetch started,
+            // and nothing from the old generation written.
+            assert.equal(state.hotplugPaused, true, "unavailable-config expiry lifted the gate with no config held");
+            assert.equal(state.hotplugGateTimerId, null, "unavailable-config expiry left a live gate timer");
+            assert.equal(state.awaitingRecoveryDisplayConfig, true, "unavailable-config expiry dropped the recovery debt");
             assert.equal(gjsFake.plannerCalls.length, callsBefore,
-                "unavailable config captured after the timeout retire");
+                "unavailable-config expiry started planner traffic instead of keeping the debt");
+            assert.equal(
+                gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length,
+                fetchesBefore,
+                "unavailable-config expiry started a fetch instead of awaiting a structural signal",
+            );
+            assert.deepEqual(
+                [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length],
+                movesBefore,
+                "unavailable-config expiry produced old-generation writes",
+            );
+            assert.deepEqual(
+                [winA, winB, winC].map((win) => ({ ...win.rect })),
+                rectsBefore,
+                "unavailable-config expiry moved a frame on the old generation",
+            );
 
-            const fetchesBefore = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+            // Exactly one genuine structural signal re-arms
+            // exactly one bounded fetch; landing the positive
+            // config then settles the same session in place.
             manager.fire("workspaces-reordered");
             await flushMicrotasks();
             const fetchesAfter = gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
-            assert.equal(fetchesAfter, fetchesBefore + 1, "structural event re-arms exactly one bounded fetch");
+            assert.equal(fetchesAfter, fetchesBefore + 1, "structural event did not re-arm exactly one bounded fetch");
 
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
-            await settleRebind(boot, segmentStart);
+            await settleGated(boot, segmentStart);
             assert.deepEqual(oor, []);
         } finally {
             boot.ext.disable();
@@ -643,28 +871,91 @@ describe("monitor hotplug quieting", () => {
         }
     });
 
-    it("B1: deadline with a fresh config but an unaccepted capture in flight still retires", async () => {
+    it("B1: deadline with a fresh config and a capture in flight fences the late reply (no accept, no settlement), next capture commits on the same generation", async () => {
         const boot = await bootHotplug(true);
-        const { oor } = boot;
+        const { display, manager, winA, winB, winC, oor } = boot;
+        // Test-only seam: the extension keeps its state private and rigs read it back.
+        const extInternals = boot.ext as unknown as { readonly _state: RuntimeState };
+        const state = extInternals._state;
         try {
+            bindShortcutLane();
+            await flushMicrotasks();
             const segmentStart = boot.replies.length;
             fireMonitorsChanged();
             await flushMicrotasks();
+            // A window born during the gate rides the fresh-config
+            // capture below. Its born tracking is the acceptance
+            // oracle: lastEmittedIds advances only when that
+            // capture's reply is accepted (acceptReport), so a
+            // fenced late reply leaves the newcomer unemitted while
+            // a settled one would advance tracking even with no
+            // native writes (the client floor already marks the
+            // result stale and bars apply on its own).
+            const ws0 = manager.workspaces[0] as FakeManager["workspaces"][number];
+            const newcomer = new FakeWindow(404, "NewApp", { x: 1400, y: 60, width: 320, height: 240 }, ws0);
+            newcomer.monitor = 1;
+            display.addWindow(newcomer);
+            display.fire("window-created", display as never, newcomer as never);
+            await flushMicrotasks();
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
             await flushMicrotasks();
-            const inFlight = gjsFake.plannerCalls.some(
-                (call) => call.method === "DescribeWorld" && !call.completed,
-            );
-            assert.equal(inFlight, true, "fresh-config capture is in flight, unaccepted, at the deadline");
+            const call = pendingDescribe();
+            assert.equal(call.completed, false, "fresh-config capture not in flight at the deadline");
+            const sentBody = JSON.parse(call.body) as { report?: { windows?: Array<Record<string, unknown>> } };
+            const sentReport = sentBody.report;
+            const bornRow = sentReport?.windows?.find((row) => row["win"] === String(newcomer.stableSequence));
+            assert.ok(bornRow !== undefined, "in-flight capture does not carry the newcomer born during the gate");
+            const bornId = bornRow["win"] as string;
+            assert.equal(state.lastEmittedIds.includes(bornId), false,
+                "newcomer already emitted before its capture was accepted");
+            // Broker accepts the capture; delivery into the
+            // adapter is withheld so its reply lands late.
+            const { replyText, parsed } = await forwardWithheld(boot, call);
+            assert.equal(parsed["ready"], true, `in-flight capture not ready at the broker: ${JSON.stringify(parsed).slice(0, 400)}`);
+            assert.equal(parsed["gen"], boot.gen1);
 
-            // Only an accepted capture cancels the gate: expiry
-            // falls back to the existing restart even though the
-            // held config is fresh. The in-flight reply is fenced
-            // by the retire's generation reset.
+            const movesBefore = [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length];
+            const rectsBefore = [winA, winB, winC].map((win) => ({ ...win.rect }));
+
+            // Expiry with a fresh held config recovers in place:
+            // the gate lifts on the same generation, but the
+            // capture begun before expiry is fenced by epoch, so
+            // its late reply writes nothing.
             __flushGlue();
             await flushMicrotasks();
+            await deliverReply(replyText);
+            await flushMicrotasks();
+            assert.deepEqual(
+                [winA.moveCalls.length, winB.moveCalls.length, winC.moveCalls.length],
+                movesBefore,
+                "late in-flight reply wrote frames after gate expiry",
+            );
+            assert.deepEqual(
+                [winA, winB, winC].map((win) => ({ ...win.rect })),
+                rectsBefore,
+                "late in-flight reply moved a frame after gate expiry",
+            );
+            // No settlement either: acceptReport never ran for
+            // the fenced reply, so born tracking did not advance
+            // even though the broker accepted the report.
+            assert.equal(state.lastEmittedIds.includes(bornId), false,
+                "late reply was accepted/settled: born tracking advanced for the fenced capture");
 
-            await settleRebind(boot, segmentStart);
+            // The next capture commits on the same generation.
+            // Drain first in case expiry itself issued that
+            // capture, then a real shortcut press: it settles
+            // ready, writes, and the segment holds no handshake.
+            await drainPlannerToBroker(boot.transport, boot.replies);
+            display.focus = winA;
+            const pressed = await pressAndPark(boot, "resize-grow-right");
+            assert.equal(pressed["ready"], true, `next capture not ready after expiry: ${JSON.stringify(pressed).slice(0, 400)}`);
+            assert.equal(pressed["gen"], boot.gen1, "next capture after expiry changed generation instead of committing in place");
+            assert.ok(winA.moveCalls.length > (movesBefore[0] as number), "next capture wrote nothing after expiry");
+            assert.equal(state.lastEmittedIds.includes(bornId), true,
+                "next capture committed without accepting the born window tracking");
+            const handshakes = boot.replies.slice(segmentStart)
+                .filter((record) => record.reply["type"] === "handshake-reply").length;
+            assert.equal(handshakes, 0, "expiry with a fresh config forced a fresh handshake");
             assert.deepEqual(oor, []);
         } finally {
             boot.ext.disable();
@@ -673,7 +964,109 @@ describe("monitor hotplug quieting", () => {
         }
     });
 
-    it("B2: sleep clears the gate, signals while asleep are ignored, wake binds on a ready-short config", async () => {
+    it("short ready gone fresh by catch-up: a native event's accepted capture clears the gate in place, shortcut visibly works and the menu reads Running", async () => {
+        const boot = await bootHotplug(true);
+        const { display, manager, winA, oor } = boot;
+        try {
+            const { state, segmentStart, fetchesAfterSignal } = await bootPausedOnShortReadyGoneFresh(boot);
+
+            // Native endpoint: a window born after the catch-up is a
+            // genuine structural event. The held config is fresh now,
+            // so its capture runs and its acceptance - not the
+            // catch-up, not a refetch - clears the gate.
+            const ws0 = manager.workspaces[0] as FakeManager["workspaces"][number];
+            const newcomer = new FakeWindow(404, "NewApp", { x: 60, y: 60, width: 320, height: 240 }, ws0);
+            newcomer.monitor = 0;
+            display.addWindow(newcomer);
+            display.fire("window-created", display as never, newcomer as never);
+            await flushMicrotasks();
+
+            const ready = await settleGated(boot, segmentStart);
+            assert.equal(ready["gen"], boot.gen1, "native-event recovery changed the session generation");
+            assert.equal(state.hotplugPaused, false, "accepted native-event capture did not clear the gate");
+            assert.equal(displayConfigFetches(), fetchesAfterSignal,
+                "native-event recovery refetched instead of reusing the held config");
+
+            // The lane unpaused on the accepted capture, but its
+            // rebind rides a scheduled idle: let it land (a flush,
+            // not a lease) before pressing.
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(readGnomeAppMenuState(state).statusLabel, "Status: Running",
+                "menu did not read Running after the accepted native-event capture");
+
+            // A resize would need an adjacent tiled neighbour the
+            // catch-up roster may not give the focused window, so
+            // prove the shortcut through the workspace tiling
+            // toggle: the broker must accept the inline command and
+            // flip the focused workspace's mode.
+            display.focus = winA;
+            const modeBefore = workspaceModeOf(ready, "o-DP-1");
+            assert.notEqual(modeBefore, "floating", "focused workspace already floating before the shortcut press");
+            const pressed = await pressAndPark(boot, "toggle-workspace-tiling");
+            assert.equal(pressed["ready"], true, `shortcut capture not ready after recovery: ${JSON.stringify(pressed).slice(0, 400)}`);
+            assert.equal(pressed["gen"], boot.gen1, "shortcut capture after recovery changed generation");
+            const inlineResults = pressed["inlineResults"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(inlineResults?.[0]?.["outcome"], "ready",
+                `broker did not accept the shortcut command after recovery: ${JSON.stringify(inlineResults)}`);
+            assert.equal(workspaceModeOf(pressed, "o-DP-1"), "floating",
+                "shortcut press did not flip the focused workspace to floating after native-event recovery");
+            assert.deepEqual(oor, []);
+        } finally {
+            boot.ext.disable();
+            cleanGlobal(boot.scope);
+            await boot.transport.close();
+        }
+    });
+
+    it("short ready gone fresh by catch-up: gate timer expiry fresh clears the gate in the same session, shortcut visibly works and the menu reads Running", async () => {
+        const boot = await bootHotplug(true);
+        const { display, winA, oor } = boot;
+        try {
+            const { state, segmentStart, fetchesAfterSignal } = await bootPausedOnShortReadyGoneFresh(boot);
+
+            // Timer endpoint: no native event intervenes. Expiry
+            // judges the held config against the caught-up roster:
+            // fresh now, so the gate ends in place on the same
+            // session - no retire, no refetch, no second config.
+            __flushGlue();
+            await flushMicrotasks();
+
+            const ready = await settleGated(boot, segmentStart);
+            assert.equal(ready["gen"], boot.gen1, "fresh timer expiry changed the session generation");
+            assert.equal(state.hotplugPaused, false, "fresh timer expiry did not clear the gate");
+            assert.equal(displayConfigFetches(), fetchesAfterSignal,
+                "fresh timer expiry refetched instead of reusing the held config");
+
+            // As above, the unpaused lane's rebind rides an idle.
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(readGnomeAppMenuState(state).statusLabel, "Status: Running",
+                "menu did not read Running after fresh timer expiry");
+
+            // As above: prove the shortcut through the tiling
+            // toggle's broker-accepted mode flip, which needs no
+            // adjacent tiled neighbour.
+            display.focus = winA;
+            const modeBefore = workspaceModeOf(ready, "o-DP-1");
+            assert.notEqual(modeBefore, "floating", "focused workspace already floating before the shortcut press");
+            const pressed = await pressAndPark(boot, "toggle-workspace-tiling");
+            assert.equal(pressed["ready"], true, `shortcut capture not ready after expiry recovery: ${JSON.stringify(pressed).slice(0, 400)}`);
+            assert.equal(pressed["gen"], boot.gen1, "shortcut capture after expiry changed generation");
+            const inlineResults = pressed["inlineResults"] as Array<Record<string, unknown>> | undefined;
+            assert.equal(inlineResults?.[0]?.["outcome"], "ready",
+                `broker did not accept the shortcut command after expiry recovery: ${JSON.stringify(inlineResults)}`);
+            assert.equal(workspaceModeOf(pressed, "o-DP-1"), "floating",
+                "shortcut press did not flip the focused workspace to floating after fresh timer expiry");
+            assert.deepEqual(oor, []);
+        } finally {
+            boot.ext.disable();
+            cleanGlobal(boot.scope);
+            await boot.transport.close();
+        }
+    });
+
+    it("B2: sleep clears the gate, signals while asleep are ignored, wake binds fresh on a ready-short config", async () => {
         const boot = await bootHotplug(true);
         const { oor } = boot;
         // Test-only seam: the extension keeps its state private and rigs read it back.
@@ -701,10 +1094,13 @@ describe("monitor hotplug quieting", () => {
             await flushMicrotasks();
             // Wake replay gates on the fresh fetch; a config
             // short of the proved roster never lifts the gate,
-            // so expiry retires and the wake binds fresh on the
-            // held ready-short config.
+            // so expiry holds until the deadline - then the
+            // held ready-short config takes the safe restart:
+            // the wake binds fresh on it, exactly one handshake.
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"]]);
             await flushMicrotasks();
+            assert.equal(state.hotplugPaused, true, "wake gate not standing before expiry on the ready-short config");
+            assert.notEqual(state.hotplugGateTimerId, null, "wake gate timer not armed before expiry");
             __flushGlue();
             await flushMicrotasks();
             await settleRebind(boot, segmentStart);
@@ -716,11 +1112,15 @@ describe("monitor hotplug quieting", () => {
         }
     });
 
-    it("B3: gate timer arm failure falls back immediately instead of waiting unbounded", async () => {
+    it("B3: gate timer arm failure keeps the gate standing with no timer until a config lands, instead of waiting unbounded", async () => {
         const boot = await bootHotplug(true);
         const { oor } = boot;
+        // Test-only seam: the extension keeps its state private and rigs read it back.
+        const extInternals = boot.ext as unknown as { readonly _state: RuntimeState };
+        const state = extInternals._state;
         try {
             const segmentStart = boot.replies.length;
+            const callsBefore = gjsFake.plannerCalls.length;
             __setTimeoutFailure(true);
             try {
                 fireMonitorsChanged();
@@ -728,9 +1128,19 @@ describe("monitor hotplug quieting", () => {
                 __setTimeoutFailure(false);
             }
             await flushMicrotasks();
+            // Arm failure runs the same expiry immediately: the
+            // gate stays standing with no timer, the
+            // still-pending config keeps its recovery debt, and
+            // no bind starts at expiry. Freshness is judged when
+            // the pending config lands.
+            assert.equal(state.hotplugPaused, true, "arm-failure expiry lifted the gate before any config landed");
+            assert.equal(state.hotplugGateTimerId, null, "arm-failure expiry left a live gate timer");
+            assert.equal(state.awaitingRecoveryDisplayConfig, true, "arm-failure expiry dropped the recovery debt");
+            assert.equal(gjsFake.plannerCalls.length, callsBefore,
+                "arm-failure expiry started planner traffic instead of keeping the debt");
 
             completeDisplayConfig([["DP-1", "ACME", "MonTwo", "S2"], ["HDMI-1", "ACME", "Mon", "S1"]]);
-            await settleRebind(boot, segmentStart);
+            await settleGated(boot, segmentStart);
             assert.deepEqual(oor, []);
         } finally {
             __setTimeoutFailure(false);
@@ -932,6 +1342,12 @@ describe("monitor hotplug quieting", () => {
 
             // The disappeared destination settled (it did not strand
             // the lane): a later real command runs through the broker.
+            // The lane unpaused when the gate settled, but its
+            // rebind rides a scheduled idle: let it land before
+            // pressing (the press helper flushes only after the
+            // press is submitted).
+            __flushGlue();
+            await flushMicrotasks();
             display.focus = winA;
             const later = await pressAndPark(boot, "toggle-workspace-tiling");
             assert.equal(later["ready"], true, `later capture not ready: ${JSON.stringify(later).slice(0, 400)}`);
@@ -1214,6 +1630,10 @@ describe("monitor hotplug quieting", () => {
                 assertRetiled(winA, 0, [bigHdmi]);
 
                 // Floating retained native frame for winB.
+                // As above: let the unpaused lane's scheduled
+                // rebind idle land before pressing.
+                __flushGlue();
+                await flushMicrotasks();
                 display.focus = winB;
                 await pressAndPark(boot, "toggle-float");
                 const floatRect = { ...winB.rect };

@@ -10,7 +10,7 @@ This list is incomplete until the [first audit](../backlog.md#pauses-and-waits-a
 
 | Pause or wait | Hosts | Platform shortcoming | Without it | Ends when | What would let us remove it |
 | --- | --- | --- | --- | --- | --- |
-| Tiling and tiler shortcuts pause while displays change (`pauseHotplug`, `gnome/src/capture-loop.ts`) | GNOME | GNOME announces a display change (`monitors-changed`) separately from the display details OmniTiler reads from `DisplayConfig`, so those details can be out of date. | Windows would be placed using the old display layout, or the session would restart and lose layouts. | A capture using fresh display details is accepted. If that hasn't happened after 5 s, the session restarts. | GNOME delivering complete display details with the change signal, or a way to read them in the same turn. |
+| Tiling and tiler shortcuts pause while displays change (`pauseHotplug`, `gnome/src/capture-loop.ts`) | GNOME | GNOME announces a display change (`monitors-changed`) separately from the display details OmniTiler reads from `DisplayConfig`, so those details can be out of date. | Windows would be placed using the old display layout. | A capture using fresh display details is accepted. The first change starts one 5 s limit. After it, complete details resume tiling in the same session, details that leave out a connected display restart the session, and missing details keep tiling paused until they arrive. Further changes after the limit don't start another one. | GNOME delivering complete display details with the change signal, or a way to read them in the same turn. |
 
 ## Violations to remove
 

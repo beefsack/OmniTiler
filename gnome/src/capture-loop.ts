@@ -191,7 +191,7 @@ function scheduleWaitRearm(state: RuntimeState): void {
                 return false;
             }
             const client = state.client;
-            if (client === null || !client.bound || client.awaitingProof
+            if (client === null || !client.bound || resumeProofUnsettled(state)
                 || state.settingsAcceptedGeneration !== state.settingsGeneration) {
                 return false;
             }
@@ -317,7 +317,7 @@ export function inlineAdmission(state: RuntimeState): InlineAdmission {
     // DisplayConfig-pending recovery fence commands the same way:
     // nothing queues into a dead generation or across a wake.
     if (state.disposed || state.sleeping || recoveryDisplayBlocked(state) || hotplugGateBlocked(state)
-        || state.client?.awaitingProof === true) {
+        || resumeProofUnsettled(state)) {
         return "refused";
     }
     return state.commandQueue.length >= MAX_INLINE_COMMANDS ? "saturated" : "admitted";
@@ -385,19 +385,22 @@ export function submitInlineCommand(
 
 
 
-// Effective binder pause: broker-proved lease pause OR the
-// current settings generation not yet accepted. Recomputed on
-// every lease delivery, bind acceptance, and bind exhaustion,
-// so an acceptance unpauses from the recorded lease proof and
-// an exhaustion re-pauses without losing that proof - the next
-// event-driven bind (noteInvalid) re-arms recovery, and its
-// acceptance unpauses again. No polling, no fresh unicast needed.
+// The client can learn the proof's broker outcome before the capture
+// fence discards its reply. Keep local authority held until a current
+// capture settles the producer's roster latch.
+function resumeProofUnsettled(state: RuntimeState): boolean {
+    return state.client?.awaitingProof === true || state.resumeRoster !== null;
+}
+
+// Effective binder pause combines the broker-proved lease with the
+// local binding, proof and recovery gates. Recompute on lease delivery
+// and binding changes without losing the last known lease proof.
 export function applyCapturePauseLane(state: RuntimeState): void {
     // Awaiting the GN5 first-capture proof pauses the lane too:
     // shortcuts stay dead from resume adoption until the proof
     // capture commits, whatever the lease proof says.
     const paused = state.brokerCapturePaused || state.settingsAcceptedGeneration !== state.settingsGeneration
-        || state.client?.awaitingProof === true || state.sleeping || recoveryDisplayBlocked(state);
+        || resumeProofUnsettled(state) || state.sleeping || recoveryDisplayBlocked(state) || hotplugGateBlocked(state);
     // The lane gates shortcut capture only; it does not drop world
     // authority. In particular a broker-only pause/unpause retains
     // the last accepted workspace mapping: unpause schedules no
@@ -460,27 +463,21 @@ export function displayConfigFresh(state: RuntimeState): boolean {
     return distinct.size === proved;
 }
 
-// Capture is blocked while the shared hotplug gate stands and
-// no fresh DisplayConfig has landed yet. Once the config is
-// fresh the gate lifts through the usual capture path: the
-// first successful fresh capture in the gate epoch clears it
-// (and cancels both deadlines) at the cancel point in runCapture.
+// Before expiry, only a fresh DisplayConfig lets capture run under
+// the gate. A successful fresh capture clears both deadlines.
+// After expiry, noteInvalid ends the gate on a ready DisplayConfig.
 export function hotplugGateBlocked(state: RuntimeState): boolean {
     return state.hotplugPaused && !displayConfigFresh(state);
 }
 
-// True while capture must stop for the hotplug gate: either the
-// display-blocked gate above, or a gate that began (or repeated)
-// after the running capture's epoch was taken, fencing every
-// later round of that run.
+// A gate edge also fences the flight after the pause has lifted.
 function hotplugFenced(state: RuntimeState, hotplugEpoch: number): boolean {
-    return hotplugGateBlocked(state)
-        || (state.hotplugPaused && state.hotplugEpoch !== hotplugEpoch);
+    return hotplugGateBlocked(state) || state.hotplugEpoch !== hotplugEpoch;
 }
 
-// Absolute one-shot bound for the gate below: the same 5 s the
-// visibility release deadline already uses, comfortably past
-// the 2 s DisplayConfig D-Bus timeout.
+// One-shot grace period for proving the roster: the same 5 s
+// as the independent visibility release deadline, comfortably
+// past the 2 s DisplayConfig D-Bus timeout.
 const HOTPLUG_GATE_TIMEOUT_MS = 5000;
 
 // A running gate owns its timer even across unrelated retirements.
@@ -492,8 +489,7 @@ export function clearHotplugGate(state: RuntimeState): void {
 }
 
 // Returns false only when an arm was attempted and failed: the
-// caller then expires the gate immediately rather than waiting
-// unbounded behind a timer that will never fire.
+// caller then spends the grace period immediately.
 function armHotplugGateTimer(state: RuntimeState): boolean {
     if (state.hotplugGateTimerId !== null) {
         return true;
@@ -515,19 +511,13 @@ function armHotplugGateTimer(state: RuntimeState): boolean {
     return false;
 }
 
-// Gate expiry with the pause still standing - whatever the held
-// config says: only an accepted capture cancels the gate, so a
-// fresh config with a capture still unaccepted retires here too
-// (the generation reset fences its late reply). The held config
-// is NOT discarded: ready (even short) is used as-is, and
-// pending/unavailable keeps its recovery debt and in-flight
-// fetch, as after a direct native retire. Never re-armed.
+// Fence in-flight replies at expiry, even when the config is fresh.
+// A spent gate with no ready config stays closed without another timer.
 function expireHotplugGate(state: RuntimeState): void {
     if (state.disposed || state.sleeping || !state.hotplugPaused) {
         return;
     }
-    clearHotplugGate(state);
-    retireAuthority(state, "monitors-changed");
+    state.hotplugEpoch += 1;
     noteInvalid(state);
 }
 
@@ -556,9 +546,11 @@ export function pauseHotplug(state: RuntimeState): void {
         return;
     }
     state.hotplugEpoch += 1;
+    const alreadyPaused = state.hotplugPaused;
+    state.hotplugPaused = true;
+    beginRecoveryDisplayConfig(state);
     let gateArmFailed = false;
-    if (!state.hotplugPaused) {
-        state.hotplugPaused = true;
+    if (!alreadyPaused) {
         // Never extend a deadline an earlier fence already
         // armed: the 5 s bound runs from the first fence that
         // hid the windows, whoever started it.
@@ -598,9 +590,8 @@ export function pauseHotplug(state: RuntimeState): void {
     }
     state.commandQueue = [];
     state.capturePending = false;
-    beginRecoveryDisplayConfig(state);
-    // No timer will ever fire for this gate: expire it now
-    // through the same fallback instead of waiting unbounded.
+    applyCapturePauseLane(state);
+    // Treat an arm failure as expiry, with no new deadline.
     if (gateArmFailed) {
         expireHotplugGate(state);
     }
@@ -630,7 +621,7 @@ const VISIBILITY_REBIND_DEADLINE_REASONS: Record<string, true> = {
 export function fenceLocalAuthority(state: RuntimeState, reason = "session-lost"): void {
     // The hotplug pause is NOT cleared here: it lifts only on a
     // successful fresh capture in its epoch (the cancel point),
-    // sleep, or gate expiry - all via clearHotplugGate - so a
+    // sleep, teardown, or a ready config at or after expiry, so a
     // rebind-class fence landing under the pause (settings
     // mismatch, proof retirement) drops neither pause nor timer.
     // While the config is pending/unavailable the recovery gate
@@ -680,8 +671,8 @@ export function fenceLocalAuthority(state: RuntimeState, reason = "session-lost"
 }
 
 // Synchronous retirement of old-generation authority on a
-// confirmed disruptive edge (logind sleep start, monitor
-// hotplug, a dead resume proof): the capture wake and any
+// confirmed disruptive edge (owned-mode sleep, a dead resume
+// proof, or short-roster hotplug expiry): the capture wake and any
 // pending round are cancelled, the client session is reset
 // (which cancels in-flight captures/waits/settings/handshakes
 // and fences their replies by epoch, and fires the shared
@@ -701,8 +692,8 @@ export function retireAuthority(
     opts?: { readonly awaitFreshDisplayConfig?: boolean },
 ): void {
     // The pause and timer survive generic retirement so the gate
-    // keeps its original deadline. Sleep, wake, accepted capture,
-    // expiry and teardown clear both via clearHotplugGate.
+    // keeps its original deadline. Sleep, accepted capture,
+    // ready config at or after expiry, and teardown clear it.
     cancelCaptureWake(state);
     state.capturePending = false;
     advanceFocusBreak(state);
@@ -820,7 +811,7 @@ export function fenceForSleep(
 export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerWorkspaceSelectionEntry): boolean {
     try {
         if (state.disposed
-            || state.client === null || !state.client.bound || state.client.awaitingProof
+            || state.client === null || !state.client.bound || resumeProofUnsettled(state)
             || state.workspaceBindingsGeneration !== state.settingsGeneration
             || state.settingsAcceptedGeneration !== state.settingsGeneration) {
             return false;
@@ -990,7 +981,7 @@ export function readGnomeAppMenuState(state: RuntimeState): AppMenuHostState {
         const client = state.client;
         const captureReady = client !== null
             && client.bound === true
-            && client.awaitingProof !== true
+            && !resumeProofUnsettled(state)
             && state.settingsAcceptedGeneration === state.settingsGeneration;
         const statusLabel = !captureReady
             ? null
@@ -1467,7 +1458,7 @@ async function parkWaitWake(state: RuntimeState): Promise<void> {
     // client must refuse while proof-pending and strand the
     // parked flag, so the post-proof wait could never arm. The
     // proof commit re-arms explicitly (see runCapture).
-    if (client === null || !client.bound || client.awaitingProof || state.waitParked || state.disposed || state.sleeping
+    if (client === null || !client.bound || resumeProofUnsettled(state) || state.waitParked || state.disposed || state.sleeping
         || recoveryDisplayBlocked(state)
         || state.settingsAcceptedGeneration !== state.settingsGeneration) {
         return;
@@ -1809,9 +1800,9 @@ async function bindClient(state: RuntimeState, client: GnomeWorldClient, generat
     }
     // Stateless resume first, once per enable (the client latch
     // arms only when a resume is actually sent), except after a
-    // disruptive-edge retirement: wake/hotplug/proof recovery
-    // always binds by explicit fresh handshake under the current
-    // owner, never a resume replay. Every sent refusal or lost
+    // disruptive-edge retirement (owned wake, failed proof or
+    // short-roster hotplug expiry), which binds by fresh handshake
+    // under the current owner. Every sent refusal or lost
     // grant falls through to the explicit fresh handshake in
     // this same flight; a nothing-sent refusal (no owner yet)
     // handshakes into the same local fence. Owned mode never
@@ -2007,7 +1998,7 @@ async function bindAndPump(state: RuntimeState): Promise<void> {
             // the recorded broker lease proof (if any) before the
             // first capture, without waiting for a fresh unicast.
             applyCapturePauseLane(state);
-            await runCapture(state);
+            await runCapture(state, true);
             void parkWaitWake(state);
             return;
         }
@@ -2058,7 +2049,7 @@ export const releaseShowSettleCapture: ShowSettleRelease = (state: RuntimeState)
     void runCapture(state);
 };
 
-export async function runCapture(state: RuntimeState): Promise<void> {
+export async function runCapture(state: RuntimeState, binderOwnsCapture = false): Promise<void> {
     // Owned mode fails closed without store+gate (see requestBind):
     // no report may ride unhydrated intent and no reply may reach
     // an ungated apply.
@@ -2090,7 +2081,7 @@ export async function runCapture(state: RuntimeState): Promise<void> {
     // edge even though the generation is retained.
     const sleepEpoch = state.sleepEpoch;
     // Hotplug epoch this run began in: a monitors-changed
-    // signal during the run bumps it, and every later fence in
+    // signal or gate expiry bumps it, and every later fence in
     // the run (round top, in-flight reply, deadline cancel)
     // keys on the mismatch.
     const hotplugEpoch = state.hotplugEpoch;
@@ -2487,7 +2478,10 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                 // The successful fresh capture in the current
                 // epoch lifts the hotplug gate (section 7 for
                 // owned): capture resumes from live facts only.
-                clearHotplugGate(state);
+                if (state.hotplugPaused) {
+                    clearHotplugGate(state);
+                    applyCapturePauseLane(state);
+                }
             }
             // The one ready commit: bindings, apply, delivered
             // retirement, and batch retire for an inline send.
@@ -2500,12 +2494,14 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     const mover = value.reply.windows.find((row) => row.win === ingress.win);
                     state.log.debug(`event=gesture-terminal win=${ingress.win} phase=${ingress.phase} kind=${ingress.kind} settled=${result} stale=${value.staleReply} round=${round + 1} capturePending=${state.capturePending} row=${mover !== undefined} frame=${mover != null && mover.frame !== null} auth=${mover?.frame_auth ?? "none"} hold=${mover?.frame_hold || "none"}`);
                 }
-                if (proofCapture) {
-                    // Proof committed on this correlated accepted
-                    // capture: active authority (bindings, writes,
-                    // shortcuts) opens from here, never before.
+                if (proofCapture || (state.resumeRoster !== null && !value.staleReply)) {
+                    // Settle locally on the proof or a current ready
+                    // capture after a fenced proof reply.
                     state.resumeRoster = null;
                     applyCapturePauseLane(state);
+                    void parkWaitWake(state);
+                }
+                if (proofCapture) {
                     // The proof rode commandless with no presentation
                     // ingress, so its reply could neither derive a
                     // witness nor show a border: a committed proof
@@ -2516,12 +2512,6 @@ export async function runCapture(state: RuntimeState): Promise<void> {
                     // that landed while the proof was held, without
                     // waiting for another native event.
                     state.capturePending = true;
-                    // Re-arm the wake wait the proof gate held off:
-                    // parking only ever happened on the bind/native
-                    // paths, so a proof committed by a capture those
-                    // paths already passed would otherwise leave no
-                    // waiter parked until the next native event.
-                    void parkWaitWake(state);
                 }
                 retireDelivered(state, delivered, value.reply, !value.staleReply);
                 acceptReport();
@@ -2746,10 +2736,21 @@ export async function runCapture(state: RuntimeState): Promise<void> {
         state.log.warn("event=capture-failed");
     } finally {
         state.captureInFlight = false;
-        // Replay a queued ticket unless a settle wait owns it.
-        if (state.capturePending && !state.disposed && !state.sleeping && !recoveryDisplayBlocked(state) && !hotplugGateBlocked(state)
-            && state.client !== null && state.client.bound
+        const captureTicketReady = state.capturePending && !state.disposed && !state.sleeping
+            && !recoveryDisplayBlocked(state) && !hotplugGateBlocked(state);
+        if (captureTicketReady && state.client === client && !client.bound && generation === state.settingsGeneration) {
+            // The client can learn a correlated binding loss from a
+            // reply the capture fence discards. Spend the same ticket
+            // on the existing binder rather than waiting for another event.
+            // An in-flight binder will pump capture on success unless
+            // it is already waiting for this very capture to finish.
+            state.capturePending = false;
+            if (!state.bindInFlight || (binderOwnsCapture && !state.bindQueued)) {
+                requestBind(state);
+            }
+        } else if (captureTicketReady && state.client !== null && state.client.bound
             && state.settingsAcceptedGeneration === state.settingsGeneration && state.pendingShowSettleCancel === null) {
+            // Replay the queued capture unless a settle wait owns it.
             state.capturePending = false;
             void runCapture(state);
         } else if ((state.waylandWakeOwed || hasUnspentHeldEntry(state)) && !state.disposed && !state.sleeping && !recoveryDisplayBlocked(state)
@@ -4078,11 +4079,23 @@ export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: 
     if (state.disposed || state.sleeping) {
         return;
     }
+    const hadHotplugGate = state.hotplugPaused;
+    if (hadHotplugGate && state.hotplugGateTimerId === null && state.displayConfig.kind === "ready") {
+        const fresh = displayConfigFresh(state);
+        clearHotplugGate(state);
+        if (!fresh) {
+            // A short roster would substitute fallback output IDs for
+            // still-connected monitors. Allow it only on a fresh session.
+            retireAuthority(state, "monitors-changed");
+        }
+    }
     // A positive current DisplayConfig completes a
     // disruptive-edge recovery: clear the debt before re-arming
     // so the fresh handshake may bind. Pending results stay
     // blocked and coalesce onto the in-flight fetch (epoch).
-    if (state.awaitingRecoveryDisplayConfig && state.displayConfig.kind === "ready") {
+    const displayConfig = state.displayConfig;
+    const configRecovered = state.awaitingRecoveryDisplayConfig && displayConfig.kind === "ready";
+    if (configRecovered) {
         state.awaitingRecoveryDisplayConfig = false;
         // Wake topology proof: the fresh fetch must echo the
         // signature the sleep fence recorded, signal or no
@@ -4091,22 +4104,16 @@ export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: 
         // A delta under an already-standing gate (the wake
         // replay of an asleep signal) adds nothing: the gate
         // owns this recovery and the just-landed config is its
-        // fresh config, so fall through to the gate checks
-        // below instead of discarding it for a redundant
-        // refetch. The signature is consumed either way.
+        // fresh config, so don't discard it for a redundant
+        // refetch even if the expired gate just ended.
         const expectedTopology = state.sleepTopologySignature;
         state.sleepTopologySignature = null;
         if (expectedTopology !== null
-            && !state.hotplugPaused
-            && displayConfigTopologySignature(state.displayConfig.rows) !== expectedTopology) {
+            && !hadHotplugGate
+            && displayConfigTopologySignature(displayConfig.rows) !== expectedTopology) {
             pauseHotplug(state);
             return;
         }
-        // The recovery debt is paid: a retained native binding
-        // unpauses its shortcut lane here (owned rebinds stay
-        // paused on the unaccepted settings generation until
-        // their bind flight accepts, in applyCapturePauseLane).
-        applyCapturePauseLane(state);
     }
     if (recoveryDisplayBlocked(state)) {
         // A transiently failed recovery fetch must not wedge
@@ -4135,6 +4142,11 @@ export function noteInvalid(state: RuntimeState, opts?: { readonly structural?: 
             beginRecoveryDisplayConfig(state);
         }
         return;
+    }
+    if (configRecovered || hadHotplugGate) {
+        // The roster can become fresh as Mutter catches up, even
+        // after a short config paid the DisplayConfig debt.
+        applyCapturePauseLane(state);
     }
     updateFullscreenSuspension(state);
     const client = state.client;

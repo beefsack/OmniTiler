@@ -20,7 +20,7 @@ import type { WorldIntentDesire, WorldReply } from "../../ts/world-client/src/in
 import OmnitilerExtension from "../src/extension";
 import { retireAuthority, submitInlineCommand } from "../src/capture-loop";
 import type { RuntimeState } from "../src/runtime-state";
-import { __flushGlue as flushAllGlue } from "./gjs/GLib";
+import { __flushGlue as flushAllGlue, __setTimeoutFailure } from "./gjs/GLib";
 import { __completeNextPlannerCall, __firePrepareForSleep } from "./gjs/Gio";
 import { __resetMain, layoutManager } from "./gjs/main";
 import { gjsFake } from "./gjs/state";
@@ -80,6 +80,12 @@ let obsSeq = 9000;
 function nextObs(): string {
     obsSeq += 1;
     return String(obsSeq);
+}
+
+// The client epoch is private; retirement bumps it, so it is
+// the fixture's same-session discriminator.
+function clientEpoch(rig: Rig): number | undefined {
+    return (rig.state.client as unknown as { epoch?: number } | null)?.epoch;
 }
 
 function captures(): number {
@@ -144,6 +150,38 @@ function __flushGlue(): number {
 function glueTimeout(interval: number): { id: number } | null {
     const queue = gjsFake.glueQueue as unknown as Array<{ id: number; kind: string; interval: number }>;
     return queue.find((entry) => entry.kind === "timeout" && entry.interval === interval) ?? null;
+}
+
+// Fire only the hotplug gate timer, leaving the visibility
+// release deadline queued. A full flush runs the visibility
+// release first, and that release can re-arm a DisplayConfig
+// fetch (pending) before the gate callback reads the held
+// config - which would blur the genuine ready-short versus
+// pending-at-expiry seam these tests discriminate.
+function fireGateTimer(rig: Rig): void {
+    const queue = gjsFake.glueQueue as unknown as Array<{ id: number; kind: string; interval: number; callback: () => boolean }>;
+    const id = rig.state.hotplugGateTimerId;
+    assert.ok(id !== null, "gate timer armed");
+    const index = queue.findIndex((entry) => entry.id === id);
+    assert.ok(index >= 0, "gate timer queued");
+    const entry = queue.splice(index, 1)[0];
+    assert.ok(entry !== undefined, "gate timer queued");
+    entry.callback();
+}
+
+function bindInFlight(): boolean {
+    return gjsFake.plannerCalls.some((call) => call.method === "DiscoverWorld" && !call.completed);
+}
+
+async function driveUntilBind(rig: Rig): Promise<void> {
+    for (let attempt = 0; attempt < 16 && !bindInFlight(); attempt += 1) {
+        await flushMicrotasks();
+        rig.display.modelShowPass();
+        __flushGlue();
+        await flushMicrotasks();
+        assertModalInvariant(rig, "bind drive flush");
+    }
+    assert.equal(bindInFlight(), true, "fresh bind flight started");
 }
 
 async function setup(): Promise<Rig> {
@@ -283,7 +321,7 @@ async function untilPending(rig: Rig): Promise<void> {
 async function answer(
     rig: Rig,
     rows: WorldReply["windows"],
-    opts: { intent?: WorldIntentDesire[]; settle?: boolean } = {},
+    opts: { intent?: WorldIntentDesire[]; settle?: boolean; inlineResults?: WorldReply["inlineResults"] } = {},
 ): Promise<void> {
     const { out, ws } = rig;
     await acceptCapture({
@@ -294,6 +332,7 @@ async function answer(
         outputs: [{ out, view: ws, mode: "tiled", hold: "" }],
         obs: nextObs(),
         intentDesired: opts.intent ?? [],
+        ...(opts.inlineResults !== undefined ? { inlineResults: opts.inlineResults } : {}),
     });
     await flushMicrotasks();
     assertModalInvariant(rig, "reply applied (pre-settle)");
@@ -302,6 +341,27 @@ async function answer(
         await flushMicrotasks();
         assertModalInvariant(rig, "reply settled");
     }
+}
+
+// Recovery drive that accepts a fresh bind if one is offered
+// (the pre-fix expiry path) so same-session assertions report
+// the handshake itself, not a missing capture.
+async function untilPendingOrBind(rig: Rig): Promise<void> {
+    for (let attempt = 0; attempt < 16 && !hasPendingCapture(); attempt += 1) {
+        await flushMicrotasks();
+        rig.display.modelShowPass();
+        __flushGlue();
+        await flushMicrotasks();
+        assertModalInvariant(rig, "recovery-or-bind loop flush");
+        const bindPending = gjsFake.plannerCalls.some(
+            (call) => call.method === "DiscoverWorld" && !call.completed,
+        );
+        if (bindPending) {
+            await acceptPlannerBind();
+        }
+    }
+    assert.equal(hasPendingCapture(), true, "recovery produced a pending capture");
+    scopeFromPending(rig);
 }
 
 async function quiesce(rig: Rig): Promise<number> {
@@ -530,47 +590,303 @@ describe("owned hotplug pause (section 7)", () => {
     it("deadline releases hidden windows during the pause; a later fresh capture re-hides", async () => {
         const rig = await setup();
         try {
+            const shakes = handshakes();
+            const epoch = clientEpoch(rig);
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
             assert.equal(rig.arrP.mappedInhibitCount, 1, "pause alone hides nothing new");
             assert.ok(glueTimeout(5000) !== null, "deadline armed");
+            // Genuine pending seam: the pause fetch never lands.
+            assert.equal(rig.state.displayConfig.kind, "pending", "config pending at the bound");
 
+            fireGateTimer(rig);
+            await flushMicrotasks();
+            assertModalInvariant(rig, "gate expiry pending");
+            // Pending at expiry: the gate keeps standing with
+            // its timer spent (no re-arm) until a ready result,
+            // and no fresh handshake is owed.
+            assert.equal(rig.state.hotplugPaused, true, "pending at expiry keeps the gate standing");
+            assert.equal(rig.state.hotplugGateTimerId, null, "gate timer spent, never re-armed");
+            assert.equal(handshakes(), shakes, "pending expiry owes no fresh handshake");
+            assert.equal(clientEpoch(rig), epoch, "pending expiry keeps the same session");
+
+            // The independent visibility bound still releases
+            // the hidden family at the original deadline.
             flushAllGlue();
             await flushMicrotasks();
             assert.equal(rig.arrP.mappedInhibitCount, 0, "deadline released the hidden parent");
             assert.equal(rig.arrD.mappedInhibitCount, 0, "deadline released the modal child with its family");
             assertModalInvariant(rig, "deadline release");
-            // The same 5 s also expires the gate: the fallback
-            // retires through the existing path (preserving the
-            // pending-config debt) instead of pausing forever.
-            assert.equal(rig.state.hotplugPaused, false, "gate expiry clears the pause into the retire fallback");
+            assert.equal(rig.state.hotplugPaused, true, "gate still standing after the release bound");
 
             const settled = captures();
             await poke(rig);
-            assert.equal(captures(), settled, "still flat after the gate fired: recovery debt stands");
+            assert.equal(captures(), settled, "still flat after the bound: recovery debt stands");
 
             completeFresh();
-            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
-                await flushMicrotasks();
-                rig.display.modelShowPass();
-                __flushGlue();
-                await flushMicrotasks();
-                assertModalInvariant(rig, "rebind loop flush");
-                const bindPending = gjsFake.plannerCalls.some(
-                    (call) => call.method === "DiscoverWorld" && !call.completed,
-                );
-                if (bindPending) {
-                    await acceptPlannerBind();
-                }
-            }
-            assert.equal(hasPendingCapture(), true, "fallback rebind reaches a capture");
-            scopeFromPending(rig);
+            await untilPendingOrBind(rig);
             await answer(rig, [visRow("71", rig.out, rig.ws, false, null)]);
             assert.equal(rig.state.hotplugPaused, false);
+            assert.equal(handshakes(), shakes, "fresh result recovers on the same session");
+            assert.equal(clientEpoch(rig), epoch, "same session epoch after fresh recovery");
             assert.equal(rig.arrP.mappedInhibitCount, 1, "fresh reply re-hides through the normal apply");
             assert.equal(rig.arrD.mappedInhibitCount, 1, "modal child re-hidden with its parent");
             assertModalInvariant(rig, "re-hide after resume");
+            await quiesce(rig);
+        } finally {
+            await teardown(rig);
+        }
+    });
+
+    it("visibility deadline arm failure releases synchronously without the pre-signal ready config authorizing capture or rebind", async () => {
+        const rig = await setup();
+        try {
+            // Land a fresh, proved DisplayConfig before the signal:
+            // a ready config held across the signal must never
+            // authorize anything on its own (pauseHotplug discards
+            // it back to pending first).
+            completeFresh();
+            await flushMicrotasks();
+            assert.equal(rig.state.displayConfig.kind, "ready", "pre-signal ready config held");
+            if (hasPendingCapture()) {
+                scopeFromPending(rig);
+                await answer(rig, [
+                    visRow("71", rig.out, rig.ws, false, null),
+                    visRow("73", rig.out, rig.ws, false, null),
+                ]);
+            }
+            await quiesce(rig);
+            const settled = captures();
+            const shakes = handshakes();
+            const epoch = clientEpoch(rig);
+            // The seed family may have been shown by the reply
+            // above; re-hide it through the owned seam so the
+            // arm-failure release has a ledger to drain.
+            if (rig.arrP.mappedInhibitCount === 0) {
+                assert.equal(rig.state.visibility?.hideFamilyContaining(rig.arrP as unknown as WindowLike), true);
+            }
+            assert.equal(rig.arrP.mappedInhibitCount, 1, "family ledger-hidden before the signal");
+
+            // Arm-failure seam, exercised through the real
+            // callbacks: the visibility release deadline is the
+            // first timeout pauseHotplug arms, so failing every
+            // timeout makes that arm fail and releaseAll runs
+            // synchronously inside it - before the gate timer
+            // arms. The first real uninhibit of that release
+            // clears the failure (the gate arm that follows must
+            // succeed; gate-arm failure itself is covered in
+            // native) and fires a genuine structural event
+            // through the manager wiring, in the synchronous
+            // window where hotplugGateTimerId is still null.
+            __setTimeoutFailure(true);
+            let seamFired = false;
+            for (const win of [rig.arrP, rig.arrD]) {
+                const original = win.uninhibit_mapped.bind(win);
+                win.uninhibit_mapped = (): void => {
+                    original();
+                    if (!seamFired) {
+                        seamFired = true;
+                        __setTimeoutFailure(false);
+                        rig.manager.fire("workspaces-reordered");
+                    }
+                };
+            }
+            fireMonitorsChanged();
+            assertModalInvariant(rig, "monitors-changed arm failure");
+            await flushMicrotasks();
+            assert.equal(seamFired, true, "release ran synchronously inside the failed deadline arm");
+            assert.equal(rig.arrP.mappedInhibitCount, 0, "arm-failure releaseAll showed the parent synchronously");
+            assert.equal(rig.arrD.mappedInhibitCount, 0, "arm-failure releaseAll showed the modal child with its family");
+            // The pre-signal ready config was discarded and the
+            // synchronous structural invalidation landed while
+            // the gate timer was still unarmed: neither may
+            // treat the gate as expired. The pause stands, the
+            // gate timer armed right after the release, and no
+            // capture or rebind rode the old session.
+            assert.equal(rig.state.displayConfig.kind, "pending", "pre-signal ready config discarded at the signal");
+            assert.equal(rig.state.hotplugPaused, true, "pause stands after the synchronous release");
+            assert.notEqual(rig.state.hotplugGateTimerId, null, "gate timer armed after the release drained");
+            assert.equal(captures(), settled, "no capture authorized by the pre-signal config or the synchronous structural event");
+            assert.equal(hasPendingCapture(), false);
+            assert.equal(handshakes(), shakes, "no rebind authorized by the pre-signal config");
+            assert.equal(clientEpoch(rig), epoch, "same session: no retirement during the synchronous release");
+
+            await poke(rig);
+            assert.equal(captures(), settled, "still flat while the post-signal config is pending");
+
+            completeFresh();
+            await untilPending(rig);
+            await answer(rig, [visRow("71", rig.out, rig.ws, false, null)]);
+            assert.equal(rig.state.hotplugPaused, false, "post-signal fresh config plus capture lifts the pause");
+            assert.equal(handshakes(), shakes, "fresh result recovers on the same session");
+            assert.equal(clientEpoch(rig), epoch, "same session epoch after recovery");
+            await quiesce(rig);
+        } finally {
+            __setTimeoutFailure(false);
+            await teardown(rig);
+        }
+    });
+
+    it("ready-but-short config at expiry restarts on a fresh session: no old-session report or writes", async () => {
+        const rig = await setup();
+        try {
+            const shakes = handshakes();
+            const epoch0 = clientEpoch(rig);
+            fireMonitorsChanged();
+            assertModalInvariant(rig, "monitors-changed");
+            await flushMicrotasks();
+            const settled = captures();
+            await poke(rig);
+            assert.equal(captures(), settled, "no capture while the pause stands");
+            // Ready but short: zero rows prove nothing, so the
+            // pause stands and capture stays flat. Land it last,
+            // immediately before the gate fires below: a focus
+            // poke after it would re-arm a pending fetch and
+            // blur the ready-short seam.
+            completeDisplayConfig([]);
+            await flushMicrotasks();
+            assertModalInvariant(rig, "short ready displayconfig");
+            assert.equal(rig.state.displayConfig.kind, "ready");
+            assert.equal(rig.state.hotplugPaused, true, "short ready roster holds the pause");
+            assert.equal(rig.arrP.mappedInhibitCount, 1, "hidden family still held before the bound");
+
+            // Genuine ready-short seam: the held config is ready
+            // at the instant the gate timer fires (firing only
+            // the gate timer, before any visibility release can
+            // re-arm a pending fetch).
+            assert.equal(rig.state.displayConfig.kind, "ready", "ready-short held at expiry");
+            fireGateTimer(rig);
+            await flushMicrotasks();
+            assertModalInvariant(rig, "short expiry");
+            assert.equal(rig.state.hotplugPaused, false, "ready-short expiry clears the gate via the old path");
+            assert.equal(rig.state.hotplugGateTimerId, null, "gate timer spent");
+
+            // The old session is retired: a fresh bind flight
+            // starts, and no report rides the old session (no
+            // capture, no writes) before it accepts.
+            await driveUntilBind(rig);
+            assert.equal(captures(), settled, "no old-session report before the fresh bind accepts");
+            assert.deepEqual(rig.arrP.moveCalls, [], "no writes on the retired session");
+            assert.ok((clientEpoch(rig) ?? 0) > (epoch0 ?? 0), "retirement bumped the client epoch");
+
+            // The independent visibility bound still releases
+            // the hidden family at the original deadline.
+            flushAllGlue();
+            await flushMicrotasks();
+            assertModalInvariant(rig, "expiry release");
+            assert.equal(rig.arrP.mappedInhibitCount, 0, "hidden parent released at the original bound");
+            assert.equal(rig.arrD.mappedInhibitCount, 0, "modal child released with its family");
+            assert.equal(captures(), settled, "still no report while the fresh bind is unaccepted");
+
+            await acceptPlannerBind();
+            const shakes1 = handshakes();
+            assert.ok(shakes1 > shakes, "fresh handshake on the restarted session");
+            const epoch1 = clientEpoch(rig);
+
+            // The first capture on the fresh session settles the
+            // rebind; shortcuts queue behind it, never into it.
+            await untilPendingOrBind(rig);
+            await answer(rig, []);
+
+            assert.equal(
+                submitInlineCommand(rig.state, { op: "select-numbered", out: null, index: 1 }, "tok-after-restart"),
+                true,
+                "shortcut submission admitted on the fresh session",
+            );
+            // The token is a local stamp, never on the wire: the
+            // capture carries the shortcut as an inline op.
+            let tokenCarrying = false;
+            for (let round = 0; round < 4 && !tokenCarrying; round += 1) {
+                await untilPendingOrBind(rig);
+                const body = pendingPlannerBody("DescribeWorld") as Record<string, unknown>;
+                const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+                tokenCarrying = (inline ?? []).some((cmd) => cmd["op"] === "select-numbered");
+                if (!tokenCarrying) {
+                    await answer(rig, []);
+                }
+            }
+            assert.equal(tokenCarrying, true, "shortcut op reaches a fresh-session capture");
+            scopeFromPending(rig);
+
+            // Tiling converges on the fresh session: the explicit
+            // frame is written once and the departing family
+            // re-hidden, with no further handshake.
+            await answer(rig, [
+                visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]),
+                visRow("73", rig.out, rig.ws, false, null),
+            ], { inlineResults: [{ outcome: "ready", result: null }] });
+            assert.equal(rig.state.hotplugPaused, false);
+            assert.deepEqual(rig.arrP.moveCalls, [[false, 10, 10, 300, 300]], "explicit frame written by the fresh-session reply");
+            assert.equal(rig.arrP.mappedInhibitCount, 0, "arriving family shown by the fresh-session reply");
+            assert.equal(rig.depP.mappedInhibitCount, 1, "departing family re-hidden on the fresh session");
+            assert.equal(rig.depD.mappedInhibitCount, 1);
+            assertModalInvariant(rig, "fresh-session recovery applied");
+            await quiesce(rig);
+            assert.equal(handshakes(), shakes1, "no further handshake at quiescence");
+            assert.equal(clientEpoch(rig), epoch1, "fresh session epoch held at quiescence");
+        } finally {
+            await teardown(rig);
+        }
+    });
+
+    it("pending config at expiry keeps the gate standing; a short result beyond expiry restarts fresh", async () => {
+        const rig = await setup();
+        try {
+            const shakes = handshakes();
+            const epoch0 = clientEpoch(rig);
+            fireMonitorsChanged();
+            assertModalInvariant(rig, "monitors-changed");
+            await flushMicrotasks();
+            // Genuine pending seam: the pause fetch never lands.
+            assert.equal(rig.state.displayConfig.kind, "pending", "config pending at the bound");
+
+            fireGateTimer(rig);
+            await flushMicrotasks();
+            assertModalInvariant(rig, "pending expiry");
+            assert.equal(rig.state.hotplugPaused, true, "pending at expiry keeps the gate standing");
+            assert.equal(rig.state.hotplugGateTimerId, null, "gate timer spent, never re-armed");
+            assert.equal(handshakes(), shakes, "pending expiry owes no fresh handshake");
+            assert.equal(clientEpoch(rig), epoch0, "pending expiry keeps the same session");
+
+            // The independent visibility bound still releases
+            // the hidden family at the original deadline.
+            flushAllGlue();
+            await flushMicrotasks();
+            assertModalInvariant(rig, "pending expiry release");
+            assert.equal(rig.arrP.mappedInhibitCount, 0, "hidden parent released at the original bound");
+            assert.equal(rig.arrD.mappedInhibitCount, 0, "modal child released with its family");
+            assert.equal(rig.state.hotplugPaused, true, "gate still standing after the release bound");
+
+            const settled = captures();
+            await poke(rig);
+            assert.equal(captures(), settled, "no capture while the gate stands past expiry");
+
+            // A ready-but-short result beyond expiry takes the
+            // old restart path: fresh bind flight, no report or
+            // writes on the old session meanwhile.
+            completeDisplayConfig([]);
+            await flushMicrotasks();
+            assertModalInvariant(rig, "short result beyond expiry");
+            assert.equal(rig.state.displayConfig.kind, "ready");
+            await driveUntilBind(rig);
+            assert.equal(captures(), settled, "no old-session report before the fresh bind accepts");
+            assert.deepEqual(rig.arrP.moveCalls, [], "no writes on the retired session");
+            assert.ok((clientEpoch(rig) ?? 0) > (epoch0 ?? 0), "retirement bumped the client epoch");
+
+            await acceptPlannerBind();
+            assert.ok(handshakes() > shakes, "fresh handshake on the restarted session");
+
+            await untilPendingOrBind(rig);
+            await answer(rig, [
+                visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300]),
+                visRow("73", rig.out, rig.ws, false, null),
+            ]);
+            assert.equal(rig.state.hotplugPaused, false);
+            assert.deepEqual(rig.arrP.moveCalls, [[false, 10, 10, 300, 300]], "explicit frame written by the fresh-session reply");
+            assert.equal(rig.depP.mappedInhibitCount, 1, "departing family re-hidden on the fresh session");
+            assert.equal(rig.depD.mappedInhibitCount, 1);
+            assertModalInvariant(rig, "fresh-session recovery applied");
             await quiesce(rig);
         } finally {
             await teardown(rig);
@@ -601,7 +917,7 @@ describe("owned hotplug pause (section 7)", () => {
 
             // A repeat then re-fetches; a ready-but-short config
             // (zero rows) proves nothing, so only the preserved
-            // deadline can expire the gate into the retire path.
+            // deadline can expire the gate.
             fireMonitorsChanged();
             await flushMicrotasks();
             completeDisplayConfig([]);
@@ -609,10 +925,18 @@ describe("owned hotplug pause (section 7)", () => {
             assert.equal(rig.state.hotplugPaused, true, "ready-short config holds the gate");
             assert.equal(rig.state.hotplugGateTimerId, timer0, "repeat does not re-arm or drop the deadline");
 
-            flushAllGlue();
+            // Fire only the gate timer: the held config is ready
+            // (short) at this instant, so expiry restarts via
+            // the old path before any visibility release can
+            // re-arm a pending fetch and blur the seam.
+            assert.equal(rig.state.displayConfig.kind, "ready", "ready-short held at expiry");
+            fireGateTimer(rig);
             await flushMicrotasks();
             assertModalInvariant(rig, "gate expiry after rebind");
-            assert.equal(rig.state.hotplugPaused, false, "preserved deadline expires the gate");
+            assert.equal(rig.state.hotplugPaused, false, "ready-short expiry clears the gate via the old path");
+            flushAllGlue();
+            await flushMicrotasks();
+            assertModalInvariant(rig, "gate expiry release");
 
             for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
                 await flushMicrotasks();
@@ -627,7 +951,7 @@ describe("owned hotplug pause (section 7)", () => {
                     await acceptPlannerBind();
                 }
             }
-            assert.equal(hasPendingCapture(), true, "expiry rebind reaches a capture");
+            assert.equal(hasPendingCapture(), true, "expiry recovery reaches a capture");
             scopeFromPending(rig);
             await answer(rig, []);
             await quiesce(rig);
@@ -663,6 +987,7 @@ describe("owned hotplug pause (section 7)", () => {
     it("a gate-held intent apply settling during the pause is dropped, never written", async () => {
         const rig = await setup();
         try {
+            const shakes = handshakes();
             await trigger(rig);
             await answer(rig, [visRow("71", rig.out, rig.ws, true, [10, 10, 300, 300])], {
                 intent: [{ win: "71", data: "bytes-a" }],
@@ -681,27 +1006,17 @@ describe("owned hotplug pause (section 7)", () => {
             assertModalInvariant(rig, "intent settle flush");
             assert.deepEqual(rig.arrP.moveCalls, [], "held apply dropped at the pause fence");
             assert.equal(hasPendingCapture(), false, "no capture driven while paused");
-            // The harness settle flush elapsed the gate bound, so
-            // recovery here rides the retire fallback's rebind.
-            assert.equal(rig.state.hotplugPaused, false, "gate expiry retired the fenced session");
+            // The harness settle flush elapsed the gate bound
+            // with the pause fetch still pending: the gate keeps
+            // standing (timer spent), and the fresh result below
+            // recovers on the same session.
+            assert.equal(rig.state.hotplugPaused, true, "pending at expiry keeps the gate standing");
+            assert.equal(rig.state.hotplugGateTimerId, null, "gate timer spent");
 
             completeFresh();
-            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
-                await flushMicrotasks();
-                rig.display.modelShowPass();
-                __flushGlue();
-                await flushMicrotasks();
-                assertModalInvariant(rig, "rebind loop flush");
-                const bindPending = gjsFake.plannerCalls.some(
-                    (call) => call.method === "DiscoverWorld" && !call.completed,
-                );
-                if (bindPending) {
-                    await acceptPlannerBind();
-                }
-            }
-            assert.equal(hasPendingCapture(), true, "fallback rebind reaches a capture");
-            scopeFromPending(rig);
+            await untilPendingOrBind(rig);
             await answer(rig, []);
+            assert.equal(handshakes(), shakes, "fresh result recovers on the same session, no fresh handshake");
             assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
@@ -1129,9 +1444,10 @@ describe("owned hotplug pause (section 7)", () => {
         }
     });
 
-    it("DisplayConfig that never returns in time: gate expiry retires once, debt preserved, then rebinds", async () => {
+    it("DisplayConfig that never returns in time: gate stands past expiry, then a fresh result recovers same-session", async () => {
         const rig = await setup();
         try {
+            const shakes = handshakes();
             fireMonitorsChanged();
             assertModalInvariant(rig, "monitors-changed");
             await flushMicrotasks();
@@ -1144,33 +1460,28 @@ describe("owned hotplug pause (section 7)", () => {
             assert.equal(captures(), settled, "no capture while the config never lands");
             assert.equal(rig.state.hotplugPaused, true);
 
-            // The absolute gate bound: expiry retires (one fresh
-            // handshake owed) but the still-pending config keeps
-            // capture flat - no fetch or reset churn beyond the
-            // existing retirement path.
-            flushAllGlue();
+            // The absolute gate bound with the config still
+            // pending: the gate keeps standing with its timer
+            // spent (no retirement, no fresh handshake, no
+            // fetch churn), and capture stays flat until a
+            // ready result lands.
+            assert.equal(rig.state.displayConfig.kind, "pending", "config pending at the bound");
+            fireGateTimer(rig);
             await flushMicrotasks();
             assertModalInvariant(rig, "gate expiry");
-            assert.equal(rig.state.hotplugPaused, false, "expiry clears the gate into the retire fallback");
+            assert.equal(rig.state.hotplugPaused, true, "pending at expiry keeps the gate standing");
+            assert.equal(rig.state.hotplugGateTimerId, null, "gate timer spent, never re-armed");
+            assert.equal(handshakes(), shakes, "pending expiry owes no fresh handshake");
+            flushAllGlue();
+            await flushMicrotasks();
+            assertModalInvariant(rig, "gate expiry release");
+            assert.equal(rig.state.hotplugPaused, true, "gate still standing after the release bound");
             assert.equal(captures(), settled, "pending config still fences capture after expiry");
 
             completeFresh();
-            for (let attempt = 0; attempt < 12 && !hasPendingCapture(); attempt += 1) {
-                await flushMicrotasks();
-                rig.display.modelShowPass();
-                __flushGlue();
-                await flushMicrotasks();
-                assertModalInvariant(rig, "rebind loop flush");
-                const bindPending = gjsFake.plannerCalls.some(
-                    (call) => call.method === "DiscoverWorld" && !call.completed,
-                );
-                if (bindPending) {
-                    await acceptPlannerBind();
-                }
-            }
-            assert.equal(hasPendingCapture(), true, "fallback rebind reaches a capture");
-            scopeFromPending(rig);
+            await untilPendingOrBind(rig);
             await answer(rig, []);
+            assert.equal(handshakes(), shakes, "fresh result recovers on the same session");
             assert.equal(rig.state.hotplugPaused, false);
             await quiesce(rig);
         } finally {
