@@ -2906,12 +2906,16 @@ fn cursor_ctx() -> NativeContext {
 }
 
 fn cursor_session() -> WorldSession {
-    WorldSession::new(
+    let mut session = WorldSession::new(
         true,
         crate::focus_route::FocusRoute::Slps,
         std::sync::Arc::new(crate::world_sequencer::ObservationClock::new()),
         &[],
-    )
+    );
+    // Deterministic off-mode cursor: never read the real pointer.
+    // Tests that need a point install their own reader afterwards.
+    session.set_off_point_reader(absent_off_point);
+    session
 }
 
 #[test]
