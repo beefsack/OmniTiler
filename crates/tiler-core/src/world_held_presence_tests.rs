@@ -1152,6 +1152,484 @@ fn swap_source_unknown_sticky_flags_only_unproven() {
     assert!(missing_engine.swap_source_unknown_sticky(&key));
 }
 
+fn proved_two_output_report(
+    seq: u64,
+    windows: Vec<crate::world_report::WindowFact>,
+) -> WorldReportV4 {
+    let mut report = two_output_report(seq, windows);
+    report.primary_output = Some(OutputId("out-a".to_owned()));
+    report
+}
+
+fn migration_command_report(
+    seq: u64,
+    windows: Vec<crate::world_report::WindowFact>,
+    focused: &str,
+    focused_output: &str,
+    direction: crate::directional::Direction,
+) -> WorldReportV4 {
+    let mut report = proved_two_output_report(seq, windows);
+    report.focused_global = focused.to_owned();
+    report.foreground_known = true;
+    report.action_foreground = Some(OutputId(focused_output.to_owned()));
+    report.action_outputs = vec![OutputId("out-a".to_owned()), OutputId("out-b".to_owned())];
+    report.command_seq = Some(100 + seq);
+    report.command = Some(WorldCommand::MigrateDirectional { direction });
+    report
+}
+
+#[test]
+fn secondary_unknown_sticky_migrates_off_secondary() {
+    // A null sticky fact on a distinct valid non-held secondary under a
+    // proved non-held primary is unobservable-pin, not unknown: the
+    // workspace migrates off the secondary with the member moving.
+    let mut eng = engine();
+    let boot = accepted(
+        &mut eng,
+        &proved_two_output_report(1, vec![fact("win-b", "out-b", 800)]),
+    );
+    let ws_b = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("win-b boot row")
+        .workspace
+        .clone();
+    let mut unknown = fact("win-b", "out-b", 800);
+    unknown.sticky = None;
+    let report = migration_command_report(
+        2,
+        vec![unknown],
+        "win-b",
+        "out-b",
+        crate::directional::Direction::Left,
+    );
+    match eng.handle_report(&report, &[]) {
+        (WorldOutcome::Accepted(_), settlements) => {
+            match settlements.first().map(|s| &s.disposition) {
+                Some(crate::world_report::CommandDisposition::Executed(Some(
+                    crate::world_report::CommandResult::Migration { members, .. },
+                ))) => {
+                    assert!(
+                        members.iter().any(|m| m.0 == "win-b"),
+                        "secondary unknown member moves: {members:?}"
+                    );
+                }
+                other => panic!("expected migration result, got {other:?}"),
+            }
+            assert!(
+                eng.world
+                    .workspace
+                    .mapping
+                    .get("out-a")
+                    .is_some_and(|ring| ring.iter().any(|id| id == &ws_b)),
+                "workspace id lands on the primary ring: {:?}",
+                eng.world.workspace.mapping
+            );
+        }
+        other => panic!("secondary unknown must migrate, got {other:?}"),
+    }
+}
+
+#[test]
+fn primary_unknown_sticky_migration_onto_secondary_refuses_unchanged() {
+    // The same null fact on the proved primary itself stays unknown:
+    // migrating onto the secondary refuses with the migration
+    // vocabulary and no mapping/membership mutation.
+    let mut eng = engine();
+    accepted(
+        &mut eng,
+        &proved_two_output_report(1, vec![fact("win-a", "out-a", 0)]),
+    );
+    let mapping_before = eng.world.workspace.mapping.clone();
+    let mut unknown = fact("win-a", "out-a", 0);
+    unknown.sticky = None;
+    let report = migration_command_report(
+        2,
+        vec![unknown],
+        "win-a",
+        "out-a",
+        crate::directional::Direction::Right,
+    );
+    match eng.handle_report(&report, &[]) {
+        (WorldOutcome::Accepted(_), settlements) => assert_eq!(
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(crate::world_report::CommandDisposition::Refused(
+                crate::world_report::CommandRejectKind::MigrationRefused
+            )),
+            "primary null must refuse"
+        ),
+        other => panic!("primary null must refuse, got {other:?}"),
+    }
+    assert_eq!(eng.world.workspace.mapping, mapping_before);
+    assert_eq!(
+        eng.world
+            .workspace
+            .members
+            .get(&WindowId("win-a".to_owned()))
+            .map(|state| state.home.output.0.as_str()),
+        Some("out-a")
+    );
+}
+
+#[test]
+fn secondary_unknown_sticky_floating_workspace_migrates() {
+    use crate::directional::WorkspaceId;
+    let mut eng = engine();
+    let boot = accepted(
+        &mut eng,
+        &proved_two_output_report(1, vec![fact("win-b", "out-b", 800)]),
+    );
+    let ws_b = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("win-b boot row")
+        .workspace
+        .clone();
+    // Float the secondary workspace, then migrate it off the secondary
+    // with a null sticky fact: the floating path shares the same gate.
+    let mut float_report = proved_two_output_report(2, vec![fact("win-b", "out-b", 800)]);
+    float_report.command_seq = Some(10);
+    float_report.command = Some(WorldCommand::SetWorkspaceTiling {
+        output: OutputId("out-b".to_owned()),
+        workspace: WorkspaceId(ws_b.clone()),
+        tiled: false,
+    });
+    accepted(&mut eng, &float_report);
+    let mut unknown = fact("win-b", "out-b", 800);
+    unknown.sticky = None;
+    let report = migration_command_report(
+        3,
+        vec![unknown],
+        "win-b",
+        "out-b",
+        crate::directional::Direction::Left,
+    );
+    match eng.handle_report(&report, &[]) {
+        (WorldOutcome::Accepted(_), settlements) => {
+            assert!(
+                settlements.first().is_some_and(|s| matches!(
+                    s.disposition,
+                    crate::world_report::CommandDisposition::Executed(_)
+                )),
+                "floating secondary unknown must migrate: {:?}",
+                settlements.first().map(|s| &s.disposition)
+            );
+            assert!(
+                eng.world
+                    .workspace
+                    .mapping
+                    .get("out-a")
+                    .is_some_and(|ring| ring.iter().any(|id| id == &ws_b)),
+                "floating workspace id lands on the primary ring"
+            );
+        }
+        other => panic!("floating secondary unknown must migrate, got {other:?}"),
+    }
+}
+
+#[test]
+fn secondary_unknown_sticky_minimized_member_migrates_off() {
+    // A minimized (hidden-lane) member with a null sticky fact on the
+    // proved secondary rides the migration instead of refusing it.
+    let mut eng = engine();
+    let minimized = |sticky| {
+        let mut row = fact("win-b", "out-b", 800);
+        row.minimized = Some(true);
+        row.rect = None;
+        row.sticky = sticky;
+        row
+    };
+    accepted(
+        &mut eng,
+        &proved_two_output_report(1, vec![minimized(Some(false))]),
+    );
+    let report = migration_command_report(
+        2,
+        vec![minimized(None)],
+        "win-b",
+        "out-b",
+        crate::directional::Direction::Left,
+    );
+    match eng.handle_report(&report, &[]) {
+        (WorldOutcome::Accepted(_), settlements) => {
+            assert!(
+                settlements.first().is_some_and(|s| matches!(
+                    s.disposition,
+                    crate::world_report::CommandDisposition::Executed(Some(
+                        crate::world_report::CommandResult::Migration { .. }
+                    ))
+                )),
+                "minimized secondary unknown must migrate: {:?}",
+                settlements.first().map(|s| &s.disposition)
+            );
+        }
+        other => panic!("minimized secondary unknown must migrate, got {other:?}"),
+    }
+}
+
+#[test]
+fn primary_migration_onto_occupied_secondary_round_trips_with_null_members() {
+    // Positive round trip onto an occupied secondary whose existing
+    // member is null-sticky: migrating the proved primary workspace
+    // there is not blocked by the secondary's unknown member. The
+    // moved member then reports null on the secondary (allowed, proved
+    // secondary) and the workspace migrates back. At the original
+    // primary source win-a is explicitly sticky-proven (`Some(false)`).
+    let proven_a = |output: &str, x: i32| {
+        let mut row = fact("win-a", output, x);
+        row.sticky = Some(false);
+        row
+    };
+    let mut eng = engine();
+    let boot = accepted(
+        &mut eng,
+        &proved_two_output_report(1, vec![proven_a("out-a", 0), fact("win-b", "out-b", 800)]),
+    );
+    let ws_a = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("win-a boot row")
+        .workspace
+        .clone();
+    let ws_b = boot
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-b")
+        .expect("win-b boot row")
+        .workspace
+        .clone();
+    // Stage the existing secondary member null-sticky.
+    let mut null_b = fact("win-b", "out-b", 800);
+    null_b.sticky = None;
+    accepted(
+        &mut eng,
+        &proved_two_output_report(2, vec![proven_a("out-a", 0), null_b.clone()]),
+    );
+    // Migrate the primary workspace onto the occupied secondary.
+    let report = migration_command_report(
+        3,
+        vec![proven_a("out-a", 0), null_b],
+        "win-a",
+        "out-a",
+        crate::directional::Direction::Right,
+    );
+    match eng.handle_report(&report, &[]) {
+        (WorldOutcome::Accepted(_), settlements) => {
+            match settlements.first().map(|s| &s.disposition) {
+                Some(crate::world_report::CommandDisposition::Executed(Some(
+                    crate::world_report::CommandResult::Migration { members, .. },
+                ))) => {
+                    assert!(
+                        members.iter().any(|m| m.0 == "win-a"),
+                        "primary member moves onto the secondary: {members:?}"
+                    );
+                }
+                other => panic!("expected migration onto secondary, got {other:?}"),
+            }
+        }
+        other => panic!("expected accepted migration, got {other:?}"),
+    }
+    assert!(
+        eng.world
+            .workspace
+            .mapping
+            .get("out-b")
+            .is_some_and(|ring| ring.iter().any(|id| id == &ws_a)),
+        "ws_a lands on the secondary ring: {:?}",
+        eng.world.workspace.mapping
+    );
+    assert_eq!(
+        eng.world
+            .workspace
+            .members
+            .get(&WindowId("win-b".to_owned()))
+            .map(|state| (
+                state.home.output.0.as_str(),
+                state.home.workspace.0.as_str()
+            )),
+        Some(("out-b", ws_b.as_str())),
+        "existing secondary member stays homed"
+    );
+    // Settle/report: the moved member now reports null on the secondary.
+    let mut moved_null = fact("win-a", "out-b", 800);
+    moved_null.sticky = None;
+    let mut existing_null = fact("win-b", "out-b", 900);
+    existing_null.sticky = None;
+    let settled = accepted(
+        &mut eng,
+        &proved_two_output_report(4, vec![moved_null.clone(), existing_null]),
+    );
+    let row_a = settled
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-a")
+        .expect("win-a settled row");
+    assert_eq!(row_a.output.0, "out-b");
+    assert_eq!(row_a.workspace, ws_a);
+    // Migrate back: source is the secondary, null members allowed there.
+    let report = migration_command_report(
+        5,
+        vec![moved_null, {
+            let mut row = fact("win-b", "out-b", 900);
+            row.sticky = None;
+            row
+        }],
+        "win-a",
+        "out-b",
+        crate::directional::Direction::Left,
+    );
+    let settlements = eng.handle_report(&report, &[]).1;
+    match settlements.first().map(|s| &s.disposition) {
+        Some(crate::world_report::CommandDisposition::Executed(Some(
+            crate::world_report::CommandResult::Migration { members, .. },
+        ))) => {
+            assert!(
+                members.iter().any(|m| m.0 == "win-a"),
+                "moved member migrates back: {members:?}"
+            );
+        }
+        other => panic!("expected migration back, got {other:?}"),
+    }
+    assert!(
+        eng.world
+            .workspace
+            .mapping
+            .get("out-a")
+            .is_some_and(|ring| ring.iter().any(|id| id == &ws_a)),
+        "ws_a returns to the primary ring: {:?}",
+        eng.world.workspace.mapping
+    );
+}
+#[test]
+fn swap_source_unknown_sticky_secondary_proof_variants() {
+    // The shared secondary proof gates the command unknown check:
+    // only a null fact reported on a distinct valid non-held secondary
+    // under a proved non-held primary (non-host-owned, native sticky)
+    // is allowed; every other unknown refuses.
+    use crate::directional::WorkspaceId;
+    use crate::session::DomainKey;
+    let key = DomainKey {
+        output: OutputId("out-b".to_owned()),
+        workspace: WorkspaceId("ws-1".to_owned()),
+    };
+    let build = |eng: &mut WorldEngine, output: &str| {
+        eng.world.workspace.members.insert(
+            WindowId("win-b".to_owned()),
+            crate::world_members::MemberState {
+                home: key.clone(),
+                floating: false,
+                minimized: false,
+                geometry: None,
+            },
+        );
+        let mut row = fact("win-b", output, 800);
+        row.sticky = None;
+        eng.world
+            .staged
+            .facts
+            .insert(WindowId("win-b".to_owned()), row);
+        eng.world.staged.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        let mut observation = (*eng.world.staged.observation).clone();
+        observation.primary_output = Some(OutputId("out-a".to_owned()));
+        eng.world.staged.observation = std::sync::Arc::new(observation);
+    };
+    // Allowed: null on the proved secondary, reported output secondary
+    // (the member home latch is not consulted).
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    assert!(
+        !eng.swap_source_unknown_sticky(&key),
+        "proved secondary null is allowed"
+    );
+    // Refused: null reported on the primary itself.
+    let mut eng = engine();
+    build(&mut eng, "out-a");
+    assert!(eng.swap_source_unknown_sticky(&key), "primary null refuses");
+    // Refused: null with no reported output.
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    eng.world
+        .staged
+        .facts
+        .get_mut(&WindowId("win-b".to_owned()))
+        .expect("fact")
+        .output = None;
+    assert!(eng.swap_source_unknown_sticky(&key), "no output refuses");
+    // Refused: missing fact entirely, even for a secondary home.
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    eng.world.staged.facts.clear();
+    assert!(eng.swap_source_unknown_sticky(&key), "missing fact refuses");
+    // Refused: the secondary output is held in the current report.
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    eng.world.staged.held_screens = vec![held_screen_row("out-b", 1)];
+    assert!(eng.swap_source_unknown_sticky(&key), "held output refuses");
+    // Refused: unproved primary (no designation across two screens).
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    let mut observation = (*eng.world.staged.observation).clone();
+    observation.primary_output = None;
+    eng.world.staged.observation = std::sync::Arc::new(observation);
+    assert!(
+        eng.swap_source_unknown_sticky(&key),
+        "unproved primary refuses"
+    );
+    // Refused: the designated primary screen itself is held.
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    eng.world.staged.held_screens = vec![held_screen_row("out-a", 0)];
+    assert!(eng.swap_source_unknown_sticky(&key), "held primary refuses");
+    // Refused: host-owned mode never takes the secondary allowance.
+    let mut eng = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+    )
+    .expect("generation");
+    build(&mut eng, "out-b");
+    assert!(eng.swap_source_unknown_sticky(&key), "host-owned refuses");
+    let mark_semantic_sticky = |eng: &mut WorldEngine| {
+        let window = WindowId("win-b".to_owned());
+        let mut derived = eng.tx_ro(|tx| tx.derived_for(&window));
+        derived.sticky = true;
+        derived.hold = false;
+        derived.excluded = false;
+        eng.world.staged.derived.insert(window, derived);
+    };
+    // Semantic intent alone does not lift a null fact on the primary.
+    let mut eng = engine();
+    build(&mut eng, "out-a");
+    mark_semantic_sticky(&mut eng);
+    assert!(
+        eng.swap_source_unknown_sticky(&key),
+        "semantic sticky null on the primary still refuses, as before"
+    );
+    // On a proved secondary, the null fact passes the gate but the
+    // semantic sticky window stays behind.
+    let mut eng = engine();
+    build(&mut eng, "out-b");
+    mark_semantic_sticky(&mut eng);
+    assert!(
+        !eng.swap_source_unknown_sticky(&key),
+        "proved secondary null passes even with semantic sticky intent"
+    );
+    assert!(
+        eng.tx_ro(|tx| {
+            crate::world_transaction::WorldTransaction::swap_source_members(tx, &key)
+        })
+        .is_empty(),
+        "semantic sticky is excluded from movers"
+    );
+}
 /// Boot win-a/win-b on two outputs, then send win-a right: an
 /// outstanding Window transfer carries win-a to out-b's current
 /// workspace. Returns (win-a home output, home workspace, target

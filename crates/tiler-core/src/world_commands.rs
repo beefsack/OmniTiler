@@ -1246,6 +1246,42 @@ impl WorldTransaction<'_> {
 }
 
 impl WorldTransaction<'_> {
+    /// Whether one window's sticky state blocks a whole-workspace move
+    /// (swap or migration): a missing staged fact, or a null sticky fact
+    /// without the shared secondary proof, refuses. Reported sticky
+    /// and proven non-sticky never block (sticky stays, non-sticky
+    /// moves). Semantic sticky intent does not lift this gate, as
+    /// before: it only excludes the window from the movers through
+    /// `derived_for(...).sticky` once the gate passes (for example on
+    /// a proved secondary, where the null fact is allowed through).
+    /// The secondary allowance additionally requires a non-host-owned
+    /// host with native sticky support and proofs against the fact's
+    /// current reported output in the staged capture, never a retained
+    /// homing latch. Without native sticky support a null fact is the
+    /// ordinary composed value, so nothing blocks here.
+    pub(crate) fn unknown_sticky_blocks(engine: &WorldTransaction<'_>, window: &WindowId) -> bool {
+        if !engine.native_sticky_supported() {
+            return false;
+        }
+        let Some(fact) = engine.world.staged.facts.get(window) else {
+            return true;
+        };
+        if fact.sticky.is_some() {
+            return false;
+        }
+        let capabilities = engine.connection.capabilities();
+        let secondary_allowed = capabilities
+            .is_some_and(|caps| !caps.host_owned && caps.native_sticky)
+            && crate::world_classification::sticky_null_unobservable_on_secondary(
+                capabilities,
+                &engine.world.staged.screens,
+                &engine.world.staged.held_screens,
+                engine.world.staged.observation.primary_output.as_ref(),
+                fact.output.as_ref(),
+            );
+        !secondary_allowed
+    }
+
     /// Retained member set for one global-unique swap side: the single-owner
     /// core membership homed at the source (tiled, float, minimized alike;
     /// floating scopes carry no session) plus staged facts homed there.
@@ -1260,9 +1296,10 @@ impl WorldTransaction<'_> {
         if !engine.native_sticky_supported() {
             return false;
         }
-        // Raw unknown sticky (missing fact or `None`) must reject actions
-        // requiring proven non-sticky, never silently swap a partial
-        // subset. Proven sticky stays out; proven non-sticky moves.
+        // Unknown sticky (see `unknown_sticky_blocks`) must reject
+        // actions requiring proven non-sticky, never silently swap a
+        // partial subset. Proven sticky stays out; proven non-sticky
+        // moves; a null fact on a proved secondary moves too.
         let mut candidates: Vec<WindowId> = Vec::new();
         for (window, state) in &engine.world.workspace.members {
             if state.home == *source {
@@ -1280,14 +1317,9 @@ impl WorldTransaction<'_> {
         }
         candidates.sort();
         candidates.dedup();
-        candidates.iter().any(|window| {
-            !engine
-                .world
-                .staged
-                .facts
-                .get(window)
-                .is_some_and(|fact| fact.sticky == Some(false) || fact.sticky == Some(true))
-        })
+        candidates
+            .iter()
+            .any(|window| Self::unknown_sticky_blocks(engine, window))
     }
 
     /// Composed sticky windows stay out: they are all-desktop lifetimes,
@@ -1547,14 +1579,6 @@ impl WorldTransaction<'_> {
         // retained-transfer commit below runs unchanged. No focus or
         // frame writes either way.
         if self.world.floating_scopes.contains(&source_key) {
-            // Unknown sticky never silently omits a member: reject with
-            // no partial mutation instead of claiming a partial success.
-            if Self::swap_source_unknown_sticky(self, &source_key) {
-                return CommandApplied::Rejected {
-                    kind: KIND_MIGRATION,
-                    message: MSG_MIGRATION,
-                };
-            }
             let members = Self::swap_source_members(self, &source_key);
             let floats = members
                 .iter()
@@ -1597,26 +1621,6 @@ impl WorldTransaction<'_> {
                 // attempt reporting. Raw facts stay distinct; the derived
                 // lane decides hidden and composed sticky.
                 let mut members = outcome.members;
-                let native_sticky = self.native_sticky_supported();
-                for (window, homed) in &self.world.staged.homing {
-                    // Unknown sticky never silently includes or omits: a
-                    // homed hidden-lane lifetime without proven sticky
-                    // state refuses with no partial mutation. Without a
-                    // native sticky fact, null is the ordinary value.
-                    if homed == &source_key
-                        && !members.iter().any(|member| member == window)
-                        && self.derived_for(window).hidden
-                        && native_sticky
-                        && self.world.staged.facts.get(window).is_some_and(|fact| {
-                            fact.sticky != Some(true) && fact.sticky != Some(false)
-                        })
-                    {
-                        return CommandApplied::Rejected {
-                            kind: KIND_MIGRATION,
-                            message: MSG_MIGRATION,
-                        };
-                    }
-                }
                 for (window, homed) in &self.world.staged.homing {
                     let derived = self.derived_for(window);
                     if homed == &source_key

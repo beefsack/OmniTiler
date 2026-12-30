@@ -931,6 +931,92 @@ fn global_unique_swap_carries_floating_side_mode_and_flights() {
 }
 
 #[test]
+fn global_unique_swap_secondary_unknown_sticky_both_ways() {
+    // A null sticky fact reported on the proved secondary (out-b under
+    // proved primary out-a, non-host-owned native sticky) does not
+    // refuse the swap, whichever side requests it.
+    for request_on_b in [false, true] {
+        let mut engine = global_unique_engine();
+        let first = accepted(
+            &mut engine,
+            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
+        );
+        let view_a = view_of(&first, "out-a").expect("view a");
+        let view_b = view_of(&first, "out-b").expect("view b");
+        let windows = vec![fact("win-a1", "out-a", 0), fact("win-b1", "out-b", 800)];
+        accepted(
+            &mut engine,
+            &report(2, 2, two_screens(), windows.clone(), vec![], "", None, None),
+        );
+        // Stage the secondary unknown-sticky fact under a proved primary.
+        let mut unknown_b = fact("win-b1", "out-b", 800);
+        unknown_b.sticky = None;
+        let mut stage = report(
+            3,
+            3,
+            two_screens(),
+            vec![fact("win-a1", "out-a", 0), unknown_b],
+            vec![],
+            "",
+            None,
+            None,
+        );
+        stage.primary_output = Some(OutputId("out-a".to_owned()));
+        accepted(&mut engine, &stage);
+        let (output, workspace) = if request_on_b {
+            (OutputId("out-b".to_owned()), view_a.clone())
+        } else {
+            (OutputId("out-a".to_owned()), view_b.clone())
+        };
+        let mut swap_report = report(
+            4,
+            4,
+            two_screens(),
+            vec![fact("win-a1", "out-a", 0), {
+                let mut row = fact("win-b1", "out-b", 800);
+                row.sticky = None;
+                row
+            }],
+            vec![],
+            "",
+            Some(12),
+            Some(WorldCommand::SelectWorkspace {
+                output,
+                workspace: crate::directional::WorkspaceId(workspace),
+            }),
+        );
+        swap_report.primary_output = Some(OutputId("out-a".to_owned()));
+        let swapped = accepted(&mut engine, &swap_report);
+        assert_eq!(
+            view_of(&swapped, "out-a").as_deref(),
+            Some(view_b.as_str()),
+            "request_on_b={request_on_b}: out-a takes view_b"
+        );
+        assert_eq!(
+            view_of(&swapped, "out-b").as_deref(),
+            Some(view_a.as_str()),
+            "request_on_b={request_on_b}: out-b takes view_a"
+        );
+        let row_b = window_row(&swapped, "win-b1");
+        assert_eq!(
+            row_b.output.0, "out-a",
+            "request_on_b={request_on_b}: {row_b:?}"
+        );
+        assert_eq!(
+            row_b.workspace, view_b,
+            "request_on_b={request_on_b}: {row_b:?}"
+        );
+        assert!(
+            swapped
+                .transfers
+                .iter()
+                .any(|transfer| transfer.kind == TransferKind::Migration),
+            "request_on_b={request_on_b}: swap flights retained: {:?}",
+            swapped.transfers
+        );
+    }
+}
+#[test]
 fn global_unique_swap_failed_stay_keeps_world_unchanged() {
     use std::collections::BTreeSet;
 

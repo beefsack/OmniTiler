@@ -817,6 +817,105 @@ fn primary_only_static_secondary_null_sticky_admits_but_primary_null_holds() {
     assert!(reply.windows.iter().any(|row| row.lifetime.0 == "win-b"));
 }
 
+fn primary_only_global_unique_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_selector_scope: NativeSelectorScope::PrimaryOnly,
+            window_suppression: true,
+            native_sticky: true,
+            maximize: true,
+            ..HostCapabilities::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String("global-unique".to_owned()),
+        )],
+    )
+    .expect("generation")
+}
+
+#[test]
+fn primary_only_swap_secondary_null_member_refuses_unchanged() {
+    // Host-owned primary-only: classification still admits the null
+    // secondary member (proved static secondary). The swap itself
+    // refuses as it did before the secondary allowance: primary-only
+    // settings force per-output-local mode, so the global-unique swap
+    // branch is unreachable and the visible-elsewhere selection
+    // refuses unknown, with no mutation.
+    let mut engine = primary_only_global_unique_engine();
+    let base = boot_report();
+    let boot = accepted(&mut engine, &base);
+    let view_a = view(&boot, "out-a").expect("view a");
+    let view_b = view(&boot, "out-b").expect("view b");
+    let key_a = crate::session::DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: crate::directional::WorkspaceId(view_a.clone()),
+    };
+    let key_b = crate::session::DomainKey {
+        output: OutputId("out-b".to_owned()),
+        workspace: crate::directional::WorkspaceId(view_b.clone()),
+    };
+    let mapping_before = engine.world.workspace.mapping.clone();
+    let views_before = engine.world.workspace.views.clone();
+    let members_before = engine.world.workspace.members.clone();
+    let layout_before = [&key_a, &key_b].map(|key| {
+        (
+            engine.world.layout().contains_domain(key),
+            engine.world.layout().tree(key).cloned(),
+            engine
+                .world
+                .layout()
+                .tiled_windows(key)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
+
+    let mut report = command_report_at(
+        &base,
+        2,
+        WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::directional::WorkspaceId(view_b.clone()),
+        },
+    );
+    let mut null_b = host_fact("win-b", "out-b", "native-b1", 1928);
+    null_b.sticky = None;
+    report.windows = vec![host_fact("win-a", "out-a", "native-a2", 8), null_b];
+    let (_reply, settlements) = accepted_with_settlements(&mut engine, &report);
+    assert_eq!(
+        refusal(&settlements, 2),
+        Some(CommandRejectKind::ViewTargetUnknown),
+        "host-owned primary-only swap attempt refuses as before: {settlements:?}"
+    );
+    let derived_b = &engine.world.staged.derived[&WindowId("win-b".to_owned())];
+    assert!(
+        !derived_b.hold && !derived_b.sticky,
+        "classification admits the secondary null member: {derived_b:?}"
+    );
+    assert_eq!(engine.world.workspace.mapping, mapping_before);
+    assert_eq!(engine.world.workspace.views, views_before);
+    assert_eq!(engine.world.workspace.members, members_before);
+    let layout_after = [&key_a, &key_b].map(|key| {
+        (
+            engine.world.layout().contains_domain(key),
+            engine.world.layout().tree(key).cloned(),
+            engine
+                .world
+                .layout()
+                .tiled_windows(key)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(
+        layout_after, layout_before,
+        "layout unchanged by refused swap"
+    );
+}
 #[test]
 fn primary_only_sticky_null_holds_without_proved_primary() {
     // Undesignated across two live screens: no output relaxes.
