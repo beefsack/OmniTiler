@@ -175,7 +175,11 @@ fn absent_reveal_is_recorded_as_retired() {
             .insert(rig.leaving.hwnd, Ok(Revealed::Retired))
     });
 
-    assert!(!native.reveal_windows_batch(&["w1"])[0].expect("retire absent member"));
+    assert_eq!(
+        native.reveal_windows_batch(&["w1"])[0],
+        Ok(false),
+        "retire absent member"
+    );
     assert!(!native.hidden_claims.contains_key(&rig.leaving));
     let rows = native.take_reveals();
     assert_eq!(rows.len(), 1);

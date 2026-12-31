@@ -92,6 +92,14 @@ pub(in super::super) enum ForegroundState {
     Known(ForegroundIdentity),
 }
 
+/// Batch settle error: `Failed` is the old ambiguous `Err(())`;
+/// `Interrupted` is a pre-post hook interruption (no post ran).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum BatchVisibilityError {
+    Failed,
+    Interrupted,
+}
+
 /// Native proof/mutation boundary. Reads are fresh re-reads, never cached
 /// observations; writes return `Ok(true)` accepted, `Ok(false)` explicit
 /// refusal, `Err(())` throw/ambiguous (may have executed). Occupant,
@@ -171,10 +179,10 @@ pub(in super::super) trait NativeOps {
     /// indexed to the input tokens. `Ok(true)` means the claim
     /// operation committed (the caller re-reads visibility; setter
     /// success never proves), `Ok(false)` an explicit refusal/absent
-    /// origin, and `Err(())` a throwing/ambiguous call. Required, not
+    /// origin, and `Err(Failed)` a throwing/ambiguous call. Required, not
     /// defaulted: seams that cannot reveal must return per-item `Err`
     /// so the phase holds instead of inventing evidence.
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>>;
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>>;
     /// Hide a whole depart phase through the committed hide-claim path
     /// in ONE phase call (the production wiring is the durable product
     /// batch with a per-item mode). Results are indexed to the input
@@ -184,7 +192,10 @@ pub(in super::super) trait NativeOps {
     /// phase entry and posts bystanders before that window inside the
     /// same phase. Same disposition shape as
     /// [`Self::reveal_windows_batch`].
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>>;
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>>;
     /// Whether the window's committed hide claim is still unconfirmed: the
     /// async hide post is outstanding and the window may yet read visible.
     /// The show lane holds its target while this is true and the window
@@ -402,6 +413,10 @@ pub(in super::super) struct FakeNative {
     pub(in super::super) uncertain_hide: HashSet<String>,
     pub(in super::super) throw_hide: HashSet<String>,
     pub(in super::super) skip_reveal: HashSet<String>,
+    /// Tokens whose batch item settles as a pre-post hook interruption:
+    /// no setter runs and the caller must not latch a row for the item.
+    pub(in super::super) hook_interrupt_reveal: HashSet<String>,
+    pub(in super::super) hook_interrupt_hide: HashSet<String>,
     /// Every per-window reveal/hide setter attempted, in order (vetoes and
     /// already-satisfied targets record nothing: no setter ran).
     pub(in super::super) reveal_calls: Vec<String>,
@@ -685,10 +700,23 @@ impl NativeOps for FakeNative {
     fn switch_view_nonactivating(&mut self, output: &str, logical: &str) -> Result<bool, ()> {
         self.switch_view(output, logical)
     }
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        tokens.iter().map(|token| self.reveal_one(token)).collect()
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        tokens
+            .iter()
+            .map(|token| {
+                if self.hook_interrupt_reveal.contains(*token) {
+                    Err(BatchVisibilityError::Interrupted)
+                } else {
+                    self.reveal_one(token)
+                        .map_err(|()| BatchVisibilityError::Failed)
+                }
+            })
+            .collect()
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
         // Bystanders first, the entry-foreground release last, mirroring
         // the production single-phase ordering; results map back to
         // input order.
@@ -696,11 +724,16 @@ impl NativeOps for FakeNative {
         let is_last = |item: &HideBatchItem| {
             item.release_foreground && entry_fg.as_deref() == Some(item.token.as_str())
         };
-        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; items.len()];
+        let mut results: Vec<Option<Result<bool, BatchVisibilityError>>> = vec![None; items.len()];
         for pass_last in [false, true] {
             for (index, item) in items.iter().enumerate() {
                 if is_last(item) == pass_last {
-                    results[index] = Some(self.hide_one(&item.token, item.release_foreground));
+                    results[index] = Some(if self.hook_interrupt_hide.contains(&item.token) {
+                        Err(BatchVisibilityError::Interrupted)
+                    } else {
+                        self.hide_one(&item.token, item.release_foreground)
+                            .map_err(|()| BatchVisibilityError::Failed)
+                    });
                 }
             }
         }

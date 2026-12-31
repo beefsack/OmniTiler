@@ -4,7 +4,9 @@
 //! the `above`-preimage and fullscreen helpers those lanes call.
 
 use super::super::MonitorArea;
-use super::super::world_diff::{FreshWindow, HideBatchItem, IntentStorage, NativeOps, StateWrite};
+use super::super::world_diff::{
+    BatchVisibilityError, FreshWindow, HideBatchItem, IntentStorage, NativeOps, StateWrite,
+};
 use super::actuator_batch::{BatchHideInput, BatchRevealInput, BatchRevealSettle};
 use super::{LiveNative, settle_commit};
 use crate::model::ProcessIdentity;
@@ -588,25 +590,22 @@ impl NativeOps for LiveNative<'_> {
         self.switch_view_inner(output, logical, true)
     }
 
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        // Same fail-closed pre-gate as the legacy combined switch: racing
-        // input refuses the whole phase without a post. Unknown or
-        // no-claim targets settle per item (Err / Ok(false) no-record)
-        // exactly like the serial lane; arrival proof stays with the
-        // caller's fresh re-reads.
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        // Fail-closed pre-gate: entry-pending interrupts every item.
+        // Unknown/no-claim targets settle per item like the serial lane.
         if (self.prims.hook_pending)() {
-            return vec![Err(()); tokens.len()];
+            return vec![Err(BatchVisibilityError::Interrupted); tokens.len()];
         }
-        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; tokens.len()];
+        let mut results: Vec<Option<Result<bool, BatchVisibilityError>>> = vec![None; tokens.len()];
         let mut inputs: Vec<BatchRevealInput> = Vec::new();
         let mut input_indices: Vec<usize> = Vec::new();
         for (index, token) in tokens.iter().enumerate() {
             let Some(key) = self.key_of(token) else {
-                results[index] = Some(Err(()));
+                results[index] = Some(Err(BatchVisibilityError::Failed));
                 continue;
             };
             let Some(expected) = self.member_identity.get(&key).cloned() else {
-                results[index] = Some(Err(()));
+                results[index] = Some(Err(BatchVisibilityError::Failed));
                 continue;
             };
             // No committed claim means there is no native reveal to post;
@@ -625,20 +624,26 @@ impl NativeOps for LiveNative<'_> {
         let settles = self.batch_reveal_settle(inputs, true);
         for (index, settle) in input_indices.into_iter().zip(settles) {
             results[index] = Some(match settle {
+                BatchRevealSettle::HookInterrupted => Err(BatchVisibilityError::Interrupted),
                 BatchRevealSettle::Shown => Ok(true),
                 BatchRevealSettle::Retired | BatchRevealSettle::Refused => Ok(false),
-                BatchRevealSettle::IdentityStale | BatchRevealSettle::Uncertain => Err(()),
+                BatchRevealSettle::IdentityStale | BatchRevealSettle::Uncertain => {
+                    Err(BatchVisibilityError::Failed)
+                }
             });
         }
         results
             .into_iter()
-            .map(|result| result.unwrap_or(Err(())))
+            .map(|result| result.unwrap_or(Err(BatchVisibilityError::Failed)))
             .collect()
     }
 
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
         if (self.prims.hook_pending)() {
-            return vec![Err(()); items.len()];
+            return vec![Err(BatchVisibilityError::Interrupted); items.len()];
         }
         // Entry foreground sampled exactly once, only when a release
         // item exists. Bystanders post first (input order); the
@@ -648,7 +653,7 @@ impl NativeOps for LiveNative<'_> {
             .iter()
             .any(|item| item.release_foreground)
             .then(|| (self.prims.foreground)());
-        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; items.len()];
+        let mut results: Vec<Option<Result<bool, BatchVisibilityError>>> = vec![None; items.len()];
         let resolved: Vec<Option<(WindowKey, ProcessIdentity)>> = items
             .iter()
             .map(|item| {
@@ -674,7 +679,7 @@ impl NativeOps for LiveNative<'_> {
                     continue;
                 }
                 let Some((key, expected)) = &resolved[index] else {
-                    results[index] = Some(Err(()));
+                    results[index] = Some(Err(BatchVisibilityError::Failed));
                     continue;
                 };
                 inputs.push(BatchHideInput {
@@ -697,7 +702,7 @@ impl NativeOps for LiveNative<'_> {
         }
         results
             .into_iter()
-            .map(|result| result.unwrap_or(Err(())))
+            .map(|result| result.unwrap_or(Err(BatchVisibilityError::Failed)))
             .collect()
     }
 

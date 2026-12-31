@@ -179,9 +179,16 @@ fn reveal_claims_batch_with_deadline(
                     snapshot: &snap,
                     hide: false,
                 };
-                if gate_verdict(gate, &check) != BatchGateVerdict::Allow {
-                    slot.outcome = Some(BatchRevealOutcome::Uncertain(claim));
-                    continue;
+                match gate_verdict(gate, &check) {
+                    BatchGateVerdict::Allow => {}
+                    BatchGateVerdict::HookPending => {
+                        slot.outcome = Some(BatchRevealOutcome::HookPending(claim));
+                        continue;
+                    }
+                    _ => {
+                        slot.outcome = Some(BatchRevealOutcome::Uncertain(claim));
+                        continue;
+                    }
                 }
                 let posted = match mode {
                     VisibilityMode::PumpedShowAsync => {

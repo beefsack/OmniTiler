@@ -658,6 +658,140 @@ fn hide_batch_gate_refuse_and_postfail_cleanup_new_vs_rearmed() {
     cleanup(&dir);
 }
 
+/// A hook-pending gate verdict is pre-post interruption, not genuine
+/// uncertainty: the peer still posts and confirms, the interrupted
+/// window never posts, its bulk-committed new row is removed (or its
+/// exact re-armed mark unwound) by the shared cleanup write, and the
+/// outcome is the distinct `HookPending`, never `Uncertain`.
+#[test]
+fn hide_batch_hook_pending_gate_cleans_prepost_row_without_posting() {
+    let owner = owner();
+    let posted = claim(10081, 5181, false);
+    let new_row = claim(10082, 5182, false);
+    let rearmed = claim(10083, 5183, false);
+    let dir = open_store("gate-hook-pending", &owner, vec![rearmed.clone()]);
+    let store = reopen(&dir);
+    register(10081, 5181, true, true, false);
+    register(10082, 5182, true, true, false);
+    register(10083, 5183, true, true, false);
+    let gate = |check: &BatchGateCheck| {
+        if check.hwnd == 10081 {
+            BatchGateVerdict::Allow
+        } else {
+            BatchGateVerdict::HookPending
+        }
+    };
+    let mut ctx = BatchHideContext::new(&dir);
+    ctx.gate = Some(&gate);
+    let outcomes = hide_claims_batch(&store, &owner, &hide_reqs(&[posted, new_row, rearmed]), ctx);
+    assert!(
+        matches!(outcomes[0], BatchHideOutcome::Confirmed(_)),
+        "the cleanly gated peer confirms: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(outcomes[1], BatchHideOutcome::HookPending),
+        "pre-post hook interruption is distinct from Uncertain: {:?}",
+        outcomes[1]
+    );
+    assert!(
+        matches!(outcomes[2], BatchHideOutcome::HookPending),
+        "re-armed interruption is also HookPending: {:?}",
+        outcomes[2]
+    );
+    assert_eq!(
+        fake::post_modes(),
+        vec![(10081, true, true)],
+        "interrupted windows never post"
+    );
+    let rows = committed_rows(&store);
+    let remaining: Vec<u64> = rows.iter().map(|w| w.hwnd).collect();
+    assert_eq!(
+        remaining,
+        vec![10083, 10081],
+        "confirmed peer row stands; interrupted new row removed; exact row kept"
+    );
+    let rearmed_row = rows.iter().find(|w| w.hwnd == 10083).expect("exact row");
+    assert!(
+        !rearmed_row.hide_uncertain,
+        "re-armed mark unwound by cleanup, never left armed"
+    );
+    assert_eq!(
+        fake::with(10082, |w| w.nonce.clone()),
+        Some(None),
+        "orphan nonce cleaned for the removed new row"
+    );
+    assert_eq!(
+        fake::with(10083, |w| w.nonce.clone()),
+        Some(Some(tag(10083))),
+        "exact row keeps its nonce"
+    );
+    cleanup(&dir);
+}
+
+/// A hook-pending reveal gate verdict never posts and keeps the
+/// claim row and nonce exactly like genuine `Uncertain`, but settles
+/// as the distinct `HookPending`; a cleanly gated peer still reveals.
+#[test]
+fn reveal_batch_hook_pending_gate_keeps_claim_without_posting() {
+    let owner = owner();
+    let revealed = claim(10181, 5281, true);
+    let interrupted = claim(10182, 5282, true);
+    let dir = open_store(
+        "reveal-hook-pending",
+        &owner,
+        vec![revealed.clone(), interrupted.clone()],
+    );
+    let store = reopen(&dir);
+    register(10181, 5281, false, true, false);
+    register(10182, 5282, false, true, false);
+    let gate = |check: &BatchGateCheck| {
+        if check.hwnd == 10181 {
+            BatchGateVerdict::Allow
+        } else {
+            BatchGateVerdict::HookPending
+        }
+    };
+    let ctx = BatchRevealContext {
+        gate: Some(&gate),
+        ..Default::default()
+    };
+    let requests = vec![
+        BatchRevealRequest {
+            claim: revealed,
+            minimized: false,
+        },
+        BatchRevealRequest {
+            claim: interrupted,
+            minimized: false,
+        },
+    ];
+    let outcomes = reveal_claims_batch(&store, &owner, &requests, ctx);
+    assert!(
+        matches!(outcomes[0], BatchRevealOutcome::Revealed(_)),
+        "the cleanly gated peer reveals: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(outcomes[1], BatchRevealOutcome::HookPending(_)),
+        "pre-post hook interruption keeps its claim distinctly: {:?}",
+        outcomes[1]
+    );
+    assert_eq!(
+        fake::post_modes(),
+        vec![(10181, false, true)],
+        "the interrupted window never posts"
+    );
+    let remaining: Vec<u64> = committed_rows(&store).iter().map(|w| w.hwnd).collect();
+    assert_eq!(remaining, vec![10182], "interrupted row retained");
+    assert_eq!(
+        fake::with(10182, |w| w.nonce.clone()),
+        Some(Some(tag(10182))),
+        "interrupted nonce retained"
+    );
+    cleanup(&dir);
+}
+
 /// Cleanup-commit failure (ledger corrupted between the bulk commit
 /// and settlement): the rejected window reports Uncertain with its
 /// durable marked claim preserved and its nonce retained.
@@ -687,6 +821,38 @@ fn hide_batch_cleanup_commit_failure_preserves_marked_claim() {
         "nonce retained while the marked row stands"
     );
     assert_eq!(fake::post_modes(), vec![(10061, true, true)]);
+    cleanup(&dir);
+}
+
+/// Cleanup failure rewrites `HookPending` to `Uncertain`.
+#[test]
+fn hide_batch_hook_pending_cleanup_failure_reports_uncertain() {
+    let owner = owner();
+    let c = claim(10091, 5191, false);
+    let dir = open_store("hook-pending-cleanup-fail", &owner, Vec::new());
+    let store = reopen(&dir);
+    register(10091, 5191, true, true, false);
+    let ledger_path = dir.join(LEDGER_FILE_NAME);
+    let gate = move |_check: &BatchGateCheck| {
+        std::fs::write(&ledger_path, b"not json").expect("corrupt ledger");
+        BatchGateVerdict::HookPending
+    };
+    let mut ctx = BatchHideContext::new(&dir);
+    ctx.gate = Some(&gate);
+    let outcomes = hide_claims_batch(&store, &owner, &hide_reqs(&[c]), ctx);
+    let BatchHideOutcome::Uncertain(marked) = &outcomes[0] else {
+        panic!("cleanup failure must report uncertain: {:?}", outcomes[0]);
+    };
+    assert!(marked.hide_uncertain, "durable marked claim preserved");
+    assert!(
+        fake::post_modes().is_empty(),
+        "interrupted window never posts"
+    );
+    assert_eq!(
+        fake::with(10091, |w| w.nonce.clone()),
+        Some(Some(tag(10091))),
+        "nonce retained while the marked row stands"
+    );
     cleanup(&dir);
 }
 

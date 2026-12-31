@@ -6,6 +6,7 @@
 
 use super::super::HiddenRecord;
 use super::super::visibility_diag::RevealRecord;
+use super::super::world_diff::BatchVisibilityError;
 use super::actuator::allow_project_topmost_hide;
 use super::{AdmitOutcome, LiveNative, NativeOps, NativePrimitives};
 use crate::model::ProcessIdentity;
@@ -24,8 +25,8 @@ impl<'a> LiveNative<'a> {
     /// cache state per outcome exactly like the serial commit. Results
     /// are indexed to `inputs`: `Ok(true)` committed (or the original
     /// unconfirmed post still outstanding), `Ok(false)` proven
-    /// refusal/absent, `Err(())` ambiguous. The gate re-verifies, for
-    /// every imminent post and in order: hook-pending (Uncertain),
+    /// refusal/absent, `Err(Failed)` ambiguous. The gate re-verifies, for
+    /// every imminent post and in order: hook-pending,
     /// scope/hosted admission, full identity, the stored member-tag
     /// lifetime, and the product nonce-aware claimed classification -
     /// so an admitted claim whose live facts drifted between prepare
@@ -33,9 +34,9 @@ impl<'a> LiveNative<'a> {
     pub(super) fn batch_hide_settle(
         &mut self,
         inputs: Vec<BatchHideInput>,
-    ) -> Vec<Result<bool, ()>> {
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
         let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideBatch);
-        let mut results: Vec<Option<Result<bool, ()>>> = vec![None; inputs.len()];
+        let mut results: Vec<Option<Result<bool, BatchVisibilityError>>> = vec![None; inputs.len()];
         struct Prepared {
             index: usize,
             key: WindowKey,
@@ -52,12 +53,14 @@ impl<'a> LiveNative<'a> {
             if let Err(outcome) = self.admit_gates(key, expected) {
                 results[index] = Some(match outcome {
                     AdmitOutcome::Refused | AdmitOutcome::OriginVanished => Ok(false),
-                    AdmitOutcome::Uncertain | AdmitOutcome::IdentityChanged => Err(()),
+                    AdmitOutcome::Uncertain | AdmitOutcome::IdentityChanged => {
+                        Err(BatchVisibilityError::Failed)
+                    }
                 });
                 continue;
             }
             if !self.identity_ok(key, expected) {
-                results[index] = Some(Err(()));
+                results[index] = Some(Err(BatchVisibilityError::Failed));
                 continue;
             }
             let existing = self.hidden_claims.get(key).cloned();
@@ -92,7 +95,9 @@ impl<'a> LiveNative<'a> {
                         Err(outcome) => {
                             results[index] = Some(match outcome {
                                 AdmitOutcome::Refused | AdmitOutcome::OriginVanished => Ok(false),
-                                AdmitOutcome::Uncertain | AdmitOutcome::IdentityChanged => Err(()),
+                                AdmitOutcome::Uncertain | AdmitOutcome::IdentityChanged => {
+                                    Err(BatchVisibilityError::Failed)
+                                }
                             });
                             continue;
                         }
@@ -152,6 +157,7 @@ impl<'a> LiveNative<'a> {
             self.tokens = tokens_cell.into_inner();
             for (prep, outcome) in prepared.iter().zip(outcomes) {
                 results[prep.index] = Some(match outcome {
+                    BatchHideOutcome::HookPending => Err(BatchVisibilityError::Interrupted),
                     BatchHideOutcome::Confirmed(claim) | BatchHideOutcome::Pending(claim) => {
                         self.hidden_claims.insert(
                             prep.key.clone(),
@@ -191,7 +197,7 @@ impl<'a> LiveNative<'a> {
                                 self.hidden_seeds.push((prep.key.clone(), frame));
                             }
                         }
-                        Err(())
+                        Err(BatchVisibilityError::Failed)
                     }
                     BatchHideOutcome::PostFailed | BatchHideOutcome::Refused(_) => Ok(false),
                     BatchHideOutcome::Absent => {
@@ -206,7 +212,7 @@ impl<'a> LiveNative<'a> {
         }
         results
             .into_iter()
-            .map(|result| result.unwrap_or(Err(())))
+            .map(|result| result.unwrap_or(Err(BatchVisibilityError::Failed)))
             .collect()
     }
 
@@ -303,6 +309,10 @@ impl<'a> LiveNative<'a> {
                         BatchRevealSettle::Uncertain,
                         ("uncertain", Some("reveal-uncertain")),
                     ),
+                    BatchRevealOutcome::HookPending(_) => (
+                        BatchRevealSettle::HookInterrupted,
+                        ("uncertain", Some("reveal-uncertain")),
+                    ),
                 };
                 settles[*index] = Some(settle);
                 records[*index] = Some(record);
@@ -387,6 +397,9 @@ impl<'a> LiveNative<'a> {
         let mut refused = false;
         for ((_token, key, expected), result) in leaving.iter().zip(results) {
             match result {
+                Err(BatchVisibilityError::Interrupted) => {
+                    ambiguous = true;
+                }
                 Ok(true) => {
                     if nonactivating
                         && Some(key.hwnd) == entry_fg
@@ -398,7 +411,7 @@ impl<'a> LiveNative<'a> {
                 Ok(false) => {
                     refused = true;
                 }
-                Err(()) => {
+                Err(BatchVisibilityError::Failed) => {
                     ambiguous = true;
                 }
             }
@@ -448,7 +461,9 @@ impl<'a> LiveNative<'a> {
                 BatchRevealSettle::Refused => {
                     refused = true;
                 }
-                BatchRevealSettle::IdentityStale | BatchRevealSettle::Uncertain => {
+                BatchRevealSettle::IdentityStale
+                | BatchRevealSettle::Uncertain
+                | BatchRevealSettle::HookInterrupted => {
                     ambiguous = true;
                 }
             }
@@ -522,7 +537,7 @@ fn batch_gate<'a>(
     move |check: &BatchGateCheck| -> BatchGateVerdict {
         let _cost_span = super::super::trace::cost_span(super::super::trace::CostBucket::HideGate);
         if (prims.hook_pending)() {
-            return BatchGateVerdict::Uncertain;
+            return BatchGateVerdict::HookPending;
         }
         let key = WindowKey {
             hwnd: check.hwnd,
@@ -625,6 +640,8 @@ pub(super) struct BatchRevealInput {
 pub(super) enum BatchRevealSettle {
     Shown,
     Retired,
+    /// Pre-post hook interruption; the claim stays committed.
+    HookInterrupted,
     /// Definite product post refusal: the serial lane settled this
     /// `Ok(false)` with a refused record, never as ambiguous.
     Refused,

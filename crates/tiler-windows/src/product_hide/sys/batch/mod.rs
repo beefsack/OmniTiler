@@ -74,6 +74,8 @@ pub(crate) enum BatchGateVerdict {
     Refuse,
     /// The gate cannot decide: never post this window in this phase.
     Uncertain,
+    /// Pre-post hook interruption; distinct from `Uncertain`.
+    HookPending,
 }
 
 fn gate_verdict(
@@ -120,6 +122,8 @@ pub(crate) enum BatchHideOutcome {
     PostFailed,
     Refused(&'static str),
     Absent,
+    /// Pre-post hook interruption, cleaned up like never-posted.
+    HookPending,
 }
 
 /// Per-window reveal batch outcome, in input order. `PendingHold`
@@ -154,6 +158,8 @@ pub(crate) enum BatchRevealOutcome {
     /// carried the serial refused vocabulary can settle it as a
     /// definite refusal instead of an ambiguous failure.
     PostFailed(WindowIdentity),
+    /// Pre-post hook interruption; row/nonce kept like `Uncertain`.
+    HookPending(WindowIdentity),
 }
 
 impl BatchRevealOutcome {
@@ -166,7 +172,8 @@ impl BatchRevealOutcome {
             | Self::Retired(c)
             | Self::PendingHold(c)
             | Self::Uncertain(c)
-            | Self::PostFailed(c) => c,
+            | Self::PostFailed(c)
+            | Self::HookPending(c) => c,
         }
     }
 
@@ -181,7 +188,10 @@ impl BatchRevealOutcome {
     /// later restore attempt, exactly like `Uncertain`.
     #[must_use]
     pub(crate) fn is_genuine_unresolved(&self) -> bool {
-        matches!(self, Self::Uncertain(_) | Self::PostFailed(_))
+        matches!(
+            self,
+            Self::Uncertain(_) | Self::PostFailed(_) | Self::HookPending(_)
+        )
     }
 
     /// Map onto the legacy per-window teardown vocabulary: holds and
@@ -193,9 +203,10 @@ impl BatchRevealOutcome {
             Self::Revealed(_) => super::ProductTeardown::Revealed,
             Self::AlreadyVisible(_) => super::ProductTeardown::AlreadyVisible,
             Self::Retired(_) => super::ProductTeardown::Retired,
-            Self::PendingHold(_) | Self::Uncertain(_) | Self::PostFailed(_) => {
-                super::ProductTeardown::Uncertain
-            }
+            Self::PendingHold(_)
+            | Self::Uncertain(_)
+            | Self::PostFailed(_)
+            | Self::HookPending(_) => super::ProductTeardown::Uncertain,
         }
     }
 }

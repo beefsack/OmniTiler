@@ -254,7 +254,7 @@ pub(super) fn rehide_claims_batch_with_deadline(
                         slot.outcome = Some(BatchRehideOutcome::Refused("gate-refused"));
                         slot.cleanup = CleanupKind::UnwindMark;
                     }
-                    BatchGateVerdict::Uncertain => {
+                    BatchGateVerdict::Uncertain | BatchGateVerdict::HookPending => {
                         slot.outcome = Some(BatchRehideOutcome::Uncertain(slot.claim.clone()));
                         slot.cleanup = CleanupKind::UnwindMark;
                     }

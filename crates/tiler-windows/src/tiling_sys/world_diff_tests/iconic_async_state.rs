@@ -130,6 +130,153 @@ fn hide_waits_for_controlled_authority_without_latching() {
     assert_eq!(post.host_hidden, Some(false));
 }
 
+/// A pre-post hook interruption latches no hide record and emits no
+/// attempt: the pass stops, and the same tuple hides once a later
+/// pass runs without the interruption.
+#[test]
+fn hook_interrupted_hide_emits_no_row_and_later_pass_hides() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.hook_interrupt_hide.insert("w1".to_owned());
+    let mut reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut row = member_row(&rig.out, &rig.ws, "w1");
+    row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    row.visibility_authority = Auth::Controlled;
+    reply.windows.push(row);
+    let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(stats.stopped_mid_apply, "{stats:?}");
+    assert!(native.hide_calls.is_empty(), "no setter ran");
+    assert!(
+        diff.take_visibility_attempts().is_empty(),
+        "hook interruption emits no attempt, never a terminal Threw"
+    );
+
+    native.hook_interrupt_hide.clear();
+    let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(native.hide_calls, vec!["w1".to_owned()]);
+    assert!(stats.staged_hides >= 1);
+    let attempts = diff.take_visibility_attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert!(matches!(
+        attempts[0].disposition,
+        VisibilityDisposition::Called {
+            setter: FrameSetter::Accepted,
+            ..
+        }
+    ));
+}
+
+/// Partial batch: a hook-interrupted peer latches nothing while the
+/// cleanly posted peer's real Accepted outcome settles in the same
+/// pass; the interrupted tuple hides on the next pass.
+#[test]
+fn hook_interrupted_hide_peer_preserves_posted_result() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    native.hook_interrupt_hide.insert("w2".to_owned());
+    let mut reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    for token in ["w1", "w2"] {
+        let mut row = member_row(&rig.out, &rig.ws, token);
+        row.visibility = Some(VisibilityTarget {
+            shown: false,
+            revision: 1,
+            fallback: false,
+        });
+        row.visibility_authority = Auth::Controlled;
+        reply.windows.push(row);
+    }
+    let (stats, _, _) = apply(&mut diff, &reply, &fresh, &mut native);
+    assert!(stats.stopped_mid_apply, "{stats:?}");
+    assert_eq!(native.hide_calls, vec!["w1".to_owned()]);
+    let attempts = diff.take_visibility_attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0].window.0, "w1");
+    assert!(matches!(
+        attempts[0].disposition,
+        VisibilityDisposition::Called {
+            setter: FrameSetter::Accepted,
+            ..
+        }
+    ));
+
+    native.hook_interrupt_hide.clear();
+    let _ = apply(&mut diff, &reply, &fresh, &mut native);
+    assert_eq!(
+        native.hide_calls,
+        vec!["w1".to_owned(), "w2".to_owned()],
+        "the settled peer never reposts; the interrupted peer hides now"
+    );
+    let attempts = diff.take_visibility_attempts();
+    assert!(
+        attempts.iter().any(|attempt| attempt.window.0 == "w2"
+            && matches!(
+                attempt.disposition,
+                VisibilityDisposition::Called {
+                    setter: FrameSetter::Accepted,
+                    ..
+                }
+            )),
+        "the later pass settles the interrupted tuple: {attempts:?}"
+    );
+}
+
+/// A pre-post hook interruption latches no show record and emits no
+/// attempt; the same tuple reveals on a later uninterrupted pass.
+#[test]
+fn hook_interrupted_show_emits_no_row_and_later_pass_reveals() {
+    let rig = rig();
+    let (mut diff, fresh, mut native) = converted(&rig);
+    // Commit the hide claim first (landed): the show lane's subject.
+    let mut hide_reply = reply_shell(7, 1, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut hide_row = member_row(&rig.out, &rig.ws, "w1");
+    hide_row.visibility = Some(VisibilityTarget {
+        shown: false,
+        revision: 1,
+        fallback: false,
+    });
+    hide_row.visibility_authority = Auth::Controlled;
+    hide_reply.windows.push(hide_row);
+    let _ = apply(&mut diff, &hide_reply, &fresh, &mut native);
+    assert_eq!(native.hide_calls, ["w1"]);
+    let _ = diff.take_visibility_attempts();
+
+    native.hook_interrupt_reveal.insert("w1".to_owned());
+    let mut show_reply = reply_shell(7, 2, &[(rig.out.as_str(), rig.ws.as_str())]);
+    let mut show_row = member_row(&rig.out, &rig.ws, "w1");
+    show_row.visibility = Some(VisibilityTarget {
+        shown: true,
+        revision: 2,
+        fallback: false,
+    });
+    show_row.visibility_authority = Auth::Controlled;
+    show_reply.windows.push(show_row);
+    let (stats, _, _) = apply(&mut diff, &show_reply, &fresh, &mut native);
+    assert!(stats.stopped_mid_apply, "{stats:?}");
+    assert!(native.reveal_calls.is_empty(), "no setter ran");
+    assert!(
+        diff.take_visibility_attempts().is_empty(),
+        "hook interruption emits no attempt, never a terminal Threw"
+    );
+
+    native.hook_interrupt_reveal.clear();
+    let _ = apply(&mut diff, &show_reply, &fresh, &mut native);
+    assert_eq!(native.reveal_calls, ["w1"]);
+    let attempts = diff.take_visibility_attempts();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert!(attempts[0].target);
+    assert!(matches!(
+        attempts[0].disposition,
+        VisibilityDisposition::Called {
+            setter: FrameSetter::Accepted,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn async_hide_holds_visible_or_unreadable_until_a_later_proven_sample() {
     let rig = rig();
@@ -957,10 +1104,13 @@ impl NativeOps for AsyncFocus {
     fn switch_view_nonactivating(&mut self, output: &str, logical: &str) -> Result<bool, ()> {
         self.inner.switch_view_nonactivating(output, logical)
     }
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
         self.inner.reveal_windows_batch(tokens)
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
         self.inner.hide_windows_batch(items)
     }
     fn foreground_managed(&mut self) -> Option<String> {

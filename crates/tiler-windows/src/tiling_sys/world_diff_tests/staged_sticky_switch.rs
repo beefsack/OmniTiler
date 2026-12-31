@@ -818,7 +818,7 @@ fn fake_hide_batch_posts_bystanders_before_entry_foreground() {
         },
     ];
     let results = native.hide_windows_batch(&items);
-    assert_eq!(results, vec![Ok(true), Ok(true), Ok(true)]);
+    assert_eq!(results, vec![Ok(true), Ok(true), Ok(true),]);
     assert_eq!(
         native.hide_calls,
         vec!["w2".to_owned(), "w3".to_owned(), "w1".to_owned()],

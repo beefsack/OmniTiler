@@ -511,11 +511,14 @@ struct ViewProbe {
 }
 
 impl NativeOps for ViewProbe {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)

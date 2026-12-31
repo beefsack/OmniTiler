@@ -11,8 +11,9 @@
 use super::rmax03_adapter_tests::test_state;
 use super::world_capture::{HiddenClaimRead, capture_world, resolve_cursor_hit};
 use super::world_diff::{
-    ApplyStats, FakeNative, ForegroundState, FreshHost, FreshWindow, GuiFocusState, HideBatchItem,
-    HostDiff, IntentStorage, LogicalViewWrite, NativeOps, apply_world_reply,
+    ApplyStats, BatchVisibilityError, FakeNative, ForegroundState, FreshHost, FreshWindow,
+    GuiFocusState, HideBatchItem, HostDiff, IntentStorage, LogicalViewWrite, NativeOps,
+    apply_world_reply,
 };
 use super::world_sequencer::{AckOutcome, DispatchError, WorldSequencer};
 use super::{HiddenRecord, MonitorArea, ObservedWindow, PendingClosed, RetainedRow, TileLoop};
@@ -528,11 +529,14 @@ struct AsyncFocusProbe {
 }
 
 impl NativeOps for AsyncFocusProbe {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)

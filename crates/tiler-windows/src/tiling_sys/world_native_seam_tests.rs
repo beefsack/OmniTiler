@@ -1194,7 +1194,7 @@ fn batch_hide_posts_bystanders_before_entry_foreground() {
             fallback: false,
         },
     ]);
-    assert_eq!(results, vec![Ok(true), Ok(true), Ok(true)]);
+    assert_eq!(results, vec![Ok(true), Ok(true), Ok(true),]);
     assert_eq!(
         S_BATCH_POSTS.with(|m| m.borrow().clone()),
         vec![
@@ -1210,14 +1210,15 @@ fn batch_hide_posts_bystanders_before_entry_foreground() {
 }
 
 /// Fresh hook gate: hook edges pending at the second post settle that
-/// item ambiguous without posting it, while the first item (gated
-/// clean) already committed in the same phase.
+/// item as a pre-post hook interruption without posting it, while the
+/// first item (gated clean) already committed in the same phase.
 #[test]
-fn batch_hide_hook_pending_at_second_post_settles_uncertain() {
+fn batch_hide_hook_pending_at_second_post_settles_hook_interrupted() {
     let mut env = env_with(110_061);
     let first = win_key(110_061, 2161, "proc-81");
     let second = win_key(110_062, 2162, "proc-82");
-    for (key, token) in [(&first, "w1"), (&second, "w2")] {
+    let unreadable = win_key(110_063, 2163, "proc-83");
+    for (key, token) in [(&first, "w1"), (&second, "w2"), (&unreadable, "w3")] {
         admit_member(&mut env, key, "ws1", token, false);
         script_live(key, token, rect(0, 0, 800, 600), plain_facts());
         let claim = script_claim(key.hwnd, &identity_of(key));
@@ -1241,11 +1242,13 @@ fn batch_hide_hook_pending_at_second_post_settles_uncertain() {
             },
         );
     }
-    // Trait entry check passes, gate for post 1 passes, gate for
-    // post 2 sees pending hook edges.
-    S_HOOK_SEQ.with(|m| *m.borrow_mut() = vec![false, false, true]);
+    S_HOOK_SEQ.with(|m| *m.borrow_mut() = vec![false, false, true, false]);
     let mut prims = scripted();
     prims.batch_hide_claims = s_batch_hide_gated_moving;
+    prims.read_topmost = |hwnd| {
+        // The third item passes preparation but has unreadable facts at its post gate.
+        (hwnd != 110_063 || S_HOOK_SEQ.with(|seq| !seq.borrow().is_empty())).then_some(false)
+    };
     let mut native = assemble(&mut env, prims);
     let results = native.hide_windows_batch(&[
         HideBatchItem {
@@ -1258,9 +1261,21 @@ fn batch_hide_hook_pending_at_second_post_settles_uncertain() {
             release_foreground: false,
             fallback: false,
         },
+        HideBatchItem {
+            token: "w3".to_owned(),
+            release_foreground: false,
+            fallback: false,
+        },
     ]);
     crate::product_hide::sys::fake::unregister_all();
-    assert_eq!(results, vec![Ok(true), Err(())]);
+    assert_eq!(
+        results,
+        vec![
+            Ok(true),
+            Err(BatchVisibilityError::Interrupted),
+            Err(BatchVisibilityError::Failed),
+        ]
+    );
     assert_eq!(
         S_BATCH_POSTS.with(|m| m.borrow().clone()),
         vec![(first.hwnd, VisibilityMode::NonactivatingPos)],
@@ -1270,6 +1285,37 @@ fn batch_hide_hook_pending_at_second_post_settles_uncertain() {
     assert!(
         !native.hidden_claims.contains_key(&second),
         "the hook-blocked item never posted or cached"
+    );
+}
+
+/// Entry hook gate: pending edges at batch entry interrupt every item
+/// before any post, cache, or gate evaluation - never ambiguous.
+#[test]
+fn batch_hide_hook_pending_at_entry_interrupts_all_items() {
+    let mut env = env_with(110_063);
+    let key = win_key(110_063, 2163, "proc-83");
+    admit_member(&mut env, &key, "ws1", "w1", false);
+    script_live(&key, "w1", rect(0, 0, 800, 600), plain_facts());
+    let claim = script_claim(key.hwnd, &identity_of(&key));
+    S_ADMIT.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim.clone())));
+    S_HIDE.with(|m| m.borrow_mut().insert(key.hwnd, Ok(claim)));
+    S_HOOK_SEQ.with(|m| *m.borrow_mut() = vec![true]);
+    let mut prims = scripted();
+    prims.batch_hide_claims = s_batch_hide_gated_moving;
+    let mut native = assemble(&mut env, prims);
+    let results = native.hide_windows_batch(&[HideBatchItem {
+        token: "w1".to_owned(),
+        release_foreground: false,
+        fallback: false,
+    }]);
+    assert_eq!(results, vec![Err(BatchVisibilityError::Interrupted)]);
+    assert!(
+        S_BATCH_POSTS.with(|m| m.borrow().is_empty()),
+        "no post ran behind the entry gate"
+    );
+    assert!(
+        !native.hidden_claims.contains_key(&key),
+        "the interrupted item cached nothing"
     );
 }
 
@@ -1366,7 +1412,7 @@ fn batch_hide_fallback_veto_rechecked_at_post_gate() {
     crate::product_hide::sys::fake::unregister_all();
     assert_eq!(
         results,
-        vec![Ok(true), Ok(false)],
+        vec![Ok(true), Ok(false),],
         "the late fullscreen foreground refuses the fallback post"
     );
     assert_eq!(
@@ -1382,10 +1428,11 @@ fn batch_hide_fallback_veto_rechecked_at_post_gate() {
 }
 
 /// Fresh hook gate on the reveal lane: hook edges pending at the
-/// second post settle that item ambiguous/uncertain without posting
-/// it, while the first item revealed in the same phase.
+/// second post settle that item as a pre-post hook interruption
+/// without posting it, while the first item revealed in the same
+/// phase.
 #[test]
-fn batch_reveal_hook_pending_at_second_post_settles_uncertain() {
+fn batch_reveal_hook_pending_at_second_post_settles_hook_interrupted() {
     let mut env = env_with(110_081);
     let first = win_key(110_081, 2181, "proc-101");
     let second = win_key(110_082, 2182, "proc-102");
@@ -1412,7 +1459,7 @@ fn batch_reveal_hook_pending_at_second_post_settles_uncertain() {
             fallback: false,
         },
     ]);
-    assert_eq!(hides, vec![Ok(true), Ok(true)]);
+    assert_eq!(hides, vec![Ok(true), Ok(true),]);
     assert!(native.hidden_claims.contains_key(&first));
     assert!(native.hidden_claims.contains_key(&second));
     // The default hide sim does not flip visibility: model the landed
@@ -1426,7 +1473,10 @@ fn batch_reveal_hook_pending_at_second_post_settles_uncertain() {
     // sees pending hook edges.
     S_HOOK_SEQ.with(|m| *m.borrow_mut() = vec![false, false, true]);
     let results = native.reveal_windows_batch(&["w1", "w2"]);
-    assert_eq!(results, vec![Ok(true), Err(())]);
+    assert_eq!(
+        results,
+        vec![Ok(true), Err(BatchVisibilityError::Interrupted),]
+    );
     let records = native.take_reveals();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].token.as_deref(), Some("w1"));

@@ -3,7 +3,7 @@
 
 use super::fresh::DiffGate;
 use super::fresh::{FreshHost, lifetime_ok};
-use super::native_ops::{HideBatchItem, NativeOps};
+use super::native_ops::{BatchVisibilityError, HideBatchItem, NativeOps};
 use super::proof::{ensure_fresh, view_transfer_yields_to_per_window_lane};
 use super::state::ApplyStats;
 use std::collections::{BTreeMap, HashSet};
@@ -556,6 +556,15 @@ pub(super) fn stage_visibility_shows(
                     stats.stopped_mid_apply = true;
                     break;
                 }
+                // Interrupted: no post ran, so latch no record/attempt.
+                let outcome = match outcome {
+                    Err(BatchVisibilityError::Interrupted) => {
+                        stats.stopped_mid_apply = true;
+                        continue;
+                    }
+                    Err(BatchVisibilityError::Failed) => Err(()),
+                    Ok(v) => Ok(v),
+                };
                 if outcome == Ok(true) {
                     stats.staged_reveals += 1;
                 }
@@ -885,6 +894,15 @@ pub(super) fn stage_visibility_hides(
                     stats.stopped_mid_apply = true;
                     break;
                 }
+                // Interrupted: no post ran, so latch no record/attempt.
+                let outcome = match outcome {
+                    Err(BatchVisibilityError::Interrupted) => {
+                        stats.stopped_mid_apply = true;
+                        continue;
+                    }
+                    Err(BatchVisibilityError::Failed) => Err(()),
+                    Ok(v) => Ok(v),
+                };
                 if outcome == Ok(true) {
                     stats.staged_hides += 1;
                 }

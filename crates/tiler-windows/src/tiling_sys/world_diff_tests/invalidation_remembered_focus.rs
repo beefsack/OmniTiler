@@ -10,11 +10,14 @@ struct InvalidateAfterWrites {
 }
 
 impl NativeOps for InvalidateAfterWrites {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -129,11 +132,14 @@ struct InvalidateAfterViewSwitch {
 }
 
 impl NativeOps for InvalidateAfterViewSwitch {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -246,11 +252,14 @@ struct ProdContractNative {
 }
 
 impl NativeOps for ProdContractNative {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -382,11 +391,14 @@ struct PumpedVsNonactivating {
 }
 
 impl NativeOps for PumpedVsNonactivating {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -454,11 +466,14 @@ struct ForeignDuringNonactivating {
 }
 
 impl NativeOps for ForeignDuringNonactivating {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -637,11 +652,14 @@ struct AcceptedNeverLands {
 }
 
 impl NativeOps for AcceptedNeverLands {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -910,11 +928,17 @@ fn remembered_focus_nonactivating_failed_reveal_holds_for_view() {
         inner: FakeNative,
     }
     impl NativeOps for ThrowingNonactivating {
-        fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-            vec![Err(()); tokens.len()]
+        fn reveal_windows_batch(
+            &mut self,
+            tokens: &[&str],
+        ) -> Vec<Result<bool, BatchVisibilityError>> {
+            vec![Err(BatchVisibilityError::Failed); tokens.len()]
         }
-        fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-            vec![Err(()); items.len()]
+        fn hide_windows_batch(
+            &mut self,
+            items: &[HideBatchItem],
+        ) -> Vec<Result<bool, BatchVisibilityError>> {
+            vec![Err(BatchVisibilityError::Failed); items.len()]
         }
         fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
             self.inner.read_window(token)
@@ -1102,11 +1126,14 @@ struct CountingViews {
 }
 
 impl NativeOps for CountingViews {
-    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); tokens.len()]
+    fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); tokens.len()]
     }
-    fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-        vec![Err(()); items.len()]
+    fn hide_windows_batch(
+        &mut self,
+        items: &[HideBatchItem],
+    ) -> Vec<Result<bool, BatchVisibilityError>> {
+        vec![Err(BatchVisibilityError::Failed); items.len()]
     }
     fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
         self.inner.read_window(token)
@@ -1210,11 +1237,17 @@ fn remembered_focus_recycled_same_token_foreground_vetoes() {
         inner: FakeNative,
     }
     impl NativeOps for RecycleLeaving {
-        fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-            vec![Err(()); tokens.len()]
+        fn reveal_windows_batch(
+            &mut self,
+            tokens: &[&str],
+        ) -> Vec<Result<bool, BatchVisibilityError>> {
+            vec![Err(BatchVisibilityError::Failed); tokens.len()]
         }
-        fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-            vec![Err(()); items.len()]
+        fn hide_windows_batch(
+            &mut self,
+            items: &[HideBatchItem],
+        ) -> Vec<Result<bool, BatchVisibilityError>> {
+            vec![Err(BatchVisibilityError::Failed); items.len()]
         }
         fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
             self.inner.read_window(token)
@@ -1307,11 +1340,17 @@ fn remembered_focus_move_size_start_vetoes_with_empty_queue() {
         inner: FakeNative,
     }
     impl NativeOps for MoveSizeDuringSwitch {
-        fn reveal_windows_batch(&mut self, tokens: &[&str]) -> Vec<Result<bool, ()>> {
-            vec![Err(()); tokens.len()]
+        fn reveal_windows_batch(
+            &mut self,
+            tokens: &[&str],
+        ) -> Vec<Result<bool, BatchVisibilityError>> {
+            vec![Err(BatchVisibilityError::Failed); tokens.len()]
         }
-        fn hide_windows_batch(&mut self, items: &[HideBatchItem]) -> Vec<Result<bool, ()>> {
-            vec![Err(()); items.len()]
+        fn hide_windows_batch(
+            &mut self,
+            items: &[HideBatchItem],
+        ) -> Vec<Result<bool, BatchVisibilityError>> {
+            vec![Err(BatchVisibilityError::Failed); items.len()]
         }
         fn read_window(&mut self, token: &str) -> Option<FreshWindow> {
             self.inner.read_window(token)

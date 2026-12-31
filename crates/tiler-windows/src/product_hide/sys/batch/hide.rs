@@ -279,6 +279,12 @@ pub(super) fn hide_claims_batch_with_deadline(
                         slot.cleanup = slot.cleanup_kind();
                         slot.orphan = true;
                     }
+                    BatchGateVerdict::HookPending => {
+                        // Shared cleanup below removes/unwinds this row.
+                        slot.outcome = Some(BatchHideOutcome::HookPending);
+                        slot.cleanup = slot.cleanup_kind();
+                        slot.orphan = true;
+                    }
                     BatchGateVerdict::Allow => {
                         let posted = match slot.mode {
                             VisibilityMode::PumpedShowAsync => {

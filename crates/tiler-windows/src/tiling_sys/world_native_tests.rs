@@ -12,8 +12,8 @@
 use super::super::rmax03_adapter_tests::test_state;
 use super::super::world_capture::{HiddenClaimRead, capture_world};
 use super::super::world_diff::{
-    FakeNative, FocusCallDiag, FreshHost, HideBatchItem, HostDiff, NativeOps, StateWrite,
-    apply_world_reply,
+    BatchVisibilityError, FakeNative, FocusCallDiag, FreshHost, HideBatchItem, HostDiff, NativeOps,
+    StateWrite, apply_world_reply,
 };
 use super::super::world_owner::WorldOwner;
 use super::super::world_sequencer::AckOutcome;
@@ -401,6 +401,10 @@ fn batch_hide_sim(
                     out.push(BatchHideOutcome::Uncertain(claim.clone()));
                     continue;
                 }
+                BatchGateVerdict::HookPending => {
+                    out.push(BatchHideOutcome::HookPending);
+                    continue;
+                }
             }
         }
         S_BATCH_POSTS.with(|m| m.borrow_mut().push((claim.hwnd, request.mode)));
@@ -478,9 +482,16 @@ fn batch_reveal_sim(
                 snapshot: &snapshot,
                 hide: false,
             };
-            if gate(&check) != BatchGateVerdict::Allow {
-                out.push(BatchRevealOutcome::Uncertain(claim.clone()));
-                continue;
+            match gate(&check) {
+                BatchGateVerdict::Allow => {}
+                BatchGateVerdict::HookPending => {
+                    out.push(BatchRevealOutcome::HookPending(claim.clone()));
+                    continue;
+                }
+                _ => {
+                    out.push(BatchRevealOutcome::Uncertain(claim.clone()));
+                    continue;
+                }
             }
         }
         let outcome = match S_REVEAL.with(|m| m.borrow().get(&claim.hwnd).cloned()) {
