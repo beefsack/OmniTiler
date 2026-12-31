@@ -77,8 +77,9 @@ export default class OmnitilerExtension extends Extension {
 
     enable(): void {
         if (this._state !== null) {
-            this.teardown(this._state);
+            const prior = this._state;
             this._state = null;
+            this.teardown(prior);
         }
         // Fresh state per enable: callbacks from a previous enable
         // close over the old state object, see it disposed, and can
@@ -686,7 +687,9 @@ export default class OmnitilerExtension extends Extension {
         }
         state.displayConfigCancellable = null;
         // Every disconnect runs even if one throws; the first
-        // thrown value still propagates after the loop.
+        // thrown value propagates only after the remaining
+        // teardown below (window unwiring, binder/client
+        // disposal, hints) has run, so none of it is skipped.
         let firstThrown: { readonly value: unknown } | null = null;
         for (const disconnect of [...state.signalIds].reverse()) {
             try {
@@ -698,9 +701,6 @@ export default class OmnitilerExtension extends Extension {
             }
         }
         state.signalIds = [];
-        if (firstThrown !== null) {
-            throw firstThrown.value;
-        }
         for (const win of [...state.windowWiring.keys()]) {
             unwireWindow(state, win);
         }
@@ -801,6 +801,9 @@ export default class OmnitilerExtension extends Extension {
         state.liveRosterIds.clear();
         state.unmanagedIds.clear();
         state.lastEmittedIds = [];
+        if (firstThrown !== null) {
+            throw firstThrown.value;
+        }
         state.log.info("event=disabled");
     }
 

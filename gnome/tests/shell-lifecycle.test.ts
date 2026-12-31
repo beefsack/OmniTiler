@@ -6256,6 +6256,76 @@ describe("deferred-commit Wayland resize through the real broker", () => {
         }
     });
 
+    it("teardown completes post-disconnect cleanup before propagating first disconnect failure", () => {
+        gjsFake.reset();
+        __resetMain();
+        __setPagerSurfacePresent(true);
+        gjsFake.settings = shortcutSettings();
+        const activities = lifecycleActivities(true);
+        __setSessionPanel({ left: ["activities"], center: [], right: [] });
+        __installShellPanelSessionHandler();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(306, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        const display = new FakeDisplay(manager, [win], win);
+        const scope = installFakeGlobal(display, manager);
+        const ext = new OmnitilerExtension();
+        try {
+            ext.enable();
+            type TeardownState = {
+                signalIds: Array<() => void>;
+                windowWiring: Map<unknown, unknown>;
+                shortcutBinder: { dispose(): void } | null;
+                presentation: { dispose(): void } | null;
+                client: { dispose(): void; lifecycleHint(kind: string): Promise<unknown> } | null;
+                transport: { restoreShortcutPreimage(): Promise<unknown> } | null;
+                liveSet: Set<unknown>;
+            };
+            const state = ext["_state"] as unknown as TeardownState | null;
+            assert.ok(state !== null, "extension state present");
+            assert.ok(state.windowWiring.size > 0, "window wired before disable");
+            assert.ok(state.shortcutBinder !== null, "binder present before disable");
+            assert.ok(state.presentation !== null, "presentation present before disable");
+            assert.ok(state.client !== null, "client present before disable");
+            assert.ok(state.transport !== null, "transport present before disable");
+            let binderDisposed = false;
+            let clientDisposed = false;
+            let lifecycleHints = 0;
+            let shortcutRestores = 0;
+            state.shortcutBinder.dispose = (): void => {
+                binderDisposed = true;
+            };
+            state.client.dispose = (): void => {
+                clientDisposed = true;
+            };
+            state.client.lifecycleHint = async (): Promise<unknown> => {
+                lifecycleHints += 1;
+                return null;
+            };
+            state.transport.restoreShortcutPreimage = async (): Promise<unknown> => {
+                shortcutRestores += 1;
+                return null;
+            };
+            state.signalIds.push((): void => {
+                throw new Error("teardown disconnect failed");
+            });
+            assert.throws(() => ext.disable(), /teardown disconnect failed/);
+            assert.equal(state.windowWiring.size, 0, "windows unwired despite disconnect failure");
+            assert.equal(binderDisposed, true, "shortcut binder disposed despite disconnect failure");
+            assert.equal(state.shortcutBinder, null, "binder cleared");
+            assert.equal(state.presentation, null, "presentation disposed and cleared");
+            assert.equal(lifecycleHints, 1, "lifecycle hint fired despite disconnect failure");
+            assert.equal(shortcutRestores, 1, "shortcuts restored despite disconnect failure");
+            assert.equal(clientDisposed, true, "client disposed despite disconnect failure");
+            assert.equal(state.client, null, "client cleared");
+            assert.equal(state.liveSet.size, 0, "live set cleared");
+            assert.equal(activities.visible, true, "Activities restored");
+        } finally {
+            ext.disable();
+            __setPagerSurfacePresent(false);
+            cleanGlobal(scope);
+        }
+    });
+
     it("presentation setup failure at the adapter seam still restores Activities through strip disposal", () => {
         // The extension injects no renderer factory, so a throwing
         // presentation construction is only reachable at this seam;

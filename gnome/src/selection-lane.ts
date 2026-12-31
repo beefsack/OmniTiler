@@ -1315,8 +1315,8 @@ export function applyFollowAndStandaloneViews(ctx: SelectionLaneContext, out: Ap
     // bracket license: only the bracketed in-turn fallback may be
     // spent over; live focus differing before or after the bracket,
     // a broken epoch, or an uncertain read keeps the ordinary
-    // refusal (or the ordinary spend when focus never moved). Lock
-    // and unproved-foreground vetoes inside the spend are unchanged.
+    // refusal (or the ordinary spend when focus never moved). The lock
+    // still vetoes the spend; an unproved live foreground defers unspent.
     // Retrying here, before any later capture snapshots the
     // fallback as a newer user foreground, is what restores the
     // pre-clear empty-selection coverage in this turn.
