@@ -39,7 +39,8 @@
 //! Start and retry: the service starts only when a mode first wants it, at
 //! most once per backoff window after a failed start, and a failed
 //! registration or release is retried on a later eligible tick with the
-//! same backoff. A dead side thread is never respawned (tiling degrades
+//! same backoff. An owed retry arms [`CursorWake::retry_deadline`]; healthy
+//! idle arms nothing. A dead side thread is never respawned (tiling degrades
 //! without motion wakes and without the Q2 witness); proof paths never arm
 //! or start anything because they have no live settings.
 
@@ -155,24 +156,38 @@ impl CursorWake {
             }
             return;
         }
-        let Some(service) = self.service.as_ref() else {
-            return;
-        };
-        if service.dead() {
+        if !self.retry_owed() {
             return;
         }
         let due = self.next_retry_at.is_none_or(|at| now >= at);
         if !due {
             return;
         }
-        if self.wants() && !service.active() {
-            // Registration failed or was never applied: the side thread
-            // re-checks the pure decision on the kick.
+        if let Some(service) = self.service.as_ref() {
+            // Kick: the side thread re-checks its pure decision.
             service.kick();
             self.next_retry_at = Some(now + RETRY);
-        } else if !self.wants() && service.needs_release() {
-            service.kick();
-            self.next_retry_at = Some(now + RETRY);
+        }
+    }
+
+    /// Armed retry deadline: `Some` only while a retry is owed
+    /// (`retry_owed`); unarmed owed retries report `now`. Healthy idle
+    /// arms nothing.
+    pub(super) fn retry_deadline(&self, now: Instant) -> Option<Instant> {
+        self.retry_owed().then(|| self.next_retry_at.unwrap_or(now))
+    }
+
+    /// Whether a retry is owed: demand without a service, or a live
+    /// service wanted-but-inactive / unwanted with release pending.
+    /// Behind both [`Self::service`] and [`Self::retry_deadline`].
+    fn retry_owed(&self) -> bool {
+        match self.service.as_ref() {
+            None => self.wants(),
+            Some(service) => {
+                !service.dead()
+                    && ((self.wants() && !service.active())
+                        || (!self.wants() && service.needs_release()))
+            }
         }
     }
 
@@ -279,7 +294,8 @@ impl CursorWake {
             if let Some(service) = self.service.as_ref() {
                 service.set_mode(self.ffc, self.warp, self.drag_gid, self.suspended);
             }
-            self.next_retry_at = None;
+            // set_mode signalled; if it fails, retry in RETRY.
+            self.next_retry_at = Some(now + RETRY);
         }
     }
 
@@ -293,7 +309,8 @@ impl CursorWake {
             Some(service) => {
                 service.set_mode(self.ffc, self.warp, self.drag_gid, self.suspended);
                 self.service = Some(service);
-                self.next_retry_at = None;
+                // set_mode signalled; if it fails, retry in RETRY.
+                self.next_retry_at = Some(now + RETRY);
             }
             None => {
                 self.next_retry_at = Some(now + RETRY);
@@ -391,6 +408,20 @@ impl CursorWake {
             diag_seq: 0,
             pending: None,
         }
+    }
+
+    /// Test seam: suspended, release pending, retry armed at
+    /// `retry_at`, over the passive seam service (no side thread).
+    pub(super) fn test_suspended_release_pending(retry_at: Instant) -> Self {
+        let mut wake = Self::test_passive();
+        wake.ffc = true;
+        wake.suspended = true;
+        wake.next_retry_at = Some(retry_at);
+        wake.service
+            .as_ref()
+            .expect("passive seam service")
+            .test_mark_release_pending();
+        wake
     }
 
     /// Test seam: claim drag as the side thread would on its next probe.

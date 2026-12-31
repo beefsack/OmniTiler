@@ -627,6 +627,14 @@ impl RawPointerService {
         }
     }
 
+    /// Test seam: mark a failed `RIDEV_REMOVE` outcome as the side
+    /// thread would, so release-retry paths run without a thread.
+    pub(crate) fn test_mark_release_pending(&self) {
+        self.shared
+            .release_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Test seam: claim as the side thread would on its next motion probe.
     pub(crate) fn test_claim_notify(&self) -> bool {
         self.shared.claim_notify()

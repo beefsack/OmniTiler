@@ -12,7 +12,7 @@ use super::dir_watch::DirWatch;
 use super::observe::pump_wait_with_intent;
 use super::run_loop_wait::{
     EdgeDrain, OWNER_WAIT_SOURCE_ORDER, OwnerDeadlines, OwnerTimeout, OwnerWaitDiag,
-    OwnerWaitSource, log_wake_attribution, loop_exit_cause, owner_deadline_source,
+    OwnerWaitSource, log_wake_attribution, loop_exit_cause, owner_deadline_source, owner_deadlines,
     suppress_wake_detail,
 };
 use super::{OwnerWaitCounts, WaitWake, pump_waits_line};
@@ -46,6 +46,7 @@ fn idle_deadlines() -> OwnerDeadlines {
         gaming_due_at: None,
         monitor_due_at: None,
         run_end: None,
+        raw_retry_at: None,
         degraded_poll: false,
     }
 }
@@ -728,6 +729,131 @@ fn hint_retry_deadline_bounds_the_wait_and_past_due_is_immediate() {
     let sel = owner_deadline_source(now, &deadlines);
     assert_eq!(sel.source, OwnerWaitSource::HintRetry);
     assert!((1..=100).contains(&sel.requested_ms));
+}
+
+#[test]
+fn raw_retry_deadline_bounds_idle_wait_until_the_retry_tick() {
+    // Regression: the 5 s retry must bound the idle wait, else it
+    // strands until an unrelated wake.
+    let mut state = super::rmax03_adapter_tests::test_state();
+    state.cursor_wake = super::cursor_wake::CursorWake::test_passive();
+    let base = Instant::now();
+    // No demand yet: nothing owed, wait stays infinite.
+    assert_eq!(state.cursor_wake.retry_deadline(base), None);
+    state.cursor_wake.configure(true, false, 0, false, base);
+    let armed = base + Duration::from_secs(5);
+    // set_mode signalled; inactive passive service retries in 5 s.
+    assert_eq!(state.cursor_wake.retry_deadline(base), Some(armed));
+    state.cursor_wake.service(base);
+    assert_eq!(state.cursor_wake.retry_deadline(base), Some(armed));
+    // The owner wait ends at the armed deadline with its own cause.
+    let deadlines = owner_deadlines(&state, base, None, None, None, None, false);
+    let sel = owner_deadline_source(base, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::RawRetry);
+    assert!(
+        (4900..=5000).contains(&sel.requested_ms),
+        "{}",
+        sel.requested_ms
+    );
+    assert!(!sel.already_due);
+    // Before the deadline: no re-kick/re-arm.
+    state.cursor_wake.service(base + Duration::from_secs(1));
+    assert_eq!(
+        state
+            .cursor_wake
+            .retry_deadline(base + Duration::from_secs(1)),
+        Some(armed)
+    );
+    // At the deadline: immediate.
+    let deadlines = owner_deadlines(&state, armed, None, None, None, None, false);
+    let sel = owner_deadline_source(armed, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::RawRetry);
+    assert_eq!(sel.requested_ms, 0);
+    assert!(sel.already_due);
+    // Tick intake promotes the due retry past the idle gate.
+    assert!(!super::run_loop_tick::raw_retry_due(
+        &state,
+        armed - Duration::from_millis(1)
+    ));
+    assert!(super::run_loop_tick::raw_retry_due(&state, armed));
+    // Genuine failure: a due service kick re-arms another 5 s.
+    state.cursor_wake.service(armed);
+    assert_eq!(
+        state.cursor_wake.retry_deadline(armed),
+        Some(armed + Duration::from_secs(5))
+    );
+    // Mode off, no release owed: nothing armed.
+    state.cursor_wake.configure(false, false, 0, true, armed);
+    assert_eq!(state.cursor_wake.retry_deadline(armed), None);
+    let deadlines = owner_deadlines(&state, armed, None, None, None, None, false);
+    assert_eq!(deadlines.raw_retry_at, None);
+}
+
+#[test]
+fn raw_retry_due_tick_services_suspended_release() {
+    // Expiry turn: promotion must enter the suspended lane to re-arm.
+    let mut fx = super::pending_drop_tests::pd_fixture(false);
+    let due = Instant::now();
+    fx.state.cursor_wake = super::cursor_wake::CursorWake::test_suspended_release_pending(due);
+    assert_eq!(fx.state.cursor_wake.retry_deadline(due), Some(due));
+    assert!(!super::run_loop_tick::raw_retry_due(
+        &fx.state,
+        due - Duration::from_millis(1)
+    ));
+    assert!(super::run_loop_tick::raw_retry_due(&fx.state, due));
+    super::pending_seams::inject_pending_observe(Vec::new(), Vec::new(), false);
+    super::pending_seams::inject_pending_suspend(Some(true));
+    super::pending_seams::inject_pending_elevated(Some(false));
+    let mut areas = fx.areas.clone();
+    let mut monitor = areas[0].clone();
+    let mut monitor_count = areas.len();
+    let log_path = fx.state.log_path.clone();
+    let mut owner_work =
+        super::owner_work::OwnerWorkGuard::begin(false, &log_path, 0, fx.state.tick, None);
+    let ow_counts = OwnerWaitCounts::default();
+    let mut snap_primed = false;
+    let location_wake =
+        std::sync::Arc::new(crate::ffi::create_auto_reset_event().expect("location wake"));
+    let location_sink = super::observe::LocationEventSink::new(location_wake, false);
+    let flow = super::run_loop_tick::run_active_tick(
+        &mut fx.state,
+        &fx.me,
+        &fx.dir,
+        &fx.store,
+        &mut areas,
+        &mut monitor,
+        &mut monitor_count,
+        due,
+        false,
+        false,
+        false,
+        false,
+        &log_path,
+        &mut owner_work,
+        &ow_counts,
+        false,
+        &mut snap_primed,
+        0,
+        0,
+        0,
+        0,
+        Vec::new(),
+        false,
+        &mut None,
+        &location_sink,
+    )
+    .expect("suspended tick completes");
+    super::pending_seams::clear_pending_seams();
+    assert!(
+        matches!(flow, super::run_loop_tick::TickFlow::Suspended),
+        "due retry promoted past the idle gate into the suspended lane"
+    );
+    assert_eq!(
+        fx.state.cursor_wake.retry_deadline(due),
+        Some(due + Duration::from_secs(5)),
+        "suspended service site kicked and re-armed the release retry"
+    );
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
 #[test]

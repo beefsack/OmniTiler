@@ -223,6 +223,17 @@ fn monitor_topology_changed(
     })
 }
 
+/// Whether a due Raw Input retry must promote this turn: the expiry
+/// turn has no other wake, and promotion only sets `woke` - the suspend
+/// decision and fresh configure still precede every `service` call.
+#[must_use]
+pub(super) fn raw_retry_due(state: &TileLoop, now: Instant) -> bool {
+    state
+        .cursor_wake
+        .retry_deadline(now)
+        .is_some_and(|at| at <= now)
+}
+
 /// Whether a consumed drag pending bit may promote this turn to a wake:
 /// only while the armed identity is still the exact cheap candidate. A
 /// bit claimed for a gesture that ENDed this turn (and was superseded by
@@ -451,6 +462,10 @@ pub(super) fn run_active_tick(
     if !super::run_loop_wait::hint_collection_blocked(state)
         && super::rows::hint_retry_at(state).is_some_and(|at| at <= now)
     {
+        woke = true;
+    }
+    // Due Raw Input retry: enter the tick so a `service` site kicks it.
+    if raw_retry_due(state, now) {
         woke = true;
     }
     // Transient drag motion wake: consume the separate pending drag bit on

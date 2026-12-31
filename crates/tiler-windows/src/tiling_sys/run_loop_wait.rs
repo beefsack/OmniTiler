@@ -115,6 +115,9 @@ pub(super) struct OwnerDeadlines {
     pub gaming_due_at: Option<Instant>,
     pub monitor_due_at: Option<Instant>,
     pub run_end: Option<Instant>,
+    /// Raw Input retry deadline (`CursorWake::retry_deadline`); `None`
+    /// at healthy idle.
+    pub raw_retry_at: Option<Instant>,
     pub degraded_poll: bool,
 }
 
@@ -138,11 +141,12 @@ pub(super) enum OwnerWaitSource {
     DegradedPoll = 9,
     NoneIdle = 10,
     HintRetry = 11,
+    RawRetry = 12,
 }
 
 /// JSON column order for the `owner_src_timeouts` array in `pump-waits`
 /// lines, parallel to [`OwnerWaitSource`] discriminants.
-pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
+pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 13] = [
     "staged",
     "restore",
     "pending",
@@ -155,6 +159,7 @@ pub(super) const OWNER_WAIT_SOURCE_ORDER: [&str; 12] = [
     "degraded-poll",
     "none",
     "hint-retry",
+    "raw-retry",
 ];
 
 /// Trace-only per-wait diagnostic accompanying one [`WaitWake`]: whether the
@@ -267,6 +272,7 @@ pub(super) fn owner_deadlines(
         gaming_due_at,
         monitor_due_at,
         run_end,
+        raw_retry_at: state.cursor_wake.retry_deadline(now),
         degraded_poll,
     }
 }
@@ -307,6 +313,7 @@ pub(super) fn owner_deadline_source(now: Instant, deadlines: &OwnerDeadlines) ->
         deadlines.hint_observe_backoff_until,
         OwnerWaitSource::HintRetry,
     );
+    push(deadlines.raw_retry_at, OwnerWaitSource::RawRetry);
     push(deadlines.gaming_due_at, OwnerWaitSource::Gaming);
     push(deadlines.monitor_due_at, OwnerWaitSource::Monitor);
     push(deadlines.run_end, OwnerWaitSource::RunEnd);
