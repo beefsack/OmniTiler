@@ -812,3 +812,53 @@ paths; selected intent and doc assertions are never evidence.
 - Then Ours Windows: same shared target and gap.
 - Evidence is source reading at the tags above, not live runs.
 - Variant hook: return onto a fullscreen window; pointer locked by the game.
+
+### R-MOU-06: pointer warp when keyboard focus enters or leaves fullscreen
+
+- Given: L and R are adjacent outputs. A is fullscreen on L, ordinary tiled B
+  is visible on R. No pointer lock or confinement. Shipped defaults first,
+  then each profile's named warp setting.
+- When (leave leg): with A focused, focus R by keyboard. When (return leg,
+  fresh): with B focused, focus L by keyboard. When (toggle leg, fresh):
+  toggle fullscreen on focused A. The same-output leg replaces B with a tiled
+  sibling C of A on L.
+- Observe: final focus, pointer position, and whether a refusal is of the
+  focus change or only of the warp.
+- Then COSMIC (`epoch-1.11.0`): directional focus from a fullscreen window
+  finds no window target (`src/shell/mod.rs:4251-4253`) and falls through to
+  the workspace or output switch for that direction
+  (`src/input/actions.rs:747-803`). An output switch puts the pointer at the
+  other output's centre even at the default `cursor_follows_focus=false`
+  (`src/input/actions.rs:536-603`, `src/shell/mod.rs:1796-1810`); with it on, the pointer goes to the
+  centre of the newly focused window, fullscreen included
+  (`src/shell/focus/mod.rs:440-482`). Toggle warps only with it on
+  (`src/input/actions.rs:938-960`). Nothing in these paths withholds a warp
+  because a window is fullscreen.
+- Then Hyprland/Dwindle (`v0.57.2`): at the default `cursor:no_warps=false`,
+  window focus across outputs warps on both legs. The exception is leaving a
+  fullscreen window the layout doesn't manage for one on the same workspace:
+  focus changes with no warp (`src/config/shared/actions/ConfigActions.cpp:71-88`).
+  Toggle doesn't warp (`ConfigActions.cpp:341-352`).
+- Then bspwm: TBD; no source audit.
+- Then i3 (`4.25.1`): the default `mouse_warping output` warps only when the
+  pointer is on a different output from the target, with no fullscreen check
+  (`src/x.c:1368-1388`). Same-output focus and toggle don't warp.
+- Then xmonad/Tall+Navigation2D: TBD; no source audit.
+- Then sway (`1.12`): the default `mouse_warping output` warps only when the
+  pointer isn't already on the focused output; `container` also warps on the
+  same output. Neither checks fullscreen (`sway/input/seat.c:1526-1548`).
+  Toggle doesn't warp (`sway/commands/fullscreen.c:54-55`).
+- Then qtile/Columns: TBD; no source audit.
+- Then awesome/tile: TBD; no source audit.
+- Then niri: TBD; no source audit.
+- Then PaperWM: TBD; no source audit.
+- Then karousel/Lazy: fixture-inapplicable (single-screen profile).
+- Then paneru: TBD; no source audit.
+- Then Ours KDE: cursor warp is off by default. With it on, core publishes no
+  warp while the focused window is fullscreen
+  (`crates/tiler-core/src/world_cursor.rs` `cursor_game_paused`). Selected
+  outcome TBD; [listed for a decision](../../decisions/pauses-and-waits.md).
+- Then Ours Windows: same shared core behaviour; selected outcome TBD.
+- Evidence is source reading at the tags above, not live runs. Exact landing
+  positions stay TBD.
+- Variant hook: pointer locked by the game; warp on fullscreen toggle.

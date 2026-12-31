@@ -6816,11 +6816,12 @@ Legend:
   outputs and preserve eligible fullscreen/maximized destination state;
   native acceptance and unsupported reference details remain TBD):
   plus R-MAX-13 sticky on fullscreen (selected 2026-12-28),
-  plus 4 numbered backfill scenarios from Tier 1 checks
-  (R-OUT-12, R-MOU-04, R-WS-28; 2026-12-28; R-MOU-05; 2026-12-30) and 1 lettered
+  plus 5 numbered backfill scenarios from Tier 1 checks
+  (R-OUT-12, R-MOU-04, R-WS-28; 2026-12-28; R-MOU-05; 2026-12-30;
+  R-MOU-06; 2026-12-31) and 1 lettered
   sub-scenario (R-OUT-06b, counted like R-OUT-05a/06a outside the
   numbered total):
-  58+67+14+8+2+6+1+2+2+2+1+4 = 167.
+  58+67+14+8+2+6+1+2+2+2+1+5 = 168.
   Their 238 Then bullets distinguish selected targets (with delivery evidence where available)
   from reference outcomes that were TBD at addition. Established source-fill
   legs now vote under the ordinary evidence rule; current counts are in the
@@ -6853,7 +6854,7 @@ Legend:
 - 522 historical wide-table cells at baseline `e160894` (eight references
   plus combined Ours per row) are migrated to GWT without retrospectively
   assigning the new status classes. Present form: 58 historical scenarios
-  x 14 profiles = 812 Then bullets; 167 scenarios x 14 = 2338 Then bullets
+  x 14 profiles = 812 Then bullets; 168 scenarios x 14 = 2352 Then bullets
   (+28 explicit-swap-leg bullets; variant and lettered-sub-scenario
   legs noted separately: R-OUT-06b 14, R-SPC-01 send 14, R-CLOSE-04
   modal-dialog 14, R-WS-09 minimised 14, R-MOU-02 minimum 14 and
@@ -6884,10 +6885,10 @@ decision 2026-10-09 with reference outcomes TBD), plus R-MIN-04 and
   behavior, Tier 1 source outcomes recorded), plus R-MAX-12 and R-OUT-11
   (162 total; combined outcomes partly source-traced, remaining details TBD),
   plus R-MAX-13 (163 total; Tier 1 source-traced, native outcomes TBD),
-  plus 4 numbered backfill scenarios (167 total; R-OUT-12, R-MOU-04, R-MOU-05,
-  R-WS-28) and lettered R-OUT-06b.
+  plus 5 numbered backfill scenarios (168 total; R-OUT-12, R-MOU-04, R-MOU-05,
+  R-MOU-06, R-WS-28) and lettered R-OUT-06b.
 This index retains purpose, row-addition rule, notation,
-profiles, evidence tags/legend, variant hooks, and deferred. All 167
+profiles, evidence tags/legend, variant hooks, and deferred. All 168
 scenarios use the GWT form below; no wide-table rows remain.
 Areas follow the approved priority order; column mechanics follows, and
 minimum-size stays a supplemental file (not nested in resize).
@@ -6906,7 +6907,7 @@ minimum-size stays a supplemental file (not nested in resize).
 | Floating | [floating.md](reference-outcomes/floating.md) | R-FLT-01..14 (14) | none (R-FLT-12..14 landed with scrolling backfill) |
 | Close / reflow | [close.md](reference-outcomes/close.md) | R-CLOSE-01..05 (5) | none (R-CLOSE-03..05 landed with scrolling backfill). R-CLOSE-03 carries an additive multi-output sole-close leg reusing the same scenario ID; scenario count unchanged (5) |
 | Multi-output | [multi-output.md](reference-outcomes/multi-output.md) | R-OUT-01..12 (12) | R-OUT-07 added 2026-10-07; R-OUT-11 selected 2026-11-01: cross from fullscreen/maximized origins to adjacent outputs, eligible overlay destinations preserve state; native journey and unsupported references remain TBD; KDE item 5 R-OUT-01/04/07 delivered offline; Windows wiring pending |
-| Mouse | [mouse.md](reference-outcomes/mouse.md) | R-DRAG-01..08 + R-MOU-01..05 (13) | none (R-MOU-01..03 landed with scrolling backfill) |
+| Mouse | [mouse.md](reference-outcomes/mouse.md) | R-DRAG-01..08 + R-MOU-01..06 (14) | none (R-MOU-01..03 landed with scrolling backfill) |
 | Special windows | [special-windows.md](reference-outcomes/special-windows.md) | R-SPC-01..13 (13) | R-SPC-04/06..13 KDE and Windows implemented offline under selected D1-D8/G-05; Windows prerequisite a41fcb5 plus runtime delivery 2026-10-11. R-SPC-11/12 lifecycle/enable and R-SPC-13 fixed-origin maximized restart discriminate readings; Windows hydrated-override overlay route is approved shared policy User 2026-10-17, option A (not implemented). Native and unsupported reference outcomes TBD |
 | Activation | [activation.md](reference-outcomes/activation.md) | R-ACT-01..02 (2) | none (landed; no backfill: no prior rows) |
 | Restart / persistence | [restart-persistence.md](reference-outcomes/restart-persistence.md) | R-START-01..03 + R-CTL-01..07 + R-RST-01..04 (14) | Q3 KDE intentional membership implemented offline under user-selected NORMATIVE D1-D4 (User 2026-10-08; fixed-window tile-override persistence pending); R-RST-03/04 cover frame drift and automatic-vs-intent origin; startup-vs-restart-vs-reload discriminator table added (no new scenario); native, Windows and unsupported reference legs TBD |
