@@ -8182,7 +8182,7 @@ mod tests {
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::clone(&slot),
                 membership: Arc::new(crate::detached_membership::MembershipProbeSlot::new()),
-                ready: Arc::new(Mutex::new(Some(Ok::<(), String>(())))),
+                ready: Arc::new(Mutex::new(Some(Ok(())))),
                 worker: None,
                 worker_name: "test".to_owned(),
             },

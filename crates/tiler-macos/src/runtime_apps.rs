@@ -21,7 +21,10 @@ use crate::runtime::{
 use crate::runtime_lifecycle::{LiveHandle, WorkerExit, join_exited};
 use crate::runtime_shared::AppRecord;
 use crate::runtime_thread::{EngineJob, FocusSlot, FrameSlot};
-use crate::runtime_types::{LifecycleEvent, StartupError, TerminateOutcome, WorkerReadiness};
+use crate::runtime_types::{
+    LifecycleEvent, StartupError, TerminateOutcome, WorkerReadiness, WorkerStartupFailure,
+    WorkerStartupFailureKind,
+};
 use crate::runtime_worker::app_worker_main;
 
 impl RuntimeHandle {
@@ -271,8 +274,63 @@ impl RuntimeHandle {
         {
             None => WorkerReadiness::Pending,
             Some(Ok(())) => WorkerReadiness::Ready,
-            Some(Err(reason)) => WorkerReadiness::Failed(reason),
+            Some(Err(failure)) => WorkerReadiness::Failed(failure.reason),
         }
+    }
+
+    /// Settled pre-Ready startup failure for discovery's bounded retry:
+    /// `Some` only when the worker thread has finished (`is_finished`
+    /// under the shared lock, the same synchronisation `launch_app_async`
+    /// reaps under) and published `Err`. A failure published moments
+    /// before thread exit is `Failed` but not settled, and a panic (no
+    /// `Err` ever published) or a `Ready` worker is never settled here:
+    /// neither is retried.
+    fn settled_startup_failure(&self, pid: u32) -> Option<WorkerStartupFailure> {
+        let guard = lock_shared(&self.shared);
+        let record = guard.apps.get(&pid)?;
+        let finished = record
+            .worker
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished());
+        if !finished {
+            return None;
+        }
+        match record
+            .ready
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+        {
+            Some(Err(failure)) => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// Discovery's bounded startup retry as one portable operation:
+    /// settled check, budget spend, and replacement launch. `Some`
+    /// only when a settled temporary failure spent the budget and a
+    /// replacement was attempted (`Ok` generation, or the synchronous
+    /// refusal counted once by the caller); `None` for pending, ready,
+    /// permanent, already-spent, or unknown workers. The budget lives
+    /// in the caller's tracked identity, so re-tracking after the pid
+    /// leaves the tracked set (or a launch-date drift) resets it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn retry_settled_startup_failure(
+        &self,
+        pid: u32,
+        retry_used: &mut bool,
+    ) -> Option<Result<u64, StartupError>> {
+        if *retry_used {
+            return None;
+        }
+        let failure = self.settled_startup_failure(pid)?;
+        if !matches!(failure.kind, WorkerStartupFailureKind::Temporary) {
+            return None;
+        }
+        // Spend before launching: a synchronous refusal returned here
+        // (counted once by the caller) cannot re-arm the budget.
+        *retry_used = true;
+        Some(self.launch_app_async(pid))
     }
 
     fn remove_app_entry(&self, pid: u32) {
@@ -431,5 +489,222 @@ impl RuntimeHandle {
                 TerminateOutcome::RuntimeStopped => Err(StartupError::AdmissionClosed),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_retry_tests {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    use crate::runtime::{AxCompletion, Runtime, RuntimeConfig};
+    use crate::runtime_backend::{AxBackend, AxBackendFactory, NativeInputStub};
+    use crate::runtime_types::{
+        FrameCommand, ObservedWindow, WorkerReadiness, WorkerStartupFailure,
+        WorkerStartupFailureKind,
+    };
+
+    const PID: u32 = 4243;
+
+    struct StubBackend;
+
+    impl AxBackend for StubBackend {
+        fn apply_frame(&mut self, _cmd: &FrameCommand) -> AxCompletion {
+            AxCompletion::Failed {
+                reason: "stub".to_owned(),
+            }
+        }
+        fn snapshot(&mut self) -> Result<Vec<ObservedWindow>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn temporary() -> WorkerStartupFailure {
+        WorkerStartupFailure {
+            kind: WorkerStartupFailureKind::Temporary,
+            reason: "temporary startup failure".to_owned(),
+        }
+    }
+
+    /// Fails `create_for_worker` temporarily `fail_times` times, then
+    /// serves the stub backend.
+    struct TransientFactory {
+        fail_times: usize,
+        calls: AtomicUsize,
+    }
+
+    impl AxBackendFactory for TransientFactory {
+        fn create(&self, _pid: u32) -> Result<Box<dyn AxBackend>, String> {
+            Err("legacy entry unused by worker".to_owned())
+        }
+        fn create_for_worker(&self, _pid: u32) -> Result<Box<dyn AxBackend>, WorkerStartupFailure> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.fail_times {
+                Err(temporary())
+            } else {
+                Ok(Box::new(StubBackend))
+            }
+        }
+    }
+
+    /// Permanent through the untouched legacy `create` path.
+    struct PermanentFactory;
+
+    impl AxBackendFactory for PermanentFactory {
+        fn create(&self, _pid: u32) -> Result<Box<dyn AxBackend>, String> {
+            Err("permanent refusal".to_owned())
+        }
+    }
+
+    /// Holds the worker inside creation until released, then fails
+    /// temporarily once.
+    struct GatedFactory {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl AxBackendFactory for GatedFactory {
+        fn create(&self, _pid: u32) -> Result<Box<dyn AxBackend>, String> {
+            Err("legacy entry unused by worker".to_owned())
+        }
+        fn create_for_worker(&self, _pid: u32) -> Result<Box<dyn AxBackend>, WorkerStartupFailure> {
+            let (lock, wake) = &*self.gate;
+            let mut open = lock.lock().expect("gate");
+            while !*open {
+                open = wake.wait(open).expect("gate");
+            }
+            Err(temporary())
+        }
+    }
+
+    fn start(factory: Arc<dyn AxBackendFactory>) -> crate::runtime::RuntimeHandle {
+        Runtime::start(RuntimeConfig::default(), factory, Arc::new(NativeInputStub))
+            .expect("runtime starts offline")
+    }
+
+    fn transient_factory(fail_times: usize) -> Arc<dyn AxBackendFactory> {
+        Arc::new(TransientFactory {
+            fail_times,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    // Bounded readiness waits, the existing `launch_app` pattern. The
+    // settled wait (not mere `Failed` publication) is what the retry
+    // method itself requires, so the call after it is deterministic.
+    fn wait_failed(handle: &crate::runtime::RuntimeHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if handle.settled_startup_failure(PID).is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never settled: ready={:?}",
+                handle.worker_ready(PID)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_ready(handle: &crate::runtime::RuntimeHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match handle.worker_ready(PID) {
+                WorkerReadiness::Ready => return,
+                state => assert!(Instant::now() < deadline, "never ready: {state:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn transient_failure_gets_one_replacement_generation_then_ready() {
+        let handle = start(transient_factory(1));
+        let first = handle.launch_app_async(PID).expect("spawn");
+        wait_failed(&handle);
+        let mut used = false;
+        let replacement = handle
+            .retry_settled_startup_failure(PID, &mut used)
+            .expect("budget spent on one replacement");
+        let second = replacement.expect("replacement launches");
+        assert!(second > first);
+        assert!(used);
+        wait_ready(&handle);
+    }
+
+    #[test]
+    fn repeated_transient_failure_gets_no_second_replacement() {
+        let handle = start(transient_factory(usize::MAX));
+        handle.launch_app_async(PID).expect("spawn");
+        wait_failed(&handle);
+        let mut used = false;
+        assert!(
+            handle
+                .retry_settled_startup_failure(PID, &mut used)
+                .is_some_and(|result| result.is_ok())
+        );
+        wait_failed(&handle);
+        assert!(
+            handle
+                .retry_settled_startup_failure(PID, &mut used)
+                .is_none()
+        );
+        assert!(used);
+    }
+
+    #[test]
+    fn permanent_failure_never_retries() {
+        let handle = start(Arc::new(PermanentFactory));
+        handle.launch_app_async(PID).expect("spawn");
+        wait_failed(&handle);
+        assert_eq!(
+            handle.worker_ready(PID),
+            WorkerReadiness::Failed("permanent refusal".to_owned())
+        );
+        let mut used = false;
+        assert!(
+            handle
+                .retry_settled_startup_failure(PID, &mut used)
+                .is_none()
+        );
+        assert!(!used);
+    }
+
+    #[test]
+    fn still_starting_neither_retries_nor_spends() {
+        let factory = Arc::new(GatedFactory {
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+        let gate = Arc::clone(&factory.gate);
+        let handle = start(factory);
+        handle.launch_app_async(PID).expect("spawn");
+        // Gate shut: the worker cannot have exited. Publish the error
+        // directly - the real publish/exit gap cannot be held open.
+        {
+            let mut guard = crate::runtime::lock_shared(&handle.shared);
+            let record = guard.apps.get_mut(&PID).expect("record");
+            *record.ready.lock().expect("ready") = Some(Err(temporary()));
+        }
+        let mut used = false;
+        let outcome = handle.retry_settled_startup_failure(PID, &mut used);
+        *gate.0.lock().expect("gate") = true;
+        gate.1.notify_all();
+        assert!(outcome.is_none());
+        assert!(!used);
+    }
+
+    #[test]
+    fn ready_worker_never_retries() {
+        let handle = start(transient_factory(0));
+        handle.launch_app(PID).expect("ready launch");
+        let mut used = false;
+        assert!(
+            handle
+                .retry_settled_startup_failure(PID, &mut used)
+                .is_none()
+        );
+        assert!(!used);
     }
 }

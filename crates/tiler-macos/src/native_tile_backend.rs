@@ -678,6 +678,23 @@ impl IdentityRefusalReason {
             Self::BindRefused => "refusing identity bind".to_owned(),
         }
     }
+
+    /// Temporary iff this refusal is one of the independent-read gaps
+    /// discovery may replace once: unknown bundle (discovery only
+    /// launches with a non-empty bundle, so the worker's absent bundle
+    /// is a race), missing executable, or missing launch date. Every
+    /// other identity refusal, including out-of-scope, is permanent.
+    pub(crate) const fn startup_failure_kind(
+        self,
+    ) -> crate::runtime_types::WorkerStartupFailureKind {
+        use crate::runtime_types::WorkerStartupFailureKind;
+        match self {
+            Self::UnknownBundle | Self::MissingExecutable | Self::MissingLaunchDate => {
+                WorkerStartupFailureKind::Temporary
+            }
+            _ => WorkerStartupFailureKind::Permanent,
+        }
+    }
 }
 
 /// Validate one live identity triple for backend admission (pure): PID
@@ -1896,6 +1913,14 @@ impl ScopedAxFactory {
 
 impl AxBackendFactory for ScopedAxFactory {
     fn create(&self, pid: u32) -> Result<Box<dyn AxBackend>, String> {
+        self.create_for_worker(pid)
+            .map_err(|failure| failure.reason)
+    }
+
+    fn create_for_worker(
+        &self,
+        pid: u32,
+    ) -> Result<Box<dyn AxBackend>, crate::runtime_types::WorkerStartupFailure> {
         // Live identity triple on the owning thread (`NSRunningApplication`
         // model reads plus `proc_pidpath`: the one justified off-main
         // AppKit exception — no view, window, runloop, or notification
@@ -1921,7 +1946,10 @@ impl AxBackendFactory for ScopedAxFactory {
                         reason.token(),
                     );
                 }
-                return Err(reason.message(pid));
+                return Err(crate::runtime_types::WorkerStartupFailure {
+                    kind: reason.startup_failure_kind(),
+                    reason: reason.message(pid),
+                });
             }
         };
         Ok(Box::new(ScopedAxBackend::bind(

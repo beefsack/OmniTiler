@@ -1930,6 +1930,32 @@ pub enum WorkerReadiness {
     Failed(String),
 }
 
+/// Structured class of a pre-Ready worker startup failure, carried
+/// alongside the unchanged reporting string. Only `Temporary` failures
+/// may be replaced once by discovery; every other refusal is terminal
+/// for that tracked lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerStartupFailureKind {
+    /// Temporary startup failure discovery may replace once: the
+    /// worker's runloop park could not be installed (no identity read,
+    /// nothing tallied), or its independent identity read found no
+    /// bundle / executable path / launch date. Discovery launches only
+    /// live pids with a non-empty bundle (it does not require a date),
+    /// so each absence at the worker is a race, not a stable property.
+    Temporary,
+    /// Permanent refusal (every other backend or identity refusal,
+    /// including out-of-scope): never retried.
+    Permanent,
+}
+
+/// One settled pre-Ready startup failure: the structured class plus the
+/// exact reason string existing reporting already carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerStartupFailure {
+    pub kind: WorkerStartupFailureKind,
+    pub reason: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

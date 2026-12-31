@@ -242,6 +242,22 @@ pub trait AxBackend {
 /// always invoked inside the owning worker thread.
 pub trait AxBackendFactory: Send + Sync {
     fn create(&self, pid: u32) -> Result<Box<dyn AxBackend>, String>;
+
+    /// Worker entry point carrying the structured startup failure: the
+    /// default maps the existing `create` refusal verbatim as
+    /// `Permanent`; only the scoped factory overrides with its exact
+    /// identity classification. The public `create` signature and
+    /// every existing caller are unchanged.
+    fn create_for_worker(
+        &self,
+        pid: u32,
+    ) -> Result<Box<dyn AxBackend>, crate::runtime_types::WorkerStartupFailure> {
+        self.create(pid)
+            .map_err(|reason| crate::runtime_types::WorkerStartupFailure {
+                kind: crate::runtime_types::WorkerStartupFailureKind::Permanent,
+                reason,
+            })
+    }
 }
 
 /// Input event source. Created, driven, and destroyed inside the dedicated

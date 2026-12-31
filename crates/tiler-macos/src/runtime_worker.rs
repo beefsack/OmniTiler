@@ -1296,7 +1296,7 @@ pub(crate) fn app_worker_main(
     inbox: Arc<Inbox>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
-    ready: Arc<Mutex<Option<Result<(), String>>>>,
+    ready: Arc<Mutex<Option<Result<(), crate::runtime_types::WorkerStartupFailure>>>>,
 ) -> WorkerExit {
     // Install the owner park first: the AX observer must be created with
     // this signal so a notification landing during startup is never lost.
@@ -1304,7 +1304,11 @@ pub(crate) fn app_worker_main(
         Ok(park) => park,
         Err(reason) => {
             membership.stop();
-            *ready.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Err(reason));
+            *ready.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                Some(Err(crate::runtime_types::WorkerStartupFailure {
+                    kind: crate::runtime_types::WorkerStartupFailureKind::Temporary,
+                    reason,
+                }));
             return WorkerExit::Clean;
         }
     };
@@ -1315,11 +1319,11 @@ pub(crate) fn app_worker_main(
     // Context/frontmost/reread publications can target this worker from the
     // first startup instant; the guard removes it on every exit path.
     let _wake_registration = lock_shared(&shared).native_cell.attach_worker(wake.clone());
-    let mut backend = match factory.create(pid) {
+    let mut backend = match factory.create_for_worker(pid) {
         Ok(backend) => backend,
-        Err(reason) => {
+        Err(failure) => {
             membership.stop();
-            *ready.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Err(reason));
+            *ready.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Err(failure));
             return WorkerExit::Clean;
         }
     };

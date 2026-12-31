@@ -1856,3 +1856,45 @@ fn factory_records_each_actual_identity_refusal_once() {
         "each failed create records exactly once, repeated attempts included"
     );
 }
+
+#[test]
+fn scoped_factory_worker_entry_is_temporary_for_pid_with_no_app() {
+    use crate::runtime_backend::AxBackendFactory;
+    use crate::runtime_types::WorkerStartupFailureKind;
+
+    let factory = ScopedAxFactory::new(AppScope {
+        allowed: vec!["com.apple.TextEdit".to_owned()],
+    })
+    .expect("scope validates");
+    // No live app at this pid: the worker's independent read finds no
+    // bundle, a temporary race (discovery only launched a pid whose
+    // bundle it had just read non-empty). The legacy entry keeps the
+    // exact pre-existing message.
+    let failure = factory
+        .create_for_worker(424242)
+        .err()
+        .expect("no app refuses");
+    assert_eq!(failure.kind, WorkerStartupFailureKind::Temporary);
+    assert_eq!(failure.reason, "unknown bundle: refusing owner");
+    assert_eq!(
+        factory.create(424242).err(),
+        Some("unknown bundle: refusing owner".to_owned())
+    );
+}
+
+#[test]
+fn startup_failure_kind_retries_only_the_independent_read_gaps() {
+    use crate::runtime_types::WorkerStartupFailureKind;
+    // Only the independent-read gaps between discovery's read and the
+    // worker's are temporary startup failures; every other identity
+    // refusal keeps the permanent class.
+    for reason in IdentityRefusalReason::ALL {
+        let expected = match reason {
+            IdentityRefusalReason::UnknownBundle
+            | IdentityRefusalReason::MissingExecutable
+            | IdentityRefusalReason::MissingLaunchDate => WorkerStartupFailureKind::Temporary,
+            _ => WorkerStartupFailureKind::Permanent,
+        };
+        assert_eq!(reason.startup_failure_kind(), expected, "{reason:?}");
+    }
+}

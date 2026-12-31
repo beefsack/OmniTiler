@@ -915,6 +915,11 @@ mod native {
 
     struct TrackedApp {
         launch_date: Option<String>,
+        /// The one bounded replacement for a settled pre-Ready startup
+        /// failure of this tracked identity has been spent. Any fresh
+        /// tracking (launch-date drift, or reappearing after leaving
+        /// the tracked set) resets it with the new entry.
+        startup_retry_used: bool,
     }
 
     /// One live topology snapshot plus the raw main-thread display rows
@@ -5149,6 +5154,22 @@ mod native {
                         .map(|t| t.launch_date != launch_date)
                         .unwrap_or(true);
                     if !drifted {
+                        // One bounded replacement per tracked identity
+                        // for a settled temporary startup failure; the
+                        // call spends the budget before launching, so a
+                        // refusal counts once and cannot re-arm it.
+                        let outcome = tracked.get_mut(&pid).map(|t| {
+                            handle.retry_settled_startup_failure(pid, &mut t.startup_retry_used)
+                        });
+                        match outcome {
+                            Some(Some(Ok(_))) => {
+                                launched += 1;
+                            }
+                            Some(Some(Err(_))) => {
+                                launch_refused += 1;
+                            }
+                            _ => {}
+                        }
                         continue;
                     }
                     if tracked.contains_key(&pid) {
@@ -5158,7 +5179,13 @@ mod native {
                     }
                     match handle.launch_app_async(pid) {
                         Ok(_) => {
-                            tracked.insert(pid, TrackedApp { launch_date });
+                            tracked.insert(
+                                pid,
+                                TrackedApp {
+                                    launch_date,
+                                    startup_retry_used: false,
+                                },
+                            );
                             launched += 1;
                         }
                         Err(_) => {

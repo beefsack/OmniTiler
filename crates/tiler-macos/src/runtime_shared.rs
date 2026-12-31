@@ -69,7 +69,7 @@ pub(crate) struct AppRecord {
     /// while the backend is still being created, `Ok(())` once it exists,
     /// `Err` when creation was refused. Polled by [`RuntimeHandle::launch_app`]
     /// (bounded) and [`RuntimeHandle::worker_ready`].
-    pub(crate) ready: Arc<Mutex<Option<Result<(), String>>>>,
+    pub(crate) ready: Arc<Mutex<Option<Result<(), crate::runtime_types::WorkerStartupFailure>>>>,
     pub(crate) worker: Option<std::thread::JoinHandle<WorkerExit>>,
     pub(crate) worker_name: String,
 }
