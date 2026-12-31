@@ -2966,6 +2966,7 @@ mod stale_anchor_fence {
             AppRecord {
                 generation: OWNER_GENERATION,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::new(FocusSlot::new()),

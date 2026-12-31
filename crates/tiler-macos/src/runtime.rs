@@ -2154,6 +2154,14 @@ impl RuntimeHandle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn rejected_scoped_seq_for_test(&self, pid: u32) -> Option<u64> {
+        lock_shared(&self.shared)
+            .apps
+            .get(&pid)
+            .and_then(|app| app.rejected_seq)
+    }
+
     /// Test-only condition wait over the last desired geometry: same
     /// arming and wake discipline as
     /// [`RuntimeHandle::wait_diagnostics_for_test`]. The predicate sees

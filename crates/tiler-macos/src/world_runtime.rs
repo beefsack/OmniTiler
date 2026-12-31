@@ -2449,6 +2449,7 @@ struct DeferredCreationReceipt {
 pub(crate) struct PublishedNativeContext {
     pub(crate) context: Arc<NativeContext>,
     pub(crate) publication: Option<NativePublication>,
+    pub(crate) scoped_observation: Option<(u32, u64, u64)>,
 }
 
 impl std::ops::Deref for PublishedNativeContext {
@@ -2473,6 +2474,7 @@ impl DispatchContext {
         Self::Native(PublishedNativeContext {
             context,
             publication: None,
+            scoped_observation: None,
         })
     }
 
@@ -2485,6 +2487,19 @@ impl DispatchContext {
         Self::Native(PublishedNativeContext {
             context,
             publication,
+            scoped_observation: None,
+        })
+    }
+
+    pub(crate) fn for_scoped_observation(
+        context: Arc<NativeContext>,
+        publication: Option<NativePublication>,
+        owner: (u32, u64, u64),
+    ) -> Self {
+        Self::Native(PublishedNativeContext {
+            context,
+            publication,
+            scoped_observation: Some(owner),
         })
     }
 }

@@ -5751,6 +5751,7 @@ mod trailing_join_tests {
             AppRecord {
                 generation,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::new(FocusSlot::new()),
@@ -12576,6 +12577,7 @@ mod trailing_join_tests {
             AppRecord {
                 generation: 1,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::new(FocusSlot::new()),
@@ -12864,6 +12866,7 @@ mod trailing_join_tests {
                 AppRecord {
                     generation: 1,
                     terminated: false,
+                    rejected_seq: None,
                     stop: Arc::new(AtomicBool::new(false)),
                     frames: Arc::new(FrameSlot::new()),
                     focus: Arc::new(FocusSlot::new()),
@@ -15082,6 +15085,7 @@ mod trailing_join_tests {
             AppRecord {
                 generation: GENERATION,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::clone(&frames),
                 focus: Arc::new(FocusSlot::new()),
@@ -16003,6 +16007,7 @@ mod trailing_join_tests {
             AppRecord {
                 generation: GENERATION,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::clone(&frames),
                 focus: Arc::new(FocusSlot::new()),
@@ -16315,6 +16320,7 @@ mod trailing_join_tests {
             AppRecord {
                 generation: GENERATION,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::new(FocusSlot::new()),

@@ -2580,13 +2580,25 @@ fn retry_worthwhile(
     retained: &RetainedCore,
 ) -> bool {
     let pending = inbox.coherence_pending();
-    let guard = lock_shared(shared);
+    let mut guard = lock_shared(shared);
+    // Keep the owner eligible to republish until the catch-up actually emits.
+    if let DispatchContext::Native(ctx) = dispatch
+        && let Some((pid, generation, seq)) = ctx.scoped_observation
+    {
+        guard.reject_scoped_observation(pid, generation, seq);
+    }
     if !topology_current(&guard, dispatch) {
         return false;
     }
     !pending
         .iter()
         .any(|job| will_incorporate(&guard, retained, job))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RETRY_MIDFLIGHT_HOOK: std::cell::RefCell<Option<crate::runtime_shared::MidflightHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Deferred honest catch-up: re-report the refused job's retained truth
@@ -2618,6 +2630,10 @@ fn retry_observation_only(
             select_operation,
         };
     };
+    #[cfg(test)]
+    if let Some(hook) = RETRY_MIDFLIGHT_HOOK.with_borrow_mut(Option::take) {
+        hook();
+    }
     match dispatch_ticket(
         session,
         retained,
@@ -2671,7 +2687,11 @@ fn maybe_retry(
     if !retry_worthwhile(shared, inbox, &dispatch, retained) {
         return None;
     }
-    Some(retry_observation_only(
+    let scoped_observation = match &dispatch {
+        DispatchContext::Native(ctx) => ctx.scoped_observation,
+        DispatchContext::Synthetic => None,
+    };
+    let verdict = retry_observation_only(
         session,
         retained,
         shared,
@@ -2683,7 +2703,16 @@ fn maybe_retry(
         pid,
         generation,
         seq,
-    ))
+    );
+    if matches!(verdict, DispatchVerdict::Applied { .. })
+        && let Some((pid, generation, seq)) = scoped_observation
+        && let Some(app) = lock_shared(shared).apps.get_mut(&pid)
+        && app.generation == generation
+        && app.rejected_seq == Some(seq)
+    {
+        app.rejected_seq = None;
+    }
+    Some(verdict)
 }
 
 /// Post-accept emission coherence: an accepted reply still must not touch
@@ -8406,6 +8435,7 @@ mod tests {
             crate::runtime_shared::AppRecord {
                 generation,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::clone(&slot),

@@ -53,6 +53,7 @@ impl InputOwner {
 pub(crate) struct AppRecord {
     pub(crate) generation: u64,
     pub(crate) terminated: bool,
+    pub(crate) rejected_seq: Option<u64>,
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) frames: Arc<FrameSlot>,
     /// Latest-wins focus slot for the owning AX worker (the SAME owner
@@ -72,6 +73,17 @@ pub(crate) struct AppRecord {
     pub(crate) ready: Arc<Mutex<Option<Result<(), crate::runtime_types::WorkerStartupFailure>>>>,
     pub(crate) worker: Option<std::thread::JoinHandle<WorkerExit>>,
     pub(crate) worker_name: String,
+}
+
+impl Shared {
+    pub(crate) fn reject_scoped_observation(&mut self, pid: u32, generation: u64, seq: u64) {
+        if let Some(app) = self.apps.get_mut(&pid)
+            && app.generation == generation
+            && !app.terminated
+        {
+            app.rejected_seq = Some(seq);
+        }
+    }
 }
 
 /// Latest-wins AppKit display legs for the send effect owner; published

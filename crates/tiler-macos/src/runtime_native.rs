@@ -568,7 +568,15 @@ pub(crate) fn handle_scoped_observation(
     // converges); it never plans stale domains. Refusals mark the
     // coverage gap so the next report publishes incomplete inventory.
     let (ctx, publication): (Option<Arc<NativeContext>>, _) = {
-        let guard = lock_shared(shared);
+        let mut guard = lock_shared(shared);
+        // Record the rejection before a recovery publication can wake the owner.
+        if !guard
+            .native_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.revision == snapshot.revision)
+        {
+            guard.reject_scoped_observation(pid, generation, seq);
+        }
         (guard.native_context.clone(), guard.native_publication)
     };
     let Some(ctx) = ctx else {
@@ -1054,7 +1062,11 @@ pub(crate) fn handle_scoped_observation(
         inbox,
         focus_queue,
         focus_capacity,
-        crate::world_runtime::DispatchContext::captured(Arc::clone(&ctx), publication),
+        crate::world_runtime::DispatchContext::for_scoped_observation(
+            ctx,
+            publication,
+            (pid, generation, seq),
+        ),
         Vec::new(),
         None,
         None,

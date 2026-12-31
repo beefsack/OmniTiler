@@ -165,6 +165,7 @@ impl RuntimeHandle {
                 AppRecord {
                     generation,
                     terminated: false,
+                    rejected_seq: None,
                     stop: Arc::clone(&stop),
                     frames: Arc::clone(&frames),
                     focus: Arc::clone(&focus),

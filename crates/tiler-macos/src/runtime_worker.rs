@@ -325,19 +325,17 @@ pub(crate) fn stamp_owner_focus(
 
 /// Stage one fresh scoped snapshot against the last SENT state and the
 /// retained pending state. Same exactly-one-outcome contract as
-/// [`stage_latest`]: equal-to-sent clears stale pending unless this read
-/// owes a report carrying frame attempt feedback. Equality ignores focus
+/// [`stage_latest`]: an equal baseline clears stale pending unless this
+/// read owes a report carrying frame attempt feedback. Equality ignores focus
 /// evidence (stamped per send) so evidence refresh alone never republishes.
 fn stage_scoped(
-    last: &Option<ScopedBackendSnapshot>,
+    last: Option<&ScopedBackendSnapshot>,
     pending: &mut Option<ScopedBackendSnapshot>,
     snapshot: ScopedBackendSnapshot,
     feedback_owed: bool,
 ) {
     if !feedback_owed
-        && last
-            .as_ref()
-            .is_some_and(|prev| crate::runtime_observe::scoped_snapshots_equal(prev, &snapshot))
+        && last.is_some_and(|prev| crate::runtime_observe::scoped_snapshots_equal(prev, &snapshot))
     {
         *pending = None;
         return;
@@ -1365,7 +1363,25 @@ pub(crate) fn app_worker_main(
     let mut seq: u64 = 0;
     let mut last: Option<BackendSnapshot> = None;
     let mut pending = PendingObservation::new();
-    let mut last_scoped: Option<ScopedBackendSnapshot> = None;
+    let mut last_scoped: Option<(u64, ScopedBackendSnapshot)> = None;
+    let stage_owner_scoped = |last: &Option<(u64, ScopedBackendSnapshot)>,
+                              pending: &mut Option<ScopedBackendSnapshot>,
+                              mut snapshot: ScopedBackendSnapshot,
+                              feedback_owed| {
+        let guard = lock_shared(&shared);
+        stamp_owner_focus(&mut snapshot, guard.focus_evidence.clone());
+        // Only the exact last publication can lose its dedup baseline.
+        // Stage fresh facts, not the rejected snapshot.
+        let baseline = last.as_ref().and_then(|(seq, previous)| {
+            let rejected = guard.native_context.is_some()
+                && guard.apps.get(&pid).is_some_and(|app| {
+                    app.generation == generation && app.rejected_seq == Some(*seq)
+                });
+            (!rejected).then_some(previous)
+        });
+        drop(guard);
+        stage_scoped(baseline, pending, snapshot, feedback_owed);
+    };
     let mut pending_scoped: Option<ScopedBackendSnapshot> = None;
     // Worker-to-engine inbox send attempts so far (observations plus frame
     // and focus completions, including queue-full drops, which can never
@@ -1434,7 +1450,7 @@ pub(crate) fn app_worker_main(
                     &mut completed_frames,
                 ) {
                     focus_hint = snapshot.focused_wid;
-                    last_scoped = Some(snapshot);
+                    last_scoped = Some((seq, snapshot));
                 } else {
                     pending_scoped = Some(snapshot);
                 }
@@ -1497,12 +1513,12 @@ pub(crate) fn app_worker_main(
             if let Some(result) = backend.poll_scoped(&stop) {
                 match result {
                     Ok(snapshot) => {
-                        let mut snapshot = snapshot;
-                        stamp_owner_focus(
-                            &mut snapshot,
-                            lock_shared(&shared).focus_evidence.clone(),
+                        stage_owner_scoped(
+                            &last_scoped,
+                            &mut pending_scoped,
+                            snapshot,
+                            feedback_owed,
                         );
-                        stage_scoped(&last_scoped, &mut pending_scoped, snapshot, feedback_owed);
                     }
                     Err(reason) => {
                         note_observation_failure(&shared, pid, generation, seq + 1, &reason);
@@ -1583,7 +1599,7 @@ pub(crate) fn app_worker_main(
                     &mut completed_frames,
                 ) {
                     focus_hint = snapshot.focused_wid;
-                    last_scoped = Some(snapshot);
+                    last_scoped = Some((seq, snapshot));
                     sent_owner_facts = true;
                 } else {
                     pending_scoped = Some(snapshot);
@@ -1650,12 +1666,11 @@ pub(crate) fn app_worker_main(
             // Typed close-focus route (`close: Some`): its own owner fence
             // (lifetime plus topology revision), a latest-only epoch check
             // (a null or newer publication cancels this taken-but-unstarted
-            // command), and a fresh selected-oracle baseline recheck. EVERY
-            // outcome sends exactly one narrowly typed `CloseFocusResult`:
-            // a no-call sends `NotCalled` (never `Accepted` without an owner
-            // attempt); a dispatch sends the honest mechanical disposition.
-            // Legacy explicit/deferred commands (`close: None`) dispatch
-            // unchanged in the `else` below.
+            // command), and a fresh selected-oracle baseline recheck.
+            // A dispatch reports its mechanical disposition; a refusal
+            // reports `NotCalled` or defers a selection for fresh evidence.
+            // Commands without a typed close binding use the ordinary
+            // focus fences in the `else` below.
             if let Some(close) = cmd.close.clone() {
                 // Typed close-focus route via the callable owner unit: the
                 // SAME owner thread performs the fresh baseline recheck and
@@ -1978,7 +1993,7 @@ pub(crate) fn app_worker_main(
             let redundant = if native_mode {
                 last_scoped
                     .as_ref()
-                    .and_then(|s| {
+                    .and_then(|(_, s)| {
                         s.windows.iter().find(|w| {
                             w.wid == cmd.wid
                                 && w.x == cmd.x
@@ -2095,9 +2110,7 @@ pub(crate) fn app_worker_main(
         if native_mode {
             match backend.snapshot_scoped() {
                 Ok(snapshot) => {
-                    let mut snapshot = snapshot;
-                    stamp_owner_focus(&mut snapshot, lock_shared(&shared).focus_evidence.clone());
-                    stage_scoped(&last_scoped, &mut pending_scoped, snapshot, feedback_owed);
+                    stage_owner_scoped(&last_scoped, &mut pending_scoped, snapshot, feedback_owed);
                 }
                 Err(reason) => {
                     readback_ok = false;
@@ -2336,7 +2349,12 @@ mod tests {
         let last = Some(snapshot(None));
         let mut pending = None;
         let stage = |pending: &mut Option<_>, results: &[EngineJob]| {
-            stage_scoped(&last, pending, snapshot(None), has_frame_feedback(results));
+            stage_scoped(
+                last.as_ref(),
+                pending,
+                snapshot(None),
+                has_frame_feedback(results),
+            );
         };
         stage(&mut pending, &completed);
         assert!(pending.is_none(), "pre-call refusals owe no attempt");
@@ -2924,6 +2942,7 @@ mod arrival_capture_dedupe_tests {
             crate::runtime_shared::AppRecord {
                 generation: 1,
                 terminated: false,
+                rejected_seq: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 frames: Arc::new(FrameSlot::new()),
                 focus: Arc::new(FocusSlot::new()),
@@ -3318,25 +3337,63 @@ mod settled_fence_tests {
         revision: u64,
         shutdown_open: bool,
         shutdown_entered: u64,
+        recovery: Option<RecoveryProbe>,
     }
 
+    struct RecoveryProbe {
+        release_startup: Option<std::sync::mpsc::Receiver<()>>,
+        parked: std::sync::mpsc::Sender<u64>,
+    }
+
+    type SharedGate = Arc<(Mutex<GateState>, Condvar)>;
+
     struct GateFactory {
-        state: Arc<(Mutex<GateState>, Condvar)>,
+        state: SharedGate,
     }
 
     impl AxBackendFactory for GateFactory {
         fn create(&self, _pid: u32) -> Result<Box<dyn AxBackend>, String> {
             Ok(Box::new(GateBackend {
                 state: Arc::clone(&self.state),
+                cell: None,
+                seen: None,
             }))
         }
     }
 
     struct GateBackend {
-        state: Arc<(Mutex<GateState>, Condvar)>,
+        state: SharedGate,
+        cell: Option<crate::runtime_shared::NativeContextCell>,
+        seen: Option<u64>,
     }
 
     impl AxBackend for GateBackend {
+        fn bind_effect_hook(&mut self, hook: &crate::runtime_backend::EffectHook) {
+            if self.state.0.lock().expect("mutex").recovery.is_some() {
+                self.cell = Some(hook.cell.clone());
+            }
+        }
+
+        fn poll_scoped(
+            &mut self,
+            _stop: &std::sync::atomic::AtomicBool,
+        ) -> Option<Result<ScopedBackendSnapshot, String>> {
+            let (ctx, generation) = self.cell.as_ref()?.load_versioned();
+            let changed = self.seen.replace(generation) != Some(generation);
+            let revision = self.state.0.lock().expect("mutex").revision;
+            (changed && ctx.is_some_and(|ctx| ctx.revision == revision))
+                .then(|| self.snapshot_scoped())
+        }
+
+        fn next_poll_deadline(&self) -> Option<std::time::Instant> {
+            if let Some(recovery) = &self.state.0.lock().expect("mutex").recovery {
+                let _ = recovery
+                    .parked
+                    .send(self.seen.expect("polled the native cell"));
+            }
+            None
+        }
+
         fn apply_frame(&mut self, cmd: &FrameCommand) -> AxCompletion {
             let (lock, wake) = &*self.state;
             let mut guard = lock.lock().expect("mutex");
@@ -3374,10 +3431,10 @@ mod settled_fence_tests {
             // at `update_topology_with`. The oracle is complete over the
             // fixture's own inventory (sorted owner wids), so a removal the
             // test submits proves absence instead of retaining unknown.
-            let guard = self.state.0.lock().expect("mutex");
+            let mut guard = self.state.0.lock().expect("mutex");
             let mut owner_wids: Vec<u32> = guard.windows.iter().map(|w| w.wid).collect();
             owner_wids.sort_unstable();
-            Ok(ScopedBackendSnapshot {
+            let snapshot = ScopedBackendSnapshot {
                 windows: guard.windows.clone(),
                 focused_wid: None,
                 focus_cg_owned: true,
@@ -3391,7 +3448,20 @@ mod settled_fence_tests {
                 cg_owner_wids: owner_wids,
                 cg_alive: Vec::new(),
                 revision: guard.revision,
-            })
+            };
+            let release = guard
+                .recovery
+                .as_mut()
+                .and_then(|probe| probe.release_startup.take());
+            if let Some(release) = release {
+                self.seen = Some(self.cell.as_ref().expect("bound cell").load_versioned().1);
+                self.state.1.notify_all();
+                drop(guard);
+                release
+                    .recv_timeout(SETTLED)
+                    .expect("released startup read");
+            }
+            Ok(snapshot)
         }
 
         fn shutdown(&mut self) -> Result<(), String> {
@@ -3449,6 +3519,7 @@ mod settled_fence_tests {
                 revision: 0,
                 shutdown_open: true,
                 shutdown_entered: 0,
+                recovery: None,
             }),
             Condvar::new(),
         ));
@@ -3472,6 +3543,10 @@ mod settled_fence_tests {
     const UUID: &str = "37AC4E19-0000-4000-8000-123456789ABC";
 
     fn scoped_topology() -> crate::topology::TopologySnapshot {
+        scoped_topology_with_width(1440.0)
+    }
+
+    fn scoped_topology_with_width(width: f64) -> crate::topology::TopologySnapshot {
         use crate::ffi::{DisplayRect, NsDisplay, SlsDisplayRow};
         let ns = vec![NsDisplay {
             cg_id: 1,
@@ -3485,7 +3560,7 @@ mod settled_fence_tests {
             visible: DisplayRect {
                 x: 0.0,
                 y: 0.0,
-                w: 1440.0,
+                w: width,
                 h: 900.0,
             },
             scale: 2.0,
@@ -3544,6 +3619,7 @@ mod settled_fence_tests {
                 revision,
                 shutdown_open: true,
                 shutdown_entered: 0,
+                recovery: None,
             }),
             Condvar::new(),
         ));
@@ -3596,6 +3672,269 @@ mod settled_fence_tests {
             cg_complete: true,
             cg_owner_wids: owner_wids,
         })
+    }
+
+    fn arm_scoped_read(state: &Arc<(Mutex<GateState>, Condvar)>) -> std::sync::mpsc::Sender<()> {
+        let (release, gate) = std::sync::mpsc::channel();
+        state
+            .0
+            .lock()
+            .expect("mutex")
+            .recovery
+            .as_mut()
+            .unwrap()
+            .release_startup = Some(gate);
+        release
+    }
+
+    fn wait_scoped_read(state: &Arc<(Mutex<GateState>, Condvar)>) {
+        let guard = state
+            .1
+            .wait_timeout_while(state.0.lock().expect("mutex"), SETTLED, |guard| {
+                guard.recovery.as_ref().unwrap().release_startup.is_some()
+            })
+            .expect("mutex")
+            .0;
+        assert!(guard.recovery.as_ref().unwrap().release_startup.is_none());
+    }
+
+    fn observe_recovery_parks(
+        state: &Arc<(Mutex<GateState>, Condvar)>,
+    ) -> std::sync::mpsc::Receiver<u64> {
+        let (parked, parks) = std::sync::mpsc::channel();
+        state.0.lock().expect("mutex").recovery = Some(RecoveryProbe {
+            release_startup: None,
+            parked,
+        });
+        parks
+    }
+
+    fn wait_first_outcome(handle: &crate::runtime::RuntimeHandle, outcome: &str, count: usize) {
+        handle
+            .wait_log_for_test(SETTLED, |entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.pid == PID && e.ref_id == 1 && e.outcome == outcome)
+                    .count()
+                    >= count
+            })
+            .expect("engine processed the first snapshot");
+    }
+
+    fn publish_scoped_topology(handle: &crate::runtime::RuntimeHandle) {
+        handle.update_topology_with(scoped_topology(), &|_| Some(crate::ffi::SlsSpaceType::User));
+    }
+
+    fn wait_recovered_window(handle: &crate::runtime::RuntimeHandle) {
+        let window = format!("{PID}_7");
+        handle
+            .wait_desired_for_test(SETTLED, |frames| frames.iter().any(|f| f.window == window))
+            .expect("identical recovery reread reached the runtime");
+    }
+
+    fn start_rejected_owner() -> (
+        crate::runtime::RuntimeHandle,
+        SharedGate,
+        u64,
+        std::sync::mpsc::Receiver<u64>,
+    ) {
+        let (handle, state) = start_scoped_gate(vec![plain(7, 0, 0, 1440, 900)], true);
+        let parks = observe_recovery_parks(&state);
+        let release = arm_scoped_read(&state);
+        let generation = handle.launch_app(PID).expect("worker launched");
+        wait_scoped_read(&state);
+        handle.invalidate_topology();
+        release.send(()).expect("startup read in flight");
+        wait_first_outcome(&handle, "no-context-rejected", 1);
+        (handle, state, generation, parks)
+    }
+
+    fn park_after(parks: &std::sync::mpsc::Receiver<u64>, previous: u64) -> u64 {
+        let deadline = std::time::Instant::now() + SETTLED;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "worker parked after reread");
+            let generation = parks
+                .recv_timeout(remaining)
+                .expect("worker parked after reread");
+            if generation != previous {
+                return generation;
+            }
+        }
+    }
+
+    #[test]
+    fn no_context_rejection_recovers_with_identical_topology_and_windows() {
+        let (handle, _, generation, parks) = start_rejected_owner();
+        let missing = parks
+            .recv_timeout(SETTLED)
+            .expect("worker parked without context");
+        publish_scoped_topology(&handle);
+        wait_recovered_window(&handle);
+        let recovered = park_after(&parks, missing);
+        assert!(handle.wait_app_settled_for_test(PID, generation, SETTLED));
+        // Actuation can earn a separate observation carrying frame feedback.
+        let published = handle.diagnostics().observations_published;
+        handle.request_owner_reread();
+        park_after(&parks, recovered);
+        assert_eq!(handle.diagnostics().observations_published, published);
+    }
+
+    #[test]
+    fn no_context_rejection_parks_without_resending() {
+        let (handle, state, _, parks) = start_rejected_owner();
+        let missing = parks
+            .recv_timeout(SETTLED)
+            .expect("worker parked without context");
+        let release = arm_scoped_read(&state);
+        publish_scoped_topology(&handle);
+        wait_scoped_read(&state);
+        handle.invalidate_topology();
+        release.send(()).expect("recovery read in flight");
+        park_after(&parks, missing);
+        assert_eq!(handle.diagnostics().observations_published, 1);
+    }
+
+    #[test]
+    fn stale_revision_rejection_recovers_after_topology_returns() {
+        let (handle, state) = start_scoped_gate(vec![plain(7, 0, 0, 1440, 900)], true);
+        let _parks = observe_recovery_parks(&state);
+        let release = arm_scoped_read(&state);
+        handle.launch_app(PID).expect("worker launched");
+        wait_scoped_read(&state);
+        handle.update_topology_with(scoped_topology_with_width(1400.0), &|_| {
+            Some(crate::ffi::SlsSpaceType::User)
+        });
+        release.send(()).expect("startup read in flight");
+        wait_first_outcome(&handle, "stale-revision-rejected", 1);
+        publish_scoped_topology(&handle);
+        wait_recovered_window(&handle);
+    }
+
+    #[derive(Clone, Copy)]
+    enum EmissionLoss {
+        Initial,
+        Retry,
+        BeforeRetryAccept,
+        TerminateBlocksRetry,
+        RestoredBeforeRetry,
+    }
+
+    fn recover_after_emission_loss(loss: EmissionLoss) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (handle, state) = start_scoped_gate(vec![plain(7, 0, 0, 1440, 900)], true);
+        let parks = Mutex::new(observe_recovery_parks(&state));
+        let handle = Arc::new(handle);
+        const OTHER_PID: u32 = PID + 1;
+        if matches!(loss, EmissionLoss::TerminateBlocksRetry) {
+            let generation = handle
+                .launch_app(OTHER_PID)
+                .expect("second worker launched");
+            assert!(handle.wait_app_settled_for_test(OTHER_PID, generation, SETTLED));
+            let weak_handle = Arc::downgrade(&handle);
+            let calls = AtomicUsize::new(0);
+            handle.set_midflight_hook_for_test(Some(Arc::new(move || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 1
+                    && let Some(handle) = weak_handle.upgrade()
+                {
+                    handle.invalidate_topology();
+                }
+            })));
+        }
+        if matches!(loss, EmissionLoss::BeforeRetryAccept) {
+            let weak_handle = Arc::downgrade(&handle);
+            handle.set_midflight_hook_for_test(Some(Arc::new(move || {
+                let weak_handle = weak_handle.clone();
+                crate::world_dispatch::RETRY_MIDFLIGHT_HOOK.with_borrow_mut(|hook| {
+                    *hook = Some(Arc::new(move || {
+                        if let Some(handle) = weak_handle.upgrade() {
+                            handle.invalidate_topology();
+                        }
+                    }));
+                });
+            })));
+        }
+        let weak_handle = Arc::downgrade(&handle);
+        let calls = AtomicUsize::new(0);
+        handle.set_post_accept_hook_for_test(Some(Arc::new(move || {
+            let Some(handle) = weak_handle.upgrade() else {
+                return;
+            };
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                0 if matches!(loss, EmissionLoss::TerminateBlocksRetry) => {
+                    assert!(matches!(
+                        handle.terminate_app(OTHER_PID),
+                        crate::runtime::TerminateOutcome::Terminated { .. }
+                    ));
+                }
+                0 => {
+                    let parks = parks.lock().expect("park receiver");
+                    let initial = parks
+                        .recv_timeout(SETTLED)
+                        .expect("worker parked before loss");
+                    handle.invalidate_topology();
+                    if !matches!(loss, EmissionLoss::Initial) {
+                        publish_scoped_topology(&handle);
+                        // Let the owner consume the recovery wake before the engine retries.
+                        let parked = park_after(&parks, initial);
+                        if parked == initial + 1 {
+                            assert_eq!(park_after(&parks, parked), initial + 2);
+                        } else {
+                            assert_eq!(parked, initial + 2);
+                        }
+                    }
+                }
+                1 if matches!(loss, EmissionLoss::Retry) => handle.invalidate_topology(),
+                _ => {}
+            }
+        })));
+        let generation = handle.launch_app(PID).expect("worker launched");
+        let refusals = if matches!(loss, EmissionLoss::Retry | EmissionLoss::BeforeRetryAccept) {
+            2
+        } else {
+            1
+        };
+        wait_first_outcome(&handle, "stale-observation", refusals);
+        if !matches!(loss, EmissionLoss::RestoredBeforeRetry) {
+            // The engine must finish deciding whether it can retry before context returns.
+            assert!(handle.flush(SETTLED));
+            publish_scoped_topology(&handle);
+        }
+        wait_recovered_window(&handle);
+        if matches!(loss, EmissionLoss::RestoredBeforeRetry) {
+            assert!(handle.wait_app_settled_for_test(PID, generation, SETTLED));
+            assert_eq!(handle.rejected_scoped_seq_for_test(PID), None);
+            let published = handle.diagnostics().observations_published;
+            handle.request_owner_reread();
+            assert!(handle.wait_app_settled_for_test(PID, generation, SETTLED));
+            assert_eq!(handle.diagnostics().observations_published, published);
+        }
+    }
+
+    #[test]
+    fn topology_loss_at_emission_recovers_on_identical_reread() {
+        recover_after_emission_loss(EmissionLoss::Initial);
+    }
+
+    #[test]
+    fn topology_loss_on_emission_retry_recovers_on_identical_reread() {
+        recover_after_emission_loss(EmissionLoss::Retry);
+    }
+
+    #[test]
+    fn topology_loss_before_retry_acceptance_recovers_on_identical_reread() {
+        recover_after_emission_loss(EmissionLoss::BeforeRetryAccept);
+    }
+
+    #[test]
+    fn terminate_blocking_retry_then_losing_topology_still_recovers() {
+        recover_after_emission_loss(EmissionLoss::TerminateBlocksRetry);
+    }
+
+    #[test]
+    fn restored_topology_can_use_existing_emission_retry() {
+        recover_after_emission_loss(EmissionLoss::RestoredBeforeRetry);
     }
 
     fn scoped_revision(state: &Arc<(Mutex<GateState>, Condvar)>) -> u64 {
@@ -3900,9 +4239,12 @@ mod settled_fence_tests {
                         revision: 0,
                         shutdown_open: true,
                         shutdown_entered: 0,
+                        recovery: None,
                     }),
                     Condvar::new(),
                 )),
+                cell: None,
+                seen: None,
             }))
         }
     }
