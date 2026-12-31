@@ -2870,6 +2870,119 @@ fn scoped_pick_ineligible_broken_chain_command_lane_withholds_and_switches() {
 }
 
 #[test]
+fn scoped_pick_held_home_unknown_visible_broken_chain_publishes_no_focus() {
+    // Holding w2 fences the away home, so the owned-suppression lane
+    // bails and the direct fallthrough guard is the only fence. Unknown
+    // visibility makes w3 route-ineligible, and its broken owner chain
+    // must still withhold the focus effect.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    f3.visibility.visible = None;
+    f3.visibility.suppression_owned = Some(true);
+    let mut grant = report(
+        4,
+        vec![sfact("w1", "out-a", 0), f3],
+        Some(4),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        }),
+        "w1",
+    );
+    grant.held_windows = vec![HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    let focused = accepted(&mut engine, &grant);
+    let away_key = DomainKey {
+        output: OutputId("out-a".to_owned()),
+        workspace: WorkspaceId(away.clone()),
+    };
+    let eligible = engine.tx(|tx| {
+        tx.selection_route_eligible(
+            &WindowId("w3".to_owned()),
+            &away_key,
+            &BTreeSet::from([away_key.clone()]),
+        )
+    });
+    assert!(
+        !eligible,
+        "unknown visibility plus held home must make w3 route-ineligible; focus_request={:?}",
+        focused.focus_request
+    );
+    assert!(
+        focused.focus_request.is_none(),
+        "broken owner chain (held w2) with unknown visibility must not publish an ungated focus effect; got {:?} pending={:?} cursor={:?}",
+        focused.focus_request,
+        engine.world.focus.pending_focus,
+        engine.world.focus.logical_focus_cursor
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "no pending focus may survive the withheld grant; pending={:?}",
+        engine.world.focus.pending_focus
+    );
+    assert_ne!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("w3".to_owned())),
+        "withheld w3 must not own the cursor; cursor={:?}",
+        engine.world.focus.logical_focus_cursor
+    );
+}
+
+#[test]
+fn scoped_pick_held_home_proven_visible_broken_chain_keeps_focus() {
+    // Positive-visibility control for the unknown-visible bypass
+    // fix: same held-owner sequence, but w3 is proven visible, so
+    // the direct fallthrough focus is unchanged.
+    let mut w3 = sfact("w3", "out-a", 200);
+    transient(&mut w3, "w2");
+    let facts = vec![sfact("w1", "out-a", 0), sfact("w2", "out-a", 100), w3];
+    let (mut engine, _home, _away) = boot_and_send_away(caps_both(), facts, &["w2", "w3"]);
+    let mut f3 = sfact("w3", "out-a", 200);
+    transient(&mut f3, "w2");
+    f3.visibility.visible = Some(true);
+    f3.visibility.suppression_owned = Some(true);
+    let mut grant = report(
+        4,
+        vec![sfact("w1", "out-a", 0), f3],
+        Some(4),
+        Some(WorldCommand::Focus {
+            window: crate::directional::WindowSubject::Window(WindowId("w3".to_owned())),
+        }),
+        "w1",
+    );
+    grant.held_windows = vec![HeldWindowRow {
+        window: WindowId("w2".to_owned()),
+        ordinal: 0,
+        output: Some(OutputId("out-a".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::Unreadable,
+    }];
+    let focused = accepted(&mut engine, &grant);
+    let effect = focused
+        .focus_request
+        .as_ref()
+        .expect("proven-visible target keeps the direct fallthrough focus");
+    assert_eq!(
+        effect.target,
+        crate::world_report::FocusTarget::Window(WindowId("w3".to_owned()))
+    );
+    assert!(
+        effect.after_shown.is_none(),
+        "positive-visibility control stays ungated: {effect:?}"
+    );
+}
+
+#[test]
 fn legacy_pick_ineligible_broken_chain_keeps_ungated_focus() {
     // Legacy negative control: same held-owner sequence as Item 2
     // but on a non-level host (no level-triggered visibility). The

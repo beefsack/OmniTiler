@@ -245,7 +245,7 @@ impl WorldTransaction<'_> {
                         .staged
                         .facts
                         .get(window)
-                        .is_some_and(|fact| fact.visibility.visible == Some(false))
+                        .is_some_and(|fact| fact.visibility.visible != Some(true))
                     && self.scoped_modal_root(window).is_none()
                 {
                     return CommandApplied::NoEffect;
