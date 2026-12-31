@@ -281,6 +281,7 @@ describe("native gesture broker cutover", () => {
         useGlobalCallDbus?: boolean;
         settledHook?: (report: Record<string, unknown>, assoc: { instance: string; serial: string; coreId: string } | null) => { id: string; committed: boolean } | null;
         manualDescribe?: boolean;
+        throwOnAckGesture?: boolean;
     } = {}): {
         calls: Array<{ method: string; payload: string; callback: (reply: unknown) => void }>;
         gestureCalls: Array<{ method: string; payload: string; callback: (reply: unknown) => void }>;
@@ -441,6 +442,9 @@ describe("native gesture broker cutover", () => {
             ...(opts.useGlobalCallDbus === true ? {} : {
                 gestureCallDbus: (_s, _p, _i, method, payload, callback) => {
                     gestureCalls.push({ method, payload, callback });
+                    if (method === "AckGesture" && opts.throwOnAckGesture === true) {
+                        throw new Error("synthetic synchronous AckGesture transport failure");
+                    }
                 },
             }),
             scheduleOnce: (delay, cb) => {
@@ -598,6 +602,44 @@ describe("native gesture broker cutover", () => {
             const latest = last(h.calls.filter((c) => c.method === "DescribeWorld"));
             assert.ok(latest !== undefined);
             assert.equal((rawReport(latest.payload)["nativeGesture"] as Record<string, unknown>)["serial"], "2");
+        } finally {
+            h.stop();
+        }
+    });
+
+    it("counts each synchronous AckGesture throw once on the fast cadence, then retains it at the host deadline", () => {
+        const h = startCutoverHarness({
+            throwOnAckGesture: true,
+            settledHook: (report, assoc) => {
+                const raw = report["nativeGesture"] as Record<string, unknown> | null;
+                if (raw !== null && (raw["phase"] === "released" || raw["phase"] === "cancelled")) {
+                    assert.ok(assoc !== null);
+                    return { id: (assoc as { coreId: string }).coreId, committed: true };
+                }
+                return null;
+            },
+        });
+        try {
+            const ackCount = (): number => h.gestureCalls.filter((c) => c.method === "AckGesture").length;
+            const wait = h.gestureCalls.find((c) => c.method === "WaitGesture");
+            assert.ok(wait !== undefined);
+            wait.callback(gestureSnapshot({ serial: "1", revision: "1", phase: "started" }));
+            h.fireDelay(120);
+            const wait2 = last(h.gestureCalls.filter((c) => c.method === "WaitGesture"));
+            assert.ok(wait2 !== undefined);
+            wait2.callback(gestureSnapshot({ serial: "1", revision: "2", phase: "released", cursor: [30, 30] }));
+            h.fireDelay(120);
+            assert.equal(ackCount(), 1, "initial synchronous AckGesture throw counts once");
+            h.fireDelay(2000);
+            assert.equal(ackCount(), 2, "first fast retry after a synchronous throw");
+            h.fireDelay(2000);
+            assert.equal(ackCount(), 3, "second fast retry after a synchronous throw");
+            h.fireDelay(2000);
+            assert.equal(ackCount(), 3, "fast retries stay bounded at three sends total (no double-count)");
+            h.fireDelay(25000);
+            assert.equal(ackCount(), 4, "host-deadline retry retains the exact pending ack");
+            h.fireDelay(25000);
+            assert.equal(ackCount(), 5, "host-deadline cadence persists after repeated synchronous throws");
         } finally {
             h.stop();
         }

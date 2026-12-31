@@ -699,10 +699,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // stop). Two captures cover the pre-apply and next-reply boundaries,
     // NOT a completion/settling guarantee. No new captures or timing.
     let dropFollowup: { serial: string; instance: string; win: string; remaining: number } | null = null;
-    // Exact pending ack retries: initial send plus this many fast attempts
-    // total, 2 s apart, then the exact pending ack persists and retries at
-    // the existing 25 s host-deadline cadence (no hot loop, no new
-    // capture, no new core terminal). The native ack is idempotent
+    // Exact pending ack retries: this many fast sends total (initial send
+    // plus the retries that fit under the bound), 2 s apart, then the
+    // exact pending ack persists and retries at the existing 25 s
+    // host-deadline cadence (no hot loop, no new capture, no new core
+    // terminal). Each send counts exactly once, in sendGestureAck; failure
+    // handlers only schedule the next send. The native ack is idempotent
     // (exact-identity retire), so retries are side-effect free; the FIFO
     // head is never abandoned while core-settled.
     const GESTURE_ACK_MAX_ATTEMPTS = 3;
@@ -3772,6 +3774,45 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             sendGestureAck();
         });
     };
+    // One failed ack attempt (timeout, synchronous throw, or no transport):
+    // the send was already counted once by sendGestureAck. Retry the exact
+    // identity on the fast cadence while counted sends remain under the
+    // bound, then retain the exact pending ack and retry at the
+    // host-deadline cadence (never abandoned while core-settled, never a
+    // hot loop). `retryDelayMs` is the wait before the next send: 0 from
+    // the timeout handler (the 2 s wait already elapsed), WORLD_TIMEOUT_MS
+    // from an immediate failure. The delayed retry sends directly; routing
+    // it through the timeout handler would count the same failure twice.
+    const noteGestureAckFailed = (retryDelayMs: number): void => {
+        const ack = gestureAckPending;
+        if (ack === null || stopped) {
+            return;
+        }
+        if (state.boundGen === null || state.boundGen !== ack.gen) {
+            return;
+        }
+        if (ack.attempts >= GESTURE_ACK_MAX_ATTEMPTS) {
+            scheduleGestureAckHostRetry();
+            return;
+        }
+        if (retryDelayMs === 0) {
+            sendGestureAck();
+            return;
+        }
+        const nonce = ack.nonce;
+        cancelGestureAckTimer();
+        gestureAckTimeoutCancel = scheduleOnce(retryDelayMs, () => {
+            gestureAckTimeoutCancel = null;
+            const live = gestureAckPending;
+            if (live === null || stopped || live !== ack || nonce !== live.nonce) {
+                return;
+            }
+            if (state.boundGen === null || state.boundGen !== live.gen) {
+                return;
+            }
+            sendGestureAck();
+        });
+    };
     const onGestureAckTimeout = (nonce: number): void => {
         const ack = gestureAckPending;
         if (ack === null || stopped || nonce !== ack.nonce) {
@@ -3781,35 +3822,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             return;
         }
         log("omnitiler:world:gesture-ack-timeout recovery=retry-bounded");
-        ack.attempts += 1;
-        if (ack.attempts > GESTURE_ACK_MAX_ATTEMPTS) {
-            scheduleGestureAckHostRetry();
-            return;
-        }
-        sendGestureAck();
-    };
-    // One failed ack attempt (timeout or synchronous throw): retry the
-    // exact identity on the fast cadence while attempts remain, then retain
-    // the exact pending ack and retry at the host-deadline cadence (never
-    // abandoned while core-settled, never a hot loop).
-    const noteGestureAckFailed = (): void => {
-        const ack = gestureAckPending;
-        if (ack === null || stopped) {
-            return;
-        }
-        if (state.boundGen === null || state.boundGen !== ack.gen) {
-            return;
-        }
-        ack.attempts += 1;
-        if (ack.attempts > GESTURE_ACK_MAX_ATTEMPTS) {
-            scheduleGestureAckHostRetry();
-            return;
-        }
-        cancelGestureAckTimer();
-        gestureAckTimeoutCancel = scheduleOnce(WORLD_TIMEOUT_MS, () => {
-            gestureAckTimeoutCancel = null;
-            onGestureAckTimeout(ack.nonce);
-        });
+        noteGestureAckFailed(0);
     };
     // Terminal ack reply: adopt the returned next snapshot regardless of
     // the changed flag (the native ack return always carries changed:0
@@ -3923,16 +3936,18 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             return;
         }
         // Every send owns a fresh nonce: a superseded attempt's late
-        // callback can never adopt beside the live attempt.
+        // callback can never adopt beside the live attempt. The send also
+        // counts exactly once here, whatever its outcome.
         gestureAckNonce += 1;
         ack.nonce = gestureAckNonce;
+        ack.attempts += 1;
         const nonce = ack.nonce;
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             worldTraceProbes.get(state)?.noteGestureAckSend(ack, nonce);
         }
         const gestureCall = resolveGestureCallDbus();
         if (gestureCall === null) {
-            noteGestureAckFailed();
+            noteGestureAckFailed(WORLD_TIMEOUT_MS);
             return;
         }
         cancelGestureAckTimer();
@@ -3949,11 +3964,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             );
         } catch (error) {
             void error;
-            // Synchronous transport throw counts as a failed attempt (never
-            // a silent wedge): retry on the timeout cadence while attempts
-            // remain, else abandon as unknown.
+            // Synchronous transport throw: the send already counted once
+            // above; schedule the next retry through the shared failure
+            // path (never a silent wedge).
             cancelGestureAckTimer();
-            noteGestureAckFailed();
+            noteGestureAckFailed(WORLD_TIMEOUT_MS);
         }
     }
     // Exact-identity + response-binding match between the core-retained
@@ -4023,7 +4038,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         }
         gestureAckNonce += 1;
         const nonce = gestureAckNonce;
-        gestureAckPending = { instance: matched.instance, serial: matched.serial, gen, nonce, attempts: 1 };
+        gestureAckPending = { instance: matched.instance, serial: matched.serial, gen, nonce, attempts: 0 };
         if (typeof __OMNITILER_TRACE__ === "string" && __OMNITILER_TRACE__ === "1") {
             worldTraceProbes.get(state)?.noteGestureAckArmed(gestureAckPending, parsed, matched);
         }
