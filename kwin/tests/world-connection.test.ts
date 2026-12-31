@@ -485,7 +485,7 @@ function handshakeSends(calls: Call[]): Call[] {
     return discoverCalls(calls, "DiscoverWorld").filter((call) => payloadOf(call)["type"] === "handshake");
 }
 
-function startFlow({ throwFirstHandshake = false } = {}) {
+function startFlow({ throwFirstHandshake = false, circularWorkspaceMode = false } = {}) {
     const ws = { id: "ws1" };
     const wins = [{
         internalId: "win-a", normalWindow: true, managed: true, deleted: false, transient: false,
@@ -514,9 +514,14 @@ function startFlow({ throwFirstHandshake = false } = {}) {
     const timers: Timer[] = [];
     const logs: string[] = [];
     const selector = fakeSelectorSignal();
+    const configSignal = fakeSelectorSignal();
+    let gapValue = 8;
+    const circularMode: Record<string, unknown> = {};
+    circularMode["self"] = circularMode;
     const options = {
         perOutputVirtualDesktops: true,
         perOutputVirtualDesktopsChanged: selector.signal,
+        configChanged: configSignal.signal,
     };
     const handle = startWorldAdapterEntry({
         options,
@@ -551,7 +556,8 @@ function startFlow({ throwFirstHandshake = false } = {}) {
         log: (line) => { logs.push(line); },
         gestureActive: () => false,
         registerShortcutFn: () => true,
-        readWorkspaceModeFn: () => "per-output-local",
+        readWorkspaceModeFn: () => (circularWorkspaceMode ? circularMode : "per-output-local"),
+        readInnerGapFn: () => gapValue,
     });
     assert.ok(handle !== null);
     const fireActiveDeadlines = (delay: number): void => {
@@ -566,6 +572,14 @@ function startFlow({ throwFirstHandshake = false } = {}) {
             options.perOutputVirtualDesktops = enabled;
             for (const handler of [...selector.handlers]) {
                 handler(enabled);
+            }
+        },
+        fireConfigChange: (gap?: number): void => {
+            if (gap !== undefined) {
+                gapValue = gap;
+            }
+            for (const handler of [...configSignal.handlers]) {
+                handler(undefined);
             }
         },
     };
@@ -669,6 +683,243 @@ describe("entry connection sequencing (K1a)", () => {
         flow.handle.stop();
     });
 
+    it("lost initial settings reply recovers via the discovery host deadline; accepted settings retire it", () => {
+        const flow = startFlow();
+        try {
+            const handshake = handshakeSends(flow.calls)[0] as Call;
+            handshake.callback(handshakeAccept("test-adapter", payloadOf(handshake)["req"] as string, GEN));
+            const settingsSends = () =>
+                discoverCalls(flow.calls, "DiscoverWorld").filter((c) => payloadOf(c)["type"] === "settings");
+            const firstSettings = settingsSends()[0] as Call;
+            assert.equal(payloadOf(firstSettings)["rev"], "1");
+            assert.equal(discoverCalls(flow.calls, "DescribeWorld").length, 0, "gated before accepted settings");
+            // The settings reply is lost (the host never calls back): the
+            // 2 s logical timeout only marks the send retryable. No native
+            // event arrives while idle, so the discovery host deadline -
+            // not a new timer - must own the recovery.
+            const settingsTimeout = flow.timers.filter((t) => t.delay === 2000 && !t.cancelled).pop();
+            assert.ok(settingsTimeout !== undefined, "settings timeout armed");
+            settingsTimeout.cb();
+            assert.ok(flow.logs.includes("omnitiler:world:settings-timeout recovery=on-next-event"));
+            assert.equal(settingsSends().length, 1, "the 2 s timeout alone resends nothing");
+            assert.equal(handshakeSends(flow.calls).length, 1, "no immediate rediscovery either");
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.ok(flow.logs.includes("omnitiler:world:discover-host-timeout recovery=rediscover"));
+            const handshakes = handshakeSends(flow.calls);
+            assert.equal(handshakes.length, 2, "host deadline rediscovers while settings are unaccepted");
+            const retryHandshake = handshakes[1] as Call;
+            retryHandshake.callback(handshakeAccept("test-adapter", payloadOf(retryHandshake)["req"] as string, GEN));
+            const retrySends = settingsSends();
+            assert.equal(retrySends.length, 2, "rediscovery resends settings for the still-gated generation");
+            const retrySettings = retrySends[1] as Call;
+            assert.equal(payloadOf(retrySettings)["rev"], "1", "equal content retains the revision");
+            assert.equal(discoverCalls(flow.calls, "DescribeWorld").length, 0, "still gated until the retry is accepted");
+            retrySettings.callback(settingsAccept(
+                "test-adapter", GEN, payloadOf(retrySettings)["req"] as string, payloadOf(retrySettings)["rev"] as string,
+            ));
+            assert.ok(
+                discoverCalls(flow.calls, "DescribeWorld").some((c) => payloadOf(c)["gen"] === GEN),
+                "accepted retry authorizes the first report",
+            );
+            // Healthy idle: accepted settings retired the discovery chain,
+            // so repeated host deadlines only re-arm the held wait.
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.equal(handshakeSends(flow.calls).length, 2, "no handshake repeats while healthily idle");
+            assert.equal(settingsSends().length, 2, "no settings resend repeats while healthily idle");
+        } finally {
+            flow.handle.stop();
+        }
+    });
+
+    it("lost same-generation rebind settings recovers on the host deadline, then healthy idle", () => {
+        const flow = startFlow();
+        try {
+            const settingsSends = () =>
+                discoverCalls(flow.calls, "DiscoverWorld").filter((c) => payloadOf(c)["type"] === "settings");
+            const handshake = handshakeSends(flow.calls)[0] as Call;
+            handshake.callback(handshakeAccept("test-adapter", payloadOf(handshake)["req"] as string, GEN));
+            const firstSettings = settingsSends()[0] as Call;
+            firstSettings.callback(settingsAccept(
+                "test-adapter", GEN, payloadOf(firstSettings)["req"] as string, payloadOf(firstSettings)["rev"] as string,
+            ));
+            const reportsBeforeRebind = discoverCalls(flow.calls, "DescribeWorld").length;
+            assert.ok(reportsBeforeRebind >= 1, "gate open after accepted settings");
+            // A wait-lane mismatch rediscovers; the same generation rebinds,
+            // but the bind clears the accepted settings, so the gate closes
+            // until the refresh flight sent at bind is accepted. That
+            // refresh reply is then lost (no callback ever arrives).
+            const wait = discoverCalls(flow.calls, "WaitWorldWake")[0] as Call;
+            wait.callback(boundMismatch(GEN));
+            const rebinds = handshakeSends(flow.calls);
+            assert.equal(rebinds.length, 2, "mismatch triggers one fresh handshake");
+            (rebinds[1] as Call).callback(handshakeAccept("test-adapter", payloadOf(rebinds[1] as Call)["req"] as string, GEN));
+            assert.equal(settingsSends().length, 2, "rebind sends one refresh settings flight");
+            // The bind cleared the accepted settings, so the lost refresh
+            // leaves the gate closed: the still-live discovery chain must
+            // rediscover on the host deadline even while idle.
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.equal(
+                discoverCalls(flow.calls, "DescribeWorld").length, reportsBeforeRebind,
+                "no report while the lost refresh leaves the gate closed",
+            );
+            assert.ok(
+                flow.logs.includes("omnitiler:world:discover-host-timeout recovery=rediscover"),
+                "lost rebind refresh recovers via the host deadline",
+            );
+            const recovery = handshakeSends(flow.calls);
+            assert.equal(recovery.length, 3, "host deadline rediscovers after the lost refresh");
+            (recovery[2] as Call).callback(handshakeAccept("test-adapter", payloadOf(recovery[2] as Call)["req"] as string, GEN));
+            const retried = settingsSends();
+            assert.equal(retried.length, 3, "rediscovery resends settings for the rebind");
+            const retrySettings = retried[2] as Call;
+            retrySettings.callback(settingsAccept(
+                "test-adapter", GEN, payloadOf(retrySettings)["req"] as string, payloadOf(retrySettings)["rev"] as string,
+            ));
+            assert.equal(
+                discoverCalls(flow.calls, "DescribeWorld").length, reportsBeforeRebind + 1,
+                "accepted retry reopens the gate with exactly one new report",
+            );
+            // Healthy idle: acceptance retired the chain (accept-side
+            // fence), so repeated host deadlines only re-arm the wait.
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.equal(handshakeSends(flow.calls).length, 3, "no handshake repeats while healthily idle");
+            assert.equal(settingsSends().length, 3, "no settings resend repeats while healthily idle");
+        } finally {
+            flow.handle.stop();
+        }
+    });
+
+    it("settings accept during a newer outstanding discovery does not cancel its chain", () => {
+        const flow = startFlow();
+        try {
+            const settingsSends = () =>
+                discoverCalls(flow.calls, "DiscoverWorld").filter((c) => payloadOf(c)["type"] === "settings");
+            const handshake = handshakeSends(flow.calls)[0] as Call;
+            handshake.callback(handshakeAccept("test-adapter", payloadOf(handshake)["req"] as string, GEN));
+            const firstSettings = settingsSends()[0] as Call;
+            // A newer discovery round starts (wait-lane mismatch) while the
+            // original settings flight is still pending; its handshake reply
+            // is withheld, so that round is outstanding.
+            const wait = discoverCalls(flow.calls, "WaitWorldWake")[0] as Call;
+            wait.callback(boundMismatch(GEN));
+            assert.equal(handshakeSends(flow.calls).length, 2, "newer handshake outstanding");
+            // The surviving same-generation flight's correlated accept lands
+            // now. It must not retire the newer round's recovery chain.
+            firstSettings.callback(settingsAccept(
+                "test-adapter", GEN, payloadOf(firstSettings)["req"] as string, payloadOf(firstSettings)["rev"] as string,
+            ));
+            assert.equal(discoverCalls(flow.calls, "DescribeWorld").length, 0, "outstanding discovery still gates dispatch");
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.ok(
+                flow.logs.includes("omnitiler:world:discover-host-timeout recovery=rediscover"),
+                "newer round's chain survives the older settings accept",
+            );
+            const handshakes = handshakeSends(flow.calls);
+            assert.equal(handshakes.length, 3, "host deadline rediscovers the withheld round");
+            (handshakes[2] as Call).callback(handshakeAccept("test-adapter", payloadOf(handshakes[2] as Call)["req"] as string, GEN));
+            const refresh = settingsSends()[1] as Call;
+            assert.ok(refresh !== undefined, "rebind sends a refresh settings flight");
+            refresh.callback(settingsAccept(
+                "test-adapter", GEN, payloadOf(refresh)["req"] as string, payloadOf(refresh)["rev"] as string,
+            ));
+            assert.ok(
+                discoverCalls(flow.calls, "DescribeWorld").some((c) => payloadOf(c)["gen"] === GEN),
+                "report flows after the rebind refresh is accepted",
+            );
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.equal(handshakeSends(flow.calls).length, 3, "settled chain stays retired while idle");
+        } finally {
+            flow.handle.stop();
+        }
+    });
+
+    it("local settings terminal failure retires the chain but preserves a newer failed round", () => {
+        const flow = startFlow({ circularWorkspaceMode: true });
+        try {
+            const settingsSends = () =>
+                discoverCalls(flow.calls, "DiscoverWorld").filter((c) => payloadOf(c)["type"] === "settings");
+            const handshake = handshakeSends(flow.calls)[0] as Call;
+            handshake.callback(handshakeAccept("test-adapter", payloadOf(handshake)["req"] as string, GEN));
+            // The bind's settings snapshot cannot serialize (circular mode
+            // value): nothing was sent, so this local terminal failure must
+            // retire the discovery chain instead of rediscovering forever.
+            assert.equal(settingsSends().length, 0, "nothing sent when the snapshot cannot serialize");
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.equal(handshakeSends(flow.calls).length, 1, "local terminal failure retires the chain");
+            // A newer discovery round starts and fails (rejected handshake);
+            // its chain is the live recovery owner now. (The deadline firing
+            // above settled the first wait and re-armed a fresh one.)
+            const waits = discoverCalls(flow.calls, "WaitWorldWake");
+            const wait = waits[waits.length - 1] as Call;
+            wait.callback(boundMismatch(GEN));
+            const failedRound = handshakeSends(flow.calls)[1] as Call;
+            assert.ok(failedRound !== undefined, "newer handshake sent");
+            failedRound.callback(JSON.stringify({
+                v: 4, outcome: "rejected", kind: "malformed", message: "malformed", gen: "",
+            }));
+            // A config-edge local failure during the failed newer round must
+            // not retire that round's chain.
+            flow.fireConfigChange();
+            assert.equal(settingsSends().length, 0, "still nothing sent");
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.ok(
+                flow.logs.includes("omnitiler:world:discover-host-timeout recovery=rediscover"),
+                "newer failed round's chain survives the local failure",
+            );
+            assert.equal(handshakeSends(flow.calls).length, 3, "host deadline rediscovers the failed round");
+        } finally {
+            flow.handle.stop();
+        }
+    });
+
+    it("well-formed permanent settings refusal retires the chain; malformed reply keeps it; config change resends", () => {
+        const flow = startFlow();
+        try {
+            const settingsSends = () =>
+                discoverCalls(flow.calls, "DiscoverWorld").filter((c) => payloadOf(c)["type"] === "settings");
+            const handshake = handshakeSends(flow.calls)[0] as Call;
+            handshake.callback(handshakeAccept("test-adapter", payloadOf(handshake)["req"] as string, GEN));
+            const firstSettings = settingsSends()[0] as Call;
+            // An unparseable reply is a malformed reply, not a broker
+            // refusal: the chain stays live and recovers on the deadline.
+            firstSettings.callback("this is not json");
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            const handshakes = handshakeSends(flow.calls);
+            assert.equal(handshakes.length, 2, "malformed reply keeps the discovery chain");
+            (handshakes[1] as Call).callback(handshakeAccept("test-adapter", payloadOf(handshakes[1] as Call)["req"] as string, GEN));
+            const secondSettings = settingsSends()[1] as Call;
+            const reportsBefore = discoverCalls(flow.calls, "DescribeWorld").length;
+            // A well-formed broker setup error with kind malformed, bound to
+            // this generation, is a permanent refusal of the identical
+            // request: retire the chain instead of looping rediscovery.
+            secondSettings.callback(JSON.stringify({
+                v: 4, outcome: "rejected", kind: "malformed", message: "malformed", gen: GEN,
+            }));
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
+            assert.equal(handshakeSends(flow.calls).length, 2, "permanent refusal retires the chain");
+            // A later config change resends with a bumped revision and
+            // acceptance starts tiling.
+            flow.fireConfigChange(12);
+            const resent = settingsSends()[2] as Call;
+            assert.ok(resent !== undefined, "config change resends settings after retirement");
+            assert.equal(payloadOf(resent)["rev"], "2", "changed content bumps the revision");
+            assert.equal(discoverCalls(flow.calls, "DescribeWorld").length, reportsBefore, "still gated until resend accepted");
+            resent.callback(settingsAccept(
+                "test-adapter", GEN, payloadOf(resent)["req"] as string, payloadOf(resent)["rev"] as string,
+            ));
+            assert.equal(
+                discoverCalls(flow.calls, "DescribeWorld").length, reportsBefore + 1,
+                "accepted resend starts tiling with exactly one report",
+            );
+        } finally {
+            flow.handle.stop();
+        }
+    });
+
     it("ready:true handshake never binds (no settings, no report)", () => {
         const flow = startFlow();
         const handshake = discoverCalls(flow.calls, "DiscoverWorld")[0] as Call;
@@ -699,10 +950,8 @@ describe("entry connection sequencing (K1a)", () => {
         assert.ok(waits.length >= 1, "wait armed after discovery");
         const discoverCount = discoverCalls(flow.calls, "DiscoverWorld").length;
         const waitCount = waits.length;
-        // Two 25 s timers exist post-handshake (the discover host-deadline
-        // chain plus the wait watchdog); the watchdog arms later, so target
-        // the last one. Firing the stale discover-host timer is a specified
-        // no-op (its chain cancelled on success).
+        // Settings acceptance retired the discovery host-deadline chain, so
+        // the last 25 s timer is the wait watchdog; firing it re-arms only.
         const watchdogs = flow.timers.filter((t) => t.delay === 25000);
         const watchdog = watchdogs[watchdogs.length - 1];
         assert.ok(watchdog !== undefined, "host-deadline watchdog armed");
@@ -863,7 +1112,7 @@ describe("entry connection sequencing (K1a)", () => {
                 assert.ok(discoverCalls(flow.calls, "WaitWorldWake").some((call) => payloadOf(call)["gen"] === GEN));
 
                 flow.fireActiveDeadlines(WAIT_HOST_DEADLINE_MS);
-                assert.equal(handshakeSends(flow.calls).length, 2, "binding retires the discovery deadline");
+                assert.equal(handshakeSends(flow.calls).length, 2, "settings acceptance retires the discovery deadline");
             } finally {
                 flow.handle.stop();
             }

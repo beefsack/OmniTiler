@@ -2469,6 +2469,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // accepted (dispatch stays gated until this equals the bound
     // generation). Both reset on generation rotation and on stop.
     let pendingSettings: { gen: string; req: string; rev: string } | null = null;
+    // Latest successful bind's discovery round: the only round whose
+    // host-deadline chain a settings outcome may retire. A newer round
+    // that merely started or failed does not move this marker.
+    let boundDiscRound = -1;
     let settingsAcceptedGen: string | null = null;
     let settingsAcceptedRev: string | null = null;
     let settingsTimeoutCancel: (() => void) | null = null;
@@ -2876,9 +2880,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     });
 
     let discoverHostCancel: (() => void) | null = null;
-    // Host-deadline discovery chain: set on every discover send, cleared
-    // only when a handshake binds, on a local invariant build failure, or
-    // on stop.
+    // Host-deadline discovery chain: set on every discover send. A bind
+    // never clears it, because every bind re-proves settings and a lost
+    // reply must still recover here. Cleared when settings for the latest
+    // bound round are accepted, permanently refused, or can't be built or
+    // sent locally (see retireChainAtBoundRound), when the handshake can't
+    // be built, or on stop.
     let discoverChainActive = false;
     interface IntentPendingApply {
         readonly run: () => void;
@@ -2927,6 +2934,24 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             void error;
         }
         discoverHostCancel = null;
+    };
+    // Retire the chain only for the latest successful bind's round, with
+    // no newer discovery started (discCounter advanced, settled or not)
+    // and none outstanding: a newer round owns the chain now.
+    const retireChainAtBoundRound = (round: number): void => {
+        if (round === boundDiscRound && boundDiscRound === discCounter && !discoverOutstanding) {
+            cancelDiscoverChain();
+        }
+    };
+    // Local terminal settings failure (nothing was sent): retire at the
+    // bound round unless an earlier flight is still pending - snapshot /
+    // stringify failures surface before the pending-flight check, and
+    // that flight may still recover and retire the chain itself.
+    const retireChainOnLocalTerminal = (): void => {
+        if (pendingSettings !== null) {
+            return;
+        }
+        retireChainAtBoundRound(boundDiscRound);
     };
     const cancelGestureRecovery = (): void => {
         try {
@@ -3059,12 +3084,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         // Host-deadline discovery recovery: when the host kills the call
         // without a callback (errors never call back), the 2 s timer above
         // already gave up waiting on a native event that may never come.
-        // Retry once per host deadline until a handshake binds: host-chained,
-        // never idle polling. A bound generation is not proof of liveness
-        // (the wait watchdog proved silence), so the chain persists while
-        // no binding answer arrived. Sending cancels any previous host timer
-        // so exactly one chain stays live across overlapping discovers. A
-        // sent round that fails to bind (transport, oversize, malformed or
+        // Retry once per host deadline until a handshake binds and settings
+        // open the dispatch gate. This is recovery, not healthy idle polling.
+        // Sending cancels the previous host timer so only one chain is live.
+        // A round that fails to bind (transport, oversize, malformed or
         // refused reply, inadmissible identity, or a synchronous send
         // throw) leaves this chain live: it is the sole recovery owner, and
         // the failed round never revives a wait.
@@ -3125,6 +3148,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         return;
                     }
                     const changed = state.onDiscovery(parsed.gen, adapter, parsed.req, reqId);
+                    boundDiscRound = round;
                     boundNativePerOutput = nativePerOutput;
                     if (changed) {
                         rosterSpend = createWorldRosterSpendState();
@@ -3203,7 +3227,10 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                         }
                     }
                     log(`omnitiler:world:discovered gen=${token(parsed.gen)}`);
-                    cancelDiscoverChain();
+                    // The chain stays live across the bind: bind-side
+                    // reset clears the accepted settings, so the gate is
+                    // closed until the flight sent below is accepted, and
+                    // a lost reply must still rediscover on this deadline.
                     waitLane.noteBoundGeneration(changed);
                     if (changed) {
                         // A fresh generation re-observes from a new
@@ -3302,6 +3329,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             values = settings.snapshotConnectionValues();
         } catch (error) {
             void error;
+            retireChainOnLocalTerminal();
             return;
         }
         const hoverEnabled = isHoverEnabledInValues(values);
@@ -3313,6 +3341,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             valuesKey = JSON.stringify(values);
         } catch (error) {
             void error;
+            retireChainOnLocalTerminal();
             return;
         }
         if (!force && valuesKey === lastSettingsValuesKey) {
@@ -3332,6 +3361,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             if (next === null) {
                 log("omnitiler:world:settings-rev-exhausted recovery=on-next-event");
                 settingsDirty = true;
+                retireChainOnLocalTerminal();
                 return;
             }
             settingsRev = next;
@@ -3344,9 +3374,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         if (payload === null) {
             log("omnitiler:world:settings-invalid recovery=on-next-event");
             settingsDirty = true;
+            retireChainOnLocalTerminal();
             return;
         }
         let settled = false;
+        // Discovery round this flight was sent under: fences chain
+        // retirement at acceptance (see the accept path below).
+        const sentDiscRound = discCounter;
         pendingSettings = { gen, req: reqId, rev: sentRev };
         try {
             settingsTimeoutCancel?.();
@@ -3436,6 +3470,25 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                             }
                             return;
                         }
+                        // Well-formed permanent broker refusals bound to
+                        // this generation (gen is the only correlation the
+                        // setup-error envelope carries): the broker maps
+                        // every settings route/codec rejection to kind
+                        // "malformed" and caller authorization to
+                        // "unauthorized"; identical resends refuse
+                        // identically, so retire the chain. A reply that
+                        // fails setup-error parsing entirely, and transient
+                        // ownership/lifecycle kinds, keep the chain below.
+                        if (
+                            failure !== null && failure.gen === gen &&
+                            (failure.kind === "malformed" || failure.kind === "unauthorized")
+                        ) {
+                            pendingSettings = null;
+                            settingsDirty = true;
+                            log(`omnitiler:world:settings-refused kind=${token(failure.kind)} recovery=on-next-event`);
+                            retireChainAtBoundRound(sentDiscRound);
+                            return;
+                        }
                         log("omnitiler:world:settings-malformed recovery=on-next-event");
                         pendingSettings = null;
                         settingsDirty = true;
@@ -3456,6 +3509,16 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     pendingSettings = null;
                     settingsAcceptedGen = gen;
                     settingsAcceptedRev = sentRev;
+                    // Correlated acceptance opens the gate, but only a
+                    // flight sent under the latest successful bind's round,
+                    // still current with no discovery outstanding, may
+                    // retire that round's host-deadline chain: a
+                    // same-generation flight surviving a newer discover
+                    // (unsettled, or settled failed) must not cancel the
+                    // newer round's recovery.
+                    // That round's chain is retired by its own flight's
+                    // acceptance once its gate actually opens.
+                    retireChainAtBoundRound(sentDiscRound);
                     if (!hoverEnabled || !settingsDirty) {
                         setHoverMotionEnabled(hoverEnabled);
                     }
