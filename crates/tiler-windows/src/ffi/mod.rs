@@ -35,8 +35,7 @@
 //!   payloads into safe event structs, then invoke the installing thread's
 //!   policy callback (consume or pass). No mouse hook exists.
 //! - [`sysparam`]: session-only system-parameter reads/writes.
-//! - [`pump`]: thread message drain, the alertable outer wait, and the
-//!   timer-driven message-loop step.
+//! - [`pump`]: thread message drain and the alertable outer wait.
 //! - [`input`]: cursor position, async key state, tick count, key-pair
 //!   sends.
 //! - [`raw_input`]: one dedicated Raw Input side thread: the Q2 pointer
@@ -148,10 +147,8 @@ pub use process::{
     open_own_lifecycle, open_process_query, process_liveness, session_of_pid, user_sid_current,
     user_sid_of, wait_for_child_exit, windows_directory,
 };
-pub use pump::{
-    MsgWaitOutcome, TimerMessage, drain_messages, drain_messages_bounded, msg_wait, msg_wait_raw,
-};
-pub use pump::{kill_thread_timer, prime_thread_queue, set_thread_timer, wait_timer_message};
+pub use pump::prime_thread_queue;
+pub use pump::{MsgWaitOutcome, drain_messages, drain_messages_bounded, msg_wait, msg_wait_raw};
 #[cfg(test)]
 pub(crate) use pump::{post_test_thread_marker, take_test_thread_marker};
 pub use raw_input::{RawPointerDiag, RawPointerService, pointer_activity};

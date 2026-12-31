@@ -7,9 +7,8 @@
 use std::os::windows::io::RawHandle;
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SetTimer,
-    TranslateMessage, WM_TIMER,
+    DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
 };
 
 /// Drain pending loop-thread messages (delivering hook callbacks) without
@@ -178,43 +177,6 @@ pub fn prime_thread_queue() {
     unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
 }
 
-/// Arm a periodic thread timer firing `WM_TIMER` every `interval_ms`; `0`
-/// when the API refuses it (the caller fails closed, as before).
-pub fn set_thread_timer(interval_ms: u32) -> usize {
-    unsafe { SetTimer(std::ptr::null_mut(), 0, interval_ms, None) }
-}
-
-/// Disarm a thread timer armed by [`set_thread_timer`].
-pub fn kill_thread_timer(timer_id: usize) {
-    unsafe { KillTimer(std::ptr::null_mut(), timer_id) };
-}
-
-/// One blocking wait step of a timer-driven message loop: non-timer
-/// messages are dispatched internally and skipped, so the caller only
-/// sees timer ticks, ordered shutdown (`Quit`), or a broken pump.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimerMessage {
-    Tick,
-    Quit,
-    Failed,
-}
-
-pub fn wait_timer_message() -> TimerMessage {
-    loop {
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-        if r == 0 {
-            return TimerMessage::Quit;
-        }
-        if r == -1 {
-            return TimerMessage::Failed;
-        }
-        if msg.message == WM_TIMER {
-            return TimerMessage::Tick;
-        }
-    }
-}
-
 /// Test-only harness around the native thread queue: post one
 /// harmless marked thread message to the calling thread. The
 /// marker is an ordinary user message with distinct payloads, so a
@@ -284,7 +246,7 @@ mod tests {
         for msg in [
             crate::tray::QUERY_END_SESSION_MESSAGE,
             crate::tray::END_SESSION_MESSAGE,
-            WM_TIMER,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER,
             0,
         ] {
             assert_eq!(classify_drain_message(msg), DrainAction::Dispatch, "{msg}");
