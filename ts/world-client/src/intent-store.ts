@@ -20,11 +20,21 @@
 // plus the sending generation; a stopped controller, a superseded nonce, a
 // rotated generation, or a foreign correlation drops the callback. Seed
 // imports touch the durable map only and never overwrite the runtime desired
-// target, so late imports cannot overwrite runtime choices. Any failed seed
-// round (timeout, unreadable, corrupt, malformed, transport, degraded or
-// rejected verdict, unknown outcome) clears the durable map to the
-// server-empty snapshot (records: []); the next covering write replaces the
-// server bytes. A late or failed write settles its completion exactly once
+// target, so late imports cannot overwrite runtime choices. A failed seed
+// round still clears the report-visible durable map and settles startup
+// degraded at the same deadline, but an unverified failure (timeout,
+// transport, locally malformed or unreadable reply, degraded/rejected
+// verdicts other than the two verified-empty ones) leaves the storage base
+// unknown: the first callback stays listened-for for a late verified
+// success (ok rows, or broker verified-empty) arriving before the first
+// save is sent, in the same generation. That late original becomes the
+// storage-only merge base (never late-imported to the report); arriving
+// after a save was dispatched (even failed or in flight), or from a dead
+// generation, it is ignored. No reread is ever issued.
+// Broker-verified corrupt / namespace-mismatch establish the empty base
+// with no reread. A save sent while still unverified writes the known rows
+// as before and logs the risk that prior saved rows may be lost. A late
+// or failed write settles its completion exactly once
 // and never authorizes dependent native writes. Replies are closed-shape per
 // outcome with exact counts: ok requires stored === returned ===
 // records.length, stored requires stored === sent rows; anything else
@@ -39,6 +49,9 @@ export const INTENT_WRITE_METHOD = "WriteFloatIntent";
 export const INTENT_STORE_TIMEOUT_MS = 2000;
 export const INTENT_MAX_RECORDS = 10000;
 export const INTENT_MAX_DATA_BYTES = 8192;
+// Shared empty set for flights with no recovered-only rows (the normal
+// verified path allocates no recovery state at all).
+const NO_RECOVERED_ROWS: ReadonlySet<string> = new Set();
 
 // Window-id normalisation: a single exact braced-UUID spelling
 // unwraps to its bare opaque form, anything already opaque rides
@@ -216,12 +229,126 @@ function isRecordRow(value: unknown): value is { win: string; data: string } {
     return normalizeIntentWinId(o["win"]) !== null && utf8ByteLength(o["data"] as string) <= INTENT_MAX_DATA_BYTES;
 }
 
+// Closed-shape read-reply classification shared by the seed round and a
+// late first-read reply. Broker
+// verdicts corrupt / namespace-mismatch are verified-empty (the bytes on
+// disk are unusable or belong to a stale namespace, so a covering write
+// may replace them); every other failure is unverified: the disk truth is
+// unknown and a later save must not silently drop rows it never saw.
+type ReadClass =
+    | { kind: "ok"; rows: Map<string, string> }
+    | { kind: "verifiedEmpty"; reason: string }
+    | { kind: "unknown"; reason: string }
+    | { kind: "foreign" };
+
+function classifyReadReply(reply: unknown, correlation: string): ReadClass {
+    if (typeof reply !== "string" || utf8ByteLength(reply) > WORLD_MAX_REPLY_BYTES) {
+        return { kind: "unknown", reason: "unreadable" };
+    }
+    let value: unknown;
+    try {
+        value = JSON.parse(reply);
+    } catch (error) {
+        void error;
+        return { kind: "unknown", reason: "corrupt" };
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return { kind: "unknown", reason: "corrupt" };
+    }
+    const r = value as Record<string, unknown>;
+    if (r["v"] !== INTENT_STORE_VERSION || typeof r["outcome"] !== "string") {
+        return { kind: "unknown", reason: "corrupt" };
+    }
+    if (r["correlation_id"] !== correlation) {
+        if (typeof r["correlation_id"] === "string") {
+            // Foreign correlation: never this round's ack. Stay owed.
+            return { kind: "foreign" };
+        }
+        return { kind: "unknown", reason: "corrupt" };
+    }
+    const outcome = r["outcome"] as string;
+    if (outcome === "ok") {
+        if (!hasExactKeys(r, ["v", "correlation_id", "outcome", "records", "stored", "returned"])) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        const rows = r["records"];
+        if (!Array.isArray(rows) || rows.length > INTENT_MAX_RECORDS) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        const seen = new Set<string>();
+        const next = new Map<string, string>();
+        for (const row of rows) {
+            if (!isRecordRow(row)) {
+                return { kind: "unknown", reason: "corrupt" };
+            }
+            const win = normalizeIntentWinId((row as { win: string }).win) as string;
+            if (seen.has(win)) {
+                return { kind: "unknown", reason: "corrupt" };
+            }
+            seen.add(win);
+            next.set(win, (row as { data: string }).data);
+        }
+        // Closed counts: the server stores and returns the same snapshot,
+        // so both counts must equal the row count.
+        if (!Number.isInteger(r["stored"]) || (r["stored"] as number) !== next.size ||
+            !Number.isInteger(r["returned"]) || (r["returned"] as number) !== next.size) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        return { kind: "ok", rows: next };
+    }
+    if (outcome === "degraded") {
+        if (!hasExactKeys(r, ["v", "correlation_id", "outcome", "records", "stored", "returned", "reason"])) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        if (!Array.isArray(r["records"]) || (r["records"] as unknown[]).length !== 0 ||
+            r["stored"] !== 0 || r["returned"] !== 0) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        const reason = READ_DEGRADED_REASONS.has(fixedReason(r["reason"], ""))
+            ? (r["reason"] as string)
+            : "degraded";
+        if (reason === "corrupt" || reason === "namespace-mismatch") {
+            return { kind: "verifiedEmpty", reason };
+        }
+        return { kind: "unknown", reason };
+    }
+    if (outcome === "rejected") {
+        if (!hasExactKeys(r, ["v", "correlation_id", "outcome", "records", "reason"])) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        if (!Array.isArray(r["records"]) || (r["records"] as unknown[]).length !== 0) {
+            return { kind: "unknown", reason: "corrupt" };
+        }
+        const reason = READ_DEGRADED_REASONS.has(fixedReason(r["reason"], ""))
+            ? (r["reason"] as string)
+            : "rejected";
+        return { kind: "unknown", reason };
+    }
+    return { kind: "unknown", reason: "malformed" };
+}
+
 export function createWorldIntentStore(transport: WorldIntentStoreTransport, enabled: boolean): WorldIntentStore {
     const debugOn = (): boolean => transport.isDebugEnabled?.() ?? true;
     // Verified durable storage: the last seeded or successfully stored
     // snapshot. Desired target: the latest accepted core projection.
     const durable = new Map<string, string>();
     const desired = new Map<string, string | null>();
+    // Believed on-disk snapshot used only as the write merge base.
+    // Null means unverified (the seed round failed in a way that leaves
+    // the disk truth unknown); a verified ok or verified-empty seed, a
+    // successful late original read, or a stored write establishes it. On the
+    // normal verified path it simply aliases `durable` (no duplicate
+    // snapshot); it becomes a distinct map only when a recovery yields
+    // rows, which must never be late-imported into the report-visible
+    // durable map above.
+    let storageBase: Map<string, string> | null = null;
+    // Writes actually sent; a recovery result is usable only while this
+    // count is unchanged since the failure that prompted it.
+    let savesSent = 0;
+    // The first read of a failed seed round, kept listening for a late
+    // success arriving before any save is sent.
+    let lateSeedNonce: number | null = null;
+    let lateSeedSaves = 0;
     // Durable-truth fencing for write settlements: a seed import or a
     // degraded clear replaces the durable base wholesale, so a write
     // flight sent against the older base must not apply its captured
@@ -276,13 +403,42 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
         }
     };
 
-    // Failed-seed clear: every failed/degraded seed round degrades the
-    // durable map to empty. Desired targets are never touched: late imports
-    // cannot overwrite runtime choices, and the next covering write
-    // converges the surviving desired target onto the degraded base.
-    const degradeClearSeed = (nonce: number, settledGen: string | null, reason: string): void => {
+    // Accept a late original disk snapshot as the storage-only write
+    // base. Recovered rows never enter the report-visible durable map
+    // (no late import to the core); the natural next save merges them.
+    const acceptRecovery = (rows: Map<string, string>): void => {
+        if (storageBase !== null) {
+            return;
+        }
+        // Adopted, not copied: every caller passes a freshly classified
+        // map owned solely by this round.
+        storageBase = rows;
+        durableBaseEpoch += 1;
+        lateSeedNonce = null;
+    };
+
+    // Failed-seed settlement. Desired targets are never touched: late
+    // imports cannot overwrite runtime choices. A verified-empty verdict
+    // (broker corrupt / namespace-mismatch) establishes the empty base
+    // at once. Any other failure leaves the base unverified, settles
+    // startup degraded exactly as before, and keeps the first callback
+    // listening for a late verified reply (armed before the hydration
+    // kick, so a stop, reseed, or save dispatched by the kick itself
+    // fences it). No reread is ever issued and nothing waits.
+    const settleSeedVerifiedEmpty = (nonce: number, settledGen: string | null, reason: string): void => {
         durableBaseEpoch += 1;
         durable.clear();
+        storageBase = durable;
+        lateSeedNonce = null;
+        finishSeed(nonce, settledGen, "degraded", ` reason=${reason} stored=0 returned=0`);
+    };
+
+    const settleSeedUnknown = (nonce: number, settledGen: string | null, reason: string): void => {
+        durableBaseEpoch += 1;
+        durable.clear();
+        storageBase = null;
+        lateSeedNonce = nonce;
+        lateSeedSaves = savesSent;
         finishSeed(nonce, settledGen, "degraded", ` reason=${reason} stored=0 returned=0`);
     };
 
@@ -294,6 +450,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
             return;
         }
         cancelSeedTimer();
+        lateSeedNonce = null;
         seedNonce += 1;
         const nonce = seedNonce;
         seedOutstanding = nonce;
@@ -302,7 +459,8 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
         // dead generation never carry authority here.
         desired.clear();
         seedCorrelation = `intent-seed-${nonce}`;
-        const payload = `{"v":${INTENT_STORE_VERSION},"correlation_id":${JSON.stringify(seedCorrelation)}}`;
+        const correlation = seedCorrelation;
+        const payload = `{"v":${INTENT_STORE_VERSION},"correlation_id":${JSON.stringify(correlation)}}`;
         seedTimerCancel = transport.scheduleOnce(INTENT_STORE_TIMEOUT_MS, () => {
             seedTimerCancel = null;
             if (stopped || transport.isStopped() || seedOutstanding !== nonce) {
@@ -312,143 +470,80 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                 return;
             }
             // No server verdict before the deadline: degrade durable empty
-            // (desired survives), still settle so dispatch proceeds.
-            degradeClearSeed(nonce, gen, "timeout");
+            // (desired survives), still settle so dispatch proceeds. The
+            // first callback stays listened-for a late verified reply;
+            // this settlement never blocks on it.
+            settleSeedUnknown(nonce, gen, "timeout");
         });
         try {
             transport.call(
                 transport.route.service, transport.route.object, transport.route.iface,
                 INTENT_READ_METHOD, payload, (reply: unknown) => {
-                    if (stopped || transport.isStopped() || seedOutstanding !== nonce) {
+                    if (stopped || transport.isStopped()) {
                         return;
                     }
                     if (transport.getGeneration() !== gen) {
                         return;
                     }
-                    if (typeof reply !== "string" || utf8ByteLength(reply) > WORLD_MAX_REPLY_BYTES) {
-                        degradeClearSeed(nonce, gen, "unreadable");
-                        return;
-                    }
-                    let value: unknown;
-                    try {
-                        value = JSON.parse(reply);
-                    } catch (error) {
-                        void error;
-                        degradeClearSeed(nonce, gen, "corrupt");
-                        return;
-                    }
-                    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-                        degradeClearSeed(nonce, gen, "corrupt");
-                        return;
-                    }
-                    const r = value as Record<string, unknown>;
-                    if (r["v"] !== INTENT_STORE_VERSION || typeof r["outcome"] !== "string") {
-                        degradeClearSeed(nonce, gen, "corrupt");
-                        return;
-                    }
-                    if (r["correlation_id"] !== seedCorrelation) {
-                        if (typeof r["correlation_id"] === "string") {
-                            // Foreign correlation: never this round's ack.
-                            // Stay owed until timeout or supersede.
-                            return;
-                        }
-                        degradeClearSeed(nonce, gen, "corrupt");
-                        return;
-                    }
-                    const outcome = r["outcome"] as string;
-                    if (outcome === "ok") {
-                        if (!hasExactKeys(r, ["v", "correlation_id", "outcome", "records", "stored", "returned"])) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
-                        const rows = r["records"];
-                        if (!Array.isArray(rows) || rows.length > INTENT_MAX_RECORDS) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
-                        const seen = new Set<string>();
-                        const next = new Map<string, string>();
-                        for (const row of rows) {
-                            if (!isRecordRow(row)) {
-                                degradeClearSeed(nonce, gen, "corrupt");
-                                return;
+                    const classified = classifyReadReply(reply, correlation);
+                    if (seedOutstanding !== nonce) {
+                        // Late first-read reply after this round settled:
+                        // usable only as storage-only recovery, only for
+                        // a verified verdict (ok rows or broker
+                        // verified-empty), only before any save is sent,
+                        // only in this generation.
+                        if (nonce === lateSeedNonce &&
+                            storageBase === null && savesSent === lateSeedSaves) {
+                            if (classified.kind === "ok") {
+                                acceptRecovery(classified.rows);
+                            } else if (classified.kind === "verifiedEmpty") {
+                                acceptRecovery(new Map());
                             }
-                            const win = normalizeIntentWinId((row as { win: string }).win) as string;
-                            if (seen.has(win)) {
-                                degradeClearSeed(nonce, gen, "corrupt");
-                                return;
-                            }
-                            seen.add(win);
-                            next.set(win, (row as { data: string }).data);
                         }
-                        // Closed counts: the server stores and returns the
-                        // same snapshot, so both counts must equal the row
-                        // count. Anything else is corrupt, never imported.
-                        if (!Number.isInteger(r["stored"]) || (r["stored"] as number) !== next.size ||
-                            !Number.isInteger(r["returned"]) || (r["returned"] as number) !== next.size) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
+                        return;
+                    }
+                    if (classified.kind === "foreign") {
+                        return;
+                    }
+                    if (classified.kind === "ok") {
                         // Import durable only; the runtime desired target
                         // survives every seed verdict.
                         durableBaseEpoch += 1;
                         durable.clear();
-                        for (const [win, data] of next) {
+                        for (const [win, data] of classified.rows) {
                             durable.set(win, data);
                         }
-                        finishSeed(nonce, gen, "ok", () => ` stored=${next.size} returned=${next.size}`);
+                        storageBase = durable;
+                        lateSeedNonce = null;
+                        finishSeed(nonce, gen, "ok", () => ` stored=${classified.rows.size} returned=${classified.rows.size}`);
                         return;
                     }
-                    if (outcome === "degraded") {
-                        // Server verdict with an empty snapshot
-                        // (read_degraded_reply): honor the bytes.
-                        if (!hasExactKeys(r, ["v", "correlation_id", "outcome", "records", "stored", "returned", "reason"])) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
-                        if (!Array.isArray(r["records"]) || (r["records"] as unknown[]).length !== 0 ||
-                            r["stored"] !== 0 || r["returned"] !== 0) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
-                        const reason = READ_DEGRADED_REASONS.has(fixedReason(r["reason"], ""))
-                            ? (r["reason"] as string)
-                            : "degraded";
-                        degradeClearSeed(nonce, gen, reason);
+                    if (classified.kind === "verifiedEmpty") {
+                        settleSeedVerifiedEmpty(nonce, gen, classified.reason);
                         return;
                     }
-                    if (outcome === "rejected") {
-                        // Server verdict (intent_rejection): empty snapshot.
-                        if (!hasExactKeys(r, ["v", "correlation_id", "outcome", "records", "reason"])) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
-                        if (!Array.isArray(r["records"]) || (r["records"] as unknown[]).length !== 0) {
-                            degradeClearSeed(nonce, gen, "corrupt");
-                            return;
-                        }
-                        const reason = READ_DEGRADED_REASONS.has(fixedReason(r["reason"], ""))
-                            ? (r["reason"] as string)
-                            : "rejected";
-                        degradeClearSeed(nonce, gen, reason);
-                        return;
-                    }
-                    degradeClearSeed(nonce, gen, "malformed");
+                    settleSeedUnknown(nonce, gen, classified.reason);
                 },
             );
         } catch (error) {
             void error;
-            degradeClearSeed(nonce, gen, "transport");
+            settleSeedUnknown(nonce, gen, "transport");
         }
     };
 
+    // Desired is compared against the believed disk base: the recovered
+    // storage snapshot when one exists, else the verified durable map.
+    // Recovered rows therefore satisfy an equal desired string without
+    // a rewrite loop, while an explicit null over a recovered row is
+    // still owed until a save applies it.
     const desiredEqualsDurable = (): boolean => {
+        const base = storageBase ?? durable;
         for (const [win, data] of desired) {
             if (data === null) {
-                if (durable.has(win)) {
+                if (base.has(win)) {
                     return false;
                 }
-            } else if (durable.get(win) !== data) {
+            } else if (base.get(win) !== data) {
                 return false;
             }
         }
@@ -547,11 +642,13 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                 return;
             }
             const gen = transport.getGeneration();
-            // Converged snapshot: durable base plus the latest desired
-            // target applied (string replaces, null clears). Out-of-scope
-            // durable records are retained; desired rows without authority
-            // were never added to the map.
-            const merged = new Map<string, string>(durable);
+            // Converged snapshot: storage base (recovered rows included)
+            // plus the latest desired target applied (string replaces,
+            // null clears). Out-of-scope records are retained; desired
+            // rows without authority were never added to the map. With
+            // no verified base the merge uses the known rows only, as
+            // before recovery existed.
+            const merged = new Map<string, string>(storageBase ?? durable);
             for (const [win, data] of desired) {
                 if (data === null) {
                     merged.delete(win);
@@ -578,6 +675,21 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                 if (isOpaqueId(win) && utf8ByteLength(data) <= INTENT_MAX_DATA_BYTES) {
                     captured.set(win, data);
                 }
+            }
+            // Captured rows that came only from the recovered storage
+            // base stay storage-only on ack: they are retained on disk
+            // but never late-imported into the report-visible map. On
+            // the normal path (base aliasing durable) this allocates
+            // nothing.
+            let recoveredOnly: ReadonlySet<string> = NO_RECOVERED_ROWS;
+            if (storageBase !== null && storageBase !== durable) {
+                const found = new Set<string>();
+                for (const win of captured.keys()) {
+                    if (!durable.has(win) && desired.get(win) === undefined) {
+                        found.add(win);
+                    }
+                }
+                recoveredOnly = found;
             }
             writeNonce += 1;
             const nonce = writeNonce;
@@ -612,9 +724,14 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                 // have applied. A superseded ack still reports truthfully
                 // to its caller; it just must not regress durable.
                 if (ok && baseEpoch === durableBaseEpoch && nonce > lastAppliedWriteNonce) {
+                    // Adopted, not copied: captured is never mutated
+                    // after it is built.
+                    storageBase = recoveredOnly.size > 0 ? captured : durable;
                     durable.clear();
                     for (const [win, data] of captured) {
-                        durable.set(win, data);
+                        if (!recoveredOnly.has(win)) {
+                            durable.set(win, data);
+                        }
                     }
                     lastAppliedWriteNonce = nonce;
                 }
@@ -641,6 +758,12 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
                 settle(false, `omnitiler:world:intent-write outcome=degraded reason=transport correlation=${sanitizeCorrelation(correlation)} stored=-`);
                 return;
             }
+            if (storageBase === null) {
+                transport.log(
+                    `omnitiler:world:intent-write outcome=degraded reason=unverified-base risk=prior-rows-may-be-lost correlation=${sanitizeCorrelation(correlation)} stored=-`,
+                );
+            }
+            savesSent += 1;
             try {
                 transport.call(
                     transport.route.service, transport.route.object, transport.route.iface,
@@ -728,6 +851,7 @@ export function createWorldIntentStore(transport: WorldIntentStoreTransport, ena
         stop: (): void => {
             stopped = true;
             cancelSeedTimer();
+            lateSeedNonce = null;
             seedOutstanding = null;
             for (const [nonce, flight] of [...pendingWrites]) {
                 pendingWrites.delete(nonce);

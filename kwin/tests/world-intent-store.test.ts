@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import {
     createWorldIntentStore,
     INTENT_STORE_VERSION,
+    type WorldIntentStore,
     type WorldIntentStoreTransport,
 } from "../src/world-intent-store";
 
@@ -259,6 +260,380 @@ describe("world intent store (retained desire controller)", () => {
         assert.deepEqual(store.recordsForReport(new Set(["win-a", "win-b"])), []);
         // Desired survives the degraded durable base: still owed.
         assert.equal(store.needsWrite(), true);
+    });
+
+    it("late first-read success before any save becomes storage-only base", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        assert.equal(store.isHydrated("gen-1"), true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a", "ghost"])), []);
+        // No background reread exists: the first read is the only read.
+        assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 1);
+        // Late success on the FIRST callback arrives before any save sent.
+        first.callback(okReply(requestCorrelation(first), [
+            { win: "win-a", data: DATA_A },
+            { win: "ghost", data: DATA_B },
+        ]));
+        // Storage-only: recovered rows are not late-imported to the report.
+        assert.deepEqual(store.recordsForReport(new Set(["win-a", "ghost"])), []);
+        assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+            { win: "ghost", data: DATA_B },
+            { win: "win-a", data: DATA_A },
+            { win: "win-b", data: DATA_B },
+        ]);
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 3 }));
+        assert.equal(settled, true);
+        assert.equal(store.needsWrite(), false);
+        // Recovered rows stay storage-only after the ack; only the
+        // desired row is report-visible durable.
+        assert.deepEqual(store.recordsForReport(new Set(["win-a", "win-b", "ghost"])), [
+            { win: "win-b", data: DATA_B },
+        ]);
+    });
+
+    it("unverified seed with consumed callback falls back to known rows with a risk warning", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        first.callback(JSON.stringify({
+            v: 2, correlation_id: requestCorrelation(first), outcome: "degraded",
+            records: [], stored: 0, returned: 0, reason: "unreadable",
+        }));
+        assert.equal(store.isHydrated("gen-1"), true);
+        // No background reread: the consumed first callback was the only read.
+        assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 1);
+        assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+            { win: "win-b", data: DATA_B },
+        ]);
+        assert.ok(f.logs.some((l) => l.includes("risk=prior-rows-may-be-lost")), f.logs.join("\n"));
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+        assert.equal(settled, true);
+        assert.equal(store.needsWrite(), false);
+    });
+
+    it("late result after an in-flight or failed save is ignored", () => {
+        // In-flight: the save is sent but unacknowledged when the late
+        // original arrives; dispatch alone bars the recovery.
+        const inflight = makeTransport();
+        {
+            const store = createWorldIntentStore(inflight.transport, true);
+            store.seed("gen-1");
+            const first = inflight.lastCall("ReadFloatIntent");
+            inflight.fireDelay(2000);
+            assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1"), true);
+            let settled: boolean | null = null;
+            store.persist((ok) => {
+                settled = ok;
+            });
+            const write = inflight.lastCall("WriteFloatIntent");
+            first.callback(okReply(requestCorrelation(first), [
+                { win: "win-a", data: DATA_A },
+                { win: "ghost", data: DATA_B },
+            ]));
+            write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+            assert.equal(settled, true);
+            assert.equal(store.setDesired([{ win: "win-c", data: DATA_A }], "gen-1"), true);
+            store.persist((ok) => {
+                settled = ok;
+            });
+            const write2 = inflight.lastCall("WriteFloatIntent");
+            assert.deepEqual((JSON.parse(write2.payload) as Record<string, unknown>)["records"], [
+                { win: "win-b", data: DATA_B },
+                { win: "win-c", data: DATA_A },
+            ]);
+            write2.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write2), outcome: "stored", stored: 2 }));
+            assert.equal(settled, true);
+        }
+        // Failed: the save was sent and rejected; its dispatch still
+        // bars any later recovery from merging.
+        const failed = makeTransport();
+        {
+            const store = createWorldIntentStore(failed.transport, true);
+            store.seed("gen-1");
+            const first = failed.lastCall("ReadFloatIntent");
+            failed.fireDelay(2000);
+            assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1"), true);
+            let settled: boolean | null = null;
+            store.persist((ok) => {
+                settled = ok;
+            });
+            const write = failed.lastCall("WriteFloatIntent");
+            write.callback(JSON.stringify({
+                v: 2, correlation_id: requestCorrelation(write), outcome: "unavailable", reason: "store-unavailable",
+            }));
+            assert.equal(settled, false);
+            first.callback(okReply(requestCorrelation(first), [{ win: "ghost", data: DATA_B }]));
+            store.persist((ok) => {
+                settled = ok;
+            });
+            const write2 = failed.lastCall("WriteFloatIntent");
+            assert.deepEqual((JSON.parse(write2.payload) as Record<string, unknown>)["records"], [
+                { win: "win-b", data: DATA_B },
+            ]);
+            write2.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write2), outcome: "stored", stored: 1 }));
+            assert.equal(settled, true);
+        }
+    });
+
+    it("explicit null clears a recovered row and an equal null owes nothing", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        first.callback(okReply(requestCorrelation(first), [
+            { win: "win-a", data: DATA_A },
+            { win: "ghost", data: DATA_B },
+        ]));
+        assert.equal(store.setDesired([
+            { win: "win-a", data: null },
+            { win: "win-x", data: null },
+        ], "gen-1"), true);
+        // win-a is owed (present in the recovered base); win-x is not.
+        assert.equal(store.needsWrite(), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+            { win: "ghost", data: DATA_B },
+        ]);
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+        assert.equal(settled, true);
+        assert.equal(store.needsWrite(), false);
+    });
+
+    it("late original from an old generation is ignored after reseed", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        f.setGen("gen-2");
+        store.seed("gen-2");
+        const first2 = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        // No reread of any kind: exactly one read per seed round.
+        assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 2);
+        // Old-generation late original: ignored (stale generation).
+        first.callback(okReply(requestCorrelation(first), [{ win: "ghost-old", data: DATA_A }]));
+        // Current generation's late original: accepted storage-only.
+        first2.callback(okReply(requestCorrelation(first2), [{ win: "ghost-new", data: DATA_B }]));
+        assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-2"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+            { win: "ghost-new", data: DATA_B },
+            { win: "win-b", data: DATA_B },
+        ]);
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 2 }));
+        assert.equal(settled, true);
+    });
+
+    it("verified broker corrupt and namespace-mismatch establish the empty base", () => {
+        for (const reason of ["corrupt", "namespace-mismatch"]) {
+            const f = makeTransport();
+            const store = createWorldIntentStore(f.transport, true);
+            store.seed("gen-1");
+            const first = f.lastCall("ReadFloatIntent");
+            first.callback(JSON.stringify({
+                v: 2, correlation_id: requestCorrelation(first), outcome: "degraded",
+                records: [], stored: 0, returned: 0, reason,
+            }));
+            assert.equal(store.isHydrated("gen-1"), true);
+            assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 1, reason);
+            assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1"), true);
+            let settled: boolean | null = null;
+            store.persist((ok) => {
+                settled = ok;
+            });
+            const write = f.lastCall("WriteFloatIntent");
+            assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+                { win: "win-b", data: DATA_B },
+            ]);
+            assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 1, reason);
+            write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+            assert.equal(settled, true);
+        }
+    });
+
+    it("verified first read: persist adds no extra read call", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        hydrateEmpty(f);
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_A }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 1);
+        const write = f.lastCall("WriteFloatIntent");
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+        assert.equal(settled, true);
+        assert.equal(f.calls.filter((c) => c.method === "ReadFloatIntent").length, 1);
+    });
+
+    it("late original after stop is ignored and sends nothing", () => {
+        const f = makeTransport();
+        let store: WorldIntentStore;
+        const transport: WorldIntentStoreTransport = {
+            ...f.transport,
+            onHydrated: () => {
+                f.transport.onHydrated();
+                store.stop();
+            },
+        };
+        store = createWorldIntentStore(transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        // The hydration kick stopped the store; a late original success
+        // arriving now is dropped and no save can be dispatched.
+        first.callback(okReply(requestCorrelation(first), [{ win: "ghost", data: DATA_B }]));
+        assert.deepEqual(store.recordsForReport(new Set(["ghost"])), []);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        assert.equal(settled, false);
+        assert.equal(f.writeCount(), 0);
+    });
+
+    it("late verified-empty establishes the base with no risk warning", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        first.callback(JSON.stringify({
+            v: 2, correlation_id: requestCorrelation(first), outcome: "degraded",
+            records: [], stored: 0, returned: 0, reason: "namespace-mismatch",
+        }));
+        assert.equal(store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+            { win: "win-b", data: DATA_B },
+        ]);
+        assert.equal(f.logs.some((l) => l.includes("risk=prior-rows-may-be-lost")), false, f.logs.join("\n"));
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 1 }));
+        assert.equal(settled, true);
+        assert.equal(store.needsWrite(), false);
+    });
+
+    it("a save dispatched synchronously by the hydration kick bars late recovery", () => {
+        const f = makeTransport();
+        let store: WorldIntentStore;
+        let kicked = false;
+        const transport: WorldIntentStoreTransport = {
+            ...f.transport,
+            onHydrated: () => {
+                f.transport.onHydrated();
+                if (!kicked) {
+                    kicked = true;
+                    store.setDesired([{ win: "win-b", data: DATA_B }], "gen-1");
+                    store.persist(() => undefined);
+                }
+            },
+        };
+        store = createWorldIntentStore(transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        // The kick's fallback save went out during settlement; a late
+        // original arriving now must not merge its rows into later saves.
+        const kickWrite = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(kickWrite.payload) as Record<string, unknown>)["records"], [
+            { win: "win-b", data: DATA_B },
+        ]);
+        first.callback(okReply(requestCorrelation(first), [{ win: "ghost", data: DATA_B }]));
+        kickWrite.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(kickWrite), outcome: "stored", stored: 1 }));
+        assert.equal(store.setDesired([{ win: "win-c", data: DATA_A }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write2 = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write2.payload) as Record<string, unknown>)["records"], [
+            { win: "win-b", data: DATA_B },
+            { win: "win-c", data: DATA_A },
+        ]);
+        write2.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write2), outcome: "stored", stored: 2 }));
+        assert.equal(settled, true);
+    });
+
+    it("desired override of a recovered row publishes only the desired row across saves", () => {
+        const f = makeTransport();
+        const store = createWorldIntentStore(f.transport, true);
+        store.seed("gen-1");
+        const first = f.lastCall("ReadFloatIntent");
+        f.fireDelay(2000);
+        first.callback(okReply(requestCorrelation(first), [
+            { win: "win-a", data: DATA_A },
+            { win: "ghost", data: DATA_B },
+        ]));
+        // Core already supplied win-a's exact bytes: the differing desire
+        // wins on disk and is report-visible; ghost stays storage-only.
+        assert.equal(store.setDesired([{ win: "win-a", data: DATA_B }], "gen-1"), true);
+        let settled: boolean | null = null;
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write.payload) as Record<string, unknown>)["records"], [
+            { win: "ghost", data: DATA_B },
+            { win: "win-a", data: DATA_B },
+        ]);
+        write.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write), outcome: "stored", stored: 2 }));
+        assert.equal(settled, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a", "ghost"])), [
+            { win: "win-a", data: DATA_B },
+        ]);
+        // Second save: ghost still retained on disk, still not published.
+        assert.equal(store.setDesired([
+            { win: "win-a", data: DATA_B },
+            { win: "win-c", data: DATA_A },
+        ], "gen-1"), true);
+        store.persist((ok) => {
+            settled = ok;
+        });
+        const write2 = f.lastCall("WriteFloatIntent");
+        assert.deepEqual((JSON.parse(write2.payload) as Record<string, unknown>)["records"], [
+            { win: "ghost", data: DATA_B },
+            { win: "win-a", data: DATA_B },
+            { win: "win-c", data: DATA_A },
+        ]);
+        write2.callback(JSON.stringify({ v: 2, correlation_id: requestCorrelation(write2), outcome: "stored", stored: 3 }));
+        assert.equal(settled, true);
+        assert.deepEqual(store.recordsForReport(new Set(["win-a", "win-c", "ghost"])), [
+            { win: "win-a", data: DATA_B },
+            { win: "win-c", data: DATA_A },
+        ]);
+        assert.equal(store.needsWrite(), false);
     });
 
     it("setDesired replaces the whole map; null retains absence, missing rows grant nothing", () => {
