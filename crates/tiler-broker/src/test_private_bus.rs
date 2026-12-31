@@ -461,9 +461,8 @@ fn world_wake_tuples_and_replay_match_the_bound_replies() {
         include_str!("../../../test-fixtures/kde-v4-active/migration/handshake.request.json");
     let generation_reply = json(&call(&actuator_proxy, DISCOVERY_METHOD, handshake));
     let generation = generation_reply["gen"].as_str().expect("bound generation");
-    let settings =
-        include_str!("../../../test-fixtures/kde-v4-active/migration/settings.request.json")
-            .replace("world-eval-0", generation);
+    let settings = include_str!("../../../test-fixtures/kde-v4-active/bytes/settings.json")
+        .replace("world-eval-0", generation);
     assert_eq!(
         json(&call(&actuator_proxy, DISCOVERY_METHOD, &settings))["status"],
         "accepted"

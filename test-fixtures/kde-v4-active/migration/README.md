@@ -14,6 +14,7 @@ KWin inline shortcut transport. The current standalone
 through `startWorldAdapterEntry` and the real `broker_world_eval`, recording
 the command-bearing envelope and its own positional result in a fresh output
 directory. Leave the checked-in historical bytes below unchanged.
+`settings.request.json` carries the old setting names; current tests use `../bytes/settings.json`.
 
 Retained input sequence (mirrors the historical README):
 

@@ -168,8 +168,8 @@ void descriptorTablesMatchNativeContract()
     CHECK(defaults.value(QStringLiteral("bornMaximized")).toString() == QStringLiteral("tile-on-launch"));
     CHECK(defaults.value(QStringLiteral("migrationSourceRefill")).toString()
           == QStringLiteral("last-remaining-workspace"));
-    CHECK(defaults.value(QStringLiteral("switchTarget")).toString() == QStringLiteral("cursor-output"));
-    CHECK(defaults.value(QStringLiteral("freshPlacement")).toString() == QStringLiteral("cursor-output-last-focused"));
+    CHECK(defaults.value(QStringLiteral("switchTarget")).toString() == QStringLiteral("active-output"));
+    CHECK(defaults.value(QStringLiteral("freshPlacement")).toString() == QStringLiteral("active-output-last-focused"));
     CHECK(defaults.value(QStringLiteral("focusFollowsCursor")).metaType().id() == QMetaType::Bool);
     CHECK(defaults.value(QStringLiteral("innerGap")).toInt() == 8);
     CHECK(defaults.value(QStringLiteral("outerGap")).toInt() == 8);
@@ -252,8 +252,8 @@ void tolerantReadersPreserveFallback()
     // KConfig decodes this stored "bogus" text as true; the missing-key
     // false default is covered separately above.
     CHECK(readBool(scriptGroup(), hover) == true);
-    CHECK(readEnumToken(scriptGroup(), findScriptFieldByKey(QStringLiteral("switchTarget"))) == QStringLiteral("cursor-output"));
-    CHECK(readEnumToken(scriptGroup(), findScriptFieldByKey(QStringLiteral("freshPlacement"))) == QStringLiteral("cursor-output-last-focused"));
+    CHECK(readEnumToken(scriptGroup(), findScriptFieldByKey(QStringLiteral("switchTarget"))) == QStringLiteral("active-output"));
+    CHECK(readEnumToken(scriptGroup(), findScriptFieldByKey(QStringLiteral("freshPlacement"))) == QStringLiteral("active-output-last-focused"));
     CHECK(!isBoundedIntRawValid(scriptGroup(), inner));
     {
         KConfigGroup group = scriptGroup();
@@ -551,8 +551,8 @@ void crossTabDraftApplyDefaultsCancelAndExactKeys()
     axis->setCurrentIndex(axisIndex);
     CHECK(target->findData(QStringLiteral("focused-output")) >= 0);
     target->setCurrentIndex(target->findData(QStringLiteral("focused-output")));
-    CHECK(placement->findData(QStringLiteral("cursor-output-cursor-closest")) >= 0);
-    placement->setCurrentIndex(placement->findData(QStringLiteral("cursor-output-cursor-closest")));
+    CHECK(placement->findData(QStringLiteral("active-output-cursor-closest")) >= 0);
+    placement->setCurrentIndex(placement->findData(QStringLiteral("active-output-cursor-closest")));
     hover->setChecked(true);
     inner->setValue(12);
     const double borderTarget = (borderWidth->value() == 7.5) ? 6.5 : 7.5;
@@ -566,7 +566,7 @@ void crossTabDraftApplyDefaultsCancelAndExactKeys()
     CHECK(scriptGroup().readEntry(QStringLiteral("sameAxisMove"), QString()) == QStringLiteral("group-with-neighbor"));
     CHECK(scriptGroup().readEntry(QStringLiteral("switchTarget"), QString()) == QStringLiteral("focused-output"));
     CHECK(scriptGroup().readEntry(QStringLiteral("freshPlacement"), QString())
-          == QStringLiteral("cursor-output-cursor-closest"));
+          == QStringLiteral("active-output-cursor-closest"));
     CHECK(scriptGroup().readEntry(QStringLiteral("focusFollowsCursor"), false) == true);
     CHECK(scriptGroup().readEntry(QStringLiteral("innerGap"), -1) == 12);
     CHECK(!scriptGroup().hasKey(QStringLiteral("outerGap")));
@@ -584,8 +584,8 @@ void crossTabDraftApplyDefaultsCancelAndExactKeys()
     module.defaults();
     CHECK(mode->currentData().toString() == QStringLiteral("per-output-local"));
     CHECK(axis->currentData().toString() == QStringLiteral("group-with-neighbor"));
-    CHECK(target->currentData().toString() == QStringLiteral("cursor-output"));
-    CHECK(placement->currentData().toString() == QStringLiteral("cursor-output-last-focused"));
+    CHECK(target->currentData().toString() == QStringLiteral("active-output"));
+    CHECK(placement->currentData().toString() == QStringLiteral("active-output-last-focused"));
     CHECK(!hover->isChecked());
     CHECK(inner->value() == 8);
     module.save();
@@ -593,9 +593,9 @@ void crossTabDraftApplyDefaultsCancelAndExactKeys()
           == QStringLiteral("per-output-local"));
     CHECK(scriptGroup().readEntry(QStringLiteral("sameAxisMove"), QString())
           == QStringLiteral("group-with-neighbor"));
-    CHECK(scriptGroup().readEntry(QStringLiteral("switchTarget"), QString()) == QStringLiteral("cursor-output"));
+    CHECK(scriptGroup().readEntry(QStringLiteral("switchTarget"), QString()) == QStringLiteral("active-output"));
     CHECK(scriptGroup().readEntry(QStringLiteral("freshPlacement"), QString())
-          == QStringLiteral("cursor-output-last-focused"));
+          == QStringLiteral("active-output-last-focused"));
     CHECK(scriptGroup().readEntry(QStringLiteral("focusFollowsCursor"), true) == false);
     CHECK(scriptGroup().readEntry(QStringLiteral("innerGap"), -1) == 8);
     CHECK(scriptGroup().readEntry(QStringLiteral("anchorFallback"), QString()) == QStringLiteral("no-search"));
@@ -609,12 +609,12 @@ void crossTabDraftApplyDefaultsCancelAndExactKeys()
     CHECK(module.needsSave());
     module.load();
     CHECK(mode->currentData().toString() == QStringLiteral("per-output-local"));
-    CHECK(target->currentData().toString() == QStringLiteral("cursor-output"));
+    CHECK(target->currentData().toString() == QStringLiteral("active-output"));
     CHECK(!hover->isChecked());
     CHECK(inner->value() == 8);
     CHECK(scriptGroup().readEntry(QStringLiteral("workspaceMode"), QString())
           == QStringLiteral("per-output-local"));
-    CHECK(scriptGroup().readEntry(QStringLiteral("switchTarget"), QString()) == QStringLiteral("cursor-output"));
+    CHECK(scriptGroup().readEntry(QStringLiteral("switchTarget"), QString()) == QStringLiteral("active-output"));
     // Cleanup seeded keys for other scenarios.
     {
         KConfigGroup group = scriptGroup();

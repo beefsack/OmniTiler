@@ -514,10 +514,10 @@ fn born_maximized_presets_leave_core_field_unchanged() {
 #[test]
 fn cursor_targeting_schema_v1_missing_fields_default_cursor_off() {
     use tiler_windows::settings::{
-        FRESH_PLACEMENT_CURSOR_MRU, SWITCH_TARGET_CURSOR, validate_settings,
+        FRESH_PLACEMENT_ACTIVE_MRU, SWITCH_TARGET_ACTIVE, validate_settings,
     };
     // Older schema-v1 file without the additive fields: serde
-    // missing-defaults supply cursor-output/MRU plus off/off, schema v1.
+    // missing-defaults supply active-output/MRU plus off/off, schema v1.
     let temp = Temp::new("cursor-targeting-missing");
     std::fs::write(
         temp.file(),
@@ -528,15 +528,15 @@ fn cursor_targeting_schema_v1_missing_fields_default_cursor_off() {
         panic!("old file loads");
     };
     assert_eq!(settings.v, 1);
-    assert_eq!(settings.core.switch_target, SWITCH_TARGET_CURSOR);
+    assert_eq!(settings.core.switch_target, SWITCH_TARGET_ACTIVE);
     assert_eq!(
         settings.core.switch_target_mode(),
-        tiler_core::cursor_targeting::SwitchTarget::Cursor
+        tiler_core::cursor_targeting::SwitchTarget::Active
     );
-    assert_eq!(settings.core.fresh_placement, FRESH_PLACEMENT_CURSOR_MRU);
+    assert_eq!(settings.core.fresh_placement, FRESH_PLACEMENT_ACTIVE_MRU);
     assert_eq!(
         settings.core.fresh_placement_mode(),
-        tiler_core::cursor_targeting::FreshPlacement::CursorOutputMru
+        tiler_core::cursor_targeting::FreshPlacement::ActiveOutputMru
     );
     assert!(!settings.core.focus_follows_cursor);
     assert!(!settings.core.cursor_warp);
@@ -546,7 +546,7 @@ fn cursor_targeting_schema_v1_missing_fields_default_cursor_off() {
 #[test]
 fn cursor_targeting_tokens_round_trip() {
     use tiler_windows::settings::{
-        FRESH_PLACEMENT_CURSOR_CLOSEST, FRESH_PLACEMENT_FOCUSED_MRU, SWITCH_TARGET_FOCUSED,
+        FRESH_PLACEMENT_ACTIVE_CLOSEST, FRESH_PLACEMENT_FOCUSED_MRU, SWITCH_TARGET_FOCUSED,
     };
     let temp = Temp::new("cursor-targeting-roundtrip");
     for (switch, placement, ffc, warp) in [
@@ -557,8 +557,8 @@ fn cursor_targeting_tokens_round_trip() {
             true,
         ),
         (
-            tiler_windows::settings::SWITCH_TARGET_CURSOR,
-            FRESH_PLACEMENT_CURSOR_CLOSEST,
+            tiler_windows::settings::SWITCH_TARGET_ACTIVE,
+            FRESH_PLACEMENT_ACTIVE_CLOSEST,
             false,
             true,
         ),

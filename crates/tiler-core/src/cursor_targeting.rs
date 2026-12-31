@@ -7,14 +7,15 @@
 //! an adapter-preselected output.
 //!
 //! - [`SwitchTarget`]: which output numbered/relative/previous/trailing
-//!   selections act on. Cursor output by default (COSMIC), focused output
-//!   as the i3/sway option.
+//!   selections act on. Active display by default (COSMIC), focused
+//!   window's display as the i3/sway option.
 //! - [`FreshPlacement`]: which output a truly new lifetime admits into and
-//!   which anchor it splits. COSMIC (default: cursor output, split that
-//!   output's last-focused window), Hyprland (cursor output, split the
+//!   which anchor it splits. COSMIC (default: active display, split that
+//!   output's last-focused window), Hyprland (active display, split the
 //!   cursor-closest node per `DwindleAlgorithm::getClosestNode` at pin
-//!   `19fb395d`), or i3/sway (focused output, split its last-focused
-//!   window). Sends keep their explicit contracts and are unaffected.
+//!   `19fb395d`), or i3/sway (focused window's display, split its
+//!   last-focused window). Sends keep their explicit contracts and are
+//!   unaffected.
 //! - Focus-follows-cursor and cursor-warp are the retained behavior
 //!   settings behind the stage-4b coupling policy in
 //!   [`crate::world_cursor`]; the enums here carry targeting only.
@@ -22,23 +23,23 @@
 use crate::directional::{NodeId, OutputId};
 use crate::geometry::Rect;
 
-/// Workspace-switch target: cursor output (default, COSMIC) or the focused
-/// window's output (i3/sway option).
+/// Workspace-switch target: active display (default, COSMIC) or the
+/// focused window's display (i3/sway option).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SwitchTarget {
     /// Resolve selections on the output under the cursor (default).
     #[default]
-    Cursor,
-    /// Resolve selections on the focused window's output.
+    Active,
+    /// Resolve selections on the focused window's display.
     Focused,
 }
 
 impl SwitchTarget {
-    /// Wire token for this value (`cursor-output` / `focused-output`).
+    /// Wire token for this value (`active-output` / `focused-output`).
     #[must_use]
     pub const fn as_wire_str(self) -> &'static str {
         match self {
-            Self::Cursor => "cursor-output",
+            Self::Active => "active-output",
             Self::Focused => "focused-output",
         }
     }
@@ -48,7 +49,7 @@ impl SwitchTarget {
     #[must_use]
     pub fn parse_wire(value: &str) -> Option<Self> {
         match value {
-            "cursor-output" => Some(Self::Cursor),
+            "active-output" => Some(Self::Active),
             "focused-output" => Some(Self::Focused),
             _ => None,
         }
@@ -66,13 +67,13 @@ impl SwitchTarget {
 /// and which anchor it splits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FreshPlacement {
-    /// Cursor output, split that output's last-focused window (default,
+    /// Active display, split that output's last-focused window (default,
     /// COSMIC).
     #[default]
-    CursorOutputMru,
-    /// Cursor output, split the cursor-closest node (Hyprland).
-    CursorOutputCursorClosest,
-    /// Focused output, split its last-focused window (i3/sway).
+    ActiveOutputMru,
+    /// Active display, split the cursor-closest node (Hyprland).
+    ActiveOutputCursorClosest,
+    /// Focused window's display, split its last-focused window (i3/sway).
     FocusedOutputMru,
 }
 
@@ -81,8 +82,8 @@ impl FreshPlacement {
     #[must_use]
     pub const fn as_wire_str(self) -> &'static str {
         match self {
-            Self::CursorOutputMru => "cursor-output-last-focused",
-            Self::CursorOutputCursorClosest => "cursor-output-cursor-closest",
+            Self::ActiveOutputMru => "active-output-last-focused",
+            Self::ActiveOutputCursorClosest => "active-output-cursor-closest",
             Self::FocusedOutputMru => "focused-output-last-focused",
         }
     }
@@ -92,8 +93,8 @@ impl FreshPlacement {
     #[must_use]
     pub fn parse_wire(value: &str) -> Option<Self> {
         match value {
-            "cursor-output-last-focused" => Some(Self::CursorOutputMru),
-            "cursor-output-cursor-closest" => Some(Self::CursorOutputCursorClosest),
+            "active-output-last-focused" => Some(Self::ActiveOutputMru),
+            "active-output-cursor-closest" => Some(Self::ActiveOutputCursorClosest),
             "focused-output-last-focused" => Some(Self::FocusedOutputMru),
             _ => None,
         }
@@ -125,8 +126,9 @@ pub fn output_at_cursor(screens: &[(OutputId, Rect)], cursor: (i32, i32)) -> Opt
 }
 
 /// Resolve one logical output from cursor/focused facts plus a primary-first
-/// output fallback: the cursor output when `use_cursor` and known, else the
-/// focused output, else the first fallback (primary, then first readable).
+/// output fallback: the active display when `use_cursor` and known, else
+/// the focused window's display, else the first fallback (primary, then
+/// first readable).
 /// `None` only when every source is unknown: callers refuse without
 /// inventing focus.
 fn resolve_output(
@@ -180,8 +182,9 @@ pub fn resolve_action_output(
 }
 
 /// Resolve the switch target output for numbered/relative/previous/trailing
-/// selections: cursor output under [`SwitchTarget::Cursor`], focused output
-/// under [`SwitchTarget::Focused`], then primary/first fallback.
+/// selections: active display under [`SwitchTarget::Active`], focused
+/// window's display under [`SwitchTarget::Focused`], then
+/// primary/first fallback.
 #[must_use]
 pub fn resolve_switch_output(
     target: SwitchTarget,
@@ -190,16 +193,17 @@ pub fn resolve_switch_output(
     primary_first: &[OutputId],
 ) -> Option<OutputId> {
     resolve_output(
-        matches!(target, SwitchTarget::Cursor),
+        matches!(target, SwitchTarget::Active),
         cursor_output,
         focused_output,
         primary_first,
     )
 }
 
-/// Resolve the fresh-placement output for a truly new lifetime: cursor
-/// output under the cursor-first placements, focused output under the
-/// i3/sway placement, then primary/first fallback. Never invents focus.
+/// Resolve the fresh-placement output for a truly new lifetime: active
+/// display under the cursor-first placements, focused window's display
+/// under the i3/sway placement, then primary/first fallback. Never
+/// invents focus.
 #[must_use]
 pub fn resolve_fresh_output(
     placement: FreshPlacement,
@@ -260,60 +264,76 @@ mod tests {
 
     #[test]
     fn switch_wire_roundtrips_with_cursor_default() {
-        assert_eq!(SwitchTarget::default(), SwitchTarget::Cursor);
-        assert_eq!(SwitchTarget::Cursor.as_wire_str(), "cursor-output");
+        assert_eq!(SwitchTarget::default(), SwitchTarget::Active);
+        assert_eq!(SwitchTarget::Active.as_wire_str(), "active-output");
         assert_eq!(SwitchTarget::Focused.as_wire_str(), "focused-output");
         assert_eq!(
-            SwitchTarget::parse_wire("cursor-output"),
-            Some(SwitchTarget::Cursor)
+            SwitchTarget::parse_wire("active-output"),
+            Some(SwitchTarget::Active)
         );
         assert_eq!(
             SwitchTarget::parse_wire("focused-output"),
             Some(SwitchTarget::Focused)
         );
-        for invalid in ["", "cursor", "focused", "cursor_output", "CURSOR-OUTPUT"] {
+        for invalid in [
+            "",
+            "cursor",
+            "focused",
+            "cursor_output",
+            "CURSOR-OUTPUT",
+            "cursor-output",
+        ] {
             assert_eq!(SwitchTarget::parse_wire(invalid), None, "{invalid:?}");
         }
-        assert_eq!(SwitchTarget::normalize_wire(None), SwitchTarget::Cursor);
+        assert_eq!(SwitchTarget::normalize_wire(None), SwitchTarget::Active);
         assert_eq!(
             SwitchTarget::normalize_wire(Some("bogus")),
-            SwitchTarget::Cursor
+            SwitchTarget::Active
         );
     }
 
     #[test]
     fn placement_wire_roundtrips_with_cosmic_default() {
-        assert_eq!(FreshPlacement::default(), FreshPlacement::CursorOutputMru);
+        assert_eq!(FreshPlacement::default(), FreshPlacement::ActiveOutputMru);
         assert_eq!(
-            FreshPlacement::CursorOutputMru.as_wire_str(),
-            "cursor-output-last-focused"
+            FreshPlacement::ActiveOutputMru.as_wire_str(),
+            "active-output-last-focused"
         );
         assert_eq!(
-            FreshPlacement::CursorOutputCursorClosest.as_wire_str(),
-            "cursor-output-cursor-closest"
+            FreshPlacement::ActiveOutputCursorClosest.as_wire_str(),
+            "active-output-cursor-closest"
         );
         assert_eq!(
             FreshPlacement::FocusedOutputMru.as_wire_str(),
             "focused-output-last-focused"
         );
         assert_eq!(
-            FreshPlacement::parse_wire("cursor-output-last-focused"),
-            Some(FreshPlacement::CursorOutputMru)
+            FreshPlacement::parse_wire("active-output-last-focused"),
+            Some(FreshPlacement::ActiveOutputMru)
         );
         assert_eq!(
-            FreshPlacement::parse_wire("cursor-output-cursor-closest"),
-            Some(FreshPlacement::CursorOutputCursorClosest)
+            FreshPlacement::parse_wire("active-output-cursor-closest"),
+            Some(FreshPlacement::ActiveOutputCursorClosest)
         );
         assert_eq!(
             FreshPlacement::parse_wire("focused-output-last-focused"),
             Some(FreshPlacement::FocusedOutputMru)
         );
-        for invalid in ["", "cursor", "mru", "hyprland", "cosmic", "i3-sway"] {
+        for invalid in [
+            "",
+            "cursor",
+            "mru",
+            "hyprland",
+            "cosmic",
+            "i3-sway",
+            "cursor-output-last-focused",
+            "cursor-output-cursor-closest",
+        ] {
             assert_eq!(FreshPlacement::parse_wire(invalid), None, "{invalid:?}");
         }
         assert_eq!(
             FreshPlacement::normalize_wire(None),
-            FreshPlacement::CursorOutputMru
+            FreshPlacement::ActiveOutputMru
         );
     }
 
@@ -355,7 +375,7 @@ mod tests {
         // Cursor mode: cursor wins over focused.
         assert_eq!(
             resolve_switch_output(
-                SwitchTarget::Cursor,
+                SwitchTarget::Active,
                 Some(&cursor),
                 Some(&focused),
                 &primary_first
@@ -364,7 +384,7 @@ mod tests {
         );
         // Cursor mode without cursor: focused fallback.
         assert_eq!(
-            resolve_switch_output(SwitchTarget::Cursor, None, Some(&focused), &primary_first),
+            resolve_switch_output(SwitchTarget::Active, None, Some(&focused), &primary_first),
             Some(focused.clone())
         );
         // Focused mode ignores the cursor.
@@ -379,7 +399,7 @@ mod tests {
         );
         // No facts: primary fallback, then first.
         assert_eq!(
-            resolve_switch_output(SwitchTarget::Cursor, None, None, &primary_first),
+            resolve_switch_output(SwitchTarget::Active, None, None, &primary_first),
             Some(output("primary"))
         );
         assert_eq!(
@@ -394,8 +414,8 @@ mod tests {
         let focused = output("focused-out");
         let primary_first = vec![output("primary")];
         for placement in [
-            FreshPlacement::CursorOutputMru,
-            FreshPlacement::CursorOutputCursorClosest,
+            FreshPlacement::ActiveOutputMru,
+            FreshPlacement::ActiveOutputCursorClosest,
         ] {
             assert_eq!(
                 resolve_fresh_output(placement, Some(&cursor), Some(&focused), &primary_first),

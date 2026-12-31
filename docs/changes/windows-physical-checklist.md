@@ -106,7 +106,7 @@ S6 is BLOCKED until all names are verified and no unrelated windows share their 
   - Result: UNRUN - record PASS/FAIL + which window (w2 or w3) actually received focus.
 - D2 is **optional**, not a complete P0 dual-output matrix. Run in order below if convenient; omit sleep/wake, hotplug, Explorer restart, owner loss, scope-mode permutations and third-output discrimination from this short session.
 - D2a cursor-first placement recheck (backlog P0 dual-output remainder).
-  - Setup: after D1, leave w1 focused on O1 by clicking it; use T2 on O2 to prepare the command below, leave the cursor on O2 while w1 remains the last focused managed window. New-window placement must be COSMIC cursor-output/last-focused mode.
+  - Setup: after D1, leave w1 focused on O1 by clicking it; use T2 on O2 to prepare the command below, leave the cursor on O2 while w1 remains the last focused managed window. New-window placement must be "Active display, last-focused window" mode.
   - Keys: T2 `Send-Fixture '{"v":1,"request_id":"spawn-d2","op":"spawn","windows":[{"id":"w4"}]}'`; wait for admission.
   - Expected: newcomer w4 admits on O2 (cursor-first default).
   - Capture: T3 admission rows plus visible placement; afterwards close only w4 with `Send-Fixture '{"v":1,"request_id":"close-d2","op":"close","ids":["w4"]}'` to restore the D1 layout.

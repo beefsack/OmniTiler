@@ -285,8 +285,8 @@ describe("isolated dev settings source", () => {
             const live = createWorldSettingsLive();
             const pairs = live.snapshotConnectionValues();
             assert.deepEqual(new Map(pairs).get("focusFollowsCursor"), false);
-            assert.deepEqual(new Map(pairs).get("switchTarget"), "cursor-output");
-            assert.deepEqual(new Map(pairs).get("freshPlacement"), "cursor-output-last-focused");
+            assert.deepEqual(new Map(pairs).get("switchTarget"), "active-output");
+            assert.deepEqual(new Map(pairs).get("freshPlacement"), "active-output-last-focused");
             assert.ok(readKeys.includes("focusFollowsCursor"));
             assert.ok(readKeys.includes("switchTarget"));
             assert.ok(readKeys.includes("freshPlacement"));

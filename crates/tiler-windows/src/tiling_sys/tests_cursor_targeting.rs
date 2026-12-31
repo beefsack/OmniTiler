@@ -281,8 +281,8 @@ fn capture_projects_cursor_targeting_fields() {
     plain.ensure_device("DEV-B");
     let inputs = plain.inputs();
     let captured = capture_world(&inputs, Some(&observed), &[], &areas(), 101);
-    assert_eq!(captured.switch_target, SwitchTarget::Cursor);
-    assert_eq!(captured.fresh_placement, FreshPlacement::CursorOutputMru);
+    assert_eq!(captured.switch_target, SwitchTarget::Active);
+    assert_eq!(captured.fresh_placement, FreshPlacement::ActiveOutputMru);
     assert!(!captured.focus_follows_cursor);
     assert!(!captured.cursor_warp);
     assert_eq!(captured.cursor, None);
@@ -296,7 +296,7 @@ fn sequencer_envelopes_cursor_targeting_fields() {
     state.ensure_device("DEV-B");
     state.settings_live = Some(live_settings(
         "focused-output",
-        "cursor-output-cursor-closest",
+        "active-output-cursor-closest",
         true,
         false,
     ));
@@ -312,7 +312,7 @@ fn sequencer_envelopes_cursor_targeting_fields() {
     assert_eq!(captured.switch_target, SwitchTarget::Focused);
     assert_eq!(
         captured.fresh_placement,
-        FreshPlacement::CursorOutputCursorClosest
+        FreshPlacement::ActiveOutputCursorClosest
     );
     assert!(captured.focus_follows_cursor);
     assert!(!captured.cursor_warp);
@@ -326,8 +326,8 @@ fn production_select_resolves_cursor_output_under_disagreement() {
     // DEV-B (cursor policy), never the focused output.
     let (mut state, dir, store, observed) = seeded_disagreement(
         "cursor-disagreement",
-        "cursor-output",
-        "cursor-output-last-focused",
+        "active-output",
+        "active-output-last-focused",
         Some((1000, 300)),
     );
     let me = route_me();
@@ -372,7 +372,7 @@ fn production_select_resolves_focused_output_when_configured() {
     let (mut state, dir, store, observed) = seeded_disagreement(
         "focused-disagreement",
         "focused-output",
-        "cursor-output-last-focused",
+        "active-output-last-focused",
         Some((100, 300)),
     );
     let me = route_me();
@@ -416,8 +416,8 @@ fn production_sends_use_focused_source_output_despite_cursor() {
     // so numbered and relative sends resolve on the mover's output.
     let (mut state, dir, store, observed) = seeded_disagreement(
         "sends-disagreement",
-        "cursor-output",
-        "cursor-output-last-focused",
+        "active-output",
+        "active-output-last-focused",
         Some((1000, 300)),
     );
     let me = route_me();
@@ -507,8 +507,8 @@ fn explicit_output_select_stays_screen_specific() {
     // the cursor on DEV-A never diverts a DEV-B selection.
     let (mut state, dir, store, observed) = seeded_disagreement(
         "explicit-screen",
-        "cursor-output",
-        "cursor-output-last-focused",
+        "active-output",
+        "active-output-last-focused",
         Some((100, 300)),
     );
     let me = route_me();
@@ -549,8 +549,8 @@ fn gaming_lane_reports_no_cursor() {
     // cursor reads back as unknown instead of steering policy under the game.
     let (mut state, dir, store, observed) = seeded_disagreement(
         "gaming-guard",
-        "cursor-output",
-        "cursor-output-last-focused",
+        "active-output",
+        "active-output-last-focused",
         Some((1000, 300)),
     );
     assert_eq!(state.world.engine().last_cursor(), Some((1000, 300)));

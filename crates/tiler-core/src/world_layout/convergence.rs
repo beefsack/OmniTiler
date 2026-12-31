@@ -372,7 +372,7 @@ impl WorldLayout {
         self.merge_hidden_tiled_hints_for(&mut hints_all, candidate.leaves.keys());
         let mut evolving = original_focus_leaf.clone();
         let mut new_counter = self.admission_seq_next;
-        let hypr = config.fresh_placement == FreshPlacement::CursorOutputCursorClosest;
+        let hypr = config.fresh_placement == FreshPlacement::ActiveOutputCursorClosest;
         let mut automatic_fixed = std::mem::take(&mut candidate.automatic_fixed);
         let mut fixed_tile_override = std::mem::take(&mut candidate.fixed_tile_override);
         let mut capacity_floats = std::mem::take(&mut candidate.capacity_floats);

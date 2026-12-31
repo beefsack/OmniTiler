@@ -2617,8 +2617,8 @@ describe("extension enable/disable sequencing", () => {
             "admission-born-maximized": "tile-on-launch",
             "admission-fixed-size": "both-axes-fixed",
             "migration-refill": "last-remaining-workspace",
-            "output-switch-target": "cursor-output",
-            "output-fresh-placement": "cursor-output-last-focused",
+            "output-switch-target": "active-output",
+            "output-fresh-placement": "active-output-last-focused",
         };
         const baseSettings = shortcutSettings();
         const handlers = new Map<number, { readonly signal: string; readonly callback: () => void }>();
@@ -4478,8 +4478,8 @@ describe("extension enable/disable sequencing", () => {
             ["admission-born-maximized", "tile-on-launch"],
             ["admission-fixed-size", "both-axes-fixed"],
             ["migration-refill", "last-remaining-workspace"],
-            ["output-switch-target", "cursor-output"],
-            ["output-fresh-placement", "cursor-output-last-focused"],
+            ["output-switch-target", "active-output"],
+            ["output-fresh-placement", "active-output-last-focused"],
         ]);
         const baseSettings = shortcutSettings();
         const handlers = new Map<number, { readonly signal: string; readonly callback: () => void }>();

@@ -1782,7 +1782,7 @@ fn focus_follows_enable_transition_seeds_without_entry() {
 fn point_only_cursor_routes_switch_and_fresh_placement() {
     // Display routing reads the point alone: a hitless point on out-b
     // routes a numbered switch to out-b and homes a newcomer there
-    // under the default cursor-output placement, with FFC off.
+    // under the default active-output placement, with FFC off.
     let mut engine = cross_rig();
     let before_b = engine.logical_view("out-b").expect("out-b view");
     let switched = accepted(

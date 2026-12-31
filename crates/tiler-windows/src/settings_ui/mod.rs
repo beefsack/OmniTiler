@@ -115,12 +115,12 @@ pub const ID_GAMING_OPEN_APP: u32 = 147;
 pub const ID_GAMING_RECHECK: u32 = 148;
 pub const ID_TABS: u32 = 150;
 pub const ID_TAB_BADGE: u32 = 151;
-/// Stage 2c cursor-first targeting radios: workspace-switch target pair.
-pub const ID_SWITCH_CURSOR: u32 = 157;
+/// Stage 2c active-first targeting radios: workspace-switch target pair.
+pub const ID_SWITCH_ACTIVE: u32 = 157;
 pub const ID_SWITCH_FOCUSED: u32 = 158;
 /// Stage 2c fresh-window placement radios.
-pub const ID_PLACE_CURSOR_MRU: u32 = 159;
-pub const ID_PLACE_CURSOR_CLOSEST: u32 = 160;
+pub const ID_PLACE_ACTIVE_MRU: u32 = 159;
+pub const ID_PLACE_ACTIVE_CLOSEST: u32 = 160;
 pub const ID_PLACE_FOCUSED_MRU: u32 = 161;
 /// Stage 4b cursor coupling checkboxes: hover focus plus cross-output
 /// warp. Same output-targeting group, switch row.
@@ -435,10 +435,10 @@ fn on_command(app: &mut App, id: u32, notify: u32) -> bool {
         | ID_FIXED_SIZE_EITHER
         | ID_MIGRATION_REFILL_LAST
         | ID_MIGRATION_REFILL_MRU
-        | ID_SWITCH_CURSOR
+        | ID_SWITCH_ACTIVE
         | ID_SWITCH_FOCUSED
-        | ID_PLACE_CURSOR_MRU
-        | ID_PLACE_CURSOR_CLOSEST
+        | ID_PLACE_ACTIVE_MRU
+        | ID_PLACE_ACTIVE_CLOSEST
         | ID_PLACE_FOCUSED_MRU
         | ID_WORKSPACE_MODE_LOCAL
         | ID_WORKSPACE_MODE_GLOBAL
@@ -714,7 +714,7 @@ pub fn cmd_settings() -> Result<String, DynError> {
             | ID_FIXED_SIZE_EITHER
             | ID_MIGRATION_REFILL_MRU
             | ID_SWITCH_FOCUSED
-            | ID_PLACE_CURSOR_CLOSEST
+            | ID_PLACE_ACTIVE_CLOSEST
             | ID_PLACE_FOCUSED_MRU
             | ID_WORKSPACE_MODE_GLOBAL
             | ID_WORKSPACE_MODE_SHARED => {

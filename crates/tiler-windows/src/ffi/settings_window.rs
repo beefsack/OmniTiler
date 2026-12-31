@@ -499,10 +499,10 @@ impl SettingsWindow {
                 crate::settings_ui::ID_FIXED_SIZE_EITHER,
                 crate::settings_ui::ID_MIGRATION_REFILL_LAST,
                 crate::settings_ui::ID_MIGRATION_REFILL_MRU,
-                crate::settings_ui::ID_SWITCH_CURSOR,
+                crate::settings_ui::ID_SWITCH_ACTIVE,
                 crate::settings_ui::ID_SWITCH_FOCUSED,
-                crate::settings_ui::ID_PLACE_CURSOR_MRU,
-                crate::settings_ui::ID_PLACE_CURSOR_CLOSEST,
+                crate::settings_ui::ID_PLACE_ACTIVE_MRU,
+                crate::settings_ui::ID_PLACE_ACTIVE_CLOSEST,
                 crate::settings_ui::ID_PLACE_FOCUSED_MRU,
             ]
             .iter()

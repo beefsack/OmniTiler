@@ -336,7 +336,7 @@ impl WorldLayout {
         );
         let mut adomain = original_focus_domain.clone();
         let mut aleaf = original_focus_leaf.clone();
-        let hypr = self.config.fresh_placement == FreshPlacement::CursorOutputCursorClosest;
+        let hypr = self.config.fresh_placement == FreshPlacement::ActiveOutputCursorClosest;
         for entry in observed {
             let id = &entry.window;
             if entry.floating || is_present_in(&candidate.source, &candidate.target, id) {

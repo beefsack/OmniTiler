@@ -44,11 +44,11 @@
       <summary>Migration source refill</summary>
     </key>
     <key name="output-switch-target" type="s">
-      <default>'cursor-output'</default>
+      <default>'active-output'</default>
       <summary>Workspace-switch target</summary>
     </key>
     <key name="output-fresh-placement" type="s">
-      <default>'cursor-output-last-focused'</default>
+      <default>'active-output-last-focused'</default>
       <summary>New-window placement</summary>
     </key>
     <key name="cursor-warp" type="b">

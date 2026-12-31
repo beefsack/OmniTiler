@@ -556,10 +556,10 @@ mod tests {
         ("admission.fixed-size", "both-axes-fixed", "Enum"),
         ("admission.born-maximized", "tile-on-launch", "Enum"),
         ("migration.refill", "last-remaining-workspace", "Enum"),
-        ("output.switch-target", "cursor-output", "Enum"),
+        ("output.switch-target", "active-output", "Enum"),
         (
             "output.fresh-placement",
-            "cursor-output-last-focused",
+            "active-output-last-focused",
             "Enum",
         ),
         ("output.focus-follows-cursor", "false", "Bool"),
@@ -598,12 +598,12 @@ mod tests {
             "migration.refill",
             &["last-remaining-workspace", "most-recently-used-workspace"],
         ),
-        ("output.switch-target", &["cursor-output", "focused-output"]),
+        ("output.switch-target", &["active-output", "focused-output"]),
         (
             "output.fresh-placement",
             &[
-                "cursor-output-last-focused",
-                "cursor-output-cursor-closest",
+                "active-output-last-focused",
+                "active-output-cursor-closest",
                 "focused-output-last-focused",
             ],
         ),

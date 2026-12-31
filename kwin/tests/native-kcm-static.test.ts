@@ -39,8 +39,8 @@ const SCRIPT_SETTINGS = {
     fixedSizePredicate: { type: "Enum", defaultValue: "both-axes-fixed" },
     bornMaximized: { type: "Enum", defaultValue: "tile-on-launch" },
     migrationSourceRefill: { type: "Enum", defaultValue: "last-remaining-workspace" },
-    switchTarget: { type: "Enum", defaultValue: "cursor-output" },
-    freshPlacement: { type: "Enum", defaultValue: "cursor-output-last-focused" },
+    switchTarget: { type: "Enum", defaultValue: "active-output" },
+    freshPlacement: { type: "Enum", defaultValue: "active-output-last-focused" },
     focusFollowsCursor: { type: "Bool", defaultValue: "false" },
     innerGap: { type: "Int", defaultValue: "8" },
     outerGap: { type: "Int", defaultValue: "8" },
@@ -95,7 +95,7 @@ describe("native KCM static contract", () => {
         // focused adapter: defaults, bounds, tokens and enum rows derive
         // from there, while the module keeps persistence and staging.
         assert.match(descriptors, /"focused-output"/);
-        assert.match(descriptors, /"cursor-output-cursor-closest"/);
+        assert.match(descriptors, /"active-output-cursor-closest"/);
     });
 
     it("keeps the native appearance descriptor defaults and bounds", () => {

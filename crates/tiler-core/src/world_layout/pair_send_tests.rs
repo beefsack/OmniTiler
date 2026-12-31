@@ -568,7 +568,7 @@ fn legacy_seed_default_config_and_seed_failed_mapping() {
     // must still use legacy Session::new defaults (fixed_size_admission=false, BothAxes).
     layout.set_fixed_size_admission(true);
     layout.set_fixed_size_predicate(FixedSizePredicate::EitherAxis);
-    layout.set_fresh_placement(FreshPlacement::CursorOutputCursorClosest);
+    layout.set_fresh_placement(FreshPlacement::ActiveOutputCursorClosest);
     layout.set_fresh_cursor(Some((10, 10)));
 
     let mut w1_obs = eng("w1", &source);

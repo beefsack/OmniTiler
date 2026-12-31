@@ -922,14 +922,14 @@ impl WorldEngine {
     }
 
     /// Retained cursor-first switch target from the latest accepted
-    /// report (cursor-output default).
+    /// report (active-output default).
     #[must_use]
     pub fn switch_target(&self) -> crate::cursor_targeting::SwitchTarget {
         self.connection.switch_target_setting()
     }
 
     /// Retained fresh-window placement from the latest accepted report
-    /// (cursor-output/last-focused default).
+    /// (active-output/last-focused default).
     #[must_use]
     pub fn fresh_placement(&self) -> crate::cursor_targeting::FreshPlacement {
         self.connection.fresh_placement_setting()

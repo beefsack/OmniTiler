@@ -272,10 +272,11 @@ fn private_bus_sanitized_summary_is_read_only_and_same_uid() {
         serde_json::json!({"schema_version":1,"outputs":[],"windows":[]})
     );
 
-    let settings =
-        include_str!("../../../../test-fixtures/kde-v4-active/migration/settings.request.json")
-            .replace("world-eval-0", generation);
-    let _ = call_intent(&owner_proxy, DISCOVERY_METHOD, &settings);
+    let settings = include_str!("../../../../test-fixtures/kde-v4-active/bytes/settings.json")
+        .replace("world-eval-0", generation);
+    let settings_reply: serde_json::Value =
+        serde_json::from_str(&call_intent(&owner_proxy, DISCOVERY_METHOD, &settings)).unwrap();
+    assert_eq!(settings_reply["status"], "accepted", "{settings_reply}");
     let seed = include_str!(
         "../../../../test-fixtures/kde-v4-active/migration/capture-seed-1.envelope.json"
     )

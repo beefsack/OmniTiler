@@ -142,7 +142,7 @@ pub fn validate_settings(settings: &Settings) -> Result<(), SettingsError> {
         .is_none()
     {
         return Err(SettingsError::Invalid(
-            "core.switch_target needs cursor-output|focused-output".to_owned(),
+            "core.switch_target needs active-output|focused-output".to_owned(),
         ));
     }
     // Stage 2c: exact fresh-placement tokens only; unknown values refuse.
@@ -150,7 +150,7 @@ pub fn validate_settings(settings: &Settings) -> Result<(), SettingsError> {
         .is_none()
     {
         return Err(SettingsError::Invalid(
-            "core.fresh_placement needs cursor-output-last-focused|cursor-output-cursor-closest|focused-output-last-focused"
+            "core.fresh_placement needs active-output-last-focused|active-output-cursor-closest|focused-output-last-focused"
                 .to_owned(),
         ));
     }

@@ -124,7 +124,7 @@ fn anon_facts(
 
 fn parse_switch(token: &str) -> SwitchTarget {
     match token {
-        "cursor-output" => SwitchTarget::Cursor,
+        "active-output" => SwitchTarget::Active,
         "focused-output" => SwitchTarget::Focused,
         other => panic!("unknown switch_target {other:?}"),
     }
@@ -132,8 +132,8 @@ fn parse_switch(token: &str) -> SwitchTarget {
 
 fn parse_placement(token: &str) -> FreshPlacement {
     match token {
-        "cursor-output-last-focused" => FreshPlacement::CursorOutputMru,
-        "cursor-output-cursor-closest" => FreshPlacement::CursorOutputCursorClosest,
+        "active-output-last-focused" => FreshPlacement::ActiveOutputMru,
+        "active-output-cursor-closest" => FreshPlacement::ActiveOutputCursorClosest,
         "focused-output-last-focused" => FreshPlacement::FocusedOutputMru,
         other => panic!("unknown fresh_placement {other:?}"),
     }

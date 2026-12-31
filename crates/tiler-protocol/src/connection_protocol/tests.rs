@@ -1019,7 +1019,7 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
 
     // Same revision with a fitting snapshot must still be accepted, not revision-reused.
     let fit_req = format!(
-        "{{\"type\":\"settings\",\"v\":4,\"adapter\":\"a\",\"gen\":\"{generation}\",\"req\":\"s0-fit\",\"rev\":\"0\",\"values\":{{\"gap\":8,\"outer\":8,\"defaultTiled\":true,\"mode\":\"shared\",\"sameAxis\":\"group-with-neighbor\",\"bornMaximized\":\"tile-on-launch\",\"predicate\":\"both-axes-fixed\",\"refill\":\"last-remaining-workspace\",\"switchTarget\":\"cursor-output\",\"freshPlacement\":\"cursor-output-last-focused\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\"borderEnabled\":false,\"underlayEnabled\":false,\"borderWidth\":2,\"borderGap\":0,\"borderRadius\":0,\"underlayExtension\":0}}}}"
+        "{{\"type\":\"settings\",\"v\":4,\"adapter\":\"a\",\"gen\":\"{generation}\",\"req\":\"s0-fit\",\"rev\":\"0\",\"values\":{{\"gap\":8,\"outer\":8,\"defaultTiled\":true,\"mode\":\"shared\",\"sameAxis\":\"group-with-neighbor\",\"bornMaximized\":\"tile-on-launch\",\"predicate\":\"both-axes-fixed\",\"refill\":\"last-remaining-workspace\",\"switchTarget\":\"active-output\",\"freshPlacement\":\"active-output-last-focused\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\"borderEnabled\":false,\"underlayEnabled\":false,\"borderWidth\":2,\"borderGap\":0,\"borderRadius\":0,\"underlayExtension\":0}}}}"
     );
     let fit_reply: serde_json::Value = serde_json::from_str(
         &route_connection_request(&mut engine, &fit_req).expect("fitting rev 0 routes"),
@@ -1039,7 +1039,7 @@ fn route_connection_request_bounded_refuses_overflow_without_consuming_revision(
 fn routed_settings_preserve_duplicate_app_rules_keys_for_core_diagnosis() {
     // Every valid sibling field at a changed value, so a committed sibling
     // is observable in the engine's effective settings after the route.
-    let siblings = "\"gap\":9,\"outer\":8,\"defaultTiled\":true,\"mode\":\"shared\",\"sameAxis\":\"group-with-neighbor\",\"bornMaximized\":\"tile-on-launch\",\"predicate\":\"both-axes-fixed\",\"refill\":\"last-remaining-workspace\",\"switchTarget\":\"cursor-output\",\"freshPlacement\":\"cursor-output-last-focused\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\"borderEnabled\":false,\"underlayEnabled\":false,\"borderWidth\":2,\"borderGap\":0,\"borderRadius\":0,\"underlayExtension\":0";
+    let siblings = "\"gap\":9,\"outer\":8,\"defaultTiled\":true,\"mode\":\"shared\",\"sameAxis\":\"group-with-neighbor\",\"bornMaximized\":\"tile-on-launch\",\"predicate\":\"both-axes-fixed\",\"refill\":\"last-remaining-workspace\",\"switchTarget\":\"active-output\",\"freshPlacement\":\"active-output-last-focused\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\"borderEnabled\":false,\"underlayEnabled\":false,\"borderWidth\":2,\"borderGap\":0,\"borderRadius\":0,\"underlayExtension\":0";
     let cases = [
         (
             "duplicate rule field",

@@ -1681,7 +1681,7 @@ fn try_handle_settings_error_leaves_state_readiness_and_layout_knobs_untouched()
     );
     assert_eq!(
         engine.settings().fresh_placement,
-        crate::cursor_targeting::FreshPlacement::CursorOutputMru
+        crate::cursor_targeting::FreshPlacement::ActiveOutputMru
     );
 
     let fit0 = SettingsRequest {
@@ -1733,7 +1733,7 @@ fn try_handle_settings_error_leaves_state_readiness_and_layout_knobs_untouched()
     );
     assert_eq!(
         engine.settings().fresh_placement,
-        crate::cursor_targeting::FreshPlacement::CursorOutputMru
+        crate::cursor_targeting::FreshPlacement::ActiveOutputMru
     );
 
     let reply1 = engine

@@ -473,31 +473,31 @@ pub const MIGRATION_REFILL_OPTIONS: [EnumOption; 2] = [
 
 pub const SWITCH_TARGET_OPTIONS: [EnumOption; 2] = [
     EnumOption {
-        token: SwitchTarget::Cursor.as_wire_str(),
-        label: "Cursor output",
+        token: SwitchTarget::Active.as_wire_str(),
+        label: "Active display",
         tip: "COSMIC",
     },
     EnumOption {
         token: SwitchTarget::Focused.as_wire_str(),
-        label: "Focused output",
+        label: "Focused window's display",
         tip: "i3, sway",
     },
 ];
 
 pub const FRESH_PLACEMENT_OPTIONS: [EnumOption; 3] = [
     EnumOption {
-        token: FreshPlacement::CursorOutputMru.as_wire_str(),
-        label: "Cursor output, last-focused window",
+        token: FreshPlacement::ActiveOutputMru.as_wire_str(),
+        label: "Active display, last-focused window",
         tip: "COSMIC",
     },
     EnumOption {
-        token: FreshPlacement::CursorOutputCursorClosest.as_wire_str(),
-        label: "Cursor output, cursor-closest window",
+        token: FreshPlacement::ActiveOutputCursorClosest.as_wire_str(),
+        label: "Active display, window closest to cursor",
         tip: "Hyprland",
     },
     EnumOption {
         token: FreshPlacement::FocusedOutputMru.as_wire_str(),
-        label: "Focused output, last-focused window",
+        label: "Focused window's display, last-focused window",
         tip: "i3, sway",
     },
 ];
@@ -658,9 +658,9 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         id: FIELD_SWITCH_TARGET,
         section: SECTION_OUTPUT_TARGETING,
         label: "Workspace-switch target",
-        help: "Which output numbered, relative, previous and trailing selections act on: the cursor output or the focused window's output.",
+        help: "Which output numbered, relative, previous and trailing selections act on: the active display or the focused window's display.",
         field_type: FieldType::Enum,
-        default: SettingValue::Text(SwitchTarget::Cursor.as_wire_str()),
+        default: SettingValue::Text(SwitchTarget::Active.as_wire_str()),
         min_int: None,
         max_int: None,
         min_float: None,
@@ -674,9 +674,9 @@ pub const ALL_FIELDS: &[FieldDef] = &[
         id: FIELD_FRESH_PLACEMENT,
         section: SECTION_OUTPUT_TARGETING,
         label: "New-window placement",
-        help: "Which output a newly opened window admits into and which anchor it splits: cursor output with its last-focused window, cursor output with the cursor-closest window, or focused output with its last-focused window.",
+        help: "Which output a newly opened window admits into and which anchor it splits: active display with its last-focused window, active display with the window closest to the cursor, or focused window's display with its last-focused window.",
         field_type: FieldType::Enum,
-        default: SettingValue::Text(FreshPlacement::CursorOutputMru.as_wire_str()),
+        default: SettingValue::Text(FreshPlacement::ActiveOutputMru.as_wire_str()),
         min_int: None,
         max_int: None,
         min_float: None,

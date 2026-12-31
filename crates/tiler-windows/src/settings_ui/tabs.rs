@@ -31,9 +31,9 @@ use super::{
     ID_GAMING_OPEN_APP, ID_GAMING_OPEN_GAMEBAR, ID_GAMING_OPEN_XBOX, ID_GAMING_RECHECK,
     ID_INNER_GAP, ID_KEYBOARD_TAKEOVER, ID_LOCK_WARNING, ID_MIGRATION_REFILL_LAST,
     ID_MIGRATION_REFILL_MRU, ID_MOUSE_SNAP, ID_OUTER_GAP, ID_PAGER_HIGHLIGHT_COLOR,
-    ID_PAGER_HIGHLIGHT_THEME, ID_PLACE_CURSOR_CLOSEST, ID_PLACE_CURSOR_MRU, ID_PLACE_FOCUSED_MRU,
+    ID_PAGER_HIGHLIGHT_THEME, ID_PLACE_ACTIVE_CLOSEST, ID_PLACE_ACTIVE_MRU, ID_PLACE_FOCUSED_MRU,
     ID_PRESET_AUTHENTIC, ID_PRESET_COMPATIBLE, ID_PRESET_EXPLAIN, ID_REBIND_NOTE, ID_REVERT,
-    ID_SAME_AXIS_GROUP, ID_SAME_AXIS_SWAP, ID_SNAP_MEANING, ID_STATUS, ID_SWITCH_CURSOR,
+    ID_SAME_AXIS_GROUP, ID_SAME_AXIS_SWAP, ID_SNAP_MEANING, ID_STATUS, ID_SWITCH_ACTIVE,
     ID_SWITCH_FOCUSED, ID_TASKBAR_PAGER, ID_UNDERLAY_COLOR, ID_UNDERLAY_ENABLED,
     ID_UNDERLAY_EXTENSION, ID_WORKSPACE_MODE_GLOBAL, ID_WORKSPACE_MODE_LOCAL,
     ID_WORKSPACE_MODE_SHARED,
@@ -200,10 +200,10 @@ pub const fn control_field(id: u32) -> Option<&'static str> {
         ID_BORN_MAX_TILE | ID_BORN_MAX_OVERLAY => Some("admission.born-maximized"),
         ID_FIXED_SIZE_BOTH | ID_FIXED_SIZE_EITHER => Some("admission.fixed-size"),
         ID_MIGRATION_REFILL_LAST | ID_MIGRATION_REFILL_MRU => Some("migration.refill"),
-        ID_SWITCH_CURSOR | ID_SWITCH_FOCUSED => Some("output.switch-target"),
+        ID_SWITCH_ACTIVE | ID_SWITCH_FOCUSED => Some("output.switch-target"),
         ID_FOCUS_FOLLOWS => Some("output.focus-follows-cursor"),
         ID_CURSOR_WARP => Some("output.cursor-warp"),
-        ID_PLACE_CURSOR_MRU | ID_PLACE_CURSOR_CLOSEST | ID_PLACE_FOCUSED_MRU => {
+        ID_PLACE_ACTIVE_MRU | ID_PLACE_ACTIVE_CLOSEST | ID_PLACE_FOCUSED_MRU => {
             Some("output.fresh-placement")
         }
         ID_BORDER_ENABLED => Some("border.enabled"),
@@ -281,13 +281,13 @@ pub const fn control_rect(id: u32) -> Option<(i32, i32, i32, i32)> {
         // fresh-placement triple, one groupbox, two rows. Stage 4b adds
         // the hover-focus plus cross-output warp checkboxes on the
         // switch row.
-        ID_SWITCH_CURSOR => Some((28, 466, 150, 24)),
+        ID_SWITCH_ACTIVE => Some((28, 466, 150, 24)),
         ID_SWITCH_FOCUSED => Some((188, 466, 170, 24)),
         ID_FOCUS_FOLLOWS => Some((368, 466, 220, 24)),
         ID_CURSOR_WARP => Some((598, 466, 250, 24)),
-        ID_PLACE_CURSOR_MRU => Some((28, 490, 258, 24)),
-        ID_PLACE_CURSOR_CLOSEST => Some((296, 490, 286, 24)),
-        ID_PLACE_FOCUSED_MRU => Some((592, 490, 270, 24)),
+        ID_PLACE_ACTIVE_MRU => Some((28, 490, 250, 24)),
+        ID_PLACE_ACTIVE_CLOSEST => Some((286, 490, 280, 24)),
+        ID_PLACE_FOCUSED_MRU => Some((574, 490, 320, 24)),
         // Appearance: border block (left) plus underlay block (right).
         ID_BORDER_ENABLED => Some((28, 66, 200, 20)),
         ID_BORDER_THEME => Some((28, 88, 290, 20)),
@@ -383,10 +383,10 @@ pub const fn control_class(id: u32) -> Option<&'static str> {
         | ID_FIXED_SIZE_EITHER
         | ID_MIGRATION_REFILL_LAST
         | ID_MIGRATION_REFILL_MRU
-        | ID_SWITCH_CURSOR
+        | ID_SWITCH_ACTIVE
         | ID_SWITCH_FOCUSED
-        | ID_PLACE_CURSOR_MRU
-        | ID_PLACE_CURSOR_CLOSEST
+        | ID_PLACE_ACTIVE_MRU
+        | ID_PLACE_ACTIVE_CLOSEST
         | ID_PLACE_FOCUSED_MRU
         | ID_WORKSPACE_MODE_LOCAL
         | ID_WORKSPACE_MODE_GLOBAL
@@ -643,15 +643,15 @@ pub fn control_text(id: u32) -> String {
                     | ID_BORN_MAX_TILE
                     | ID_FIXED_SIZE_BOTH
                     | ID_MIGRATION_REFILL_LAST
-                    | ID_SWITCH_CURSOR
-                    | ID_PLACE_CURSOR_MRU
+                    | ID_SWITCH_ACTIVE
+                    | ID_PLACE_ACTIVE_MRU
                     | ID_WORKSPACE_MODE_LOCAL => 0,
                     ID_SAME_AXIS_SWAP
                     | ID_BORN_MAX_OVERLAY
                     | ID_FIXED_SIZE_EITHER
                     | ID_MIGRATION_REFILL_MRU
                     | ID_SWITCH_FOCUSED
-                    | ID_PLACE_CURSOR_CLOSEST
+                    | ID_PLACE_ACTIVE_CLOSEST
                     | ID_WORKSPACE_MODE_GLOBAL => 1,
                     ID_PLACE_FOCUSED_MRU | ID_WORKSPACE_MODE_SHARED => 2,
                     _ => return String::new(),
@@ -988,8 +988,8 @@ pub const fn is_radio_first(id: u32) -> bool {
             | ID_BORN_MAX_TILE
             | ID_FIXED_SIZE_BOTH
             | ID_MIGRATION_REFILL_LAST
-            | ID_SWITCH_CURSOR
-            | ID_PLACE_CURSOR_MRU
+            | ID_SWITCH_ACTIVE
+            | ID_PLACE_ACTIVE_MRU
     )
 }
 
@@ -1107,12 +1107,12 @@ pub const ALL_CONTROL_IDS: &[u32] = &[
     ID_FIXED_SIZE_EITHER,
     ID_MIGRATION_REFILL_LAST,
     ID_MIGRATION_REFILL_MRU,
-    ID_SWITCH_CURSOR,
+    ID_SWITCH_ACTIVE,
     ID_SWITCH_FOCUSED,
     ID_FOCUS_FOLLOWS,
     ID_CURSOR_WARP,
-    ID_PLACE_CURSOR_MRU,
-    ID_PLACE_CURSOR_CLOSEST,
+    ID_PLACE_ACTIVE_MRU,
+    ID_PLACE_ACTIVE_CLOSEST,
     ID_PLACE_FOCUSED_MRU,
     ID_WORKSPACE_MODE_LOCAL,
     ID_WORKSPACE_MODE_GLOBAL,

@@ -577,11 +577,11 @@ mod tests {
         assert!(schema.contains("<max>64</max>"));
         assert!(schema.contains("<default>group-with-neighbor</default>"));
         assert!(schema.contains("<default>true</default>"));
-        assert!(schema.contains("<default>cursor-output</default>"));
-        assert!(schema.contains("<default>cursor-output-last-focused</default>"));
+        assert!(schema.contains("<default>active-output</default>"));
+        assert!(schema.contains("<default>active-output-last-focused</default>"));
         assert!(schema.contains("<choice name=\"focused-output\" value=\"focused-output\"/>"));
         assert!(schema.contains(
-            "<choice name=\"cursor-output-cursor-closest\" value=\"cursor-output-cursor-closest\"/>"
+            "<choice name=\"active-output-cursor-closest\" value=\"active-output-cursor-closest\"/>"
         ));
         assert!(schema.contains(
             "<choice name=\"focused-output-last-focused\" value=\"focused-output-last-focused\"/>"
@@ -638,16 +638,16 @@ mod tests {
         assert!(header.contains("kli18n(\"Workspace-switch target:\")"));
         assert!(header.contains("kli18n(\"New-window placement:\")"));
         assert!(header.contains("kli18n(\"Focus follows cursor\")"));
-        assert!(header.contains("{\"cursor-output\", kli18n(\"Cursor output\")"));
-        assert!(header.contains("{\"focused-output\", kli18n(\"Focused output\")"));
+        assert!(header.contains("{\"active-output\", kli18n(\"Active display\")"));
+        assert!(header.contains("{\"focused-output\", kli18n(\"Focused window's display\")"));
         assert!(header.contains(
-            "{\"cursor-output-last-focused\", kli18n(\"Cursor output, last-focused window\")"
+            "{\"active-output-last-focused\", kli18n(\"Active display, last-focused window\")"
         ));
         assert!(header.contains(
-            "{\"cursor-output-cursor-closest\", kli18n(\"Cursor output, cursor-closest window\")"
+            "{\"active-output-cursor-closest\", kli18n(\"Active display, window closest to cursor\")"
         ));
         assert!(header.contains(
-            "{\"focused-output-last-focused\", kli18n(\"Focused output, last-focused window\")"
+            "{\"focused-output-last-focused\", kli18n(\"Focused window's display, last-focused window\")"
         ));
         assert!(!header.contains("cursor-warp"));
         assert!(!header.contains("cursorWarp"));

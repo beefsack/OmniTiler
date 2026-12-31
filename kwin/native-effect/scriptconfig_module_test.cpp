@@ -170,28 +170,28 @@ QString otherMigrationSourceRefill(const QString &current)
 
 QString storedSwitchTarget()
 {
-    return scriptGroup().readEntry(QStringLiteral("switchTarget"), QStringLiteral("cursor-output"));
+    return scriptGroup().readEntry(QStringLiteral("switchTarget"), QStringLiteral("active-output"));
 }
 
 QString otherSwitchTarget(const QString &current)
 {
     if (current == QStringLiteral("focused-output")) {
-        return QStringLiteral("cursor-output");
+        return QStringLiteral("active-output");
     }
     return QStringLiteral("focused-output");
 }
 
 QString storedFreshPlacement()
 {
-    return scriptGroup().readEntry(QStringLiteral("freshPlacement"), QStringLiteral("cursor-output-last-focused"));
+    return scriptGroup().readEntry(QStringLiteral("freshPlacement"), QStringLiteral("active-output-last-focused"));
 }
 
 QString otherFreshPlacement(const QString &current)
 {
-    if (current == QStringLiteral("cursor-output-cursor-closest")) {
+    if (current == QStringLiteral("active-output-cursor-closest")) {
         return QStringLiteral("focused-output-last-focused");
     }
-    return QStringLiteral("cursor-output-cursor-closest");
+    return QStringLiteral("active-output-cursor-closest");
 }
 
 bool storedFocusFollowsCursor()
@@ -1137,7 +1137,7 @@ void migrationSourceRefillContractDefaultsValidatesAndPersists()
 
 void outputTargetingContractDefaultsValidatesAndPersists()
 {
-    // Invalid enums use their cursor-output defaults. KConfig decodes the
+    // Invalid enums use their active-output defaults. KConfig decodes the
     // stored Bool text "bogus" as true, unlike the strict JSON boundary.
     {
         KConfigGroup group = scriptGroup();
@@ -1157,10 +1157,10 @@ void outputTargetingContractDefaultsValidatesAndPersists()
         CHECK(hover != nullptr);
         module.load();
         if (target) {
-            CHECK(target->currentData().toString() == QStringLiteral("cursor-output"));
+            CHECK(target->currentData().toString() == QStringLiteral("active-output"));
         }
         if (placement) {
-            CHECK(placement->currentData().toString() == QStringLiteral("cursor-output-last-focused"));
+            CHECK(placement->currentData().toString() == QStringLiteral("active-output-last-focused"));
         }
         if (hover) {
             CHECK(hover->isChecked());
@@ -1185,10 +1185,10 @@ void outputTargetingContractDefaultsValidatesAndPersists()
         CHECK(hover != nullptr);
         module.load();
         if (target) {
-            CHECK(target->currentData().toString() == QStringLiteral("cursor-output"));
+            CHECK(target->currentData().toString() == QStringLiteral("active-output"));
         }
         if (placement) {
-            CHECK(placement->currentData().toString() == QStringLiteral("cursor-output-last-focused"));
+            CHECK(placement->currentData().toString() == QStringLiteral("active-output-last-focused"));
         }
         if (hover) {
             CHECK(!hover->isChecked());
@@ -1203,9 +1203,9 @@ void outputTargetingContractDefaultsValidatesAndPersists()
     }
     // All alternatives load (stored directly, then load; not via native save): switchTarget (2), freshPlacement (3).
     {
-        const QStringList switchTokens = {QStringLiteral("cursor-output"), QStringLiteral("focused-output")};
-        const QStringList freshTokens = {QStringLiteral("cursor-output-last-focused"),
-                                         QStringLiteral("cursor-output-cursor-closest"),
+        const QStringList switchTokens = {QStringLiteral("active-output"), QStringLiteral("focused-output")};
+        const QStringList freshTokens = {QStringLiteral("active-output-last-focused"),
+                                         QStringLiteral("active-output-cursor-closest"),
                                          QStringLiteral("focused-output-last-focused")};
         for (const QString &token : switchTokens) {
             KConfigGroup group = scriptGroup();
@@ -1281,14 +1281,14 @@ void outputTargetingContractDefaultsValidatesAndPersists()
         const QString targetToken = otherSwitchTarget(storedSwitchTarget());
         const int targetIndex = target->findData(targetToken);
         CHECK(targetIndex >= 0);
-        CHECK(target->findData(QStringLiteral("cursor-output")) >= 0);
+        CHECK(target->findData(QStringLiteral("active-output")) >= 0);
         CHECK(target->findData(QStringLiteral("focused-output")) >= 0);
         target->setCurrentIndex(targetIndex);
         const QString placementToken = otherFreshPlacement(storedFreshPlacement());
         const int placementIndex = placement->findData(placementToken);
         CHECK(placementIndex >= 0);
-        CHECK(placement->findData(QStringLiteral("cursor-output-last-focused")) >= 0);
-        CHECK(placement->findData(QStringLiteral("cursor-output-cursor-closest")) >= 0);
+        CHECK(placement->findData(QStringLiteral("active-output-last-focused")) >= 0);
+        CHECK(placement->findData(QStringLiteral("active-output-cursor-closest")) >= 0);
         CHECK(placement->findData(QStringLiteral("focused-output-last-focused")) >= 0);
         placement->setCurrentIndex(placementIndex);
         hover->setChecked(!storedFocusFollowsCursor());
@@ -1313,12 +1313,12 @@ void outputTargetingContractDefaultsValidatesAndPersists()
         CHECK(scriptGroup().readEntry(QStringLiteral("shortcutProfile"), QString()) == QStringLiteral("hyprland"));
         // Defaults restore all three catalog defaults.
         module.defaults();
-        CHECK(target->currentData().toString() == QStringLiteral("cursor-output"));
-        CHECK(placement->currentData().toString() == QStringLiteral("cursor-output-last-focused"));
+        CHECK(target->currentData().toString() == QStringLiteral("active-output"));
+        CHECK(placement->currentData().toString() == QStringLiteral("active-output-last-focused"));
         CHECK(!hover->isChecked());
         module.save();
-        CHECK(storedSwitchTarget() == QStringLiteral("cursor-output"));
-        CHECK(storedFreshPlacement() == QStringLiteral("cursor-output-last-focused"));
+        CHECK(storedSwitchTarget() == QStringLiteral("active-output"));
+        CHECK(storedFreshPlacement() == QStringLiteral("active-output-last-focused"));
         CHECK(!storedFocusFollowsCursor());
         CHECK(scriptGroup().readEntry(QStringLiteral("shortcutProfile"), QString()) == QStringLiteral("hyprland"));
         // Cleanup seeded keys.

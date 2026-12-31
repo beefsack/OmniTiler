@@ -222,7 +222,7 @@ fn diag_operation_settled_logs_original_op_window_outcome_cause() {
             "w1",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         ),
         None,
@@ -279,7 +279,7 @@ fn diag_carries_bounded_pending_hook_causes() {
             "w1",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         ),
         None,
@@ -309,7 +309,7 @@ fn diag_carries_bounded_pending_hook_causes() {
             "w1",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         ),
         None,
@@ -436,7 +436,7 @@ fn diag_shape_uses_fixed_vocab_and_bounds_rows() {
             "w1",
             Some((10, 20)),
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (
                 Some("o1".to_owned()),
                 Some("o2".to_owned()),
@@ -538,7 +538,7 @@ fn diag_shape_uses_fixed_vocab_and_bounds_rows() {
         "",
         None,
         "focused-output-last-focused",
-        "cursor-output",
+        "active-output",
         (
             Some("o1".to_owned()),
             Some("o2".to_owned()),
@@ -846,7 +846,7 @@ fn quiet_accepted_row_stays_silent_without_presentation_forcing() {
         "",
         None,
         "focused-output-last-focused",
-        "cursor-output",
+        "active-output",
         (None, None, None, "retained"),
     );
     let report = report_shell(vec![]);
@@ -940,7 +940,7 @@ fn quiet_accepted_row_stays_silent_without_presentation_forcing() {
             "",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         ),
         None,
@@ -1017,7 +1017,7 @@ fn paired_proof_binds_unchanged_revision40() {
             "",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         )
     };
@@ -3779,7 +3779,7 @@ fn receipt_only_row_emits_once_then_stays_quiet_with_aba() {
             "",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         )
     };
@@ -4015,7 +4015,7 @@ fn trace_off_builds_no_receipt_payload_or_file_even_on_change() {
             "",
             None,
             "focused-output-last-focused",
-            "cursor-output",
+            "active-output",
             (None, None, None, "retained"),
         ),
         None,

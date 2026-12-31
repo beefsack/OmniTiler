@@ -14,9 +14,9 @@ use super::choice::{
 use super::ctl::wide;
 use crate::settings::{
     BORN_MAXIMIZED_OVERLAY, BORN_MAXIMIZED_TILE, FIXED_SIZE_BOTH_AXES, FIXED_SIZE_EITHER_AXIS,
-    FRESH_PLACEMENT_CURSOR_CLOSEST, FRESH_PLACEMENT_CURSOR_MRU, FRESH_PLACEMENT_FOCUSED_MRU,
+    FRESH_PLACEMENT_ACTIVE_CLOSEST, FRESH_PLACEMENT_ACTIVE_MRU, FRESH_PLACEMENT_FOCUSED_MRU,
     MIGRATION_REFILL_LAST_REMAINING, MIGRATION_REFILL_MRU, SAME_AXIS_MOVE_GROUP,
-    SAME_AXIS_MOVE_SWAP, SWITCH_TARGET_CURSOR, SWITCH_TARGET_FOCUSED, Settings,
+    SAME_AXIS_MOVE_SWAP, SWITCH_TARGET_ACTIVE, SWITCH_TARGET_FOCUSED, Settings,
     WORKSPACE_MODE_GLOBAL_UNIQUE, WORKSPACE_MODE_PER_OUTPUT_LOCAL, WORKSPACE_MODE_SHARED,
 };
 
@@ -488,7 +488,7 @@ fn switch_target_radio_round_trips_both_tokens() {
     assert_eq!(draft.core.switch_target, SWITCH_TARGET_FOCUSED);
     assert!(switch_focused_selected(&draft));
     apply_switch_target_selection(&mut draft, false);
-    assert_eq!(draft.core.switch_target, SWITCH_TARGET_CURSOR);
+    assert_eq!(draft.core.switch_target, SWITCH_TARGET_ACTIVE);
     assert!(!switch_focused_selected(&draft));
 }
 
@@ -527,13 +527,13 @@ fn fresh_placement_selector_round_trips_all_three_tokens() {
     let mut draft = Settings::default();
     assert_eq!(fresh_placement_selected(&draft), 0);
     apply_fresh_placement_selection(&mut draft, 1);
-    assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_CURSOR_CLOSEST);
+    assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_ACTIVE_CLOSEST);
     assert_eq!(fresh_placement_selected(&draft), 1);
     apply_fresh_placement_selection(&mut draft, 2);
     assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_FOCUSED_MRU);
     assert_eq!(fresh_placement_selected(&draft), 2);
     apply_fresh_placement_selection(&mut draft, 0);
-    assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_CURSOR_MRU);
+    assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_ACTIVE_MRU);
     assert_eq!(fresh_placement_selected(&draft), 0);
 }
 
@@ -548,7 +548,7 @@ fn fresh_placement_selector_shows_cursor_mru_for_unknown_hand_built_value() {
 fn fresh_placement_out_of_range_index_stages_the_default() {
     let mut draft = Settings::default();
     apply_fresh_placement_selection(&mut draft, 99);
-    assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_CURSOR_MRU);
+    assert_eq!(draft.core.fresh_placement, FRESH_PLACEMENT_ACTIVE_MRU);
 }
 
 #[test]

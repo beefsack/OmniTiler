@@ -67,6 +67,9 @@ Rules link [handshake](#handshake-and-lifetime), [report fields](#worldreport), 
   (`MAX_SETTLED_RESULTS = 1024`) and [inline batch outcomes](#linux-broker-inline-command-batches)
   in the originating capture reply.
   Offline conformance is not native acceptance.
+- Amendment (User 2027-01-01): the pre-release active display setting rename is
+  an in-place breaking change with no version bump or alias. Display selection
+  behaviour is unchanged.
 - Amendment (User 2026-12-24): the GNOME tiler-owned additions to this
   contract are not yet implemented.
 
@@ -537,8 +540,8 @@ continuity and the handling of unresolved native writes.
 | `bornMaximized` | `tile-on-launch/keep-maximized-overlay` | tile-on-launch | Post-startup first appearance only; startup native maximize is adopted as an overlay (`admission.born-maximized`). |
 | `predicate` | `both-axes-fixed/either-axis-fixed` | both-axes-fixed | Subsequent admissions only; retained classifications unchanged (`admission.fixed-size`). |
 | `refill` | `last-remaining-workspace/most-recently-used-workspace` | last-remaining-workspace | Subsequent migration (`migration.refill`). |
-| `switchTarget` | `cursor-output/focused-output` | cursor-output | Subsequent selection (`output.switch-target`). |
-| `freshPlacement` | `cursor-output-last-focused/cursor-output-cursor-closest/focused-output-last-focused` | cursor-output-last-focused | Subsequent admission (`output.fresh-placement`). |
+| `switchTarget` | `active-output/focused-output` | active-output | Subsequent selection (`output.switch-target`). |
+| `freshPlacement` | `active-output-last-focused/active-output-cursor-closest/focused-output-last-focused` | active-output-last-focused | Subsequent admission (`output.fresh-placement`). |
 | `focusFollowsCursor`, `cursorWarp` | bool | false each | Live; next applicable input/plan (`output.focus-follows-cursor/cursor-warp`). |
 | `borderEnabled`, `underlayEnabled` | bool | true each | Next presentation (`border.enabled/underlay.enabled`). |
 | `borderWidth` | finite number 0..32 logical px | 3.0 | Next presentation (`border.width`). |

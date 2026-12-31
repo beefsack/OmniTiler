@@ -195,11 +195,11 @@ export function parseIsolatedSettingsSnapshot(raw: string): IsolatedSettingsSnap
     return result;
 }
 
-// Cursor-first targeting (`settings_catalog` `output.switch-target` /
-// `output.fresh-placement`, tokens from `cursor_targeting`): `cursor-output`
+// Active-display targeting (`settings_catalog` `output.switch-target` /
+// `output.fresh-placement`, tokens from `cursor_targeting`): `active-output`
 // default and `focused-output` alternative for switches; the three
 // `FreshPlacement` tokens for admissions. Closed token sets only.
-export const SWITCH_TARGET_DEFAULT = "cursor-output" as const;
+export const SWITCH_TARGET_DEFAULT = "active-output" as const;
 export const SWITCH_TARGET_FOCUSED = "focused-output" as const;
 
 export type SwitchTarget = typeof SWITCH_TARGET_DEFAULT | typeof SWITCH_TARGET_FOCUSED;
@@ -211,16 +211,16 @@ export function normalizeSwitchTarget(value: unknown): SwitchTarget {
     return SWITCH_TARGET_DEFAULT;
 }
 
-export const FRESH_PLACEMENT_DEFAULT = "cursor-output-last-focused" as const;
-export const FRESH_PLACEMENT_CURSOR_CLOSEST = "cursor-output-cursor-closest" as const;
+export const FRESH_PLACEMENT_DEFAULT = "active-output-last-focused" as const;
+export const FRESH_PLACEMENT_ACTIVE_CURSOR_CLOSEST = "active-output-cursor-closest" as const;
 export const FRESH_PLACEMENT_FOCUSED = "focused-output-last-focused" as const;
 
-export type FreshPlacement = typeof FRESH_PLACEMENT_DEFAULT | typeof FRESH_PLACEMENT_CURSOR_CLOSEST | typeof FRESH_PLACEMENT_FOCUSED;
+export type FreshPlacement = typeof FRESH_PLACEMENT_DEFAULT | typeof FRESH_PLACEMENT_ACTIVE_CURSOR_CLOSEST | typeof FRESH_PLACEMENT_FOCUSED;
 
 export function normalizeFreshPlacement(value: unknown): FreshPlacement {
     if (
         value === FRESH_PLACEMENT_DEFAULT ||
-        value === FRESH_PLACEMENT_CURSOR_CLOSEST ||
+        value === FRESH_PLACEMENT_ACTIVE_CURSOR_CLOSEST ||
         value === FRESH_PLACEMENT_FOCUSED
     ) {
         return value;

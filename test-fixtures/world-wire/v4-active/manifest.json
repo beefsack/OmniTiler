@@ -7219,12 +7219,12 @@
       "most-recently-used-workspace"
     ],
     "Settings.switchTarget": [
-      "cursor-output",
+      "active-output",
       "focused-output"
     ],
     "Settings.freshPlacement": [
-      "cursor-output-last-focused",
-      "cursor-output-cursor-closest",
+      "active-output-last-focused",
+      "active-output-cursor-closest",
       "focused-output-last-focused"
     ],
     "SettingsReply.status": [
@@ -9181,11 +9181,11 @@
         ]
       },
       "Settings.switchTarget": {
-        "cursor-output": [
+        "active-output": [
           {
             "fixture": "settings-defaults",
             "pointer": "/values/switchTarget",
-            "value": "cursor-output"
+            "value": "active-output"
           }
         ],
         "focused-output": [
@@ -9202,18 +9202,18 @@
         ]
       },
       "Settings.freshPlacement": {
-        "cursor-output-last-focused": [
+        "active-output-last-focused": [
           {
             "fixture": "settings-defaults",
             "pointer": "/values/freshPlacement",
-            "value": "cursor-output-last-focused"
+            "value": "active-output-last-focused"
           }
         ],
-        "cursor-output-cursor-closest": [
+        "active-output-cursor-closest": [
           {
             "fixture": "settings-alternatives",
             "pointer": "/values/freshPlacement",
-            "value": "cursor-output-cursor-closest"
+            "value": "active-output-cursor-closest"
           }
         ],
         "focused-output-last-focused": [

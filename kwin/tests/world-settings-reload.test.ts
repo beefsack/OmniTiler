@@ -146,8 +146,8 @@ function makeHarness(): Harness {
         innerGap: 8,
         outerGap: 8,
         sameAxis: "group-with-neighbor",
-        switchTarget: "cursor-output",
-        freshPlacement: "cursor-output-last-focused",
+        switchTarget: "active-output",
+        freshPlacement: "active-output-last-focused",
         focusFollowsCursor: false,
     };
     const ws1 = desk("ws1");
@@ -389,19 +389,19 @@ describe("world settings reload", () => {
             ],
         );
         const byKey = new Map(entries);
-        assert.equal(byKey.get("switchTarget"), "cursor-output");
-        assert.equal(byKey.get("freshPlacement"), "cursor-output-last-focused");
+        assert.equal(byKey.get("switchTarget"), "active-output");
+        assert.equal(byKey.get("freshPlacement"), "active-output-last-focused");
         assert.equal(byKey.get("focusFollowsCursor"), false);
     });
 
     it("carries every supported switch-target and fresh-placement alternative", () => {
-        for (const switchTarget of ["cursor-output", "focused-output"] as const) {
+        for (const switchTarget of ["active-output", "focused-output"] as const) {
             const live = createWorldSettingsLive({ readSwitchTargetFn: () => switchTarget });
             assert.equal(new Map(live.snapshotConnectionValues()).get("switchTarget"), switchTarget);
         }
         for (const freshPlacement of [
-            "cursor-output-last-focused",
-            "cursor-output-cursor-closest",
+            "active-output-last-focused",
+            "active-output-cursor-closest",
             "focused-output-last-focused",
         ] as const) {
             const live = createWorldSettingsLive({ readFreshPlacementFn: () => freshPlacement });
@@ -412,13 +412,16 @@ describe("world settings reload", () => {
     });
 
     it("normalizes invalid targeting values and non-boolean hover to defaults", () => {
-        for (const bad of ["", "cursor", "focused", "cursor_output", "CURSOR-OUTPUT", 0, null, undefined]) {
+        for (const bad of ["", "cursor", "focused", "cursor_output", "CURSOR-OUTPUT", "cursor-output", 0, null, undefined]) {
             const live = createWorldSettingsLive({ readSwitchTargetFn: () => bad });
-            assert.equal(new Map(live.snapshotConnectionValues()).get("switchTarget"), "cursor-output");
+            assert.equal(new Map(live.snapshotConnectionValues()).get("switchTarget"), "active-output");
         }
-        for (const bad of ["", "cursor", "mru", "hyprland", "cosmic", "i3-sway", false, null]) {
+        for (const bad of [
+            "", "cursor", "mru", "hyprland", "cosmic", "i3-sway",
+            "cursor-output-last-focused", "cursor-output-cursor-closest", false, null,
+        ]) {
             const live = createWorldSettingsLive({ readFreshPlacementFn: () => bad });
-            assert.equal(new Map(live.snapshotConnectionValues()).get("freshPlacement"), "cursor-output-last-focused");
+            assert.equal(new Map(live.snapshotConnectionValues()).get("freshPlacement"), "active-output-last-focused");
         }
         for (const bad of ["true", "false", 1, 0, null, undefined, {}]) {
             const live = createWorldSettingsLive({ readFocusFollowsCursorFn: () => bad });
@@ -439,8 +442,8 @@ describe("world settings reload", () => {
             },
         });
         const byKey = new Map(live.snapshotConnectionValues());
-        assert.equal(byKey.get("switchTarget"), "cursor-output");
-        assert.equal(byKey.get("freshPlacement"), "cursor-output-last-focused");
+        assert.equal(byKey.get("switchTarget"), "active-output");
+        assert.equal(byKey.get("freshPlacement"), "active-output-last-focused");
         assert.equal(byKey.get("focusFollowsCursor"), false);
     });
 
@@ -554,8 +557,8 @@ describe("world settings reload", () => {
     it("carries cursor-first fields through a revisioned configChanged reload and ack", () => {
         const h = makeHarness();
         discover(h);
-        assert.equal(settingsValues(h)["switchTarget"], "cursor-output");
-        assert.equal(settingsValues(h)["freshPlacement"], "cursor-output-last-focused");
+        assert.equal(settingsValues(h)["switchTarget"], "active-output");
+        assert.equal(settingsValues(h)["freshPlacement"], "active-output-last-focused");
         assert.equal(settingsValues(h)["focusFollowsCursor"], false);
         const revBefore = settingsRev(h);
         h.settings.switchTarget = "focused-output";

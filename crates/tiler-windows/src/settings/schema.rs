@@ -292,19 +292,19 @@ fn default_workspace_mode() -> String {
         .to_owned()
 }
 
-/// Cursor-first workspace-switch target wire values (stage 2c, exact
+/// Active-first workspace-switch target wire values (stage 2c, exact
 /// tokens only: no aliases, no migration; unknown or mistyped values
 /// refuse through the existing invalid-file/last-good path).
 /// Single source: the shared portable catalog and core enum.
-pub const SWITCH_TARGET_CURSOR: &str =
-    tiler_core::cursor_targeting::SwitchTarget::Cursor.as_wire_str();
+pub const SWITCH_TARGET_ACTIVE: &str =
+    tiler_core::cursor_targeting::SwitchTarget::Active.as_wire_str();
 /// Focused-output alternative wire value.
 pub const SWITCH_TARGET_FOCUSED: &str =
     tiler_core::cursor_targeting::SwitchTarget::Focused.as_wire_str();
 /// Functional label for the default (catalog parity).
-pub const SWITCH_TARGET_CURSOR_LABEL: &str = catalog::SWITCH_TARGET_OPTIONS[0].label;
+pub const SWITCH_TARGET_ACTIVE_LABEL: &str = catalog::SWITCH_TARGET_OPTIONS[0].label;
 /// Reference WM named by the default's tooltip (catalog parity: never a setting id).
-pub const SWITCH_TARGET_CURSOR_TIP: &str = catalog::SWITCH_TARGET_OPTIONS[0].tip;
+pub const SWITCH_TARGET_ACTIVE_TIP: &str = catalog::SWITCH_TARGET_OPTIONS[0].tip;
 /// Functional label for the focused-output alternative.
 pub const SWITCH_TARGET_FOCUSED_LABEL: &str = catalog::SWITCH_TARGET_OPTIONS[1].label;
 /// Reference WMs named by the alternative's tooltip.
@@ -314,22 +314,22 @@ pub const SWITCH_TARGET_FOCUSED_TIP: &str = catalog::SWITCH_TARGET_OPTIONS[1].ti
 /// aliases, no migration; unknown or mistyped values refuse through the
 /// existing invalid-file/last-good path).
 /// Single source: the shared portable catalog and core enum.
-pub const FRESH_PLACEMENT_CURSOR_MRU: &str =
-    tiler_core::cursor_targeting::FreshPlacement::CursorOutputMru.as_wire_str();
-/// Cursor-output cursor-closest alternative wire value.
-pub const FRESH_PLACEMENT_CURSOR_CLOSEST: &str =
-    tiler_core::cursor_targeting::FreshPlacement::CursorOutputCursorClosest.as_wire_str();
+pub const FRESH_PLACEMENT_ACTIVE_MRU: &str =
+    tiler_core::cursor_targeting::FreshPlacement::ActiveOutputMru.as_wire_str();
+/// Active-output cursor-closest alternative wire value.
+pub const FRESH_PLACEMENT_ACTIVE_CLOSEST: &str =
+    tiler_core::cursor_targeting::FreshPlacement::ActiveOutputCursorClosest.as_wire_str();
 /// Focused-output alternative wire value.
 pub const FRESH_PLACEMENT_FOCUSED_MRU: &str =
     tiler_core::cursor_targeting::FreshPlacement::FocusedOutputMru.as_wire_str();
 /// Functional label for the default (catalog parity).
-pub const FRESH_PLACEMENT_CURSOR_MRU_LABEL: &str = catalog::FRESH_PLACEMENT_OPTIONS[0].label;
+pub const FRESH_PLACEMENT_ACTIVE_MRU_LABEL: &str = catalog::FRESH_PLACEMENT_OPTIONS[0].label;
 /// Reference WM named by the default's tooltip (catalog parity).
-pub const FRESH_PLACEMENT_CURSOR_MRU_TIP: &str = catalog::FRESH_PLACEMENT_OPTIONS[0].tip;
+pub const FRESH_PLACEMENT_ACTIVE_MRU_TIP: &str = catalog::FRESH_PLACEMENT_OPTIONS[0].tip;
 /// Functional label for the cursor-closest alternative.
-pub const FRESH_PLACEMENT_CURSOR_CLOSEST_LABEL: &str = catalog::FRESH_PLACEMENT_OPTIONS[1].label;
+pub const FRESH_PLACEMENT_ACTIVE_CLOSEST_LABEL: &str = catalog::FRESH_PLACEMENT_OPTIONS[1].label;
 /// Reference WM named by the alternative's tooltip.
-pub const FRESH_PLACEMENT_CURSOR_CLOSEST_TIP: &str = catalog::FRESH_PLACEMENT_OPTIONS[1].tip;
+pub const FRESH_PLACEMENT_ACTIVE_CLOSEST_TIP: &str = catalog::FRESH_PLACEMENT_OPTIONS[1].tip;
 /// Functional label for the focused-output alternative.
 pub const FRESH_PLACEMENT_FOCUSED_MRU_LABEL: &str = catalog::FRESH_PLACEMENT_OPTIONS[2].label;
 /// Reference WMs named by the alternative's tooltip.
@@ -340,9 +340,9 @@ pub const FRESH_PLACEMENT_FOCUSED_MRU_TIP: &str = catalog::FRESH_PLACEMENT_OPTIO
 pub const fn switch_target_options() -> [(&'static str, &'static str, &'static str); 2] {
     [
         (
-            SWITCH_TARGET_CURSOR,
-            SWITCH_TARGET_CURSOR_LABEL,
-            SWITCH_TARGET_CURSOR_TIP,
+            SWITCH_TARGET_ACTIVE,
+            SWITCH_TARGET_ACTIVE_LABEL,
+            SWITCH_TARGET_ACTIVE_TIP,
         ),
         (
             SWITCH_TARGET_FOCUSED,
@@ -353,7 +353,7 @@ pub const fn switch_target_options() -> [(&'static str, &'static str, &'static s
 }
 
 fn default_switch_target() -> String {
-    SWITCH_TARGET_CURSOR.to_owned()
+    SWITCH_TARGET_ACTIVE.to_owned()
 }
 
 /// Stage 2c three-choice control rows: `(wire token, functional label, WM note)`.
@@ -361,14 +361,14 @@ fn default_switch_target() -> String {
 pub const fn fresh_placement_options() -> [(&'static str, &'static str, &'static str); 3] {
     [
         (
-            FRESH_PLACEMENT_CURSOR_MRU,
-            FRESH_PLACEMENT_CURSOR_MRU_LABEL,
-            FRESH_PLACEMENT_CURSOR_MRU_TIP,
+            FRESH_PLACEMENT_ACTIVE_MRU,
+            FRESH_PLACEMENT_ACTIVE_MRU_LABEL,
+            FRESH_PLACEMENT_ACTIVE_MRU_TIP,
         ),
         (
-            FRESH_PLACEMENT_CURSOR_CLOSEST,
-            FRESH_PLACEMENT_CURSOR_CLOSEST_LABEL,
-            FRESH_PLACEMENT_CURSOR_CLOSEST_TIP,
+            FRESH_PLACEMENT_ACTIVE_CLOSEST,
+            FRESH_PLACEMENT_ACTIVE_CLOSEST_LABEL,
+            FRESH_PLACEMENT_ACTIVE_CLOSEST_TIP,
         ),
         (
             FRESH_PLACEMENT_FOCUSED_MRU,
@@ -379,7 +379,7 @@ pub const fn fresh_placement_options() -> [(&'static str, &'static str, &'static
 }
 
 fn default_fresh_placement() -> String {
-    FRESH_PLACEMENT_CURSOR_MRU.to_owned()
+    FRESH_PLACEMENT_ACTIVE_MRU.to_owned()
 }
 
 /// Core tiling/visual/takeover settings. All values are validated on load
@@ -415,13 +415,13 @@ pub struct CoreSettings {
     #[serde(default = "default_migration_source_refill")]
     pub migration_source_refill: String,
     /// Stage 2c workspace-switch target. Additive schema-v1 field: a
-    /// missing value defaults to [`SWITCH_TARGET_CURSOR`]; any other value
+    /// missing value defaults to [`SWITCH_TARGET_ACTIVE`]; any other value
     /// besides the two exact tokens refuses in [`validate_settings`].
     /// Changes apply to subsequent selections only, never to retained views.
     #[serde(default = "default_switch_target")]
     pub switch_target: String,
     /// Stage 2c fresh-window placement. Additive schema-v1 field: a
-    /// missing value defaults to [`FRESH_PLACEMENT_CURSOR_MRU`]; any other
+    /// missing value defaults to [`FRESH_PLACEMENT_ACTIVE_MRU`]; any other
     /// value besides the three exact tokens refuses in [`validate_settings`].
     /// Changes apply to subsequent fresh admissions only: never moves existing
     /// members and never reflows, retries, or reclassifies retained state.

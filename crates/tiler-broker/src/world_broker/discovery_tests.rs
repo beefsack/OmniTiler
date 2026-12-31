@@ -335,7 +335,7 @@ fn settings_reply_overflow_within_request_bound_refuses_without_mutating_readine
     );
     assert_eq!(
         broker.engine.settings().fresh_placement,
-        tiler_core::cursor_targeting::FreshPlacement::CursorOutputMru
+        tiler_core::cursor_targeting::FreshPlacement::ActiveOutputMru
     );
 
     let fixed_width_report = |win: &str| {
@@ -373,13 +373,13 @@ fn settings_reply_overflow_within_request_bound_refuses_without_mutating_readine
         format!(
             "{{\"gap\":{gap},\"outer\":8,\"defaultTiled\":true,\"mode\":\"{mode}\",\"sameAxis\":\"group-with-neighbor\",\
             \"bornMaximized\":\"tile-on-launch\",\"predicate\":\"{pred}\",\"refill\":\"last-remaining-workspace\",\
-            \"switchTarget\":\"cursor-output\",\"freshPlacement\":\"{fresh}\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\
+            \"switchTarget\":\"active-output\",\"freshPlacement\":\"{fresh}\",\"focusFollowsCursor\":false,\"cursorWarp\":false,\
             \"borderEnabled\":false,\"underlayEnabled\":false,\"borderWidth\":2,\"borderGap\":0,\"borderRadius\":0,\"underlayExtension\":0}}"
         )
     };
     let fit0_req = format!(
         "{{\"type\":\"settings\",\"v\":4,\"adapter\":\"{adapter}\",\"gen\":\"{generation}\",\"req\":\"s0-fit\",\"rev\":\"0\",\"values\":{}}}",
-        fit_values(8, "shared", "both-axes-fixed", "cursor-output-last-focused")
+        fit_values(8, "shared", "both-axes-fixed", "active-output-last-focused")
     );
     let fit0_reply: serde_json::Value =
         serde_json::from_str(&broker.discover_connection(&fit0_req).expect("fit rev 0"))

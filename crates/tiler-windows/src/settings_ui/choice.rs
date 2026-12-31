@@ -162,7 +162,7 @@ pub(super) fn choice_tip_texts() -> [Vec<u16>; 13] {
 }
 
 /// Stage 2c switch-target radio selection from saved/draft settings: true
-/// selects the focused-output radio, false the cursor-output default.
+/// selects the focused-output radio, false the active-output default.
 /// Unknown values (possible only in hand-built drafts, never from disk)
 /// show the default.
 pub(super) fn switch_focused_selected(settings: &Settings) -> bool {
@@ -176,7 +176,7 @@ pub(super) fn apply_switch_target_selection(draft: &mut Settings, focused: bool)
     draft.core.switch_target = if focused {
         crate::settings::SWITCH_TARGET_FOCUSED.to_owned()
     } else {
-        crate::settings::SWITCH_TARGET_CURSOR.to_owned()
+        crate::settings::SWITCH_TARGET_ACTIVE.to_owned()
     };
 }
 
@@ -191,12 +191,12 @@ pub(super) fn switch_target_tip_texts() -> [Vec<u16>; 2] {
 
 /// Stage 2c placement selector state from saved/draft settings: the index
 /// into [`crate::settings::fresh_placement_options`] (0
-/// cursor-output/last-focused default, 1 cursor-output/cursor-closest, 2
+/// active-output/last-focused default, 1 active-output/cursor-closest, 2
 /// focused-output/last-focused). Unknown values (possible only in hand-built
 /// drafts, never from disk) show the default.
 pub(super) fn fresh_placement_selected(settings: &Settings) -> usize {
     match settings.core.fresh_placement.as_str() {
-        s if s == crate::settings::FRESH_PLACEMENT_CURSOR_CLOSEST => 1,
+        s if s == crate::settings::FRESH_PLACEMENT_ACTIVE_CLOSEST => 1,
         s if s == crate::settings::FRESH_PLACEMENT_FOCUSED_MRU => 2,
         _ => 0,
     }
@@ -207,9 +207,9 @@ pub(super) fn fresh_placement_selected(settings: &Settings) -> usize {
 /// value. Out-of-range indices stage the default, never an unknown token.
 pub(super) fn apply_fresh_placement_selection(draft: &mut Settings, index: usize) {
     draft.core.fresh_placement = match index {
-        1 => crate::settings::FRESH_PLACEMENT_CURSOR_CLOSEST.to_owned(),
+        1 => crate::settings::FRESH_PLACEMENT_ACTIVE_CLOSEST.to_owned(),
         2 => crate::settings::FRESH_PLACEMENT_FOCUSED_MRU.to_owned(),
-        _ => crate::settings::FRESH_PLACEMENT_CURSOR_MRU.to_owned(),
+        _ => crate::settings::FRESH_PLACEMENT_ACTIVE_MRU.to_owned(),
     };
 }
 

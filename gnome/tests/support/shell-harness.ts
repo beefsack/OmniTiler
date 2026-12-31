@@ -141,8 +141,8 @@ const SETTINGS_STRING_DEFAULTS: Record<string, string> = {
     "admission-born-maximized": "tile-on-launch",
     "admission-fixed-size": "both-axes-fixed",
     "migration-refill": "last-remaining-workspace",
-    "output-switch-target": "cursor-output",
-    "output-fresh-placement": "cursor-output-last-focused",
+    "output-switch-target": "active-output",
+    "output-fresh-placement": "active-output-last-focused",
 };
 
 // One settings fake with a live boolean store and signal

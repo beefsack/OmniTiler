@@ -353,7 +353,7 @@ fn expect_admission_request(reply: &WorldReplyV4, window: &str) {
 /// last-focused, then focuses A. Returns the engine ready for a fresh
 /// newcomer under cursor/focus disagreement.
 fn seeded_disagreement(fresh_placement: FreshPlacement) -> WorldEngine {
-    let mut engine = engine_for(SwitchTarget::Cursor, fresh_placement);
+    let mut engine = engine_for(SwitchTarget::Active, fresh_placement);
     accepted(
         &mut engine,
         &report(
@@ -399,7 +399,7 @@ fn seeded_disagreement(fresh_placement: FreshPlacement) -> WorldEngine {
 
 #[test]
 fn cosmic_routes_cursor_output_with_mru_anchor() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     // Cursor over B1's half, focus on A: COSMIC homes the newcomer to
     // the cursor output but splits B2, the output's last-focused
     // window, not the cursor-nearest B1. Adapter affinity (out-a) loses.
@@ -432,8 +432,8 @@ fn hypr_same_output_focus_anchors_despite_cursor_on_neighbor() {
     // holds in all four; the pinned active-window branch covers the
     // target workspace itself).
     let mut engine = engine_for(
-        SwitchTarget::Cursor,
-        FreshPlacement::CursorOutputCursorClosest,
+        SwitchTarget::Active,
+        FreshPlacement::ActiveOutputCursorClosest,
     );
     accepted(
         &mut engine,
@@ -482,7 +482,7 @@ fn restored_intent_lanes_keep_native_affinity() {
     // A sticky / floating / automatic-fixed lifetime first seen after
     // bootstrap is restored intent, not a tiled candidate: it keeps
     // native affinity instead of routing by policy.
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     let mut sticky = fact("win-s", "out-b", 900);
     sticky.sticky = Some(true);
     let mut floated = fact("win-f", "out-b", 900);
@@ -522,12 +522,12 @@ fn rebind_adopts_native_affinity_for_unknown_lifetimes() {
     // A new adapter incarnation re-adopts natively: unknown lifetimes
     // keep screen affinity on the first post-rebind report while
     // retained members stay homed.
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     rebind(
         &mut engine,
         "adapter-2",
-        SwitchTarget::Cursor,
-        FreshPlacement::CursorOutputMru,
+        SwitchTarget::Active,
+        FreshPlacement::ActiveOutputMru,
     );
     let mut rebound = report(
         4,
@@ -554,7 +554,7 @@ fn rebind_adopts_native_affinity_for_unknown_lifetimes() {
 fn floating_scope_still_supports_later_fresh_placement() {
     // A stored floating output view owns no Engine session, yet a later
     // tiled lifetime still routes by fresh-placement policy.
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     let base = accepted(
         &mut engine,
         &report(
@@ -611,7 +611,7 @@ fn floating_scope_still_supports_later_fresh_placement() {
 
 #[test]
 fn hypr_routes_cursor_output_with_cursor_closest_anchor() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputCursorClosest);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputCursorClosest);
     // Same disagreement, cursor over B1: Hyprland splits B1, the
     // cursor-closest node, while MRU would split B2.
     let fourth = accepted(
@@ -662,7 +662,7 @@ fn i3_sway_ignores_cursor_for_output_and_anchor() {
 
 #[test]
 fn cursor_output_wins_against_adapter_affinity_in_both_directions() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     // Cursor on out-a, newcomer natively on out-b: cursor output wins.
     let fourth = accepted(
         &mut engine,
@@ -685,7 +685,7 @@ fn cursor_output_wins_against_adapter_affinity_in_both_directions() {
 
 #[test]
 fn missing_and_outside_cursor_fall_back_to_focused_then_primary() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     // No cursor: focused output wins over adapter affinity.
     let fourth = accepted(
         &mut engine,
@@ -727,7 +727,7 @@ fn missing_and_outside_cursor_fall_back_to_focused_then_primary() {
 
 #[test]
 fn no_facts_at_all_falls_back_to_primary() {
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     accepted(
         &mut engine,
         &report(1, vec![fact("win-a", "out-a", 0)], "", None, None, None),
@@ -752,7 +752,7 @@ fn no_facts_at_all_falls_back_to_primary() {
 fn bootstrap_adopts_native_affinity_despite_cursor() {
     // First report on a fresh engine: native affinity wins, the cursor
     // never routes. This is the startup/restart quiet path.
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     let first = accepted(
         &mut engine,
         &report(
@@ -771,7 +771,7 @@ fn bootstrap_adopts_native_affinity_despite_cursor() {
 fn restart_initial_report_adopts_native_affinity() {
     // A restarted engine (no retained sessions) adopts native affinity
     // for the whole roster even under cursor/focus disagreement.
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     let first = accepted(
         &mut engine,
         &report(
@@ -794,7 +794,7 @@ fn restart_initial_report_adopts_native_affinity() {
 
 #[test]
 fn settings_change_moves_no_member() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     let before = accepted(
         &mut engine,
         &report(
@@ -824,7 +824,7 @@ fn settings_change_moves_no_member() {
                 ),
                 (
                     "freshPlacement".to_owned(),
-                    RawSettingValue::String("cursor-output-cursor-closest".to_owned()),
+                    RawSettingValue::String("active-output-cursor-closest".to_owned()),
                 ),
             ],
         )
@@ -855,7 +855,7 @@ fn settings_change_moves_no_member() {
 
 #[test]
 fn closed_lifetime_reused_as_fresh_newcomer() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     // Close B2, then re-admit the same id natively on out-a: the reused
     // lifetime routes as a fresh newcomer to the cursor output.
     let mut closed = report(
@@ -888,7 +888,7 @@ fn closed_lifetime_reused_as_fresh_newcomer() {
 
 #[test]
 fn all_switch_verbs_resolve_cursor_output_under_disagreement() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     let view_a = view_of(
         &accepted(
             &mut engine,
@@ -999,7 +999,7 @@ fn all_switch_verbs_resolve_cursor_output_under_disagreement() {
 
 #[test]
 fn focused_switch_target_and_explicit_output_ignore_cursor() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     let base = accepted(
         &mut engine,
         &report(
@@ -1080,7 +1080,7 @@ fn focused_switch_target_and_explicit_output_ignore_cursor() {
 
 #[test]
 fn sends_resolve_on_focused_member_output_despite_cursor() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     // Cursor on out-b throughout: sends still resolve on each mover's own
     // (focused-claim) output. Explicit send contracts are unchanged: the
     // adapter claim must name the mover's output.
@@ -1146,8 +1146,8 @@ fn sends_resolve_on_focused_member_output_despite_cursor() {
 fn retained_settings_are_observable() {
     // Cursor warp needs the warp capability; the rest rides the handshake.
     let mut engine = engine_for_with_capabilities(
-        SwitchTarget::Cursor,
-        FreshPlacement::CursorOutputMru,
+        SwitchTarget::Active,
+        FreshPlacement::ActiveOutputMru,
         HostCapabilities {
             warp: true,
             // Fixtures carry native sticky and maximize facts; the lane
@@ -1168,8 +1168,8 @@ fn retained_settings_are_observable() {
             None,
         ),
     );
-    assert_eq!(engine.switch_target(), SwitchTarget::Cursor);
-    assert_eq!(engine.fresh_placement(), FreshPlacement::CursorOutputMru);
+    assert_eq!(engine.switch_target(), SwitchTarget::Active);
+    assert_eq!(engine.fresh_placement(), FreshPlacement::ActiveOutputMru);
     assert!(!engine.focus_follows_cursor());
     assert!(!engine.cursor_warp());
     assert_eq!(engine.last_cursor(), Some((100, 300)));
@@ -1215,7 +1215,7 @@ fn retained_settings_are_observable() {
 #[test]
 fn out_of_bounds_cursor_refuses_at_validation() {
     use tiler_core::world_report_v4_checks::{report_digest_v4, validate_report_v4_reason};
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     let bad = report(
         1,
         vec![fact("win-a", "out-a", 0)],
@@ -1255,7 +1255,7 @@ fn empty_seed_routes_first_newcomer_by_policy_both_directions() {
         ("out-a", Some((1000, 300)), "out-b"),
         ("out-b", Some((100, 300)), "out-a"),
     ] {
-        let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+        let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
         let seed = accepted(&mut engine, &report(1, vec![], "", None, None, None));
         assert!(seed.focus_request.is_none());
         let arrival = accepted(
@@ -1276,7 +1276,7 @@ fn empty_seed_routes_first_newcomer_by_policy_both_directions() {
 
 #[test]
 fn close_all_then_new_lifetime_routes_by_policy() {
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     accepted(
         &mut engine,
         &report(
@@ -1309,7 +1309,7 @@ fn close_all_then_new_lifetime_routes_by_policy() {
 
 #[test]
 fn incomplete_gap_then_complete_newcomer_routes() {
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     accepted(
         &mut engine,
         &report(
@@ -1348,7 +1348,7 @@ fn incomplete_gap_then_complete_newcomer_routes() {
 
 #[test]
 fn initial_incomplete_then_first_complete_stays_native_then_later_routes() {
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     let mut partial = report(
         1,
         vec![fact("win-a", "out-a", 0)],
@@ -1395,7 +1395,7 @@ fn initial_incomplete_then_first_complete_stays_native_then_later_routes() {
 
 #[test]
 fn floating_newcomer_keeps_native_then_tiled_routes() {
-    let mut engine = engine_for(SwitchTarget::Cursor, FreshPlacement::CursorOutputMru);
+    let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
     accepted(&mut engine, &report(1, vec![], "", None, None, None));
     let mut floated = fact("win-f", "out-b", 900);
     floated.transient = Some(true);
@@ -1427,12 +1427,12 @@ fn floating_newcomer_keeps_native_then_tiled_routes() {
 
 #[test]
 fn rebind_baseline_quiet_then_later_newcomer_routes() {
-    let mut engine = seeded_disagreement(FreshPlacement::CursorOutputMru);
+    let mut engine = seeded_disagreement(FreshPlacement::ActiveOutputMru);
     rebind(
         &mut engine,
         "adapter-2",
-        SwitchTarget::Cursor,
-        FreshPlacement::CursorOutputMru,
+        SwitchTarget::Active,
+        FreshPlacement::ActiveOutputMru,
     );
     let mut rebound = report(
         4,

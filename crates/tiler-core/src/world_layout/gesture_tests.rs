@@ -511,7 +511,7 @@ fn fresh_drag_uses_legacy_defaults_over_nondefault_world_config() {
     let mut layout = WorldLayout::new();
     layout.set_fixed_size_admission(true);
     layout.set_fixed_size_predicate(FixedSizePredicate::EitherAxis);
-    layout.set_fresh_placement(FreshPlacement::CursorOutputCursorClosest);
+    layout.set_fresh_placement(FreshPlacement::ActiveOutputCursorClosest);
     layout.set_fresh_cursor(Some((10, 10)));
 
     let mut fixed_single_axis = eng("w2", &key, 400, 400);
