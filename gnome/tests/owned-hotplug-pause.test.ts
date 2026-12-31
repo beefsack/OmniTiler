@@ -433,6 +433,107 @@ describe("owned hotplug pause (section 7)", () => {
         }
     });
 
+    it("accepted pre-ready capture neither lifts the gate nor cancels the deadline; the ready follow-up still runs", async () => {
+        const rig = await setup();
+        try {
+            await trigger(rig);
+            await answer(rig, [
+                visRow("71", rig.out, rig.ws, true, null),
+                visRow("73", rig.out, rig.ws, false, null),
+            ]);
+            await quiesce(rig);
+
+            fireMonitorsChanged();
+            assertModalInvariant(rig, "monitors-changed");
+            await flushMicrotasks();
+            assert.equal(rig.state.hotplugPaused, true, "pause stands after the signal");
+            assert.equal(rig.state.visibility?.hasPendingReleaseDeadline(), true, "deadline armed at the pause");
+
+            completeFresh();
+            await untilPending(rig);
+            // Accepted but pre-ready: the broker proved nothing
+            // (world-client/arm), so section 7's "cancelled only
+            // by a successful fresh capture" must leave both the
+            // visibility deadline and the hotplug gate standing.
+            await acceptCapture({ ready: false });
+            await flushMicrotasks();
+            assert.equal(rig.state.hotplugPaused, true, "pre-ready reply lifted the hotplug gate");
+            assert.equal(
+                rig.state.visibility?.hasPendingReleaseDeadline(), true,
+                "pre-ready reply cancelled the visibility release deadline",
+            );
+
+            // The gate blocks on an unproved config, not on the
+            // paused flag: with the fresh config held, the next
+            // native event's capture runs and lifts both.
+            await poke(rig);
+            await untilPending(rig);
+            await answer(rig, [
+                visRow("71", rig.out, rig.ws, true, null),
+                visRow("73", rig.out, rig.ws, false, null),
+            ]);
+            assert.equal(rig.state.hotplugPaused, false, "ready follow-up did not lift the gate");
+            assert.equal(
+                rig.state.visibility?.hasPendingReleaseDeadline(), false,
+                "ready follow-up did not cancel the deadline",
+            );
+            await quiesce(rig);
+        } finally {
+            await teardown(rig);
+        }
+    });
+
+    it("final capture round preserves queued shortcut demand for the finally replay", async () => {
+        const rig = await setup();
+        try {
+            await trigger(rig);
+            await answer(rig, [
+                visRow("71", rig.out, rig.ws, true, null),
+                visRow("73", rig.out, rig.ws, false, null),
+            ]);
+            await quiesce(rig);
+
+            // One command submitted during each round's flight:
+            // rounds 1..31 send the previous round's submission,
+            // and each ready commit re-arms the pending ticket
+            // from the entry queued behind it. On the final
+            // round (32nd) that ticket must be preserved for the
+            // finally replay, not spent, or the last entry is
+            // stranded in the queue with no capture to carry it.
+            await trigger(rig);
+            for (let round = 0; round < 32; round += 1) {
+                await untilPending(rig);
+                const body = pendingPlannerBody("DescribeWorld") as Record<string, unknown>;
+                const inline = body["inlineCommands"] as Array<Record<string, unknown>> | undefined;
+                const count = inline?.length ?? 0;
+                assert.equal(
+                    submitInlineCommand(rig.state, { op: "select-numbered", out: rig.out, index: 1 }, "tok-final-round"),
+                    true,
+                    "submission admitted during flight",
+                );
+                __flushGlue();
+                await flushMicrotasks();
+                await answer(rig, [], count > 0
+                    ? { inlineResults: Array.from({ length: count }, () => ({ outcome: "ready" as const, result: null })) }
+                    : {});
+            }
+            assert.equal(rig.state.commandQueue.length, 1, "one queued command remains after the final round");
+            await flushMicrotasks();
+            rig.display.modelShowPass();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(
+                hasPendingCapture(), true,
+                "final round spent the pending ticket: leftover queued command stranded with no replay capture",
+            );
+            await answer(rig, [], { inlineResults: [{ outcome: "ready", result: null }] });
+            assert.equal(rig.state.commandQueue.length, 0, "leftover command drained by the replay");
+            await quiesce(rig);
+        } finally {
+            await teardown(rig);
+        }
+    });
+
     it("repeated signal re-fetches and re-fences without re-arming the deadline", async () => {
         const rig = await setup();
         try {

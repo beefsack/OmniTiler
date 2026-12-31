@@ -2330,9 +2330,6 @@ export async function runCapture(state: RuntimeState, binderOwnsCapture = false)
             // spent/marked only at send/commit below.
             let sentNullCursor = false;
             let sentCursorPoint: readonly [number, number] | null = null;
-            // This round owes a seed follow-up (see ack below);
-            // preserves its ticket across the final-round clear.
-            let seedDue = false;
             if (!proofCapture && tracker !== null) {
                 if (tracker.pendingOverflow) {
                     if (!state.gestureOverflowLogged) {
@@ -2480,11 +2477,16 @@ export async function runCapture(state: RuntimeState, binderOwnsCapture = false)
                 break;
             }
             // First successful fresh capture: the broker accepted
-            // this round's report. This (never bind success) is
-            // the section 7 cancel point for the 5 s visibility
-            // release deadline; a failed or stale capture leaves
-            // it running.
-            if (outcome.status === "ok" && !outcome.value.staleReply && hotplugEpoch === state.hotplugEpoch) {
+            // this round's report as ready. This (never bind
+            // success) is the section 7 cancel point for the 5 s
+            // visibility release deadline; a failed, stale, or
+            // pre-ready capture leaves it running - a pre-ready
+            // reply proved nothing, so it neither cancels the
+            // deadline nor lifts the hotplug gate. The gate
+            // blocks only on an unproved config, so a ready
+            // follow-up under the fresh config still runs and
+            // lifts both.
+            if (outcome.status === "ok" && outcome.value.reply.ready && !outcome.value.staleReply && hotplugEpoch === state.hotplugEpoch) {
                 try {
                     state.visibility?.cancelReleaseDeadline();
                 } catch (error) {
@@ -2539,7 +2541,6 @@ export async function runCapture(state: RuntimeState, binderOwnsCapture = false)
                     // that core would swallow as the seed. A stale
                     // reply already continues into the next round,
                     // so only the final round needs the ticket.
-                    seedDue = true;
                     if (!value.staleReply || round >= MAX_CAPTURE_ROUNDS - 1) {
                         state.capturePending = true;
                     }
@@ -2692,20 +2693,10 @@ export async function runCapture(state: RuntimeState, binderOwnsCapture = false)
                     return "continue";
                 }
                 if (state.capturePending) {
-                    // Spend the ticket on another round - except on
-                    // the final round with a terminal at the tracker
-                    // FIFO head, where continuing would exit the loop
-                    // and strand that terminal: preserve the ticket
-                    // and let finally replay it as a fresh run.
-                    const headPhase = round >= MAX_CAPTURE_ROUNDS - 1
-                        ? tracker?.pendingIngress()?.row.phase
-                        : undefined;
-                    // A proof ticket is spent by the caller on the
-                    // continuation below the round limit, never
-                    // here: at the limit this clear would drop it
-                    // before the finally replay could see it.
-                    if (!proofCapture && headPhase !== "released" && headPhase !== "cancelled"
-                        && !(seedDue && round >= MAX_CAPTURE_ROUNDS - 1)) {
+                    // Spend the ticket only if another round can run.
+                    // The caller spends proof tickets; finally replays
+                    // any demand left at the round limit.
+                    if (!proofCapture && round < MAX_CAPTURE_ROUNDS - 1) {
                         state.capturePending = false;
                     }
                     return "continue";

@@ -593,7 +593,7 @@ describe("keyboard grab regressions (real broker)", () => {
         }
     });
 
-    it("capture cap without a terminal head keeps the old fallthrough (no replay)", async () => {
+    it("replays the pending capture once at the cap without a terminal head", async () => {
         const rig = await bootRig(true);
         try {
             const { mover } = rig;
@@ -605,16 +605,19 @@ describe("keyboard grab regressions (real broker)", () => {
             assert.equal(round32Ingress?.phase, "updated", `round 32 carries updated: ${JSON.stringify(round32Ingress)}`);
             assert.equal(round32Ingress?.id, grabIngress?.id);
 
-            // Resolve round 32 fresh (no bump after its body was
-            // sent, no Return): the ticket earned during the stale
-            // rounds meets a non-terminal FIFO head, so the old
-            // clear stands, the loop exits at the cap, and finally
-            // must not replay - no 33rd body without a new event.
-            // (No glue flush here: queued wake idles are a later
-            // external wake, not part of this control.)
+            // Resolve round 32 fresh without a new event or Return.
+            // The pending ticket carries over from the stale rounds
+            // and buys one replay, not another chain of captures.
+            const capturesBefore = gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length;
             await forwardHeldCall(rig, round32);
             assert.equal(rig.replies.length - repliesBefore, 32, "round 32 spent the run");
-            assert.equal(pendingCaptureCall(), undefined, "no replay past the cap");
+            const replay = pendingCaptureCall();
+            assert.ok(replay, "pending ticket replays past the cap");
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length, capturesBefore + 1);
+            const replayReply = await forwardHeldCall(rig, replay);
+            assert.equal(replayReply["ready"], true);
+            assert.equal(pendingCaptureCall(), undefined, "replay leaves no capture in flight");
+            assert.equal(gjsFake.plannerCalls.filter((call) => call.method === "DescribeWorld").length, capturesBefore + 1);
 
             // Clean finish: Escape cancels the still-held grab.
             endGrab(rig, 0xff1b, rig.startRect, "move");
