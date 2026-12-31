@@ -55,9 +55,7 @@ function parseShellMajor(version) {
     return match === null ? null : Number.parseInt(match[1], 10);
 }
 
-// Proved GNOME 50+ only via the running Shell's ShellVersion over
-// the session bus (bounded call); any failure is unproved.
-function shellVersionProved50Plus() {
+function readShellMajor() {
     try {
         const connection = Gio.bus_get_sync(Gio.BusType.SESSION, null);
         const result = connection.call_sync(
@@ -73,11 +71,10 @@ function shellVersionProved50Plus() {
         );
         const unpacked = typeof result?.deep_unpack === "function" ? result.deep_unpack() : null;
         const version = Array.isArray(unpacked) ? unpacked[0] : unpacked;
-        const major = parseShellMajor(version);
-        return major !== null && major >= PER_DISPLAY_MIN_MAJOR;
+        return parseShellMajor(version);
     } catch (error) {
         void error;
-        return false;
+        return null;
     }
 }
 
@@ -165,7 +162,8 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
         page.add(prefsGroup);
 
         const scopeGroup = new Adw.PreferencesGroup({ title: "Workspace scope" });
-        const perDisplayProved = shellVersionProved50Plus();
+        const shellMajor = readShellMajor();
+        const perDisplayProved = shellMajor !== null && shellMajor >= PER_DISPLAY_MIN_MAJOR;
         let primaryRow = null;
         const refreshPrimaryRow = () => {
             if (primaryRow === null) {
@@ -183,7 +181,13 @@ export default class OmnitilerPreferences extends ExtensionPreferences {
         };
         primaryRow = addValueRow(scopeGroup, "Workspaces only on primary", mutterSettings, "workspaces-only-on-primary", "bool", refreshPrimaryRow);
         refreshPrimaryRow();
-        addValueRow(scopeGroup, "Workspaces per display (GNOME 50+)", settings, "per-display-workspaces", "bool", refreshPrimaryRow);
+        const perDisplayTitle = "Workspaces per display (GNOME 50+)";
+        if (perDisplayProved) {
+            addValueRow(scopeGroup, perDisplayTitle, settings, "per-display-workspaces", "bool", refreshPrimaryRow);
+        } else {
+            const subtitle = shellMajor === null ? NO_VALUE : "Needs GNOME 50";
+            scopeGroup.add(new Adw.ActionRow({ title: perDisplayTitle, subtitle }));
+        }
         page.add(scopeGroup);
 
         const installed = resolveSettingsAppInfo() !== null;

@@ -51,16 +51,16 @@ class FakeWindow {
 function setupWindow(configure?: () => void): FakeWindow {
     gjsFake.reset();
     __resetGtkShim();
-    configure?.();
     gjsFake.prefsSettingValues = new Map<string, boolean | number>([
         ["gaps-inner", 12],
         ["gaps-outer", 4],
         ["border-enabled", false],
         ["debug-logging", true],
         ["focus-follows-cursor", false],
-        ["per-display-workspaces", false],
+        ["per-display-workspaces", true],
     ]);
     gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
+    configure?.();
     const window = new FakeWindow();
     new OmnitilerPreferences().fillPreferencesWindow(window);
     return window;
@@ -142,7 +142,9 @@ describe("preferences window", () => {
     });
 
     it("shows current values read-only, canonical icon, and live refresh", () => {
-        const window = setupWindow();
+        const window = setupWindow(() => {
+            gjsFake.prefsSettingValues.set("per-display-workspaces", false);
+        });
         assert.equal(rowByTitle(window, "Inner gaps").subtitle, "12");
         assert.equal(rowByTitle(window, "Outer gaps").subtitle, "4");
         assert.equal(rowByTitle(window, "Border enabled").subtitle, "Off");
@@ -186,8 +188,6 @@ describe("preferences window", () => {
 
     it("replaces the primary-only wording while workspaces per display is on", () => {
         const window = setupWindow();
-        gjsFake.prefsSettingValues.set("per-display-workspaces", true);
-        __firePrefsChanged("per-display-workspaces");
         assert.equal(rowByTitle(window, "Workspaces per display (GNOME 50+)").subtitle, "On");
         assert.equal(
             rowByTitle(window, "Workspaces only on primary").subtitle,
@@ -204,12 +204,10 @@ describe("preferences window", () => {
     });
 
     it("keeps ordinary Mutter wording when GNOME 50+ is not proved", () => {
-        for (const version of ["49.8", "50foo", null] as const) {
+        for (const version of ["48.2", "49.8", "50foo", null] as const) {
             const window = setupWindow((): void => {
                 gjsFake.shellVersion = version;
             });
-            gjsFake.prefsSettingValues.set("per-display-workspaces", true);
-            __firePrefsChanged("per-display-workspaces");
             assert.equal(
                 rowByTitle(window, "Workspaces only on primary").subtitle,
                 "On",
@@ -217,7 +215,7 @@ describe("preferences window", () => {
             );
             assert.equal(
                 rowByTitle(window, "Workspaces per display (GNOME 50+)").subtitle,
-                "On",
+                version === "48.2" || version === "49.8" ? "Needs GNOME 50" : "Unavailable",
             );
         }
     });

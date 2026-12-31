@@ -180,10 +180,9 @@ then proved fixed.
 
 #### Tiler-owned mode in the devkit (stage 4 developer switch)
 
-The per-display tiler-owned mode (design stage 4) can be exercised in this
-private devkit only, behind a developer switch. It is not the user-facing
-setting (that GSettings key and Settings toggle are stage 5) and it is off
-unless the launcher flag is given:
+Per-display workspaces are on by default on GNOME 50 and later. The stage 4
+developer switch forces this mode in the private devkit, even when the
+user-facing setting is off:
 
 ```sh
 just dev-gnome --devkit --owned-dev --scope-class OmniTilerTestWindow
@@ -201,8 +200,9 @@ reads it from the Shell process environment at enable, so a login Shell that
 carries it would enter owned mode when the extension is enabled there.
 
 Verify on the private bus that the Shell journal shows
-`[omnitiler] event=owned-mode-on source=dev-env` and the broker summary shows
-the owned declaration (`hostOwned: false`). On a Shell below 50 (no
+`[omnitiler] event=owned-mode-on source=key+dev-env` (or `source=dev-env` if
+the setting is off) and the broker summary shows the owned declaration
+(`hostOwned: false`). With the developer switch on, on a Shell below 50 (no
 `inhibit_mapped` trio) the extension logs one
 `event=owned-mode-refused ... needs=GNOME-50+ fallback=native` line and stays
 in native mode. Known stage 4 limits: GNOME's own workspace keys are not taken

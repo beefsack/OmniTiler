@@ -71,6 +71,7 @@ import {
     pendingPlannerBody,
     refusePendingResume,
     setMonitorConnectorIndex,
+    schemaDefaultSettings,
     shortcutSettings,
     waitForPendingPlannerBody,
 } from "./support/shell-harness";
@@ -1582,11 +1583,16 @@ describe("developer switch through enable()", () => {
     // schema key OR developer switch, probed, resolved before the
     // enable sweep, unreadable reads off, and live changes
     // re-handshake with release-before-disable.
-    function setupEntryKey(keyTri: boolean | "throw" | null): EntryRig {
+    function setupEntryKey(keyTri: boolean | "throw" | "unset"): EntryRig {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}];
-        const settings = shortcutSettings({}, keyTri === true ? { [PER_DISPLAY_WORKSPACES_KEY]: true } : {});
+        // "unset" models a key never written: reads fall through
+        // to the schema default (true) in the fake, exactly as
+        // Gio.Settings returns the default on a real install.
+        const settings = keyTri === "unset"
+            ? schemaDefaultSettings()
+            : shortcutSettings({}, typeof keyTri === "boolean" ? { [PER_DISPLAY_WORKSPACES_KEY]: keyTri } : {});
         if (keyTri === "throw") {
             const orig = settings.get_boolean.bind(settings);
             settings.get_boolean = (k: string): boolean => {
@@ -1619,13 +1625,13 @@ describe("developer switch through enable()", () => {
         settings.set_boolean(PER_DISPLAY_WORKSPACES_KEY, value);
     }
 
-    it("ships per-display-workspaces default false in the schema", () => {
+    it("ships per-display-workspaces default true in the schema", () => {
         const fromRoot = join(process.cwd(), "gnome", "schemas", "org.gnome.shell.extensions.omnitiler.gschema.xml");
         const fromGnome = join(process.cwd(), "schemas", "org.gnome.shell.extensions.omnitiler.gschema.xml");
         const xml = readFileSync(existsSync(fromRoot) ? fromRoot : fromGnome, "utf8");
         const match = xml.match(/<key name="per-display-workspaces" type="b">\s*<default>(true|false)<\/default>/);
         assert.ok(match !== null, "per-display-workspaces boolean key present");
-        assert.equal(match[1], "false", "per-display-workspaces defaults off");
+        assert.equal(match[1], "true", "per-display-workspaces defaults on (GNOME 50+ owned; probe still gates 48/49)");
     });
 
     it("resolves key OR dev switch with source, unreadable key off", () => {
@@ -1670,6 +1676,81 @@ describe("developer switch through enable()", () => {
         }
     });
 
+    it("starts owned on GNOME 50+ when the key is unset (schema default true)", async () => {
+        const rig = setupEntryKey("unset");
+        const logs = captureConsole();
+        try {
+            const { hs } = await bootOwned(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, true, "unset key reads the schema default true and the probe admits owned mode");
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, false);
+            const on = ownedLines(logs.lines, "owned-mode-on");
+            assert.equal(on.length, 1);
+            assert.equal(on[0]?.includes("source=key"), true, `unset key attributes to the key source: ${on[0]}`);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 0);
+        } finally {
+            logs.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("stays native at startup when the key is explicitly false on GNOME 50+", async () => {
+        const rig = setupEntryKey(false);
+        const logs = captureConsole();
+        try {
+            const hs = await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false, "explicit opt-out wins over the schema default");
+            assert.equal(state.visibilityArmed, false);
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, true);
+            assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 0);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 0, "no refusal: nothing was requested");
+            assert.equal(gjsFake.plannerCalls.some((call) => call.method === "ReadFloatIntent"), false);
+        } finally {
+            logs.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
+    it("stays native without warnings with the key true on a GNOME 48/49 surface", async () => {
+        // 48/49 model: withMetaPrototypeMissing removes the trio
+        // the probe reads, as on those shells. The schema default
+        // true (key requested) must degrade to native, never throw.
+        const missing = withMetaPrototypeMissing(["inhibit_mapped", "uninhibit_mapped", "is_mapped_inhibited"]);
+        const rig = setupEntryKey(true);
+        const logs = captureConsole();
+        try {
+            const hs = await bootNative(rig);
+            const state = stateOf(rig);
+            assert.equal(state.ownedMode, false);
+            assert.equal(state.visibilityArmed, false);
+            assert.equal(state.intentStore, null);
+            assert.equal((hs.capabilities as Record<string, unknown>).hostOwned, true, "native handshake on 48/49 despite key true");
+            assert.deepEqual(ownedLines(logs.lines, "owned-mode-unavailable"), [
+                "[omnitiler] event=owned-mode-unavailable source=key reason=visibility-unavailable needs=GNOME-50+ fallback=native",
+            ]);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 0);
+            assert.equal(ownedLines(logs.lines, "owned-mode-on").length, 0);
+            // Re-asserting the key live is a silent no-op.
+            const handshakes = (): number =>
+                gjsFake.plannerCalls.filter((call) => call.method === "DiscoverWorld").length;
+            const before = handshakes();
+            setKey(rig, true);
+            await flushMicrotasks();
+            assert.equal(state.ownedMode, false);
+            assert.equal(handshakes(), before, "no re-handshake on the repeated request");
+            assert.equal(ownedLines(logs.lines, "owned-mode-unavailable").length, 1);
+            assert.equal(ownedLines(logs.lines, "owned-mode-refused").length, 0);
+        } finally {
+            logs.restore();
+            missing.restore();
+            rig.ext.disable();
+            cleanGlobal(rig.scope);
+        }
+    });
+
     it("live toggle off releases every hidden window before the native re-handshake", async () => {
         const rig = setupEntryKey(true);
         try {
@@ -1695,7 +1776,7 @@ describe("developer switch through enable()", () => {
     });
 
     it("live toggle on re-handshakes owned and seeds the first gather", async () => {
-        const rig = setupEntryKey(null);
+        const rig = setupEntryKey(false);
         try {
             await bootNative(rig);
             const state = stateOf(rig);
@@ -1720,7 +1801,7 @@ describe("developer switch through enable()", () => {
     });
 
     it("live toggle-on wires the owned user-time pick onto a pre-existing window and toggle-off unwires it", async () => {
-        const rig = setupEntryKey(null);
+        const rig = setupEntryKey(false);
         try {
             await bootNative(rig);
             const state = stateOf(rig);
@@ -2080,7 +2161,7 @@ describe("developer switch through enable()", () => {
     });
 
     it("native startup then live enable: the lock signal cancels a pending pick", async () => {
-        const rig = setupEntryKey(null);
+        const rig = setupEntryKey(false);
         try {
             await bootNative(rig);
             const state = stateOf(rig);
@@ -2161,7 +2242,7 @@ describe("developer switch through enable()", () => {
 
     it("toggle on without the probe stays native and does not re-handshake", async () => {
         const missing = withMetaPrototypeMissing(["inhibit_mapped", "uninhibit_mapped", "is_mapped_inhibited"]);
-        const rig = setupEntryKey(null);
+        const rig = setupEntryKey(false);
         try {
             await bootNative(rig);
             const state = stateOf(rig);

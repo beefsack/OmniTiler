@@ -101,6 +101,12 @@ export function cleanGlobal(scope: Record<string, unknown>): void {
 // factories below, so complete-snapshot publications carry the
 // shipped defaults unless a test overrides a value.
 const SETTINGS_BOOL_DEFAULTS: Record<string, boolean> = {
+    // Mirrors the shipped schema default: unset reads true, so
+    // GNOME 50+ starts owned (the inhibit probe still gates
+    // 48/49). The factories below opt out explicitly for the
+    // many native-mode rigs; a rig modelling "unset" uses
+    // schemaDefaultSettings() and reads this true.
+    "per-display-workspaces": true,
     "workspace-default-tiled": true,
     "border-enabled": true,
     "underlay-enabled": true,
@@ -126,6 +132,7 @@ const SETTINGS_DOUBLE_DEFAULTS: Record<string, number> = {
 };
 
 const SETTINGS_STRING_DEFAULTS: Record<string, string> = {
+    "workspace-mode": "per-output-local",
     "border-color": "#2a82da",
     "underlay-color": "#662a82da",
     "drag-preview-color": "#402a82da",
@@ -147,9 +154,13 @@ const SETTINGS_STRING_DEFAULTS: Record<string, string> = {
 function liveFakeSettings(
     booleans: Record<string, boolean>,
     strvValues: Map<string, string[]>,
+    perDisplayDefault?: boolean,
 ): SettingsLike {
     const boolValues = new Map<string, boolean>(Object.entries(SETTINGS_BOOL_DEFAULTS));
     boolValues.set("debug-logging", true);
+    if (perDisplayDefault !== undefined) {
+        boolValues.set("per-display-workspaces", perDisplayDefault);
+    }
     for (const [key, value] of Object.entries(booleans)) {
         boolValues.set(key, value);
     }
@@ -190,7 +201,25 @@ function liveFakeSettings(
 }
 
 export function fakeSettings(): import("gi://Gio").SettingsLike {
-    return liveFakeSettings({}, new Map<string, string[]>());
+    // Explicit opt-out: native rigs must not silently inherit
+    // the schema-default true for per-display-workspaces.
+    return liveFakeSettings({}, new Map<string, string[]>(), false);
+}
+
+// Settings with no explicit per-display-workspaces value: reads
+// fall through to SETTINGS_BOOL_DEFAULTS (the schema default),
+// modelling an unset key. Only the owned-entry rig uses this.
+export function schemaDefaultSettings(
+    overrides: Record<string, string[]> = {},
+): import("gi://Gio").SettingsLike {
+    const values = new Map<string, string[]>();
+    for (const entry of GNOME_SHORTCUT_CATALOG) {
+        values.set(gnomeShortcutKeyForToken(entry.token), [...entry.defaultAccelerators]);
+    }
+    for (const [token, chords] of Object.entries(overrides)) {
+        values.set(gnomeShortcutKeyForToken(token), chords);
+    }
+    return liveFakeSettings({}, values);
 }
 
 // Extension settings carrying the binder catalog defaults (an
@@ -207,7 +236,7 @@ export function shortcutSettings(
     for (const [token, chords] of Object.entries(overrides)) {
         values.set(gnomeShortcutKeyForToken(token), chords);
     }
-    return liveFakeSettings(booleans, values);
+    return liveFakeSettings(booleans, values, false);
 }
 
 export async function bootParked(ext: OmnitilerExtension): Promise<void> {

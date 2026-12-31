@@ -1,11 +1,10 @@
-# GNOME tiler-owned workspaces per display (approved, opt-in implemented)
+# GNOME tiler-owned workspaces per display (on by default on GNOME 50+)
 
 Goal: on GNOME 50+, OmniTiler owns a workspace list per display and hides
-windows with `MetaWindow.inhibit_mapped()`. GNOME 48/49 keep today's native
-workspaces. User 2026-12-23: the mode ships in 0.1 but is
-**off by default** until lock and unlock have been tested on a suitable setup.
+windows with `MetaWindow.inhibit_mapped()`. GNOME 48/49 keep native workspaces.
+The mode is on by default on GNOME 50 and later (User 2026-12-31).
 User 2026-12-24: lock resume (G5) is [deferred](#decisions-user-2026-12-23-and-2026-12-24);
-it must be built and tested on a real lock before the mode is on by default.
+it must be built and tested on a real lock before 0.1 ships.
 User 2026-12-24: core's level-triggered visibility rule ships in GNOME
 tiler-owned mode only in 0.1, behind `levelTriggeredVisibility`; Windows adopts
 it after 0.1.
@@ -57,7 +56,7 @@ Gaps (paths under `crates/tiler-core/src/` unless stated):
 | G2 | Maximised (GNOME declares `maximize`), fullscreen and minimised windows get no hide target. Settlement also requires not minimised and not host-hidden, so relaxing targets alone would leave a hide that can never confirm | `command.rs` `decorate_selection_visibility`, `selection_member_blocked`, `selection_route_eligible`; `terminal.rs` `switch_confirms_target`, `prove_selection_arrival`; `feedback.rs` `observed_member_confirms`; `world_commands.rs` `staged_hidden` | Capability `stateNeutralSuppression` ("suppression leaves window state untouched") relaxes the state facts in all of these, except that arrival proof for shows (`prove_selection_arrival`) stays strict: stage 4 must check that a minimised hidden window given focus is unminimised. The report stays truthful (`hostHidden`, `suppressionOwned` both true), so layout never writes to hidden windows |
 | G3 | A dialog is homed to the current view, not its parent's workspace | `world_members.rs` `reconcile_members`. GNOME reports the parent as `owner` (`observe.ts` `transientFor`); `WindowFact.parent` is unused | Where core assigns homes (`hostOwned:false`), a modal dialog takes the home of the window it blocks, moves with it, and follows it for visibility whatever its own sticky value. Sending the dialog sends that window, and both move together; if that window cannot be moved, the send is refused and neither moves. Any other window with a parent is an ordinary window with its own home, and is sent individually. General behaviour, no capability |
 | G4 | A fresh handshake puts every window on current views; nothing can seed a workspace | `world_members.rs` `reconcile_members` | Persist homes (§4) |
-| G5 | Lock resume refuses `host_owned:false`, and the whole proof is native-order based | `world_retention.rs` `capture_snapshot`, `physical_order`, `verify_proof`; the grant also drives GNOME's workspace seeding (`capture-loop.ts`) | **Deferred** (User 2026-12-24); required before default-on, tested on a real lock. Until then unlock makes a fresh handshake that restores stored homes and float/sticky choices; tile order, workspace history and which workspace each display was showing are not retained. Later fix: a second resume arm (same connector set, stable window ids, per-output workspaces rebound by ordinal, empty native roster, no seeding loop) |
+| G5 | Lock resume refuses `host_owned:false`, and the whole proof is native-order based | `world_retention.rs` `capture_snapshot`, `physical_order`, `verify_proof`; the grant also drives GNOME's workspace seeding (`capture-loop.ts`) | **Deferred** (User 2026-12-24); required before 0.1 ships, tested on a real lock. Until then unlock makes a fresh handshake that restores stored homes and float/sticky choices; tile order, workspace history and which workspace each display was showing are not retained. Later fix: a second resume arm (same connector set, stable window ids, per-output workspaces rebound by ordinal, empty native roster, no seeding loop) |
 | G6 | `focus` on a hidden-workspace window is refused and does not switch | `world_commands.rs` `Focus` arm, `staged_hidden` | `focus{win}` on a window whose suppression we own selects its workspace first. General behaviour, no capability |
 | G7 | No clear-focus instruction ([backlog](../backlog.md)) | `FocusRequest` always names a window | Not needed here: the extension already calls `unset_input_focus` (`gnome/src/selection-lane.ts`) |
 | G8 | Focus arrival cannot be proved. The TS encoder only writes native-arm brackets, and core refuses that arm when `host_owned:false` | `ts/world-client/src/encode-attempts.ts` `encodeV4ArrivalBracket`; `world_admit_v4.rs` `arrival-host-mismatch`; `terminal.rs` | Add the output-arm encoding, and a ledger-based arrival check in the GNOME lane |
@@ -111,7 +110,7 @@ Extension-side gaps (`gnome/src/`):
 Probe `Meta.Window.prototype` for `inhibit_mapped`, `uninhibit_mapped` and
 `is_mapped_inhibited` at enable, following the `compat.ts` rule of never reading
 version numbers. All three present makes tiler-owned mode available; the
-`per-display-workspaces` setting (§9, default off) selects it. The API first
+`per-display-workspaces` setting (§9, default on) selects it. The API first
 appears in 50.alpha and is absent from 48.8 and 49.8 `[M]`; it is present and
 works on 51.1 `[live]`.
 
@@ -550,8 +549,8 @@ Tiler-owned mode has no resume in this version; unlock makes a fresh handshake.
 
 ## 9. UI
 
-- **Turning it on:** one new boolean GSettings key, `per-display-workspaces`,
-  default false, shown as a toggle "Workspaces per display (GNOME 50+)" in the
+- **Turning it off:** the boolean GSettings key `per-display-workspaces`
+  defaults to true and appears as "Workspaces per display (GNOME 50+)" in the
   existing Settings "GNOME workspaces" section, with help text "Experimental:
   lock and unlock are untested". On 48/49 it is a read-only "Needs GNOME 50"
   badge. A change re-handshakes, as `workspaces-only-on-primary` does; turning
@@ -627,8 +626,8 @@ System Health. Native-workspace pagers will show one workspace.
 
 ## Plan
 
-Each stage lands with the mode off by default, and it stays off by default in
-0.1.
+The mode first landed off by default. It is now on by default on GNOME 50 and
+later; the release gates below still apply.
 
 | Stage | Change | Tests | Where |
 |---|---|---|---|
@@ -636,8 +635,8 @@ Each stage lands with the mode off by default, and it stays off by default in
 | 1 | Core: both capabilities, G1-G3, G6, secondary `sticky:null` admission; contract wording; every handshake builder | Core and conformance fixtures; no behaviour change elsewhere | Offline; KWin, Windows, macOS builds |
 | 2 | Core and TS client: homes (G4), `homeSeed`, output arrival arm (G8). The resume arm (G5) is deferred. Done offline: homes and seeds are gated on `levelTriggeredVisibility` (Windows is also `hostOwned:false` and stores intent); the GNOME ledger arrival check and seed producer move to stage 4, whose intent controller needs the 8192-byte bound; a stored home whose display is missing at start is kept, and its window waits on a displaced row on a surviving display until that display returns, as after an unplug | Old and new intent records, restart, resume refusal fixtures; KWin unchanged | Offline |
 | 3 | Extension `visibility` module, families, release paths. Done offline, unreachable until stage 4 arms it. 4b-1 (below) landed the held/grab/overview predicate and arming before the enable sweep. Done offline: new-window hold (section 5), inhibit at `window-created`, `notify::mapped` and 2 s deadline release, refusal rejudge. | Node tests with crash invariant; inject throws at each step | Offline, then devkit kill/disable |
-| 4 | Owned mode behind a developer switch (still off by default): handshake, two-phase apply behind the intent gate (phase 1 uninhibits arrivals; phase 2 at the next redraw writes deferred frames, spends focus, then inhibits departing families), `visibility.ts` arming with held/grab/overview deferral converging on existing events, release on disable/lock/sleep/broker failure with the 5 s rebind deadline, and owned send settlement: same-output sends spend the already-at-target receipt; cross-output sends move the live modal family to the target monitor (never a native workspace) and report the called receipt; workspace migration expands over its committed rows on the same lane. Follow focus rides the frozen afterShown envelope on same- and cross-output sends alike (core freezes the in-flight mover at the destination; the request is spent only on proven foreground at the destination). Hidden targets: the inhibit precedes the move in the same phase-2 block, the frame lane vetoes ledger-hidden windows, one receipt is spent, and the frame is written when the workspace is later shown. At-most-once spend per (operation, window) with whole-family preflight before any monitor call. The developer switch landed offline: `OMNITILER_DEV_OWNED_MODE=1`, set only by `just dev-gnome --devkit --owned-dev` (refused in every other mode and stripped when inherited); refused with one log line when the inhibit trio is missing (pre-50 shells), native handshake unchanged with the switch absent. Left: hotplug live behaviour (`monitors-changed` capture pause landed offline), the GSettings key, activation carry. First devkit run 2026-12-25 ([evidence](../live-gnome-testing.md#2026-12-25-private-devkit-owned-mode-first-run)): switching, sends to the right, Wayland and X11 modal families, non-modal separation, broker kill/terminate/stop, disable and an unscoped 300-step soak passed; new windows are seeded from the native workspace only if present at arming. The run's failures (a window moved outside OmniTiler staying hidden, failed cross-display sends, Wayland windows held at creation never painting, empty focus after a switch) were fixed and rechecked live the same day. Not run live: output removal and return, sleep, lock | Node tests incl. real-broker rigs (cross-output follow, cross-output hidden target order and later-show frame); fakes need scale and non-zero primary | Devkit, two equal outputs |
-| 5 | Hidden-window activation, first-start gathering and native-workspace carry landed. Settings now offers the off-by-default toggle and explains when OmniTiler manages workspaces on each display. The pager uses the per-output rows from core. Native workspace key takeover remains pending. Default on still requires G5 built and tested on a real lock, lock/unlock testing and a new user decision | Real-enable Node regressions; two-output key enable, independent selection and reveal on disable verified in the devkit without the developer switch | User hardware still pending |
+| 4 | Owned mode first landed behind a developer switch: handshake, two-phase apply behind the intent gate (phase 1 uninhibits arrivals; phase 2 at the next redraw writes deferred frames, spends focus, then inhibits departing families), `visibility.ts` arming with held/grab/overview deferral converging on existing events, release on disable/lock/sleep/broker failure with the 5 s rebind deadline, and owned send settlement: same-output sends spend the already-at-target receipt; cross-output sends move the live modal family to the target monitor (never a native workspace) and report the called receipt; workspace migration expands over its committed rows on the same lane. Follow focus rides the frozen afterShown envelope on same- and cross-output sends alike (core freezes the in-flight mover at the destination; the request is spent only on proven foreground at the destination). Hidden targets: the inhibit precedes the move in the same phase-2 block, the frame lane vetoes ledger-hidden windows, one receipt is spent, and the frame is written when the workspace is later shown. At-most-once spend per (operation, window) with whole-family preflight before any monitor call. The developer switch landed offline: `OMNITILER_DEV_OWNED_MODE=1`, set only by `just dev-gnome --devkit --owned-dev` (refused in every other mode and stripped when inherited); refused with one log line when the inhibit trio is missing (pre-50 shells), with no change to the native fallback. Left: hotplug live behaviour (`monitors-changed` capture pause landed offline), the GSettings key, activation carry. First devkit run 2026-12-25 ([evidence](../live-gnome-testing.md#2026-12-25-private-devkit-owned-mode-first-run)): switching, sends to the right, Wayland and X11 modal families, non-modal separation, broker kill/terminate/stop, disable and an unscoped 300-step soak passed; new windows are seeded from the native workspace only if present at arming. The run's failures (a window moved outside OmniTiler staying hidden, failed cross-display sends, Wayland windows held at creation never painting, empty focus after a switch) were fixed and rechecked live the same day. Not run live: output removal and return, sleep, lock | Node tests incl. real-broker rigs (cross-output follow, cross-output hidden target order and later-show frame); fakes need scale and non-zero primary | Devkit, two equal outputs |
+| 5 | Hidden-window activation, first-start gathering and native-workspace carry landed. Settings offers the toggle, on by default on GNOME 50 and later, and explains when OmniTiler manages workspaces on each display. The pager uses the per-output rows from core. Native workspace key takeover remains pending. G5 must be built and tested on a real lock, and the remaining hardware checks must pass before 0.1 ships | Real-enable Node regressions; two-output key enable, independent selection and reveal on disable verified in the devkit without the developer switch | User hardware still pending |
 
 Stage 5 prerequisite: a hidden window that becomes excluded from capture no
 longer keeps its inhibit. The release also covers any still-connected modal
@@ -730,11 +729,11 @@ live.
    activation, and it is unminimised where applicable.
 9. An XWayland app raising itself does not yank you across workspaces beyond
    what choice 1 accepts.
-10. Before the mode is on by default: a real game, played with keyboard/mouse and
+10. Before 0.1 ships: a real game, played with keyboard/mouse and
     with a controller, while background apps request focus, including for a
     hidden window on another display (which takes focus from the game without
     hiding it); record whether any request interrupts play.
-11. **[lock setup]** Before the mode is on by default: lock resume (G5, deferred,
+11. **[lock setup]** Before 0.1 ships: lock resume (G5, deferred,
     User 2026-12-24) is built and tested on a real lock.
 12. Before the mode ships: a repeated live test with a non-modal dialog and
     its app on different workspaces, in both focus states - sending either
@@ -769,8 +768,7 @@ outcomes](../spec/reference-outcomes.md) and [backlog](../backlog.md).
 7. **Lock resume (G5) is deferred** (User 2026-12-24). Unlock makes a fresh
    handshake that restores stored homes and float/sticky choices; tile order,
    workspace history and which workspace each display was showing are not
-   retained. Condition: G5 is built and tested on a real lock before the mode is
-   on by default.
+   retained. Condition: G5 is built and tested on a real lock before 0.1 ships.
 8. **Level-triggered visibility is GNOME-only in 0.1.** Core's rule, an eligible
    window is shown iff its home is its output's current view, sits behind
    `levelTriggeredVisibility`, true only for GNOME tiler-owned mode in 0.1

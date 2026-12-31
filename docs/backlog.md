@@ -43,9 +43,9 @@ Prioritise by return toward these goals
   on every platform: fix hot-path polling/overhead first, then prove near-zero
   cost and anti-cheat safety on real hardware via Gaming Legs G1-G4 before 0.1.
 - Protect 0.1 scope: tabbed window groups (`REQ-GRP-01..03`), KDE R21 steps
-  0-2 and macOS Virtualised workspaces remain cleanly post-0.1; GNOME
-  tiler-owned workspaces get a prototype before 0.1 and join 0.1 only if the
-  prototype passes and the user separately approves the final design.
+  0-2 and macOS Virtualised workspaces remain post-0.1. GNOME tiler-owned
+  workspaces are on by default on GNOME 50 and later (User 2026-12-31).
+  Lock resume and the remaining hardware checks must pass before 0.1 ships.
 
 <a id="open-work"></a>
 ## Wave 0: Stop-the-Bleeding P0s & CI/Safety
@@ -214,7 +214,7 @@ Explicitly excluded from `v0.1.0` to protect release scope and quality:
 - **Parent/child container focus (`REQ-FOC-04`)**: important post-0.1 follow-up; 0.1 stays leaf-only.
 - **KDE R21 effect Rust migration (`D2.1`, steps 0-2, ~2,793 C++ LOC)**: deferred to `0.2` (C++ RAII + ASan/UBSan guard 0.1).
 - **macOS Virtualised / tiler-owned workspaces (`D3.3`, `host_owned: false`)**: becomes fresh-install default only after out-of-process `SIGKILL` watchdog + durable pre-park frame journal + safety gates pass.
-- **GNOME tiler-owned per-display workspaces (`D5.2`, GNOME 50+)**: in 0.1, off by default until lock/unlock is tested (User 2026-12-23) and lock resume is built and tested on a real lock (User 2026-12-24); [release gates in the design](changes/gnome-per-display-workspaces.md). Post-0.1: Windows adopts `levelTriggeredVisibility`, tracked in docs/backlog.md.
+- **GNOME tiler-owned per-display workspaces (`D5.2`, GNOME 50+)**: on by default (User 2026-12-31). Lock resume must be built and tested on a real lock, and the remaining hardware checks must pass before 0.1 ships; [release gates in the design](changes/gnome-per-display-workspaces.md). Post-0.1: Windows adopts `levelTriggeredVisibility`, tracked in docs/backlog.md.
 - `[host: kde]` **Check the minimised pick live on KDE**: pick a minimised window on a hidden desktop in TabBox, the dash or a notification; it should unminimise, show its desktop and take focus with membership unchanged. Unverified live: pinned KWin `activateWindow` unminimises (`S-kwin-min`), but OmniTiler KDE settlement of that pick is untested.
 - `[host: windows]` **Check the minimised pick on Windows**: pick a minimised window on a hidden workspace in Alt+Tab or the taskbar; it should unminimise, show its workspace and take focus. Unchecked; Windows workspaces are virtualised (`host_owned: false`, `window_suppression: true` in `crates/tiler-windows/src/tiling_sys/settings.rs`), so a hidden-workspace window's shell listing and restore are host behaviour to prove there.
 - `[host: macos]` **Check the minimised pick on macOS**: pick a minimised window on a hidden Space in Cmd+Tab, the Dock or a notification; it should unminimise, show its Space and take focus. Unchecked; macOS Spaces are host-owned (`host_owned: true` in `crates/tiler-macos/src/world_connection.rs`), so the pick rides native Space activation there.

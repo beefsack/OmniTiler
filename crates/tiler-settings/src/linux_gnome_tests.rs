@@ -36,9 +36,15 @@ impl FakeRunner {
         if key == DEBUG_LOGGING_KEY || key == FIRST_RUN_COMPLETED_KEY {
             return "false".to_owned();
         }
-        if key == TOP_BAR_PAGER_KEY || key == REPLACE_ACTIVITIES_BUTTON_KEY {
+        if key == TOP_BAR_PAGER_KEY
+            || key == REPLACE_ACTIVITIES_BUTTON_KEY
+            || key == PER_DISPLAY_WORKSPACES_KEY
+        {
             // Mirror the schema defaults (pinned against the XML in
             // `schema_xml_matches_catalog_and_owned_declarations`).
+            // Per-display defaults on (GNOME 50+ owned workspaces);
+            // tests modelling the native / opted-out state set it
+            // explicitly instead of relying on this default.
             return "true".to_owned();
         }
         for field in catalog::ALL_FIELDS {
@@ -1150,7 +1156,7 @@ fn schema_xml_matches_catalog_and_owned_declarations() {
         (FIRST_RUN_COMPLETED_KEY, "false"),
         (TOP_BAR_PAGER_KEY, "true"),
         (REPLACE_ACTIVITIES_BUTTON_KEY, "true"),
-        (PER_DISPLAY_WORKSPACES_KEY, "false"),
+        (PER_DISPLAY_WORKSPACES_KEY, "true"),
     ] {
         expected.push(host_key.to_owned());
         let entry = by_name
@@ -1921,10 +1927,12 @@ fn workspaces_render_badge_and_toggle_agree_on_one_version_snapshot() {
 
 #[test]
 fn workspaces_field_label_and_read_failure_severity() {
-    let fake = Arc::new(FakeRunner::with_values(&[(
-        "workspaces-only-on-primary",
-        "true",
-    )]));
+    // Explicit opt-out: the schema default is now per-display on, so
+    // the primary-only badge needs this key set false to model it.
+    let fake = Arc::new(FakeRunner::with_values(&[
+        ("workspaces-only-on-primary", "true"),
+        ("per-display-workspaces", "false"),
+    ]));
     let backend = fake_backend(Arc::clone(&fake));
     let sections = backend.platform_sections(catalog::SettingsPageId::Workspaces);
     let field = &sections[0].fields[0];

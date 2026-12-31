@@ -134,7 +134,12 @@ export default class OmnitilerExtension extends Extension {
             if (state.ownedMode) {
                 state.log.info(`event=owned-mode-on source=${keySource}`);
             } else if (keySource !== null) {
-                state.log.warn(`event=owned-mode-refused source=${keySource} reason=visibility-unavailable needs=GNOME-50+ fallback=native`);
+                const detail = `source=${keySource} reason=visibility-unavailable needs=GNOME-50+ fallback=native`;
+                if (devSwitch) {
+                    state.log.warn(`event=owned-mode-refused ${detail}`);
+                } else {
+                    state.log.info(`event=owned-mode-unavailable ${detail}`);
+                }
             }
             try {
                 state.visibility.releaseAllAndSweep("enable");
