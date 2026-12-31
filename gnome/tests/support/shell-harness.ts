@@ -689,6 +689,7 @@ export interface AdapterHarnessState {
     borderPaintable: ((out: string) => boolean) | null;
     joins: Map<string, LiveWindowJoin>;
     currentThrows: boolean;
+    ownedMode: boolean;
     tokens: Map<unknown, string>;
     group: unknown;
     warns: string[];
@@ -752,6 +753,7 @@ export function makeAdapterHarness(): {
         borderPaintable: null,
         joins: new Map(),
         currentThrows: false,
+        ownedMode: false,
         tokens: new Map(),
         group: null,
         warns: [],
@@ -782,6 +784,7 @@ export function makeAdapterHarness(): {
         structuralWatermark: (): string => state.structural,
         tokenOfActor: (actor: unknown): string | null => state.tokens.get(actor) ?? null,
         appearance: (): GnomeAppearance => state.appearance ?? FALLBACK_APPEARANCE,
+        ownedMode: (): boolean => state.ownedMode === true,
         stage: (): unknown => null,
         log: logger,
     };

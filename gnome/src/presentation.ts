@@ -203,6 +203,9 @@ export interface PresentationAdapterPort {
     // paint/restyle time. Always present: unreadable storage
     // resolves to the single fallback tier in appearance.ts.
     readonly appearance: () => GnomeAppearance;
+    // Live owned-mode fact: the only licence for the owned preview
+    // arm, since native replies also carry unbound workspace rows.
+    readonly ownedMode: () => boolean;
     readonly log: OmnitilerLogger;
 }
 
@@ -229,6 +232,7 @@ export interface PresentationPortHost {
     readonly invalidWatermark: () => string;
     readonly structuralWatermark: () => string;
     readonly appearance: () => GnomeAppearance;
+    readonly ownedMode: () => boolean;
     readonly log: OmnitilerLogger;
 }
 
@@ -454,6 +458,14 @@ export function createNativePresentationPort(host: PresentationPortHost): Presen
                 return null;
             }
         },
+        ownedMode: (): boolean => {
+            try {
+                return host.ownedMode() === true;
+            } catch (error) {
+                void error;
+                return false;
+            }
+        },
         invalidWatermark: (): string => host.invalidWatermark(),
         structuralWatermark: (): string => host.structuralWatermark(),
         stage: (): unknown => {
@@ -657,11 +669,15 @@ export function witnessReceiptMatches(
 
 // --- adapter ---------------------------------------------------------
 
-interface BoundPreview {
+type BoundPreview = {
+    readonly kind: "native";
     readonly row: WorldDragPreview;
     readonly sourceBind: string | null;
     readonly domainBind: string;
-}
+} | {
+    readonly kind: "owned";
+    readonly row: WorldDragPreview;
+};
 
 function previewWorkspaceBind(workspaces: WorldReply["workspaces"], out: string, logical: string): string | null {
     const match = workspaces.find((row) => row.out === out && row.id === logical && row.exist);
@@ -673,7 +689,7 @@ function previewWorkspaceBind(workspaces: WorldReply["workspaces"], out: string,
         : match.bind;
 }
 
-function bindPreview(reply: WorldReply): BoundPreview | null {
+function bindPreview(reply: WorldReply, ownedMode: boolean): BoundPreview | null {
     const row = reply.dragPreview;
     if (row === null) {
         return null;
@@ -687,7 +703,18 @@ function bindPreview(reply: WorldReply): BoundPreview | null {
     const domainBind = row.sourceOut === row.domainOut && row.sourceWs === row.domainWs
         ? sourceBind
         : previewWorkspaceBind(reply.workspaces, row.domainOut, row.domainWs);
-    return domainBind !== null ? { row, sourceBind, domainBind } : null;
+    if (domainBind !== null) {
+        return { kind: "native", row, sourceBind, domainBind };
+    }
+    // Owned arm, licensed only by the explicit owned-mode read: an
+    // empty bind alone cannot discriminate, since native replies
+    // also carry unbound rows (trailing spares, native-free and
+    // migrated logicals publish None bindings beside bound ones).
+    // Core's publish prune already guarantees a live preview's
+    // domain is its output's shown view and a distinct target is
+    // homed there, so no reply rows are rechecked here; the live
+    // fences in validatePreview carry the safety proof.
+    return ownedMode ? { kind: "owned", row } : null;
 }
 
 export class GnomePresentationAdapter {
@@ -954,7 +981,7 @@ export class GnomePresentationAdapter {
         this.suspendedOutput = presentation.suspendedOutput;
         // Only a fresh accepted reply can arm a preview, including
         // its logical-to-native bindings, after invalidation or disable.
-        const boundPreview = structuralMismatch || !this.previewEnabled() ? null : bindPreview(reply);
+        const boundPreview = structuralMismatch || !this.previewEnabled() ? null : bindPreview(reply, this.port.ownedMode() === true);
         const preview = this.validatePreview(boundPreview);
         this.lastPresentation = adjusted;
         // Retain only a preview that passed its join; a rejected one was never
@@ -1457,7 +1484,7 @@ export class GnomePresentationAdapter {
         if (bound === null || bound.row.hover === null) {
             return null;
         }
-        const { row: preview, sourceBind, domainBind } = bound;
+        const preview = bound.row;
         const mover = bound.row.hover.win;
         let facts: ActiveGrabFacts | null = null;
         try {
@@ -1472,6 +1499,11 @@ export class GnomePresentationAdapter {
         if (preview.id !== facts.id || mover !== facts.token) {
             return null;
         }
+        // One shared live validation for both arms. The native arm
+        // additionally joins the live workspace ids against the
+        // reply binds; the owned arm has no binds, so its live join
+        // is presence plus output only.
+        const native = bound.kind === "native" ? bound : null;
         try {
             if (this.port.focusedWindow() !== mover) {
                 return null;
@@ -1482,15 +1514,26 @@ export class GnomePresentationAdapter {
             }
             // Core retains the grab's source home. Mutter may already
             // report the mover on the destination output before release.
-            const atSource = sourceBind !== null && moverHome.out === preview.sourceOut && moverHome.ws === sourceBind;
+            const atSource = moverHome.out === preview.sourceOut
+                && (native === null || (native.sourceBind !== null && moverHome.ws === native.sourceBind));
             const crossedToDomain = preview.domainOut !== preview.sourceOut
-                && moverHome.out === preview.domainOut && moverHome.ws === domainBind;
+                && moverHome.out === preview.domainOut
+                && (native === null || moverHome.ws === native.domainBind);
             if (!atSource && !crossedToDomain) {
                 return null;
             }
-            const targetHome = preview.win === mover ? moverHome : this.port.liveHome(preview.win);
-            if (targetHome === null || targetHome.out !== preview.domainOut || targetHome.ws !== domainBind) {
-                return null;
+            // A distinct target must live in the domain. A singleton
+            // target is the mover itself, whose home the at-source /
+            // crossed arms above already joined: core shields its
+            // homing to the source until release, so an empty
+            // cross-output destination previews while the mover is
+            // still live on the source output.
+            if (preview.win !== mover) {
+                const targetHome = this.port.liveHome(preview.win);
+                if (targetHome === null || targetHome.out !== preview.domainOut
+                    || (native !== null && targetHome.ws !== native.domainBind)) {
+                    return null;
+                }
             }
         } catch (error) {
             void error;
@@ -1500,9 +1543,11 @@ export class GnomePresentationAdapter {
         if (snapshot === null) {
             return null;
         }
-        const targetRow = snapshot.native.find((n) => n.out === preview.domainOut);
-        if (targetRow === undefined || !targetRow.order.includes(domainBind)) {
-            return null;
+        if (native !== null) {
+            const targetRow = snapshot.native.find((n) => n.out === preview.domainOut);
+            if (targetRow === undefined || !targetRow.order.includes(native.domainBind)) {
+                return null;
+            }
         }
         // The preview rect paints on the domain output, so
         // integration gates that output (monitor-wide veto).

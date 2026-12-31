@@ -29,7 +29,7 @@ import { acceptCapture, acceptPlannerBind, adapterSnapshot, bootParked, cleanGlo
 // adapter harness returns one `state.home` for every token, which
 // cannot prove a mover source home distinct from its insertion
 // neighbour's destination home (cross-output previews).
-function makePreviewHarness(): {
+function makePreviewHarness(ownedMode = false): {
     adapter: GnomePresentationAdapter;
     renderer: FakeOverlayRenderer;
     state: {
@@ -70,6 +70,7 @@ function makePreviewHarness(): {
         tokenOfActor: (): string | null => null,
         stage: (): unknown => null,
         appearance: (): GnomeAppearance => FALLBACK_APPEARANCE,
+        ownedMode: (): boolean => ownedMode,
         log: {
             debug: (): void => undefined,
             info: (): void => undefined,
@@ -89,6 +90,20 @@ function makePreviewHarness(): {
 function previewWorkspaceRow(id: string, out: string, bind: string, order = 0, exist = true): WorldReply["workspaces"][number] {
     return {
         id, out, bind, scope: { kind: "output", out }, order, mode: "tiled", exist, hold: "", trailing: false,
+    };
+}
+
+// One core reply window row for owned-preview fixtures, shaped as a
+// real owned drag reply publishes it: controlled frame/member
+// authority, a concrete allocation, and the gesture-barrier
+// visibility hold. `shown` is the composed level visibility.
+function ownedWindowRow(win: string, out: string, ws: string, shown = true): WorldReply["windows"][number] {
+    return {
+        win, out, ws, alloc: [0, 0, 200, 150], frame: [0, 0, 200, 150],
+        frame_auth: "controlled", frame_hold: "", member_auth: "controlled", member_hold: "",
+        frame_op: "", floating: false, float_origin: "", cmdSeq: null,
+        visibility: { shown, rev: "1", fallback: false },
+        visibility_auth: "hold", visibility_hold: "gesture-barrier", state: [],
     };
 }
 
@@ -150,6 +165,7 @@ function makeStagefulAdapter(): {
         tokenOfActor: (): string | null => null,
         stage: (): unknown => ({ fakeStage: true }),
         appearance: (): GnomeAppearance => FALLBACK_APPEARANCE,
+        ownedMode: (): boolean => false,
         log: {
             debug: (): void => undefined,
             info: (): void => undefined,
@@ -535,6 +551,27 @@ describe("extension enable/disable sequencing", () => {
         // Singleton fallback: the neighbour may equal the mover.
         acceptPreview({ ...preview, win: "71" });
         assert.equal(renderer.accepts.at(-1)?.preview?.win, "71");
+        // Cross-output singleton while the mover is still live on
+        // the source output: core shields the mover's homing to
+        // the source until release, so no domain live home exists
+        // to join; the at-source arm alone carries the preview.
+        adapter.deriveIngress({
+            ...snap,
+            native: [...snap.native, { out: "o-DST", order: ["w9"], current: "w9", occupancy: [] }],
+        }, [], adapter.beginFence());
+        acceptPreview({
+            id: "g1", rev: "1", domainOut: "o-DST", domainWs: "ws-2",
+            sourceOut: row.out, sourceWs: "ws-1", rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: {
+                domainOut: "o-DST", domainWs: "ws-2", leaf: "71", win: "71",
+                rev: "1", prior: null, priorOut: row.out, priorWs: "ws-1",
+            }, win: "71",
+        }, [
+            previewWorkspaceRow("ws-1", row.out, row.nativeWs),
+            previewWorkspaceRow("ws-2", "o-DST", "w9", 1),
+        ]);
+        assert.equal(renderer.accepts.at(-1)?.preview?.win, "71", "cross-output singleton paints while mover is at source");
+        adapter.deriveIngress(snap, [], adapter.beginFence());
         // Unbound (empty bind), nonexistent, and ambiguous binds
         // fence closed even though every live home still joins the
         // native ids: resolution comes only from this reply's rows.
@@ -729,6 +766,147 @@ describe("extension enable/disable sequencing", () => {
             previewWorkspaceRow("ws-1d", row.out, "w9", 1),
         ]);
         assert.equal(renderer.accepts.at(-1)?.preview, null);
+    });
+
+    it("M3: owned preview joins on logical workspaces when every bind is empty", () => {
+        const { adapter, renderer, state } = makePreviewHarness(true);
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const srcOut = snap.windows[0]?.out ?? "";
+        // Owned captures build no native roster rows: the snapshot
+        // the adapter holds carries none, so no bind/roster proof
+        // is available and the reply's logical rows must carry it.
+        adapter.deriveIngress({ ...snap, native: [] }, [], adapter.beginFence());
+        // Live homes speak native lifetime ids (never the logical
+        // ids); only presence + output may join in owned mode.
+        state.homes.set("71", { out: srcOut, ws: "w0" });
+        state.homes.set("72", { out: srcOut, ws: "w1" });
+        state.grab = grabFacts("move", "71", false, "7");
+        const moverRow = ownedWindowRow("71", srcOut, "ws-1");
+        const targetRow = ownedWindowRow("72", srcOut, "ws-1");
+        const samePreview = {
+            id: "7", rev: "1", domainOut: srcOut, domainWs: "ws-1",
+            sourceOut: srcOut, sourceWs: "ws-1", rect: [300, 300, 200, 200] as [number, number, number, number],
+            hover: {
+                domainOut: srcOut, domainWs: "ws-1", leaf: "71", win: "71",
+                rev: "1", prior: null, priorOut: srcOut, priorWs: "ws-1",
+            }, win: "72",
+        };
+        const ownedWorkspaces = (domainOut: string, domainWs: string): WorldReply["workspaces"] => [
+            previewWorkspaceRow("ws-1", srcOut, ""),
+            previewWorkspaceRow(domainWs, domainOut, ""),
+        ];
+        const ownedOutputs = (viewOut: string, view: string): WorldReply["outputs"] => {
+            const rows: WorldReply["outputs"] = [
+                { out: srcOut, view: srcOut === viewOut ? view : "ws-1", mode: "tiled", hold: "" },
+            ];
+            if (viewOut !== srcOut) {
+                rows.push({ out: viewOut, view, mode: "tiled", hold: "" });
+            }
+            return rows;
+        };
+        const acceptOwned = (
+            dragPreview: WorldReply["dragPreview"],
+            windows: WorldReply["windows"],
+            workspaces: WorldReply["workspaces"],
+            outputs: WorldReply["outputs"],
+        ): void => {
+            adapter.acceptReply(replyShell(windows, { workspaces, outputs, dragPreview }));
+        };
+        // Same output, populated domain: the domain workspace is
+        // core-shown on its output and the target row sits in it.
+        acceptOwned(samePreview, [moverRow, targetRow], [previewWorkspaceRow("ws-1", srcOut, "")], ownedOutputs(srcOut, "ws-1"));
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, samePreview, "same-output owned preview paints");
+
+        // Cross-output, populated domain.
+        const crossPreview = {
+            ...samePreview, domainOut: "o-DST", domainWs: "ws-9", win: "72",
+            hover: { ...samePreview.hover, domainOut: "o-DST", domainWs: "ws-9" },
+        };
+        const crossTargetRow = ownedWindowRow("72", "o-DST", "ws-9");
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        acceptOwned(crossPreview, [moverRow, crossTargetRow], ownedWorkspaces("o-DST", "ws-9"), ownedOutputs("o-DST", "ws-9"));
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "cross-output owned preview paints");
+        // The mover has crossed live onto the domain output.
+        state.homes.set("71", { out: "o-DST", ws: "w9" });
+        acceptOwned(crossPreview, [moverRow, crossTargetRow], ownedWorkspaces("o-DST", "ws-9"), ownedOutputs("o-DST", "ws-9"));
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "crossed mover still paints cross-output");
+        state.homes.set("71", { out: srcOut, ws: "w0" });
+
+        // Cross-output, empty domain: the singleton target is the
+        // mover itself and no window row sits in the shown domain
+        // workspace. The mover is still live on the source output:
+        // core shields its homing to the source until release, so
+        // the singleton paints from the at-source arm alone.
+        const emptyPreview = { ...crossPreview, win: "71" };
+        acceptOwned(emptyPreview, [moverRow], ownedWorkspaces("o-DST", "ws-9"), ownedOutputs("o-DST", "ws-9"));
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, emptyPreview, "cross-output empty owned preview paints while mover is at source");
+        state.homes.set("71", { out: "o-DST", ws: "w9" });
+        acceptOwned(emptyPreview, [moverRow], ownedWorkspaces("o-DST", "ws-9"), ownedOutputs("o-DST", "ws-9"));
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, emptyPreview, "cross-output empty owned preview paints once crossed");
+        state.homes.set("71", { out: srcOut, ws: "w0" });
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+
+        const acceptCross = (windows: WorldReply["windows"]): void => {
+            acceptOwned(crossPreview, windows, ownedWorkspaces("o-DST", "ws-9"), ownedOutputs("o-DST", "ws-9"));
+        };
+        // Live negatives only: core-row shapes below are guaranteed
+        // by prune_drag_preview at publish, so no synthetic core
+        // reply can carry them beside a live preview.
+        state.homes.delete("71");
+        acceptCross([moverRow, crossTargetRow]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "mover live home missing");
+        state.homes.set("71", { out: srcOut, ws: "w0" });
+        state.homes.delete("72");
+        acceptCross([moverRow, crossTargetRow]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "target live home missing");
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        state.homes.set("71", { out: "o-THIRD", ws: "w0" });
+        acceptCross([moverRow, crossTargetRow]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "mover live on a third output");
+        state.homes.set("71", { out: srcOut, ws: "w0" });
+        state.homes.set("72", { out: srcOut, ws: "w1" });
+        acceptCross([moverRow, crossTargetRow]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "target live on the source output");
+        state.homes.set("72", { out: "o-DST", ws: "w9" });
+        state.focused = "72";
+        acceptCross([moverRow, crossTargetRow]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "foreground is not the mover");
+        state.focused = "71";
+        // Source view switches mid-drag: core keeps publishing the
+        // preview (and the mover's composed visibility follows the
+        // hidden source workspace), so the preview remains shown.
+        acceptOwned(crossPreview, [ownedWindowRow("71", srcOut, "ws-1", false), crossTargetRow], ownedWorkspaces("o-DST", "ws-9"), [
+            { out: srcOut, view: "ws-other", mode: "tiled", hold: "" },
+            { out: "o-DST", view: "ws-9", mode: "tiled", hold: "" },
+        ]);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "preview remains shown when the source view switches");
+        // Domain view moves off the domain workspace: core prunes
+        // the preview, so the newer reply carries dragPreview null
+        // and no earlier paint is preserved.
+        acceptCross([moverRow, crossTargetRow]);
+        assert.deepEqual(renderer.accepts.at(-1)?.preview, crossPreview, "painted before the domain view moves");
+        acceptOwned(null, [moverRow, crossTargetRow], ownedWorkspaces("o-DST", "ws-9"), [
+            { out: srcOut, view: "ws-1", mode: "tiled", hold: "" },
+            { out: "o-DST", view: "ws-other", mode: "tiled", hold: "" },
+        ]);
+        assert.equal(renderer.accepts.at(-1)?.preview, null, "pruned preview (null) on the newer reply after the domain view moves");
+        // Discriminator: the identical owned-shaped reply on a
+        // native adapter (no owned licence) fences, even though
+        // every core row and live join would satisfy the owned arm
+        // and the snapshot carries no native roster.
+        const nativeAdapter = makePreviewHarness(false);
+        nativeAdapter.adapter.deriveIngress({ ...snap, native: [] }, [], nativeAdapter.adapter.beginFence());
+        nativeAdapter.state.homes.set("71", { out: srcOut, ws: "w0" });
+        nativeAdapter.state.homes.set("72", { out: "o-DST", ws: "w9" });
+        nativeAdapter.state.grab = grabFacts("move", "71", false, "7");
+        nativeAdapter.adapter.acceptReply(replyShell([moverRow, crossTargetRow], {
+            workspaces: ownedWorkspaces("o-DST", "ws-9"),
+            outputs: ownedOutputs("o-DST", "ws-9"),
+            dragPreview: crossPreview,
+        }));
+        assert.equal(nativeAdapter.renderer.accepts.at(-1)?.preview, null, "owned-shaped reply fences without the owned licence");
     });
 
     it("M3: fullscreen change hides on loss only, never rearms on exit", () => {

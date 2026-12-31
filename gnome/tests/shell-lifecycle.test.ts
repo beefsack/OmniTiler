@@ -6358,6 +6358,7 @@ describe("deferred-commit Wayland resize through the real broker", () => {
             tokenOfActor: () => null,
             stage: () => null,
             appearance: () => FALLBACK_APPEARANCE,
+            ownedMode: () => false,
             log: silentLogger,
         };
         assert.throws(() => new GnomePresentationAdapter(port, null, {

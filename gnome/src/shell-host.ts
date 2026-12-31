@@ -754,6 +754,7 @@ export function createPresentationPort(state: RuntimeState): PresentationAdapter
                 return null;
             }
         },
+        ownedMode: (): boolean => state.ownedMode === true,
         activeGrab: (): ActiveGrabFacts | null => state.inputTracker?.activeGrabFacts() ?? null,
         focusedWindowObject: (): unknown => {
             try {

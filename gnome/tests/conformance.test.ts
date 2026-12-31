@@ -1840,6 +1840,7 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
                 tokenOfActor: (): string | null => null,
                 stage: (): unknown => null,
                 appearance: (): typeof FALLBACK_APPEARANCE => FALLBACK_APPEARANCE,
+                ownedMode: (): boolean => false,
                 log: {
                     debug: (): void => undefined, info: (): void => undefined,
                     warn: (): void => undefined, error: (): void => undefined,
