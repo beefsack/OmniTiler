@@ -1145,7 +1145,9 @@ pub(super) fn sync_taskbar_pager(
     let mut pagers: Vec<OutputPager> = Vec::new();
     // Artwork snapshot for this pump: prune the cache and drain finished
     // worker lookups first, then frame from cache hits. Paint never touches
-    // foreign windows or waits.
+    // foreign windows or waits. An icon retry is armed only after overlays
+    // exist, and production never clears them, so a due icon retry always
+    // reaches this drain on an eligible turn.
     let icons = drain_icon_cache(state, now, log_path);
     // Uniform pager content (stage 5): the sole content authority for
     // rings, ordinals, currency, ordered paint lists, and resolved source

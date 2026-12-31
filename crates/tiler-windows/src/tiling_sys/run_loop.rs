@@ -666,6 +666,9 @@ pub(super) fn run_tile_loop(
     // broadcasts flag a monitor re-read through the owner windows, so only
     // runs with no top-level window keep a bounded monitor poll.
     let mut monitor_last = Instant::now();
+    // Retry on the next full turn without arming a deadline: a
+    // returning display sends its own broadcast.
+    let mut monitor_retry_pending = false;
     // Trace-only pump-waits reporting throttle (trace runs only): elapsed
     // time only, never a wait deadline. A due throttle emits on the next
     // naturally occurring owner turn; quiet runs flush one final read-only
@@ -699,7 +702,7 @@ pub(super) fn run_tile_loop(
         }
     };
     let result = (|| -> Result<()> {
-        let fulls = monitor_fulls(&areas);
+        let mut fulls = monitor_fulls(&areas);
         // Mouse prevention is deferred until an actual active tick or resume:
         // an initial fullscreen must not disable only to immediately restore.
         // The first active tick, resume, or work-area change drives the
@@ -1216,14 +1219,9 @@ pub(super) fn run_tile_loop(
                 continue;
             }
             let now = Instant::now();
-            // Monitor re-read rides the display-broadcast dirty flag plus
-            // the windowless fallback below; hook/intent/file wakes cannot
-            // change topology, so they skip the enumeration. Trace
-            // reporting rides no deadline of its own: past this point
-            // every iteration is a natural full turn (ack-only already
-            // continued above), so a due throttle emits on whatever work
-            // woke the loop, independent of any monitor check.
+            // Consume the display-broadcast flag even when retrying.
             let monitor_check = take_monitor_dirty()
+                || monitor_retry_pending
                 || (tray.is_none()
                     && now.duration_since(monitor_last).as_secs() >= MONITOR_FALLBACK_SECS);
             if monitor_check {
@@ -1284,10 +1282,12 @@ pub(super) fn run_tile_loop(
                 dir,
                 store,
                 &mut areas,
+                &mut fulls,
                 &mut monitor,
                 &mut monitor_count,
                 now,
                 monitor_check,
+                &mut monitor_retry_pending,
                 trace_emit,
                 woke,
                 hook_drain_woke,
@@ -1304,7 +1304,7 @@ pub(super) fn run_tile_loop(
                 intake_foreground_drained,
                 &mut tray,
                 &location_sink,
-            )?;
+            );
             // Terminal latched mid-tick (nested drain dispatched a
             // confirmed end/quit, or the console handler raced in):
             // skip the taskbar hook reinstall below; the loop head

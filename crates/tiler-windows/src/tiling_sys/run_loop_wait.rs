@@ -226,13 +226,10 @@ pub(super) fn pump_waits_snapshots(state: &TileLoop) -> (InputWaitSplit, RenderW
     (input, render)
 }
 
-/// Armed-deadline mapping for one owner wait: the live-state fields of
-/// [`OwnerDeadlines`] from `state` plus the caller-owned instants and
-/// degraded-poll flag passed in. Branch laziness matches the former
-/// inline mapping at the wait site: pager maintenance is read only while
-/// the pager is not suppressed, and each hint leg is read only when hint
-/// collection is not blocked (suspended or mid-gesture), with the retry
-/// and backoff instants kept only while still future at `now`.
+/// Collect deadlines for one owner wait. Pager maintenance arms only when
+/// unsuppressed. Pager retries arm only when eligible and the corresponding
+/// resource is absent. Hint retries and backoff arm only while collection
+/// is unblocked and the deadlines are still in the future.
 pub(super) fn owner_deadlines(
     state: &TileLoop,
     now: Instant,
@@ -242,6 +239,10 @@ pub(super) fn owner_deadlines(
     run_end: Option<Instant>,
     degraded_poll: bool,
 ) -> OwnerDeadlines {
+    // Match `pager_sync_due`. Retain overdue retries so they wake the
+    // owner as soon as the pager is eligible again.
+    let pager_eligible =
+        state.taskbar_pager && !state.suspended && state.pager_suppress_last.is_none();
     OwnerDeadlines {
         restore_until: state.restore_wake.as_ref().map(|wake| wake.until),
         pending_until: state
@@ -257,8 +258,16 @@ pub(super) fn owner_deadlines(
         } else {
             None
         },
-        pager_retry_at: state.pager_retry_at,
-        pager_icon_retry_at: state.pager_icon_retry_at,
+        pager_retry_at: if pager_eligible && state.pager_overlays.is_none() {
+            state.pager_retry_at
+        } else {
+            None
+        },
+        pager_icon_retry_at: if pager_eligible && state.pager_icon_service.is_none() {
+            state.pager_icon_retry_at
+        } else {
+            None
+        },
         hint_retry_at: if hint_collection_blocked(state) {
             None
         } else {

@@ -2082,6 +2082,81 @@ fn enum_failure_keeps_pending_slot() {
 }
 
 #[test]
+fn proven_observe_failure_past_deadline_drops_slot() {
+    // A proven hide whose fresh observation keeps failing must not strand
+    // the slot past its deadline: once expired, the slot drops exactly like
+    // an unacked timeout (terminal stashed, no actuation), only with a
+    // distinct refusal kind. Before the deadline the slot survives, as
+    // `enum_failure_keeps_pending_slot` pins.
+    let mut fx = pd_fixture(true);
+    // Seed the START maps the way a native START drain would: queueing
+    // only fills the pending slot's snapshot fields, so without this the
+    // release assertions below would pass vacuously.
+    fx.state.gesture_start_key.insert(MOVER_HWND, mover_key());
+    fx.state
+        .gesture_start_tag
+        .insert(MOVER_HWND, Some(MOVER_TAG.to_owned()));
+    pd_queue_same(&mut fx, 400, 280);
+    assert!(
+        fx.state.gesture_start_key.contains_key(&MOVER_HWND),
+        "fixture seeds the START key map"
+    );
+    assert!(
+        fx.state.gesture_start_tag.contains_key(&MOVER_HWND),
+        "fixture seeds the START tag map"
+    );
+    let queued_id = fx
+        .state
+        .render_bridge
+        .as_ref()
+        .and_then(|bridge| bridge.pending.as_ref())
+        .map(|pending| pending.id)
+        .expect("pending queued");
+    if let Some(bridge) = fx.state.render_bridge.as_mut()
+        && let Some(pending) = bridge.pending.as_mut()
+    {
+        pending.deadline = Instant::now() - Duration::from_secs(1);
+    }
+    inject_pending_observe(vec![], vec![], true);
+    let tick0 = fx.state.tick;
+    pd_service(&mut fx);
+    assert!(
+        !pd_slot(&fx),
+        "expired proven slot drops on observe failure"
+    );
+    assert_eq!(fx.state.tick, tick0, "expiry never acts");
+    assert!(
+        !fx.state.gesture_start_key.contains_key(&MOVER_HWND),
+        "expiry releases START snapshots"
+    );
+    assert!(
+        !fx.state.gesture_start_tag.contains_key(&MOVER_HWND),
+        "expiry releases START snapshots"
+    );
+    let stashed = fx
+        .state
+        .gesture_override
+        .as_ref()
+        .expect("expiry stashes the terminal");
+    assert_eq!(stashed.id, queued_id);
+    assert_eq!(stashed.phase, tiler_core::gesture::GesturePhase::Cancelled);
+    let restaged = pd_seed_observed(&mut fx);
+    let incorporated = pd_dispatch(&mut fx, &restaged, None, 1).expect("incorporation runs");
+    assert!(
+        fx.state.gesture_override.is_none(),
+        "incorporation clears the stash"
+    );
+    assert_eq!(
+        incorporated.gesture_settled,
+        Some(tiler_core::gesture::GestureSettled {
+            id: queued_id,
+            committed: false
+        }),
+    );
+    pd_finish_fx(&mut fx);
+}
+
+#[test]
 fn clear_blocked_gesture_stashes_cancel_for_open_gesture() {
     // A blocked turn with an open gesture stashes its terminal before
     // clearing the tables, so suspension cannot leak the core session.

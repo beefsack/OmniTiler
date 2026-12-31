@@ -139,6 +139,49 @@ pub(super) fn queue_pending_drop(
         .unwrap_or(false)
 }
 
+/// Expire the pending slot at its deadline: refuse narrowly with no drop
+/// and no reconcile, but stash the terminal first so the core session
+/// cannot leak (the next eligible observation incorporates it, while the
+/// posted safety epoch already bars any stale-show replay). `kind` keeps
+/// the refusal reason distinct per expiry path.
+fn expire_pending_drop(state: &mut TileLoop, kind: &'static str) {
+    let stash = state
+        .render_bridge
+        .as_ref()
+        .and_then(|bridge| bridge.pending.as_ref())
+        .map(|pending| {
+            (
+                pending.hwnd,
+                pending.id,
+                pending.mover_token.clone(),
+                pending.kind,
+                pending.modal_move,
+                pending.start_frame,
+            )
+        });
+    if let Some((phwnd, pid, ptoken, pkind, pmove, pframe)) = stash {
+        stash_gesture_cancel(state, phwnd, pid, &ptoken, pkind, pmove, pframe);
+        log_json_at(
+            &state.log_path,
+            serde_json::json!({
+                "event": "gesture",
+                "tick": state.tick,
+                "op": "drag-drop",
+                "disposition": "refused",
+                "outcome": "drag-drop-refused",
+                "kind": kind,
+                "window": ptoken,
+                "producer": "settle",
+            }),
+        );
+        if let Some(bridge) = state.render_bridge.as_mut() {
+            bridge.pending.take();
+        }
+        state.gesture_start_key.remove(&phwnd);
+        state.gesture_start_tag.remove(&phwnd);
+    }
+}
+
 /// Service the bounded pending gesture drop from render-ack state at loop
 /// level (ack-only and full turns alike): no blocking wait, so the owner
 /// stays responsive to stop and new events. On a proven `Hidden`
@@ -148,7 +191,9 @@ pub(super) fn queue_pending_drop(
 /// reply. The drained terminal record IS the outcome: a cached or stale
 /// reply is never equated with completion. On timeout the drop is
 /// refused narrowly with no drop and no reconcile, but its terminal is
-/// still stashed so the core cannot leak the session. Cancel/Esc/
+/// still stashed so the core cannot leak the session; a proven hide whose
+/// fresh observation keeps failing past the deadline expires the same way
+/// (distinct kind), while a pre-deadline failure keeps the slot. Cancel/Esc/
 /// suspend/new-gesture/stop invalidate the pending slot the same way
 /// (terminal first), with no actuation of their own, so a late ack can
 /// never actuate after the gesture was cancelled, suspended, superseded,
@@ -245,60 +290,29 @@ pub(super) fn service_pending_drop(
         .is_some_and(|(hgen, safe)| hgen >= hide_gen && safe >= hide_safety);
     if !proven {
         if Instant::now() >= deadline {
-            // Timeout: refuse narrowly with no drop and no reconcile, but
-            // stash the terminal first so the core session cannot leak:
-            // the next eligible observation incorporates it, while the
-            // posted safety epoch already bars any stale-show replay. The
-            // renderer hides on its next quantum either way.
-            let stash = state
-                .render_bridge
-                .as_ref()
-                .and_then(|bridge| bridge.pending.as_ref())
-                .map(|pending| {
-                    (
-                        pending.hwnd,
-                        pending.id,
-                        pending.mover_token.clone(),
-                        pending.kind,
-                        pending.modal_move,
-                        pending.start_frame,
-                    )
-                });
-            if let Some((phwnd, pid, ptoken, pkind, pmove, pframe)) = stash {
-                stash_gesture_cancel(state, phwnd, pid, &ptoken, pkind, pmove, pframe);
-                log_json_at(
-                    &state.log_path,
-                    serde_json::json!({
-                        "event": "gesture",
-                        "tick": state.tick,
-                        "op": "drag-drop",
-                        "disposition": "refused",
-                        "outcome": "drag-drop-refused",
-                        "kind": "preview-finish-unacked",
-                        "window": ptoken,
-                        "producer": "settle",
-                    }),
-                );
-            }
-            if let Some(bridge) = state.render_bridge.as_mut() {
-                bridge.pending.take();
-            }
-            state.gesture_start_key.remove(&hwnd);
-            state.gesture_start_tag.remove(&hwnd);
+            // Timeout: the renderer hides on its next quantum either way.
+            expire_pending_drop(state, "preview-finish-unacked");
         }
         return;
     }
     // Fresh observation first, slot held: a transient enumeration failure
-    // loses nothing (the slot and its deadline survive for the next
-    // service), and only a proven hide plus a fresh observation proceeds.
+    // before the deadline loses nothing (the slot and its deadline survive
+    // for the next service), and only a proven hide plus a fresh
+    // observation proceeds. Past the deadline the proven slot expires
+    // exactly like an unacked timeout instead of stranding forever behind
+    // a permanently failing observation.
     let log_path = state.log_path.clone();
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut retained: Vec<RetainedRow> = Vec::new();
     let Some(observed) = state.observe(me, fulls, &mut skipped, &mut retained) else {
-        log_json_at(
-            &log_path,
-            serde_json::json!({"event":"tick-skip","tick":state.tick,"cause":"enum-failed"}),
-        );
+        if Instant::now() >= deadline {
+            expire_pending_drop(state, "preview-finish-observe-expired");
+        } else {
+            log_json_at(
+                &log_path,
+                serde_json::json!({"event":"tick-skip","tick":state.tick,"cause":"enum-failed"}),
+            );
+        }
         return;
     };
     let Some(pending) = state

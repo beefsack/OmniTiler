@@ -732,6 +732,93 @@ fn hint_retry_deadline_bounds_the_wait_and_past_due_is_immediate() {
 }
 
 #[test]
+fn pager_retry_deadlines_gate_on_eligibility_and_rearm_on_recovery() {
+    // Prior failure: `pager_retry_at` / `pager_icon_retry_at` were copied
+    // into the armed deadlines unconditionally. While disabled, suspended
+    // or suppressed the retry could not be serviced (`pager_sync_due`
+    // refuses every present leg), yet a retained past-due timestamp kept
+    // selecting a zero wait, so the owner woke, did no pager work, and
+    // re-selected zero forever instead of parking behind a natural wake.
+    // (A due icon retry behind the creation retry-wait is not a
+    // production state: the icon deadline is set only downstream of a
+    // successful overlay creation and production never clears the
+    // overlays, so it always reaches `ensure_icon_service` through the
+    // drain on an eligible turn; see the invariant at that call site.)
+    let now = Instant::now();
+    let future = now + Duration::from_secs(5);
+    let mut state = super::rmax03_adapter_tests::test_state();
+    state.pager_native_dirty = false;
+    state.pager_taskbar_dirty = false;
+    state.pager_gate_dirty = false;
+    state.pager_present_dirty = false;
+    state.pager_areas_fp = super::pager_host::areas_fingerprint(&[]);
+    state.pager_retry_at = Some(future);
+    state.pager_icon_retry_at = Some(future);
+
+    // Eligible and both services absent: both retries arm the wait.
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    assert_eq!(deadlines.pager_retry_at, Some(future));
+    assert_eq!(deadlines.pager_icon_retry_at, Some(future));
+
+    // Ineligible states arm neither deadline, and the stored timestamps
+    // are retained (deadline gating never clears them): recovery re-arms
+    // the very same instants instead of losing the retry.
+    state.taskbar_pager = false;
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    assert_eq!(
+        deadlines.pager_retry_at, None,
+        "disabled pager arms no retry"
+    );
+    assert_eq!(deadlines.pager_icon_retry_at, None);
+    state.taskbar_pager = true;
+
+    state.suspended = true;
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    assert_eq!(
+        deadlines.pager_retry_at, None,
+        "suspended pager arms no retry"
+    );
+    assert_eq!(deadlines.pager_icon_retry_at, None);
+    state.suspended = false;
+
+    state.pager_suppress_last = Some("elevated".to_owned());
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    assert_eq!(
+        deadlines.pager_retry_at, None,
+        "suppressed pager arms no retry"
+    );
+    assert_eq!(deadlines.pager_icon_retry_at, None);
+    state.pager_suppress_last = None;
+    assert_eq!(state.pager_retry_at, Some(future), "timestamp retained");
+    assert_eq!(state.pager_icon_retry_at, Some(future));
+
+    // A live icon service clears only the icon leg: the retry timestamp
+    // arms a wait only while its service is absent.
+    state.pager_icon_service =
+        Some(crate::pager_icons_sys::PagerIconService::try_new().expect("icon worker spawns"));
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    assert_eq!(deadlines.pager_retry_at, Some(future));
+    assert_eq!(deadlines.pager_icon_retry_at, None);
+    state.pager_icon_service = None;
+
+    // Re-eligibility: the retained due timestamp re-arms at once. The
+    // pager legs are deliberately not filtered to the future (unlike the
+    // hint legs), so a retry that came due behind the ineligible stretch
+    // selects an immediate wait and the recovery turn services it.
+    state.pager_icon_retry_at = Some(now);
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    let sel = owner_deadline_source(now, &deadlines);
+    assert_eq!(sel.source, OwnerWaitSource::IconRetry);
+    assert_eq!(sel.requested_ms, 0);
+    assert!(sel.already_due);
+    // And a future retry bounds the wait again rather than staging.
+    state.pager_icon_retry_at = Some(future);
+    let deadlines = owner_deadlines(&state, now, None, None, None, None, false);
+    assert_eq!(deadlines.pager_icon_retry_at, Some(future));
+    assert!(!super::pager_host::pager_sync_pending(&state, &[], now));
+}
+
+#[test]
 fn raw_retry_deadline_bounds_idle_wait_until_the_retry_tick() {
     // Regression: the 5 s retry must bound the idle wait, else it
     // strands until an unrelated wake.
@@ -805,6 +892,8 @@ fn raw_retry_due_tick_services_suspended_release() {
     super::pending_seams::inject_pending_suspend(Some(true));
     super::pending_seams::inject_pending_elevated(Some(false));
     let mut areas = fx.areas.clone();
+    let mut fulls = areas.iter().map(|a| a.full).collect::<Vec<_>>();
+    let mut monitor_retry_pending = false;
     let mut monitor = areas[0].clone();
     let mut monitor_count = areas.len();
     let log_path = fx.state.log_path.clone();
@@ -821,10 +910,12 @@ fn raw_retry_due_tick_services_suspended_release() {
         &fx.dir,
         &fx.store,
         &mut areas,
+        &mut fulls,
         &mut monitor,
         &mut monitor_count,
         due,
         false,
+        &mut monitor_retry_pending,
         false,
         false,
         false,
@@ -841,8 +932,7 @@ fn raw_retry_due_tick_services_suspended_release() {
         false,
         &mut None,
         &location_sink,
-    )
-    .expect("suspended tick completes");
+    );
     super::pending_seams::clear_pending_seams();
     assert!(
         matches!(flow, super::run_loop_tick::TickFlow::Suspended),

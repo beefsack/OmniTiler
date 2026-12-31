@@ -1404,6 +1404,8 @@ fn drive_command_lane(
 ) -> u64 {
     let before = state.tick;
     let mut monitor_areas = areas.to_vec();
+    let mut fulls = monitor_areas.iter().map(|a| a.full).collect::<Vec<_>>();
+    let mut monitor_retry_pending = false;
     let mut monitor = monitor_areas[0].clone();
     let mut monitor_count = monitor_areas.len();
     let log_path = state.log_path.clone();
@@ -1419,10 +1421,12 @@ fn drive_command_lane(
         dir,
         store,
         &mut monitor_areas,
+        &mut fulls,
         &mut monitor,
         &mut monitor_count,
         std::time::Instant::now(),
         false,
+        &mut monitor_retry_pending,
         false,
         true,
         hook_drain_woke,
@@ -1442,8 +1446,7 @@ fn drive_command_lane(
         false,
         &mut None,
         &location_sink,
-    )
-    .expect("active turn completes");
+    );
     assert!(
         matches!(flow, TickFlow::Done),
         "command lane runs to completion"
@@ -1938,6 +1941,8 @@ fn drive_turn(
     woke: bool,
 ) -> TickFlow {
     let mut monitor_areas = areas.to_vec();
+    let mut fulls = monitor_areas.iter().map(|a| a.full).collect::<Vec<_>>();
+    let mut monitor_retry_pending = false;
     let mut monitor = monitor_areas[0].clone();
     let mut monitor_count = monitor_areas.len();
     let log_path = state.log_path.clone();
@@ -1953,10 +1958,12 @@ fn drive_turn(
         dir,
         store,
         &mut monitor_areas,
+        &mut fulls,
         &mut monitor,
         &mut monitor_count,
         std::time::Instant::now(),
         false,
+        &mut monitor_retry_pending,
         false,
         woke,
         false,
@@ -1974,7 +1981,6 @@ fn drive_turn(
         &mut None,
         &location_sink,
     )
-    .expect("active turn completes")
 }
 
 #[test]

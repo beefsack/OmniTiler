@@ -279,10 +279,12 @@ pub(super) fn run_active_tick(
     dir: &Path,
     store: &LedgerStore,
     areas: &mut Vec<MonitorArea>,
+    fulls_cache: &mut Vec<Rect>,
     monitor: &mut MonitorArea,
     monitor_count: &mut usize,
     now: Instant,
-    monitor_check: bool,
+    mut monitor_check: bool,
+    monitor_retry_pending: &mut bool,
     trace_emit: bool,
     mut woke: bool,
     hook_drain_woke: bool,
@@ -299,64 +301,83 @@ pub(super) fn run_active_tick(
     foreground_drained: bool,
     tray: &mut Option<crate::tray_sys::TrayOwner>,
     location_sink: &super::observe::LocationEventSink,
-) -> Result<TickFlow> {
+) -> TickFlow {
     // Monitor re-read on the display-broadcast dirty flag and on the
     // windowless fallback cadence: a changed topology relocates Engine
     // sessions exactly like before, only the trigger is event-driven
     // instead of a fixed 2s poll.
     if monitor_check {
-        let fresh = all_monitors()?;
-        // Take the previous identities before refreshing: a query that
-        // changes only identities must still be detected as a topology
-        // change. A failed query is unknown for every output rather than a
-        // retained guess.
-        let previous_identities = std::mem::take(&mut state.monitor_identities);
-        state.monitor_identities = crate::ffi::monitor_identities().unwrap_or_default();
-        let topology_changed = monitor_topology_changed(
-            areas,
-            &fresh,
-            &previous_identities,
-            &state.monitor_identities,
-        );
-        if topology_changed {
-            let before: Vec<[i32; 4]> = areas
-                .iter()
-                .map(|a| [a.work.x, a.work.y, a.work.w, a.work.h])
-                .collect();
-            let after: Vec<[i32; 4]> = fresh
-                .iter()
-                .map(|a| [a.work.x, a.work.y, a.work.w, a.work.h])
-                .collect();
-            *areas = fresh;
-            *monitor = areas[0].clone();
-            *monitor_count = areas.len();
-            // Arrival/removal, bounds, DPI, and identity changes are
-            // core-owned topology: the mechanical device-to-wire sync runs,
-            // and the next world report carries the fresh screens/identities
-            // for the core to reproject against. No adapter session mutation.
-            sync_monitor_outputs(state, areas);
-            // Topology feeds the pager gate (`unknown-facts` from an empty
-            // output set) and every frame; one dirty set converges on the
-            // next pump without a blind periodic re-read.
-            state.pager_native_dirty = true;
-            state.pager_gate_dirty = true;
-            state.pager_present_dirty = true;
-            log_json_at(
-                log_path,
-                serde_json::json!({
-                    "event": "work-area-changed",
-                    "tick": state.tick,
-                    "before": before,
-                    "after": after,
-                }),
-            );
-            // A changed work area is a meaningful retry point for a
-            // degraded Snap setup; quiet when the effect holds.
-            if snap_want && !state.suspended {
-                snap_resume(&state.log_path, me, store);
-                *snap_primed = true;
+        match all_monitors() {
+            Err(_) => {
+                // Keep the last good topology and process any drained
+                // work. Retry on the next full turn without arming a wait.
+                *monitor_retry_pending = true;
+                monitor_check = false;
+                log_json_at(
+                    log_path,
+                    serde_json::json!({
+                        "event": "tick-skip",
+                        "tick": state.tick,
+                        "cause": "monitor-enum-failed",
+                    }),
+                );
             }
-            woke = true;
+            Ok(fresh) => {
+                // Take the previous identities before refreshing: a query that
+                // changes only identities must still be detected as a topology
+                // change. A failed query is unknown for every output rather than a
+                // retained guess.
+                let previous_identities = std::mem::take(&mut state.monitor_identities);
+                state.monitor_identities = crate::ffi::monitor_identities().unwrap_or_default();
+                *monitor_retry_pending = false;
+                let topology_changed = monitor_topology_changed(
+                    areas,
+                    &fresh,
+                    &previous_identities,
+                    &state.monitor_identities,
+                );
+                if topology_changed {
+                    let before: Vec<[i32; 4]> = areas
+                        .iter()
+                        .map(|a| [a.work.x, a.work.y, a.work.w, a.work.h])
+                        .collect();
+                    let after: Vec<[i32; 4]> = fresh
+                        .iter()
+                        .map(|a| [a.work.x, a.work.y, a.work.w, a.work.h])
+                        .collect();
+                    *areas = fresh;
+                    *fulls_cache = monitor_fulls(areas);
+                    *monitor = areas[0].clone();
+                    *monitor_count = areas.len();
+                    // Arrival/removal, bounds, DPI, and identity changes are
+                    // core-owned topology: the mechanical device-to-wire sync runs,
+                    // and the next world report carries the fresh screens/identities
+                    // for the core to reproject against. No adapter session mutation.
+                    sync_monitor_outputs(state, areas);
+                    // Topology feeds the pager gate (`unknown-facts` from an empty
+                    // output set) and every frame; one dirty set converges on the
+                    // next pump without a blind periodic re-read.
+                    state.pager_native_dirty = true;
+                    state.pager_gate_dirty = true;
+                    state.pager_present_dirty = true;
+                    log_json_at(
+                        log_path,
+                        serde_json::json!({
+                            "event": "work-area-changed",
+                            "tick": state.tick,
+                            "before": before,
+                            "after": after,
+                        }),
+                    );
+                    // A changed work area is a meaningful retry point for a
+                    // degraded Snap setup; quiet when the effect holds.
+                    if snap_want && !state.suspended {
+                        snap_resume(&state.log_path, me, store);
+                        *snap_primed = true;
+                    }
+                    woke = true;
+                }
+            }
         }
     }
     // Trace-only pump-waits summary on the elapsed throttle, riding this
@@ -532,10 +553,12 @@ pub(super) fn run_active_tick(
     // Every wake producer above promotes `woke` before this gate: with
     // no periodic timer left, one that did not would strand its consumer.
     if !(woke || monitor_check) {
-        return Ok(TickFlow::Idle);
+        return TickFlow::Idle;
     }
-    let fulls = monitor_fulls(areas);
-    let (suspend_read_cached, suspend_fg) = suspend_limited(state, me, &fulls);
+    // Saved full bounds, updated by the refresh above exactly when
+    // `areas` was replaced (and at startup); never recomputed here.
+    let fulls: &[Rect] = fulls_cache;
+    let (suspend_read_cached, suspend_fg) = suspend_limited(state, me, fulls);
     // Limited unmanageable fullscreen: the game/EAC window stays excluded
     // and untouched, automatic focus stays blocked, and overlays stay
     // hidden, but other verified managed windows still reconcile
@@ -575,7 +598,7 @@ pub(super) fn run_active_tick(
             me,
             store,
             dir,
-            &fulls,
+            fulls,
             areas,
             events,
             foreground_drained,
@@ -589,7 +612,7 @@ pub(super) fn run_active_tick(
             // marker, visibility, close, or overlay effect runs. Explicit
             // intents above already dispatched to the core; overlays below
             // stay hidden.
-            reconcile_limited_tick(state, me, store, dir, &fulls, areas, suspend_fg);
+            reconcile_limited_tick(state, me, store, dir, fulls, areas, suspend_fg);
         }
         hide_border(state, "suspended");
         hide_underlay(state, "suspended");
@@ -603,7 +626,7 @@ pub(super) fn run_active_tick(
             }
             owner_work.finish_turn(false);
         }
-        return Ok(TickFlow::Suspended);
+        return TickFlow::Suspended;
     }
     if state.suspended {
         let was_limited = state.suspended_limited;
@@ -678,12 +701,12 @@ pub(super) fn run_active_tick(
     // including managed gestures that pause tiling below: the refresh
     // revalidates fresh identity/facts against the last applied reply and
     // only hides on staleness, never waiting for reconciliation.
-    refresh_border_timed(state, me, &fulls, owner_work);
+    refresh_border_timed(state, me, fulls, owner_work);
     // The group fill follows on the same wake: fresh chord/move trigger
     // over the reply-projected source union, same freshness contract.
     {
         let _cost_span = super::trace::cost_span(super::trace::CostBucket::Underlay);
-        refresh_group_underlay(state, me, store, dir, &fulls, areas);
+        refresh_group_underlay(state, me, store, dir, fulls, areas);
     }
     // Only gestures on managed windows pause tiling; unrelated
     // windows never stall the loop.
@@ -827,7 +850,7 @@ pub(super) fn run_active_tick(
             me,
             store,
             dir,
-            &fulls,
+            fulls,
             areas,
             events,
             Some("gesture"),
@@ -837,7 +860,7 @@ pub(super) fn run_active_tick(
         // Drop-preview track on Raw Input, location and END wakes while
         // held: fresh observation plus the shared Engine resolver per moved
         // pointer. No focus, no geometry writes.
-        refresh_drag_preview(state, me, store, dir, &fulls, areas);
+        refresh_drag_preview(state, me, store, dir, fulls, areas);
         // Due routine-frame summaries flush on this existing turn so
         // per-move preview aggregates never strand behind the hold.
         {
@@ -853,11 +876,11 @@ pub(super) fn run_active_tick(
         if state.trace && turn_has_evidence(state, owner_work.tick_at_start()) {
             owner_work.note_evidence();
         }
-        return Ok(TickFlow::Paused);
+        return TickFlow::Paused;
     }
     if ended.is_empty() {
         if events.is_empty() {
-            reconcile_tick(state, me, store, dir, &fulls, areas);
+            reconcile_tick(state, me, store, dir, fulls, areas);
             if state.restore_wake.is_some() {
                 let (expired, lost, done) = restore_wake_probe(
                     state,
@@ -869,18 +892,18 @@ pub(super) fn run_active_tick(
                     state.restore_wake = None;
                 }
             }
-            workspace_maintenance(state, me, store, dir, &fulls, areas);
+            workspace_maintenance(state, me, store, dir, fulls, areas);
             // Quiet-turn maintenance arms the trailing health
             // flush at the end of the turn so pending activity
             // never strands behind idle.
             maintenance_quiet = true;
-            poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
-            tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);
-            poll_pager_select(state, me, store, dir, &fulls, areas);
-            poll_resize_cli_request(state, me, store, dir, &fulls, areas);
-            poll_directional_cli_request(state, me, store, dir, &fulls, areas);
-            poll_send_output_cli_request(state, me, store, dir, &fulls, areas);
-            poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
+            poll_workspace_cli_request(state, me, store, dir, fulls, areas);
+            tray_select::poll_tray_select(state, me, store, dir, fulls, areas, tray);
+            poll_pager_select(state, me, store, dir, fulls, areas);
+            poll_resize_cli_request(state, me, store, dir, fulls, areas);
+            poll_directional_cli_request(state, me, store, dir, fulls, areas);
+            poll_send_output_cli_request(state, me, store, dir, fulls, areas);
+            poll_migrate_workspace_cli_request(state, me, store, dir, fulls, areas);
         } else {
             let obs_before = state.world.current_obs();
             super::fifo::dispatch_fifo(
@@ -888,21 +911,21 @@ pub(super) fn run_active_tick(
                 me,
                 store,
                 dir,
-                &fulls,
+                fulls,
                 areas,
                 events,
                 None,
                 foreground_drained,
                 false,
             );
-            poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
-            tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);
-            poll_pager_select(state, me, store, dir, &fulls, areas);
+            poll_workspace_cli_request(state, me, store, dir, fulls, areas);
+            tray_select::poll_tray_select(state, me, store, dir, fulls, areas, tray);
+            poll_pager_select(state, me, store, dir, fulls, areas);
             // Don't add a resize poll here: an earlier pointer release can still
             // be waiting for the renderer's hide acknowledgement.
-            poll_directional_cli_request(state, me, store, dir, &fulls, areas);
-            poll_send_output_cli_request(state, me, store, dir, &fulls, areas);
-            poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
+            poll_directional_cli_request(state, me, store, dir, fulls, areas);
+            poll_send_output_cli_request(state, me, store, dir, fulls, areas);
+            poll_migrate_workspace_cli_request(state, me, store, dir, fulls, areas);
             // Owe one observation when hook work drained and the lane never
             // entered a world tick (capture runs at tick entry, before
             // dispatch fences). Pending foreground edges owe it too.
@@ -917,7 +940,7 @@ pub(super) fn run_active_tick(
             if state.world.has_pending_foreground()
                 || ((hook_drain_woke || hint_pending) && !entered_world_tick)
             {
-                reconcile_tick(state, me, store, dir, &fulls, areas);
+                reconcile_tick(state, me, store, dir, fulls, areas);
             }
         }
     } else {
@@ -935,22 +958,22 @@ pub(super) fn run_active_tick(
             me,
             store,
             dir,
-            &fulls,
+            fulls,
             areas,
             events,
             Some("gesture"),
             foreground_drained,
             false,
         );
-        gesture_tick(state, me, store, dir, &fulls, areas, &ended);
-        poll_workspace_cli_request(state, me, store, dir, &fulls, areas);
-        tray_select::poll_tray_select(state, me, store, dir, &fulls, areas, tray);
-        poll_pager_select(state, me, store, dir, &fulls, areas);
+        gesture_tick(state, me, store, dir, fulls, areas, &ended);
+        poll_workspace_cli_request(state, me, store, dir, fulls, areas);
+        tray_select::poll_tray_select(state, me, store, dir, fulls, areas, tray);
+        poll_pager_select(state, me, store, dir, fulls, areas);
         // A bridged END may still need the live frame to settle a pointer resize.
         // Polling resize here could overwrite that frame before it is read.
-        poll_directional_cli_request(state, me, store, dir, &fulls, areas);
-        poll_send_output_cli_request(state, me, store, dir, &fulls, areas);
-        poll_migrate_workspace_cli_request(state, me, store, dir, &fulls, areas);
+        poll_directional_cli_request(state, me, store, dir, fulls, areas);
+        poll_send_output_cli_request(state, me, store, dir, fulls, areas);
+        poll_migrate_workspace_cli_request(state, me, store, dir, fulls, areas);
         // Owed hint observation after the settle (see `obs_before`
         // above): collect only when the settle entered no world tick
         // and results remain. A failed enumeration here leaves the
@@ -961,19 +984,19 @@ pub(super) fn run_active_tick(
             .as_ref()
             .is_some_and(|worker| worker.has_results());
         if hint_pending && !entered_world_tick {
-            reconcile_tick(state, me, store, dir, &fulls, areas);
+            reconcile_tick(state, me, store, dir, fulls, areas);
         }
     }
     // Post-mutation border refresh: reconciliation may have moved the
     // target this tick, so revalidate against the fresh reply instead of
     // leaving the pre-reconcile shapes stale until the next wake. Own
     // overlay events are filtered above, so no feedback loop.
-    refresh_border_timed(state, me, &fulls, owner_work);
+    refresh_border_timed(state, me, fulls, owner_work);
     // Same for the group fill: a moved target may have joined another
     // group, so the reply-projected union re-resolves instead of lingering.
     {
         let _cost_span = super::trace::cost_span(super::trace::CostBucket::Underlay);
-        refresh_group_underlay(state, me, store, dir, &fulls, areas);
+        refresh_group_underlay(state, me, store, dir, fulls, areas);
     }
     // End-of-turn health commit: records the armed owner sample
     // (pre-log exclusive span, including this turn's refreshes)
@@ -1000,7 +1023,7 @@ pub(super) fn run_active_tick(
             log_json_at(log_path, line);
         }
     }
-    Ok(TickFlow::Done)
+    TickFlow::Done
 }
 
 #[cfg(test)]
