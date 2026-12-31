@@ -107,16 +107,23 @@ export function displayConfigTopologySignature(rows: readonly OutputIdentityRow[
 // (ready or unavailable) re-arms through noteInvalid, which
 // clears the recovery debt only on a positive ready result.
 // While sleeping no fetch starts: wake calls this on its edge.
-export function beginRecoveryDisplayConfig(state: RuntimeState): void {
+// A non-gated recovery fetch (plain wake: no hotplug gate
+// standing) whose first callback fails gets exactly one
+// immediate retry through this same request path - no timer,
+// no poll - before settling unavailable for noteInvalid's
+// structural re-arm. Under a standing gate the first failure
+// settles unavailable exactly as before, so the gate's expiry
+// semantics are unchanged.
+export function beginRecoveryDisplayConfig(state: RuntimeState, isRecoveryRetry = false): void {
     state.displayConfig = { kind: "pending" };
     state.awaitingRecoveryDisplayConfig = true;
     if (state.disposed || state.sleeping) {
         return;
     }
-    fetchDisplayConfig(state);
+    fetchDisplayConfig(state, isRecoveryRetry);
 }
 
-export function fetchDisplayConfig(state: RuntimeState): void {
+export function fetchDisplayConfig(state: RuntimeState, isRecoveryRetry = false): void {
     if (state.disposed) {
         return;
     }
@@ -152,6 +159,15 @@ export function fetchDisplayConfig(state: RuntimeState): void {
             state.lastReadyTopologySignature = displayConfigTopologySignature(config.rows);
         }
         state.log.debug(`event=displayconfig kind=${config.kind}`);
+        if (config.kind === "unavailable" && !isRecoveryRetry
+            && state.awaitingRecoveryDisplayConfig && !state.hotplugPaused) {
+            // One bounded immediate retry, then the debt stands
+            // as unavailable. A synchronous throw on the retry
+            // re-enters finish once with isRecoveryRetry set and
+            // settles there: depth is bounded at this one retry.
+            beginRecoveryDisplayConfig(state, true);
+            return;
+        }
         noteInvalid(state);
     };
     try {

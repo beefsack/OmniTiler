@@ -339,6 +339,90 @@ describe("monitor change around sleep/wake", () => {
         }
     });
 
+    it("plain wake with a lost DisplayConfig call: exactly one immediate retry through the same request succeeds and the wake then retains the generation", async () => {
+        const b = await boot();
+        try {
+            const { floatFrame, ratioAE, modeBefore } = await baseline(b);
+            const start = b.replies.length;
+            const state = (b.ext as unknown as { readonly _state: RuntimeState })._state;
+            const fetches = (): number => gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            assert.equal(state.hotplugPaused, false, "plain wake unexpectedly stood a hotplug gate");
+            const fetchesBefore = fetches();
+            const callsBefore = gjsFake.plannerCalls.length;
+            // The wake call is lost (error or D-Bus timeout lands
+            // the same unavailable finish): exactly one immediate
+            // retry starts through the same request path, with no
+            // GLib timer armed, recovery still owed, and no
+            // capture accepted on the old roster.
+            failDisplayConfig();
+            await flushMicrotasks();
+            assert.equal(fetches(), fetchesBefore + 1, "first lost wake call did not re-arm exactly one immediate retry");
+            assert.equal(state.displayConfig.kind, "pending", "retry fetch did not supersede the lost call");
+            assert.equal(state.awaitingRecoveryDisplayConfig, true, "lost wake call dropped the recovery debt");
+            assert.equal(gjsFake.glueQueue.filter((entry) => entry.kind === "timeout" && entry.interval === 5000).length, 0,
+                "wake retry armed a GLib timer instead of reusing the request");
+            assert.equal(gjsFake.plannerCalls.length, callsBefore, "planner traffic moved while recovery-blocked");
+            assert.equal(b.replies.slice(start).some((r) => r.method === "DescribeWorld" && r.reply["ready"] === true), false,
+                "a capture was accepted before the retry fetch landed");
+            completeDisplayConfig(BOTH_ROWS);
+            await drainPlannerToBroker(b.transport, b.replies);
+            assert.equal(segmentHandshakeCount(b, start), 0, "recovered wake forced a fresh handshake");
+            assertRetained(b, lastCaptureReply(b.replies), floatFrame, modeBefore, "plain wake after failed fetch", { ratioAE });
+            // Healthy idle: the ready finish spent the debt, so
+            // further fake-clock turns start no fetch and no
+            // repeated work, and no timer was ever armed.
+            assert.equal(state.awaitingRecoveryDisplayConfig, false, "ready retry fetch did not clear the recovery debt");
+            const fetchesAfterRecovery = fetches();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(gjsFake.glueQueue.filter((entry) => entry.kind === "timeout" && entry.interval === 5000).length, 0,
+                "healthy wake left a live retry deadline");
+            assert.equal(fetches(), fetchesAfterRecovery, "healthy idle wake repeated DisplayConfig fetches");
+        } finally {
+            b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
+        }
+    });
+
+    it("plain wake with both DisplayConfig calls lost: the one retry settles unavailable and fake-clock turns start no retry pump", async () => {
+        const b = await boot();
+        try {
+            const start = b.replies.length;
+            const state = (b.ext as unknown as { readonly _state: RuntimeState })._state;
+            const fetches = (): number => gjsFake.dbusCalls.filter((call) => call.methodName === "GetCurrentState").length;
+            __firePrepareForSleep(true);
+            await flushMicrotasks();
+            __firePrepareForSleep(false);
+            await flushMicrotasks();
+            const fetchesBefore = fetches();
+            failDisplayConfig();
+            await flushMicrotasks();
+            assert.equal(fetches(), fetchesBefore + 1, "first lost wake call did not re-arm exactly one immediate retry");
+            // The retry is lost too: it settles unavailable with
+            // the debt intact - no third fetch, no timer, and no
+            // accepted capture on the old roster.
+            failDisplayConfig();
+            await flushMicrotasks();
+            assert.equal(fetches(), fetchesBefore + 1, "lost retry fetch pumped a further DisplayConfig fetch");
+            assert.equal(state.displayConfig.kind, "unavailable", "lost retry fetch did not settle unavailable");
+            assert.equal(state.awaitingRecoveryDisplayConfig, true, "lost retry fetch dropped the recovery debt");
+            assert.equal(gjsFake.glueQueue.filter((entry) => entry.kind === "timeout" && entry.interval === 5000).length, 0,
+                "persistent wake failure armed a GLib retry timer");
+            assert.equal(b.replies.slice(start).some((r) => r.method === "DescribeWorld" && r.reply["ready"] === true), false,
+                "a capture was accepted on the lost wake fetches");
+            __flushGlue();
+            await flushMicrotasks();
+            __flushGlue();
+            await flushMicrotasks();
+            assert.equal(fetches(), fetchesBefore + 1, "idle fake-clock turns repeated DisplayConfig fetches after persistent failure");
+        } finally {
+            b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
+        }
+    });
+
     it("permanent undock asleep: same-enable wake accepts the smaller coherent roster in place", async () => {
         const b = await boot();
         try {
