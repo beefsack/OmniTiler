@@ -1193,6 +1193,7 @@ pub(crate) fn dispatch_gesture_report(
     }
     withhold_stale_observed_focus(retained, shared);
     seal_select_mask(session, shared, &dispatch);
+    let discarded_token = drain_discarded_selection_focus(session, shared);
     let Some(report) = build_dispatch_report(
         session,
         retained,
@@ -1205,6 +1206,7 @@ pub(crate) fn dispatch_gesture_report(
         Some(ingress),
         &ticket.request_id,
     ) else {
+        restore_discarded_selection_focus(session, shared, discarded_token);
         session.sequencer().clear_flight();
         count_token(shared, &format!("{op}-refused-no-context"));
         emit(
@@ -1233,6 +1235,15 @@ pub(crate) fn dispatch_gesture_report(
     // release.
     if !matches!(outcome, WorldOutcome::Rejected { .. }) {
         creation_receipts_adopted(session, shared, inbox, &report);
+    }
+    // A non-adopted outcome (rejected, duplicate-cached) never
+    // consumed the drained row core-side: put it back for the next
+    // dispatch's gate.
+    if !matches!(
+        outcome,
+        WorldOutcome::Accepted(_) | WorldOutcome::CommandConsumed(_)
+    ) {
+        restore_discarded_selection_focus(session, shared, discarded_token);
     }
     if let Some(span) = crate::stage_timing::with_current(|held| *held) {
         crate::stage_timing::record(
@@ -1977,6 +1988,7 @@ fn dispatch_ticket_inner(
     }
     withhold_stale_observed_focus(retained, shared);
     seal_select_mask(session, shared, &dispatch);
+    let discarded_token = drain_discarded_selection_focus(session, shared);
     let report_clock = crate::stage_timing::PhaseClock::start();
     let Some(report) = build_dispatch_report(
         session,
@@ -1991,6 +2003,7 @@ fn dispatch_ticket_inner(
         &ticket.request_id,
     ) else {
         // Empty context: never actuate (KDE null parity).
+        restore_discarded_selection_focus(session, shared, discarded_token);
         session.sequencer().clear_flight();
         count_token(shared, &format!("{op}-refused-no-context"));
         emit(
@@ -2162,6 +2175,11 @@ fn dispatch_ticket_inner(
                 if restored {
                     lock_shared(shared).creation_receipt_pending = true;
                 }
+                // The prepared candidate never reached core adoption, so
+                // the discard row never reached core: put it back
+                // unless a newer row seated meanwhile, exactly as the
+                // creation attempts restage above.
+                restore_discarded_selection_focus(session, shared, discarded_token);
                 return refuse_stale_detached_anchor(session, shared);
             }
         }
@@ -2173,6 +2191,15 @@ fn dispatch_ticket_inner(
     // no-pending-or-deferred reconcile to release.
     if !matches!(outcome, WorldOutcome::Rejected { .. }) {
         creation_receipts_adopted(session, shared, inbox, &report);
+    }
+    // A non-adopted outcome (rejected, duplicate-cached) never
+    // consumed the drained row core-side: put it back for the next
+    // dispatch's gate.
+    if !matches!(
+        outcome,
+        WorldOutcome::Accepted(_) | WorldOutcome::CommandConsumed(_)
+    ) {
+        restore_discarded_selection_focus(session, shared, discarded_token);
     }
     if let Some(span) = crate::stage_timing::with_current(|held| *held) {
         crate::stage_timing::record(
@@ -3501,6 +3528,13 @@ fn consume_world_reply(
     // here through the shared resume primitive.
     if ticket_command.is_some() {
         let wake = lock_shared(shared).resume_parked_selects().1;
+        // An expired parked discard above revoked a deferred intent's
+        // authority: retire it with its terminal no-call, exactly once.
+        retire_discarded_selection_focus(
+            shared,
+            "discarded-with-select",
+            FocusNoCallReason::Superseded,
+        );
         if let Some(wake) = wake {
             wake.signal();
         }
@@ -5126,27 +5160,21 @@ pub(crate) enum SelectionFocusRelease {
     Deferred,
 }
 
-/// Retire one deferred selection intent only when it still names exactly
-/// the retired tuple: terminal pre-queue fences and post-queue ownership
-/// loss clear through here, so a raced supersession naming newer work is
-/// never clobbered and a cleared intent can never resume authority.
-fn retire_selection_focus_exact(shared: &Arc<Mutex<Shared>>, retired: &DeferredSelectionFocus) {
-    let mut guard = lock_shared(shared);
-    if guard
-        .selection_focus_pending
-        .as_ref()
-        .is_some_and(|pending| {
-            pending.operation_id == retired.operation_id
-                && pending.focus_id == retired.focus_id
-                && pending.issued_revision == retired.issued_revision
-                && pending.adapter_incarnation == retired.adapter_incarnation
-                && pending.core_generation == retired.core_generation
-                && pending.command_seq == retired.command_seq
-                && pending.window == retired.window
-        })
-    {
-        guard.selection_focus_pending = None;
-    }
+/// Exact-tuple identity for one deferred selection intent: the
+/// predicate the fences and outbox legs match on before the one
+/// discard path may take it, so a raced supersession naming newer
+/// work is never clobbered.
+fn selection_focus_exact(
+    pending: &DeferredSelectionFocus,
+    retired: &DeferredSelectionFocus,
+) -> bool {
+    pending.operation_id == retired.operation_id
+        && pending.focus_id == retired.focus_id
+        && pending.issued_revision == retired.issued_revision
+        && pending.adapter_incarnation == retired.adapter_incarnation
+        && pending.core_generation == retired.core_generation
+        && pending.command_seq == retired.command_seq
+        && pending.window == retired.window
 }
 
 /// Remove exactly one outbox row by queued command identity: a stopped
@@ -5266,32 +5294,25 @@ pub(crate) fn release_selection_focus_after_arrival(
             _ => return SelectionFocusRelease::NoPending,
         }
     };
-    let drop_stale_exact = |token: &'static str, retired: &DeferredSelectionFocus| {
-        // Tuple-exact terminal retire: only the still-current exact tuple is
-        // cleared; a raced supersession naming newer work is preserved.
-        let mut guard = lock_shared(shared);
-        if guard
-            .selection_focus_pending
-            .as_ref()
-            .is_some_and(|pending| {
-                pending.operation_id == retired.operation_id
-                    && pending.focus_id == retired.focus_id
-                    && pending.issued_revision == retired.issued_revision
-                    && pending.adapter_incarnation == retired.adapter_incarnation
-                    && pending.core_generation == retired.core_generation
-                    && pending.command_seq == retired.command_seq
-                    && pending.window == retired.window
-            })
-        {
-            guard.selection_focus_pending = None;
-        }
-        guard.diagnostics.stale_dropped += 1;
-        drop(guard);
-        emit(shared, 0, 0, 0, "focus", token, 1);
-        SelectionFocusRelease::Dropped
-    };
+    let drop_stale_exact =
+        |token: &'static str, retired: &DeferredSelectionFocus, reason: FocusNoCallReason| {
+            // Exact-tuple + unreleased only: a released intent keeps its
+            // genuine terminal result (never cleared or reported here),
+            // and raced supersession naming newer work is preserved.
+            if discard_selection_focus_if(shared, token, reason, |_, pending| {
+                selection_focus_exact(pending, retired) && !pending.owner_queued
+            }) {
+                SelectionFocusRelease::Dropped
+            } else {
+                SelectionFocusRelease::NoPending
+            }
+        };
     if deferred.command_seq < lock_shared(shared).selection_focus_floor_seq {
-        return drop_stale_exact("superseded-release", &deferred);
+        return drop_stale_exact(
+            "superseded-release",
+            &deferred,
+            FocusNoCallReason::Superseded,
+        );
     }
     if !crate::runtime_shared::close_focus_is_current(
         shared,
@@ -5300,13 +5321,25 @@ pub(crate) fn release_selection_focus_after_arrival(
         &deferred.focus_id,
         deferred.issued_revision,
     ) {
-        return drop_stale_exact("superseded-release", &deferred);
+        return drop_stale_exact(
+            "superseded-release",
+            &deferred,
+            FocusNoCallReason::Superseded,
+        );
     }
     if post_sid != Some(deferred.expected_sid) {
-        return drop_stale_exact("unproven-arrival", &deferred);
+        return drop_stale_exact(
+            "unproven-arrival",
+            &deferred,
+            FocusNoCallReason::ShowBlocked,
+        );
     }
     let Some((fpid, fwid)) = parse_window_id(&deferred.window.0) else {
-        return drop_stale_exact("unproven-target", &deferred);
+        return drop_stale_exact(
+            "unproven-target",
+            &deferred,
+            FocusNoCallReason::IdentityStale,
+        );
     };
     let live = {
         let guard = lock_shared(shared);
@@ -5319,10 +5352,10 @@ pub(crate) fn release_selection_focus_after_arrival(
         })
     };
     let Some((app_generation, terminated, slot)) = live else {
-        return drop_stale_exact("stale-app", &deferred);
+        return drop_stale_exact("stale-app", &deferred, FocusNoCallReason::IdentityStale);
     };
     if terminated || Some(app_generation) != deferred.app_generation {
-        return drop_stale_exact("stale-app", &deferred);
+        return drop_stale_exact("stale-app", &deferred, FocusNoCallReason::IdentityStale);
     }
     // Foreground stability since bind: the release-time foreground must
     // equal the bind-time foreground. A move in between proves user input
@@ -5336,8 +5369,25 @@ pub(crate) fn release_selection_focus_after_arrival(
     // owner re-checks the fallback baseline fresh before dispatching.
     match (deferred.prior_frontmost, frontmost_pid) {
         (Some(before), Some(now)) if before == now => {}
-        (Some(_), Some(_)) => return drop_stale_exact("user-focus-moved", &deferred),
-        _ => return drop_stale_exact("unproven-foreground", &deferred),
+        (Some(_), Some(_)) => {
+            return drop_stale_exact(
+                "user-focus-moved",
+                &deferred,
+                FocusNoCallReason::ForegroundChanged,
+            );
+        }
+        _ => {
+            // Authorisation held: without a stability baseline the
+            // release can never prove non-intervention, so it fails
+            // closed (the Windows hold catch-all maps to ScopeHeld).
+            // ForegroundUnproven would be unproven silence core
+            // retains forever; ScopeHeld is terminal.
+            return drop_stale_exact(
+                "unproven-foreground",
+                &deferred,
+                FocusNoCallReason::ScopeHeld,
+            );
+        }
     }
     // Live native-view recheck from the frozen projection: the bound
     // Space must still name a current, readable domain under the live
@@ -5345,7 +5395,11 @@ pub(crate) fn release_selection_focus_after_arrival(
     // native move since the bind proves the arrival stale and drops
     // instead of dispatching to the wrong Space.
     if !native_arrival_ready(shared, deferred.expected_sid) {
-        return drop_stale_exact("unproven-arrival", &deferred);
+        return drop_stale_exact(
+            "unproven-arrival",
+            &deferred,
+            FocusNoCallReason::ShowBlocked,
+        );
     }
     let (capacity, native_mode, revision) = {
         let guard = lock_shared(shared);
@@ -5398,11 +5452,16 @@ pub(crate) fn release_selection_focus_after_arrival(
         let mut queue = lock_focus(focus_queue);
         if queue.len() >= capacity {
             drop(queue);
-            // Terminal backpressure drop: unwind the reserve and retire the
-            // exact tuple so the wedged intent can never resume authority.
-            retire_selection_focus_exact(shared, &deferred);
+            // Terminal backpressure drop: unwind the reserve and retire
+            // the exact tuple (staging only on that exact take) so the
+            // wedged intent can never resume authority.
+            discard_selection_focus_if(
+                shared,
+                "dropped-full",
+                FocusNoCallReason::ScopeHeld,
+                |_, pending| selection_focus_exact(pending, &deferred),
+            );
             lock_shared(shared).diagnostics.focus_dropped_full += 1;
-            emit(shared, 0, 0, 0, "focus", "dropped-full", 1);
             return SelectionFocusRelease::Dropped;
         }
         // Latest-only per app: the slot holds one command per app, so an
@@ -5507,18 +5566,193 @@ pub(crate) fn release_selection_focus_after_arrival(
                 &deferred.window.0,
                 &deferred.focus_id,
             );
-            retire_selection_focus_exact(shared, &deferred);
+            discard_selection_focus_if(
+                shared,
+                "dropped-full",
+                FocusNoCallReason::IdentityStale,
+                |_, pending| selection_focus_exact(pending, &deferred),
+            );
             lock_shared(shared).diagnostics.focus_dropped_full += 1;
-            emit(shared, 0, 0, 0, "focus", "dropped-full", 1);
             return SelectionFocusRelease::Dropped;
         }
     }
     SelectionFocusRelease::Released
 }
 
+/// The terminal no-call feedback row for one discarded deferred switch
+/// focus: the exact frozen tuple, never called, arrival unproven. The
+/// core retires the retained explicit request on this row, so ordinary
+/// observations afterwards seed the subject from the visible window.
+pub(crate) fn discarded_selection_focus_feedback(
+    pending: &DeferredSelectionFocus,
+    reason: FocusNoCallReason,
+) -> tiler_core::world_report::FocusFeedback {
+    tiler_core::world_report::FocusFeedback {
+        id: pending.focus_id.clone(),
+        target: Some(pending.window.clone()),
+        revision: pending.issued_revision,
+        disposition: tiler_core::world_report::FocusDisposition::NotCalled { reason },
+        pre: pending.prior_focus.clone().map(WindowId),
+        post: None,
+        foreground_proven: false,
+        arrival: Vec::new(),
+        attempt_ms: 0,
+    }
+}
+
+fn discarded_focus_order(pending: &DeferredSelectionFocus) -> (u64, u64) {
+    (pending.issued_revision, pending.command_seq)
+}
+
+/// The one discard path: under one lock, a predicate-matched pending
+/// intent is taken and its terminal row staged -- a newer ordered row
+/// replaces an older seated row, never the reverse, so a late older
+/// discard cannot overwrite a newer one -- and the drop counts. One
+/// reread after unlock per staged row: it only schedules an
+/// observation whose dispatch drains the row; staging needs a discard
+/// event a reread never creates, and bursts coalesce in the cell, so
+/// no staging loop.
+pub(crate) fn discard_selection_focus_if(
+    shared: &Arc<Mutex<Shared>>,
+    token: &'static str,
+    reason: FocusNoCallReason,
+    predicate: impl FnOnce(&Shared, &DeferredSelectionFocus) -> bool,
+) -> bool {
+    let staged = {
+        let mut guard = lock_shared(shared);
+        if !guard
+            .selection_focus_pending
+            .as_ref()
+            .is_some_and(|pending| predicate(&guard, pending))
+        {
+            return false;
+        }
+        let pending = guard
+            .selection_focus_pending
+            .take()
+            .expect("predicate matched above");
+        guard.diagnostics.stale_dropped += 1;
+        if guard
+            .discarded_focus_feedback
+            .as_ref()
+            .is_none_or(|(slot, _)| discarded_focus_order(&pending) >= discarded_focus_order(slot))
+        {
+            guard.discarded_focus_feedback = Some((pending, reason));
+            true
+        } else {
+            // Taken but not staged: a newer row already seats the
+            // slot, so no reread is owed for this discard.
+            guard.diagnostics.data_dropped_full += 1;
+            false
+        }
+    };
+    if staged {
+        emit(shared, 0, 0, 0, "focus", token, 1);
+        lock_shared(shared).native_cell.request_reread();
+    }
+    true
+}
+
+/// Take ownership of the deferred selection focus naming `op`, only
+/// while still unreleased: a released intent keeps its genuine result.
+pub(crate) fn take_unreleased_selection_focus(
+    shared: &Arc<Mutex<Shared>>,
+    op: &str,
+    token: &'static str,
+    reason: FocusNoCallReason,
+) -> bool {
+    discard_selection_focus_if(shared, token, reason, |_, pending| {
+        pending.operation_id == op && !pending.owner_queued
+    })
+}
+
+/// Retire the pending intent when a discard fence already names its
+/// operation (authority revoked by a claim discard), still unreleased.
+pub(crate) fn retire_discarded_selection_focus(
+    shared: &Arc<Mutex<Shared>>,
+    token: &'static str,
+    reason: FocusNoCallReason,
+) -> bool {
+    discard_selection_focus_if(shared, token, reason, |guard, pending| {
+        !pending.owner_queued
+            && guard
+                .select_actuator
+                .operation_is_discarded(&pending.operation_id)
+    })
+}
+
+/// A drained discard owned by the dispatch that took it: the pending
+/// tuple and its reason (the feedback row id is always
+/// `pending.focus_id`).
+pub(crate) type DiscardedFocusToken = (DeferredSelectionFocus, FocusNoCallReason);
+
+/// Take the Shared discard row at a dispatch build, staging it into
+/// the session only while sequencer + published epoch still name it
+/// current (the one gate; a superseded row drops counted). The caller
+/// owns the returned token until adoption; on non-adoption it
+/// restores the row (below), so no session clone bypasses the gate.
+pub(crate) fn drain_discarded_selection_focus(
+    session: &mut WorldSession,
+    shared: &Arc<Mutex<Shared>>,
+) -> Option<DiscardedFocusToken> {
+    if session.peek_close_feedback().is_some() {
+        return None;
+    }
+    let (pending, reason) = lock_shared(shared).discarded_focus_feedback.take()?;
+    let current = session.sequencer().is_current_close_request(
+        &pending.focus_id,
+        &pending.window,
+        pending.issued_revision,
+        &pending.adapter_incarnation,
+        &pending.core_generation,
+    ) && crate::runtime_shared::close_focus_is_current(
+        shared,
+        &pending.adapter_incarnation,
+        &pending.core_generation,
+        &pending.focus_id,
+        pending.issued_revision,
+    );
+    if current {
+        let feedback = discarded_selection_focus_feedback(&pending, reason);
+        session.stage_close_feedback(feedback);
+        emit(shared, 0, 0, 0, "focus", "discarded-staged", 1);
+        Some((pending, reason))
+    } else {
+        lock_shared(shared).diagnostics.stale_dropped += 1;
+        emit(shared, 0, 0, 0, "focus", "discarded-superseded", 1);
+        None
+    }
+}
+
+/// Put a drained discard row back after a non-adopted dispatch
+/// (rejected, duplicate-cached, prepare-refused, or no build):
+/// the session copy drops by token id, and the row returns to the
+/// Shared slot unless a newer row was seated meanwhile.
+fn restore_discarded_selection_focus(
+    session: &mut WorldSession,
+    shared: &Arc<Mutex<Shared>>,
+    token: Option<DiscardedFocusToken>,
+) {
+    let Some((pending, reason)) = token else {
+        return;
+    };
+    session.drop_staged_close_feedback(&pending.focus_id);
+    let mut guard = lock_shared(shared);
+    if guard
+        .discarded_focus_feedback
+        .as_ref()
+        .is_some_and(|(slot, _)| discarded_focus_order(slot) > discarded_focus_order(&pending))
+    {
+        guard.diagnostics.data_dropped_full += 1;
+        return;
+    }
+    guard.discarded_focus_feedback = Some((pending, reason));
+}
+
 /// Drop any deferred selection focus naming one operation (refused select
 /// completion): arrival never proved, so the intent must never fire.
-/// Returns true when an intent was dropped.
+/// The taker stages the terminal no-call in the Shared slot, exactly
+/// once; the engine drains it at the next dispatch build.
 pub(crate) fn drop_selection_focus_for_operation(
     shared: &Arc<Mutex<Shared>>,
     operation_id: Option<&str>,
@@ -5526,19 +5760,12 @@ pub(crate) fn drop_selection_focus_for_operation(
     let Some(op) = operation_id else {
         return false;
     };
-    let mut guard = lock_shared(shared);
-    if guard
-        .selection_focus_pending
-        .as_ref()
-        .is_some_and(|pending| pending.operation_id == op)
-    {
-        guard.selection_focus_pending = None;
-        guard.diagnostics.stale_dropped += 1;
-        drop(guard);
-        emit(shared, 0, 0, 0, "focus", "cancelled-with-select", 1);
-        return true;
-    }
-    false
+    take_unreleased_selection_focus(
+        shared,
+        op,
+        "cancelled-with-select",
+        FocusNoCallReason::NativeRefused,
+    )
 }
 
 /// Retained-focus dispatch on the coherent LATEST reply lane for every
@@ -8100,6 +8327,7 @@ mod tests {
             select_busy: false,
             select_claim_pending: false,
             selection_focus_pending: None,
+            discarded_focus_feedback: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
@@ -11177,6 +11405,293 @@ mod tests {
         assert!(drop_selection_focus_for_operation(&shared, Some("op-3")));
         assert!(lock_shared(&shared).selection_focus_pending.is_none());
         assert_eq!(lock_shared(&shared).diagnostics.stale_dropped, 1);
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_some(),
+            "exactly one terminal row staged in the slot"
+        );
+    }
+
+    struct DiscardAxStub;
+    impl crate::runtime_backend::AxBackendFactory for DiscardAxStub {
+        fn create(&self, _pid: u32) -> Result<Box<dyn crate::runtime_backend::AxBackend>, String> {
+            Err("test stub creates nothing".to_owned())
+        }
+    }
+
+    fn discard_test_handle(
+        shared: &Arc<Mutex<Shared>>,
+        inbox: &Arc<crate::runtime_thread::Inbox>,
+        focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
+    ) -> crate::runtime::RuntimeHandle {
+        crate::runtime::RuntimeHandle {
+            shared: Arc::clone(shared),
+            inbox: Arc::clone(inbox),
+            focus_queue: Arc::clone(focus_queue),
+            ax_factory: Arc::new(DiscardAxStub),
+            cursor_gate: Arc::new(crate::cursor_observer::CoreCursorGate::default()),
+        }
+    }
+
+    #[test]
+    fn refused_completion_discard_stages_native_refused_feedback_once() {
+        let (mut session, _retained, shared, focus_queue, _slot, _) = bind_focus3_arrival_ready();
+        let inbox = Arc::new(crate::runtime_thread::Inbox::new(16));
+        let handle = discard_test_handle(&shared, &inbox, &focus_queue);
+        let cell = lock_shared(&shared).native_cell.clone();
+        let rereads_before = cell.generation();
+        assert!(handle.drop_selection_focus(Some("op-3")));
+        assert!(
+            lock_shared(&shared).selection_focus_pending.is_none(),
+            "discard takes ownership of the deferred intent"
+        );
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_some(),
+            "discard stages its terminal row in the slot"
+        );
+        assert_eq!(
+            cell.generation(),
+            rereads_before + 1,
+            "exactly one reread per staged row"
+        );
+        let token = drain_discarded_selection_focus(&mut session, &shared).expect("drain");
+        assert_eq!(token.0.focus_id, "focus-3");
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_none(),
+            "drain takes the row"
+        );
+        let feedback = session
+            .peek_close_feedback()
+            .expect("drain stages one terminal feedback row");
+        assert_eq!(feedback.id, "focus-3");
+        assert_eq!(
+            feedback.target,
+            Some(tiler_core::directional::WindowId("4242_7".to_owned()))
+        );
+        assert_eq!(
+            feedback.disposition,
+            tiler_core::world_report::FocusDisposition::NotCalled {
+                reason: tiler_core::world_report::FocusNoCallReason::NativeRefused,
+            }
+        );
+        assert!(!handle.drop_selection_focus(Some("op-3")), "second discard");
+        assert_eq!(
+            cell.generation(),
+            rereads_before + 1,
+            "no reread for a discard that staged nothing"
+        );
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_none(),
+            "no duplicate terminal row"
+        );
+    }
+
+    #[test]
+    fn teardown_discard_stages_superseded_feedback_once() {
+        let (mut session, _retained, shared, focus_queue, _slot, _) = bind_focus3_arrival_ready();
+        let inbox = Arc::new(crate::runtime_thread::Inbox::new(16));
+        let handle = discard_test_handle(&shared, &inbox, &focus_queue);
+        {
+            let mut claim = crate::runtime_types::ClaimedSelect::tap(
+                crate::runtime_types::InputSemanticAction::WorkspaceSelect { index: 2 },
+            );
+            claim.operation_id = Some("op-3".to_owned());
+            lock_shared(&shared).select_pending.push_back(claim);
+        }
+        assert!(handle.discard_select_pending(), "queued claim dropped");
+        assert!(
+            lock_shared(&shared).selection_focus_pending.is_none(),
+            "teardown takes ownership of the deferred intent"
+        );
+        let token = drain_discarded_selection_focus(&mut session, &shared).expect("drain");
+        assert_eq!(token.0.focus_id, "focus-3");
+        let feedback = session
+            .peek_close_feedback()
+            .expect("teardown stages one terminal feedback row");
+        assert_eq!(feedback.id, "focus-3");
+        assert_eq!(
+            feedback.disposition,
+            tiler_core::world_report::FocusDisposition::NotCalled {
+                reason: tiler_core::world_report::FocusNoCallReason::Superseded,
+            }
+        );
+        assert!(!handle.discard_select_pending(), "repeat teardown");
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_none(),
+            "no shutdown duplicate row"
+        );
+    }
+
+    #[test]
+    fn discard_after_release_or_core_supersession_stages_nothing() {
+        // Successful switch: the genuine capture round releases the
+        // intent (owner queued); a late discard must not touch it.
+        let (mut session, mut retained, shared, focus_queue, slot, _) = bind_focus3_arrival_ready();
+        let mut last_attempt: Option<ArrivalCaptureAttemptKey> = None;
+        let inbox = drive_arrival_capture_once(
+            &mut session,
+            &mut retained,
+            &shared,
+            &focus_queue,
+            CLOSE_PID,
+            CLOSE_GEN,
+            capture_reads_for_frozen_member(),
+            &mut last_attempt,
+        );
+        assert!(slot.take().is_some(), "release queued the owner command");
+        let handle = discard_test_handle(&shared, &inbox, &focus_queue);
+        assert!(
+            !handle.drop_selection_focus(Some("op-3")),
+            "already-released intent is not discarded"
+        );
+        assert!(
+            lock_shared(&shared).selection_focus_pending.is_some(),
+            "released intent stays for its terminal owner result"
+        );
+        assert!(session.peek_close_feedback().is_none());
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_none(),
+            "released intent stages no discard row"
+        );
+
+        // Core supersession: the published epoch moved on, so the
+        // drain gate must stage nothing for the discarded intent.
+        let (mut session, _retained, shared, focus_queue, _slot, _) = bind_focus3_arrival_ready();
+        let inbox = Arc::new(crate::runtime_thread::Inbox::new(16));
+        let handle = discard_test_handle(&shared, &inbox, &focus_queue);
+        crate::runtime_shared::publish_close_focus_current(&shared, None);
+        assert!(handle.drop_selection_focus(Some("op-3")));
+        drain_discarded_selection_focus(&mut session, &shared);
+        assert!(
+            session.peek_close_feedback().is_none(),
+            "core-superseded discard stages nothing"
+        );
+        assert!(lock_shared(&shared).discarded_focus_feedback.is_none());
+    }
+
+    #[test]
+    fn drained_discard_row_survives_non_adoption_until_commit() {
+        // Take-at-drain mechanics through a real no-context dispatch:
+        // the build takes the row at drain, the empty context refuses
+        // the report, and the row is put back (session copy dropped)
+        // unless a newer row seated meanwhile.
+        let (mut session, mut retained, shared, focus_queue, _slot, _) =
+            bind_focus3_arrival_ready();
+        let inbox = Arc::new(crate::runtime_thread::Inbox::new(16));
+        let handle = discard_test_handle(&shared, &inbox, &focus_queue);
+        assert!(handle.drop_selection_focus(Some("op-3")));
+        let empty = Arc::new(crate::runtime_types::NativeContext {
+            revision: 9,
+            domains: Vec::new(),
+            skipped: Vec::new(),
+            detached_spaces: std::collections::BTreeMap::new(),
+        });
+        match dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            crate::world_runtime::DispatchContext::native(empty),
+            Vec::new(),
+            None,
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::NoReport => {}
+            other => panic!("empty context must refuse without a report, got {other:?}"),
+        }
+        assert!(
+            session.peek_close_feedback().is_none(),
+            "session copy dropped on put-back"
+        );
+        assert_eq!(
+            lock_shared(&shared)
+                .discarded_focus_feedback
+                .as_ref()
+                .expect("row put back by the no-context leg")
+                .0
+                .focus_id,
+            "focus-3"
+        );
+        // Newer row seated while this token was out: put-back of the
+        // older token must not overwrite it.
+        let token = drain_discarded_selection_focus(&mut session, &shared).expect("re-drain");
+        let mut newer = token.0.clone();
+        newer.operation_id = "op-4".to_owned();
+        newer.focus_id = "focus-4".to_owned();
+        newer.issued_revision = 4;
+        newer.command_seq = 4;
+        lock_shared(&shared).selection_focus_pending = Some(newer);
+        assert!(handle.drop_selection_focus(Some("op-4")));
+        restore_discarded_selection_focus(&mut session, &shared, Some(token));
+        assert!(
+            session.peek_close_feedback().is_none(),
+            "session copy dropped on overlapped put-back"
+        );
+        assert_eq!(
+            lock_shared(&shared)
+                .discarded_focus_feedback
+                .as_ref()
+                .expect("newer row seated")
+                .0
+                .focus_id,
+            "focus-4",
+            "older put-back does not overwrite the newer row"
+        );
+    }
+
+    #[test]
+    fn newer_discard_replaces_older_seated_row_not_vice_versa() {
+        // A discarded fills the slot; B binds later and its discard
+        // replaces A's row; a late older A discard cannot overwrite B.
+        let shared = focus_shared();
+        live_focus_app(&shared, 4242, 1);
+        let a = pending_op3();
+        let mut b = a.clone();
+        b.operation_id = "op-4".to_owned();
+        b.focus_id = "focus-4".to_owned();
+        b.issued_revision = 4;
+        b.command_seq = 4;
+        lock_shared(&shared).selection_focus_pending = Some(a.clone());
+        assert!(drop_selection_focus_for_operation(&shared, Some("op-3")));
+        assert_eq!(
+            lock_shared(&shared)
+                .discarded_focus_feedback
+                .as_ref()
+                .expect("A seated")
+                .0
+                .focus_id,
+            "focus-3"
+        );
+        lock_shared(&shared).selection_focus_pending = Some(b);
+        assert!(drop_selection_focus_for_operation(&shared, Some("op-4")));
+        assert_eq!(
+            lock_shared(&shared)
+                .discarded_focus_feedback
+                .as_ref()
+                .expect("B seated")
+                .0
+                .focus_id,
+            "focus-4",
+            "newer discard replaces the older seated row"
+        );
+        lock_shared(&shared).selection_focus_pending = Some(a);
+        assert!(drop_selection_focus_for_operation(&shared, Some("op-3")));
+        assert_eq!(
+            lock_shared(&shared)
+                .discarded_focus_feedback
+                .as_ref()
+                .expect("B stays")
+                .0
+                .focus_id,
+            "focus-4",
+            "late older discard cannot overwrite the newer row"
+        );
     }
 
     /// Bind one strict focus-3 round at the live watermark through the real

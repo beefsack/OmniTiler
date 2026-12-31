@@ -166,14 +166,26 @@ impl RuntimeHandle {
             return None;
         }
         let mut index = 0;
+        // One pending slot: remember only whether the scan discarded
+        // the claim naming the bound deferred intent.
+        let pending_op = guard
+            .selection_focus_pending
+            .as_ref()
+            .map(|pending| pending.operation_id.clone());
+        let mut pending_discarded = false;
+        let note_discarded = |discarded: &mut bool, op: Option<&str>| {
+            *discarded |= op.is_some() && op == pending_op.as_deref();
+        };
         while index < guard.select_pending.len() {
             let claim = &guard.select_pending[index];
             if claim.operation_id.is_none() || guard.select_actuator.claim_is_discarded(claim) {
+                note_discarded(&mut pending_discarded, claim.operation_id.as_deref());
                 guard.select_pending.remove(index);
                 continue;
             }
             if select_guard_expired(claim) {
                 let claim = guard.select_pending.remove(index)?;
+                note_discarded(&mut pending_discarded, claim.operation_id.as_deref());
                 guard.select_actuator.discard_claim(claim);
                 continue;
             }
@@ -193,6 +205,10 @@ impl RuntimeHandle {
                 let claim = guard.select_pending.remove(index)?;
                 guard.select_busy = true;
                 guard.select_claim_pending = !guard.select_pending.is_empty();
+                drop(guard);
+                if pending_discarded && let Some(op) = pending_op.as_deref() {
+                    self.flush_discarded_selection_focus(op);
+                }
                 return Some(claim);
             }
             let superseded = claim
@@ -200,6 +216,7 @@ impl RuntimeHandle {
                 .as_deref()
                 .is_some_and(|output| guard.select_actuator.output_has_grant(output));
             if superseded {
+                note_discarded(&mut pending_discarded, claim.operation_id.as_deref());
                 guard.select_pending.remove(index);
                 continue;
             }
@@ -207,6 +224,10 @@ impl RuntimeHandle {
         }
         if guard.select_pending.is_empty() {
             guard.select_claim_pending = false;
+        }
+        drop(guard);
+        if pending_discarded && let Some(op) = pending_op.as_deref() {
+            self.flush_discarded_selection_focus(op);
         }
         None
     }
@@ -761,6 +782,19 @@ impl RuntimeHandle {
         crate::world_dispatch::drop_selection_focus_for_operation(&self.shared, operation_id)
     }
 
+    /// Terminal feedback for the deferred selection focus whose select
+    /// authority a discard route above revoked: take ownership of the
+    /// still-unreleased intent (exactly once) and stage its superseded
+    /// no-call in the Shared slot for the next engine drain.
+    fn flush_discarded_selection_focus(&self, operation_id: &str) {
+        crate::world_dispatch::take_unreleased_selection_focus(
+            &self.shared,
+            operation_id,
+            "discarded-with-select",
+            tiler_core::world_report::FocusNoCallReason::Superseded,
+        );
+    }
+
     /// Park one claimed select whose native effect never ran (guard
     /// block or owner preflight failure before the selector effect):
     /// frees the prepared slot and stores the exact descriptor
@@ -799,6 +833,13 @@ impl RuntimeHandle {
     /// refresh cycle. Returns whether any parked claim was released.
     pub fn resume_parked_selects(&self) -> bool {
         let (released, wake) = lock_shared(&self.shared).resume_parked_selects();
+        // An expired parked discard above revoked the deferred intent's
+        // authority: retire it with its terminal no-call, once.
+        crate::world_dispatch::retire_discarded_selection_focus(
+            &self.shared,
+            "discarded-with-select",
+            tiler_core::world_report::FocusNoCallReason::Superseded,
+        );
         if let Some(wake) = wake {
             wake.signal();
         }
@@ -842,9 +883,13 @@ impl RuntimeHandle {
 
     /// Drop all queued and parked product selects plus queued sends
     /// without dispatching (lock/session teardown): no `ViewAttempt`
-    /// row, no reread, and no wake — a dropped select's retained core
+    /// row and no wake — a dropped select's retained core
     /// View simply holds unproven until a later coherent reply settles
     /// or supersedes it, never reauthorized by identical publication.
+    /// A deferred selection focus naming a dropped select is the
+    /// exception: its authority is revoked here, so the taker seats
+    /// one terminal superseded no-call for it (exactly once) and the
+    /// seat requests one reread; a stopped engine drains nothing.
     /// Every authorization entry is removed and every unissued permit
     /// revoked (a prepared active slot too), so a cancelled in-flight
     /// completion landing after this call can neither issue nor
@@ -861,7 +906,16 @@ impl RuntimeHandle {
         }
         let had_queued = !guard.select_pending.is_empty();
         let send_ops = take_queued_send_ops(&mut guard);
+        // One pending slot: remember only whether a popped claim named
+        // the bound deferred intent.
+        let pending_op = guard
+            .selection_focus_pending
+            .as_ref()
+            .map(|pending| pending.operation_id.clone());
+        let mut pending_discarded = false;
         while let Some(claim) = guard.select_pending.pop_back() {
+            pending_discarded |= claim.operation_id.is_some()
+                && claim.operation_id.as_deref() == pending_op.as_deref();
             guard.select_actuator.discard_claim(claim);
         }
         if !send_ops.is_empty() {
@@ -869,6 +923,20 @@ impl RuntimeHandle {
         }
         let had_authority = guard.select_actuator.discard_pending_authority();
         guard.select_claim_pending = false;
+        drop(guard);
+        crate::world_dispatch::discard_selection_focus_if(
+            &self.shared,
+            "discarded-with-select",
+            tiler_core::world_report::FocusNoCallReason::Superseded,
+            |guard, pending| {
+                !pending.owner_queued
+                    && ((pending_discarded
+                        && pending_op.as_deref() == Some(pending.operation_id.as_str()))
+                        || guard
+                            .select_actuator
+                            .operation_is_discarded(&pending.operation_id))
+            },
+        );
         had_queued || had_authority
     }
 }
@@ -917,6 +985,7 @@ mod tests {
             select_claim_pending: false,
             select_actuator: Default::default(),
             selection_focus_pending: None,
+            discarded_focus_feedback: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
@@ -1689,9 +1758,58 @@ mod tests {
                 // A later guard sample must not extend the original intent.
                 handle.note_select_guard_closed(Instant::now());
             }
+            if parked {
+                // The expired parked discard also revokes the bound
+                // deferred intent's authority: resume retires it with
+                // its terminal row seated, exactly once.
+                lock_shared(&handle.shared).selection_focus_pending =
+                    Some(crate::runtime_shared::DeferredSelectionFocus {
+                        operation_id: "op-1".to_owned(),
+                        command_seq: 1,
+                        focus_id: "focus-1".to_owned(),
+                        issued_revision: 1,
+                        adapter_incarnation: "adapter-1".to_owned(),
+                        core_generation: "gen-1".to_owned(),
+                        window: tiler_core::directional::WindowId("4242_7".to_owned()),
+                        output: tiler_core::directional::OutputId("macos-display-1".to_owned()),
+                        workspace: "ws-a".to_owned(),
+                        after_shown: tiler_core::world_report::AfterShown {
+                            op: "op-1".to_owned(),
+                            obs: 1,
+                            members: Vec::new(),
+                            views: Vec::new(),
+                            selected: Vec::new(),
+                            departing: Vec::new(),
+                        },
+                        route: crate::focus_route::FocusRoute::Slps,
+                        expected_sid: 1,
+                        app_generation: Some(1),
+                        prior_focus: Some("4242_7".to_owned()),
+                        prior_frontmost: Some(4242),
+                        proven_stamp: None,
+                        owner_queued: false,
+                    });
+            }
 
             let generation = signal.generation();
             assert!(!handle.resume_parked_selects());
+            if parked {
+                let guard = lock_shared(&handle.shared);
+                assert!(
+                    guard.selection_focus_pending.is_none(),
+                    "expired park resume takes the bound intent"
+                );
+                assert_eq!(
+                    guard
+                        .discarded_focus_feedback
+                        .as_ref()
+                        .expect("terminal row seated")
+                        .0
+                        .focus_id,
+                    "focus-1"
+                );
+                drop(guard);
+            }
             assert!(handle.claim_select_for_drain().is_none());
             assert_eq!(signal.generation(), generation);
             assert!(!handle.take_select_claim_pending());

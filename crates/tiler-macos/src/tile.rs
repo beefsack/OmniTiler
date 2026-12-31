@@ -6066,6 +6066,7 @@ mod native {
                 select_busy: false,
                 select_claim_pending: false,
                 selection_focus_pending: None,
+                discarded_focus_feedback: None,
                 arrival_captures: std::collections::BTreeMap::new(),
                 selection_focus_floor_seq: 0,
                 close_focus_current: None,

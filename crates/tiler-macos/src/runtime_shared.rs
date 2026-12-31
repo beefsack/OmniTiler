@@ -723,6 +723,17 @@ pub(crate) struct Shared {
     /// the engine thread (bind/drop) and the main-thread tile controller
     /// (release on the verified completion post).
     pub(crate) selection_focus_pending: Option<DeferredSelectionFocus>,
+    /// Terminal no-call feedback for a discarded deferred selection
+    /// focus (see [`DeferredSelectionFocus`]): written exactly once by
+    /// whichever route took ownership of the pending slot, drained by
+    /// the engine at the next dispatch build, where the single
+    /// still-current gate decides whether core sees the row. One slot
+    /// mirrors the one pending intent; a stopped engine never drains
+    /// it, so shutdown stages nothing and duplicates nothing.
+    pub(crate) discarded_focus_feedback: Option<(
+        DeferredSelectionFocus,
+        tiler_core::world_report::FocusNoCallReason,
+    )>,
     /// Retained owner-captured arrival brackets by runtime window id
     /// (`"<pid>_<wid>"`): written only by the engine from an owner
     /// [`EngineJob::ArrivalCaptureReady`] notification (never at observation

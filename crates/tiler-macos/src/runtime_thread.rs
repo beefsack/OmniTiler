@@ -1729,10 +1729,28 @@ fn store_select_claim_at_epoch(
     };
     let mut guard = lock_shared(shared);
     if discard_epoch.is_some_and(|epoch| epoch != guard.select_actuator.discard_epoch()) {
+        let op = stored.operation_id.clone();
         guard.select_actuator.discard_claim(stored);
+        drop(guard);
+        // The stale-epoch discard revoked the deferred intent's
+        // authority too: retire it with its terminal no-call, once.
+        if let Some(op) = op.as_deref() {
+            crate::world_dispatch::take_unreleased_selection_focus(
+                shared,
+                op,
+                "discarded-with-select",
+                tiler_core::world_report::FocusNoCallReason::Superseded,
+            );
+        }
         return;
     }
     if guard.select_actuator.claim_is_discarded(&stored) {
+        drop(guard);
+        crate::world_dispatch::retire_discarded_selection_focus(
+            shared,
+            "discarded-with-select",
+            tiler_core::world_report::FocusNoCallReason::Superseded,
+        );
         return;
     }
     let is_send = matches!(
@@ -5495,6 +5513,7 @@ mod trailing_join_tests {
             select_claim_pending: false,
             select_actuator: Default::default(),
             selection_focus_pending: None,
+            discarded_focus_feedback: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
@@ -8639,6 +8658,190 @@ mod trailing_join_tests {
             cell_gen_before
         );
         issuing_req
+    }
+
+    /// Genuine latest dispatch binding the deferred away intent for
+    /// 4243_9 through the real owner path (shared discarded-switch
+    /// fixture): bootstrap, skipped identical issuing publication,
+    /// then the first real dispatch binds the intent.
+    #[allow(clippy::type_complexity)]
+    fn discarded_switch_bound() -> (
+        WorldSession,
+        RetainedCore,
+        Arc<Mutex<Shared>>,
+        Arc<Inbox>,
+        Arc<Mutex<Vec<FocusRequest>>>,
+        Arc<NativeContext>,
+        crate::runtime_shared::DeferredSelectionFocus,
+    ) {
+        let ctx = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), retained_send_subject());
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        close_app(&shared, 4243, 1);
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
+        });
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        let _issuing_req = skipped_issuing_identical(&mut session, &mut retained, &shared, &ctx);
+        match dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
+            Vec::new(),
+            None,
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::Applied { .. } => {}
+            other => panic!("latest observation must apply, got {other:?}"),
+        }
+        let pending = lock_shared(&shared)
+            .selection_focus_pending
+            .clone()
+            .expect("latest binds the deferred intent");
+        assert_eq!(pending.window.0, "4243_9");
+        (session, retained, shared, inbox, focus_queue, ctx, pending)
+    }
+
+    /// ToggleMaximize surfaces as the full-domain effective frame on
+    /// the acted window (no state-target row in this lane).
+    fn assert_shortcut_maximized_visible(reply: &tiler_core::world_report::WorldReplyV4) {
+        let maximized_frame = |window: &str| {
+            reply.windows.iter().any(|row| {
+                row.lifetime.0 == window
+                    && row.effective_frame.is_some_and(|frame| {
+                        frame.x == 0 && frame.y == 25 && frame.w == 1440 && frame.h == 875
+                    })
+            })
+        };
+        assert!(
+            maximized_frame("4242_7"),
+            "shortcut acts on the visible window; windows: {:?} transfers: {:?} diagnostics: {:?}",
+            reply
+                .windows
+                .iter()
+                .map(|row| (
+                    row.lifetime.0.as_str(),
+                    row.allocation,
+                    row.effective_frame,
+                    row.frame_operation.clone(),
+                    row.state.clone()
+                ))
+                .collect::<Vec<_>>(),
+            reply.transfers,
+            reply.diagnostics
+        );
+        assert!(
+            !maximized_frame("4243_9"),
+            "shortcut never acts on the discarded destination"
+        );
+    }
+
+    #[test]
+    fn discarded_switch_shortcut_in_same_report_acts_on_visible_window() {
+        // Same-report variant: no ordinary observation retires the
+        // discarded request first -- the shortcut's own dispatch
+        // drains the terminal row at its build and acts in the same
+        // report, so the implicit subject is already the visible
+        // window when core resolves it.
+        let (mut session, mut retained, shared, inbox, focus_queue, ctx, pending) =
+            discarded_switch_bound();
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        assert!(handle.drop_selection_focus(Some(&pending.operation_id)));
+        let visible_before = session
+            .sequencer()
+            .last_reply()
+            .expect("bind reply retained")
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "4242_7")
+            .and_then(|row| row.effective_frame);
+        match dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
+            Vec::new(),
+            Some(tiler_core::world_report::WorldCommand::ToggleMaximize {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            }),
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::Applied { .. } => {}
+            other => panic!("shortcut observation must apply, got {other:?}"),
+        }
+        let reply = session
+            .sequencer()
+            .last_reply()
+            .expect("applied reply retained");
+        assert_shortcut_maximized_visible(&reply);
+        let visible_after = reply
+            .windows
+            .iter()
+            .find(|row| row.lifetime.0 == "4242_7")
+            .and_then(|row| row.effective_frame);
+        assert_ne!(
+            visible_after, visible_before,
+            "shortcut changed the visible window (it acted somewhere)"
+        );
+    }
+
+    #[test]
+    fn stale_epoch_store_discards_bound_intent_with_terminal_row() {
+        // A claim stored under a superseded discard epoch revokes the
+        // bound intent's authority: the intent is taken, never fires,
+        // and its terminal row seats in the Shared slot.
+        let (_session, _retained, shared, _inbox, _focus_queue, _ctx, pending) =
+            discarded_switch_bound();
+        let stale_epoch = lock_shared(&shared).select_actuator.discard_epoch() + 1;
+        let mut claim = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+        claim.operation_id = Some(pending.operation_id.clone());
+        store_select_claim_at_epoch(
+            &shared,
+            claim,
+            Some(&pending.operation_id),
+            Some(stale_epoch),
+        );
+        assert!(
+            lock_shared(&shared).selection_focus_pending.is_none(),
+            "stale-epoch store takes the bound intent"
+        );
+        let (seated, reason) = lock_shared(&shared)
+            .discarded_focus_feedback
+            .clone()
+            .expect("terminal row seated");
+        assert_eq!(seated.focus_id, pending.focus_id);
+        assert_eq!(
+            reason,
+            tiler_core::world_report::FocusNoCallReason::Superseded
+        );
     }
 
     #[test]
@@ -18339,6 +18542,7 @@ mod drag_gesture_handoff_tests {
             select_claim_pending: false,
             select_actuator: Default::default(),
             selection_focus_pending: None,
+            discarded_focus_feedback: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,

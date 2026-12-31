@@ -2743,6 +2743,7 @@ mod arrival_capture_dedupe_tests {
             select_claim_pending: false,
             select_actuator: Default::default(),
             selection_focus_pending: Some(pending),
+            discarded_focus_feedback: None,
             arrival_captures: BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,

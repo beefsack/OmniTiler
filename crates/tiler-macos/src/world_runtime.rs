@@ -1940,11 +1940,25 @@ impl WorldSession {
         self.pending_close_feedback.take()
     }
 
-    /// Test-only peek at the staged close-focus feedback row without
-    /// draining (cross-module dispatch tests assert first-wins staging).
-    #[cfg(test)]
+    /// Peek at the staged close-focus feedback row without draining
+    /// (dispatch tests assert first-wins staging; the discarded-focus
+    /// drain consults occupancy before staging its row).
     pub(crate) fn peek_close_feedback(&self) -> Option<FocusFeedback> {
         self.pending_close_feedback.clone()
+    }
+
+    /// Drop the staged row only when it names `id`: the drained
+    /// discard's owner restores the row to the Shared slot on
+    /// non-adoption, so no session copy may survive to bypass the
+    /// next drain's current gate. Unrelated rows are preserved.
+    pub(crate) fn drop_staged_close_feedback(&mut self, id: &str) {
+        if self
+            .pending_close_feedback
+            .as_ref()
+            .is_some_and(|row| row.id == id)
+        {
+            self.pending_close_feedback = None;
+        }
     }
 
     /// Adapter-side core-delivery lifetime memory for wire-flag

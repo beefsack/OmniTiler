@@ -1274,6 +1274,11 @@ impl SelectActuator {
         self.discard_epoch
     }
 
+    /// Whether any discarded view fence names this operation.
+    pub(crate) fn operation_is_discarded(&self, operation: &str) -> bool {
+        self.discarded_views.values().any(|op| op == operation)
+    }
+
     pub(crate) fn claim_is_discarded(&self, claim: &crate::runtime_types::ClaimedSelect) -> bool {
         let Some(operation) = claim.operation_id.as_deref() else {
             return false;
