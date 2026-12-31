@@ -2045,6 +2045,36 @@ struct FakeExtensionInfo {
     dispatched: Option<PathBuf>,
 }
 
+struct FakeShell {
+    delay: Duration,
+    entered: Option<PathBuf>,
+}
+
+// Served as a property so zbus's automatic
+// `org.freedesktop.DBus.Properties` interface answers the
+// provider's `Get(org.gnome.Shell, ShellVersion)` call.
+#[zbus::interface(name = "org.gnome.Shell")]
+impl FakeShell {
+    #[zbus(property, name = "ShellVersion")]
+    fn shell_version(&self) -> String {
+        // One-shot delay: only the first Get after the entered
+        // file is (re)created sleeps, so an overlapping second
+        // lookup is not delay-stacked against its own deadline.
+        let first = match &self.entered {
+            Some(file) => std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(file)
+                .is_ok(),
+            None => true,
+        };
+        if first && !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        "50.2".to_owned()
+    }
+}
+
 #[zbus::interface(name = "org.gnome.Shell.Extensions")]
 impl FakeExtensionInfo {
     #[zbus(name = "GetExtensionInfo")]
@@ -2142,6 +2172,15 @@ impl PrivateBus {
     /// retry or polling is needed. `dispatched_name` is a file
     /// the fake creates on entry, proving the call was dispatched.
     fn start(delay: Duration, dispatched_name: Option<&str>) -> Self {
+        Self::start_with_shell_delay(delay, dispatched_name, Duration::ZERO, None)
+    }
+
+    fn start_with_shell_delay(
+        delay: Duration,
+        dispatched_name: Option<&str>,
+        shell_delay: Duration,
+        shell_entered_name: Option<&str>,
+    ) -> Self {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         use std::time::SystemTime;
@@ -2202,6 +2241,7 @@ impl PrivateBus {
             _ => panic!("dbus-daemon did not report its address"),
         };
         let dispatched = dispatched_name.map(|name| dir.join(name));
+        let shell_entered = shell_entered_name.map(|name| dir.join(name));
         bus._server = Some(
             zbus::blocking::connection::Builder::address(bus.address.as_str())
                 .and_then(|builder| {
@@ -2210,11 +2250,23 @@ impl PrivateBus {
                             SHELL_EXTENSIONS_PATH,
                             FakeExtensionInfo { delay, dispatched },
                         )?
+                        .serve_at(
+                            SHELL_OBJECT_PATH,
+                            FakeShell {
+                                delay: shell_delay,
+                                entered: shell_entered,
+                            },
+                        )?
                         .name(SHELL_EXTENSIONS_BUS)?
                         .build()
                 })
                 .expect("serve fake extension info"),
         );
+        bus._server
+            .as_ref()
+            .expect("fake server connection")
+            .request_name(SHELL_BUS)
+            .expect("own fake shell name");
         bus
     }
 }
@@ -2417,5 +2469,200 @@ fn extension_path_single_deadline_spans_slot_wait_and_method_call() {
     assert!(
         elapsed < Duration::from_secs(6),
         "child scenario took {elapsed:?} in wall time"
+    );
+}
+
+/// The 500 ms `SHELL_VERSION_TIMEOUT` alone bounds only the
+/// zbus *method* call: session-bus establishment (`build`:
+/// connect/auth/Hello) blocked indefinitely on a socket that
+/// accepts and never speaks. The provider therefore runs the
+/// whole lookup on one slot-owning worker under one deadline
+/// that also covers waiting for the slot: a caller overlapping
+/// a healthy in-flight lookup waits within its own budget and
+/// then looks up itself, a caller behind a hung worker returns
+/// unproved at its deadline without stacking a second worker,
+/// and once the parked worker exits a later call looks up
+/// again. Stall and healthy scenarios run in re-execed children
+/// (`run_child`); bounds here are generous sanity margins.
+#[test]
+fn dbus_shell_version_provider_establishment_respects_timeout() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+    const NAME: &str =
+        "linux_gnome::tests::dbus_shell_version_provider_establishment_respects_timeout";
+    const MODE_ENV: &str = "OMNITILER_SHELL_VERSION_TEST_MODE";
+    // Call the provider on a side thread so a regression that
+    // blocks forever fails this test by channel timeout instead
+    // of wedging the child until the parent's 15 s kill.
+    fn call_bounded() -> (Duration, Result<String, String>) {
+        let (sender, receiver) = mpsc::channel::<(Duration, Result<String, String>)>();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = DBusShellVersionProvider.shell_version();
+            let _ = sender.send((started.elapsed(), result));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("provider call blocked beyond sane margin")
+    }
+    if in_child() {
+        if std::env::var_os(MODE_ENV).is_some() {
+            // Healthy overlap: the fake Shell delays only its
+            // first Get (one-shot entered file), so a second
+            // call begun while the slot is held overlaps with
+            // the first lookup. Under load the 100 ms window
+            // can be missed, so check the slot state in this
+            // child immediately before the second call and
+            // retry boundedly; missing every attempt fails
+            // explicitly instead of passing unoverlapped. Both
+            // callers must succeed: the second waits for the
+            // slot within its own budget, then looks up (the
+            // fake's delay is already spent, so it is instant).
+            let bus_dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("bus dir"));
+            let entered = bus_dir.join("shell-entered");
+            let overlap_deadline = Instant::now() + Duration::from_secs(10);
+            let mut overlapped = false;
+            while !overlapped {
+                let _ = std::fs::remove_file(&entered);
+                let (sender, receiver) = mpsc::channel::<Result<String, String>>();
+                std::thread::spawn(move || {
+                    let _ = sender.send(DBusShellVersionProvider.shell_version());
+                });
+                wait_for_file(&entered, "first lookup never dispatched");
+                let slot_held = *SHELL_VERSION_SLOT.state();
+                if slot_held {
+                    let (_elapsed, second) = call_bounded();
+                    assert_eq!(second, Ok("50.2".to_owned()), "overlapping healthy lookup");
+                    overlapped = true;
+                }
+                let first = receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first lookup blocked beyond sane margin");
+                assert_eq!(first, Ok("50.2".to_owned()), "first healthy lookup");
+                if !overlapped {
+                    assert!(
+                        Instant::now() < overlap_deadline,
+                        "never observed an overlapping lookup under load"
+                    );
+                }
+            }
+            // Twenty direct back-to-back lookups on one bounded
+            // thread never spuriously observe a held slot.
+            let (sender, receiver) = mpsc::channel::<Result<(), String>>();
+            std::thread::spawn(move || {
+                let outcome =
+                    (0..20).try_for_each(|_| match DBusShellVersionProvider.shell_version() {
+                        Ok(version) if version == "50.2" => Ok(()),
+                        other => Err(format!("sequential lookup returned {other:?}")),
+                    });
+                let _ = sender.send(outcome);
+            });
+            let sequential = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("sequential lookups blocked beyond sane margin");
+            assert_eq!(sequential, Ok(()), "back-to-back healthy lookups");
+            return;
+        }
+        let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("stall dir"));
+        let listener = UnixListener::bind(dir.join("bus.sock")).expect("bind stalling fake bus");
+        let streams = Arc::new(StdMutex::new(Vec::<UnixStream>::new()));
+        let (accepted_sender, accepted_receiver) = mpsc::channel::<()>();
+        let server_streams = Arc::clone(&streams);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                server_streams.lock().expect("streams lock").push(stream);
+                let _ = accepted_sender.send(());
+            }
+        });
+        // Stalled establishment: the caller still returns
+        // unproved within a sane margin of the 500 ms budget.
+        let (_elapsed, result) = call_bounded();
+        assert!(
+            result.is_err(),
+            "stalled lookup is unproved, got {result:?}"
+        );
+        accepted_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lookup worker connected to the stalled bus");
+        // While that worker is parked in establishment, a
+        // second call waits within its own budget, returns
+        // unproved at its deadline, and starts no second
+        // worker (no new connection).
+        let (_elapsed, result) = call_bounded();
+        assert!(
+            result.is_err(),
+            "concurrent call behind hung worker is unproved, got {result:?}"
+        );
+        assert!(
+            matches!(accepted_receiver.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "concurrent call stacked a second worker connection"
+        );
+        // Recovery: closing the stalled stream ends the parked
+        // worker, which alone releases the slot; the next call
+        // performs a fresh lookup (a new connection) instead of
+        // failing immediately on a stuck slot.
+        streams.lock().expect("streams lock").clear();
+        // The worker's exit is observable only through the slot
+        // it alone releases, so retry until a call claims it
+        // and connects afresh (the accepted notification),
+        // bounded by a sane deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_elapsed, result) = call_bounded();
+            assert!(
+                result.is_err(),
+                "still-stalled lookup is unproved, got {result:?}"
+            );
+            if accepted_receiver.try_recv().is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "slot never released by exiting worker"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    use std::time::SystemTime;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "omnitiler-shell-version-stall-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default(),
+        seq
+    ));
+    std::fs::create_dir_all(&dir).expect("create stall dir");
+    let address = format!("unix:path={}", dir.join("bus.sock").display());
+    let address_os = std::ffi::OsString::from(address);
+    let envs = [
+        (DIR_ENV, dir.as_os_str()),
+        ("DBUS_SESSION_BUS_ADDRESS", address_os.as_os_str()),
+    ];
+    let elapsed = run_child(NAME, None, &envs, None, None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "stall child scenario took {elapsed:?} in wall time"
+    );
+    let bus = PrivateBus::start_with_shell_delay(
+        Duration::ZERO,
+        None,
+        Duration::from_millis(100),
+        Some("shell-entered"),
+    );
+    let envs = [
+        (MODE_ENV, std::ffi::OsStr::new("healthy")),
+        (DIR_ENV, bus.dir.as_os_str()),
+    ];
+    let elapsed = run_child(NAME, Some(&bus), &envs, None, None);
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "healthy child scenario took {elapsed:?} in wall time"
     );
 }

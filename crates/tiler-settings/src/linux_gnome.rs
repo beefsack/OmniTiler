@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -198,26 +198,148 @@ pub trait ShellVersionProvider: Send + Sync {
 /// caller treats as unproved, never as a guessed version.
 pub struct DBusShellVersionProvider;
 
+/// ShellVersion single in-flight slot with Condvar handoff:
+/// claimants wait without polling until the slot frees or
+/// their deadline passes. Only the worker releases (via
+/// [`ShellVersionSlotGuard`], so panics release too, before
+/// the result is sent), or the caller when spawning fails. A
+/// timed-out caller never frees.
+struct ShellVersionSlot {
+    in_flight: Mutex<bool>,
+    released: Condvar,
+}
+
+impl ShellVersionSlot {
+    const fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(false),
+            released: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, bool> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn claim_until(&self, deadline: Instant) -> bool {
+        let mut in_flight = self.state();
+        loop {
+            // Deadline before claiming: a waiter reacquiring
+            // the mutex after expiry must not claim a freed
+            // slot and spawn a needless worker.
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            if !*in_flight {
+                *in_flight = true;
+                return true;
+            }
+            let (guard, _timed_out) = self
+                .released
+                .wait_timeout(in_flight, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight = guard;
+        }
+    }
+
+    fn release(&self) {
+        let mut in_flight = self.state();
+        if *in_flight {
+            *in_flight = false;
+            drop(in_flight);
+            self.released.notify_all();
+        }
+    }
+}
+
+struct ShellVersionSlotGuard<'a>(&'a ShellVersionSlot);
+
+impl Drop for ShellVersionSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+static SHELL_VERSION_SLOT: ShellVersionSlot = ShellVersionSlot::new();
+
+/// Blocking lookup on the worker. Establishment inside `build`
+/// has no zbus timeout, so `deadline` is rechecked between
+/// phases instead of re-budgeting each one.
+fn shell_version_via_session_bus(deadline: Instant) -> Result<String, String> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| "ShellVersion lookup timed out".to_owned())?;
+    let connection = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(remaining).build())
+        .map_err(|error| error.to_string())?;
+    if deadline
+        .checked_duration_since(Instant::now())
+        .is_none_or(|left| left.is_zero())
+    {
+        return Err("ShellVersion lookup timed out".to_owned());
+    }
+    let proxy = zbus::blocking::Proxy::new(
+        &connection,
+        SHELL_BUS,
+        SHELL_OBJECT_PATH,
+        "org.freedesktop.DBus.Properties",
+    )
+    .map_err(|error| error.to_string())?;
+    if deadline
+        .checked_duration_since(Instant::now())
+        .is_none_or(|left| left.is_zero())
+    {
+        return Err("ShellVersion lookup timed out".to_owned());
+    }
+    let reply = proxy
+        .call_method("Get", &("org.gnome.Shell", "ShellVersion"))
+        .map_err(|error| error.to_string())?;
+    let value: zbus::zvariant::OwnedValue = reply
+        .body()
+        .deserialize()
+        .map_err(|error| error.to_string())?;
+    String::try_from(value).map_err(|_| "ShellVersion is not a string".to_owned())
+}
+
 impl ShellVersionProvider for DBusShellVersionProvider {
     fn shell_version(&self) -> Result<String, String> {
-        let connection = zbus::blocking::connection::Builder::session()
-            .and_then(|builder| builder.method_timeout(SHELL_VERSION_TIMEOUT).build())
-            .map_err(|error| error.to_string())?;
-        let proxy = zbus::blocking::Proxy::new(
-            &connection,
-            SHELL_BUS,
-            SHELL_OBJECT_PATH,
-            "org.freedesktop.DBus.Properties",
-        )
-        .map_err(|error| error.to_string())?;
-        let reply = proxy
-            .call_method("Get", &("org.gnome.Shell", "ShellVersion"))
-            .map_err(|error| error.to_string())?;
-        let value: zbus::zvariant::OwnedValue = reply
-            .body()
-            .deserialize()
-            .map_err(|error| error.to_string())?;
-        String::try_from(value).map_err(|_| "ShellVersion is not a string".to_owned())
+        // The one deadline covers the slot wait, spawn, and the
+        // lookup itself. On timeout the worker keeps the slot
+        // until it exits; a later call then retries.
+        let deadline = Instant::now() + SHELL_VERSION_TIMEOUT;
+        if !SHELL_VERSION_SLOT.claim_until(deadline) {
+            return Err("ShellVersion lookup timed out waiting for in-flight lookup".to_owned());
+        }
+        let (sender, receiver) = channel();
+        let spawned = std::thread::Builder::new()
+            .name("shell-version-connect".to_owned())
+            .spawn(move || {
+                let guard = ShellVersionSlotGuard(&SHELL_VERSION_SLOT);
+                let result = shell_version_via_session_bus(deadline);
+                // Release before sending: a caller woken by the
+                // send must never observe a still-held slot.
+                drop(guard);
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            SHELL_VERSION_SLOT.release();
+            return Err("ShellVersion lookup worker spawn failed".to_owned());
+        }
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("ShellVersion lookup timed out".to_owned())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("ShellVersion lookup worker exited without a result".to_owned())
+            }
+        }
     }
 }
 
