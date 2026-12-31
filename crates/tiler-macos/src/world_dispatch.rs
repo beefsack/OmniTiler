@@ -1934,6 +1934,17 @@ pub(crate) fn withhold_stale_observed_focus(
     if crate::runtime_native::frontmost_contradicts_retained(retained, frontmost) {
         retained.observed_focus = None;
         retained.observed_focus_known = false;
+        retained.observed_focus_proving_pid = None;
+    } else if retained.observed_focus.is_none()
+        && retained.observed_focus_known
+        && frontmost.is_some_and(|pid| pid > 1)
+        && retained.observed_focus_proving_pid != frontmost
+    {
+        // Known-none pinned to another (or no) proving PID: a
+        // differing affirmative frontmost makes the raw known claim
+        // stale, so the report must not ride it as known.
+        retained.observed_focus_known = false;
+        retained.observed_focus_proving_pid = None;
     }
 }
 
@@ -4455,12 +4466,18 @@ pub(crate) fn deferred_selection_focus_for_request(
     let FocusBaselines {
         app_generation,
         prior_focus,
+        prior_focus_known,
         prior_frontmost,
     } = baselines;
-    let (prior_focus, prior_frontmost) = match (prior_focus, prior_frontmost) {
-        (Some(focus), Some(frontmost)) => (focus, frontmost),
-        _ => return None,
-    };
+    // The frontmost PID is always required (stability baseline), but
+    // not every baseline must be present: an empty prior focus binds
+    // as known-none when the frontmost app provably had no focused
+    // window at bind. Unknown focus refuses exactly like a missing
+    // PID.
+    let prior_frontmost = prior_frontmost?;
+    if prior_focus.is_none() && !prior_focus_known {
+        return None;
+    }
     Some(DeferredSelectionFocus {
         operation_id: after.op.clone(),
         command_seq,
@@ -4475,7 +4492,7 @@ pub(crate) fn deferred_selection_focus_for_request(
         route,
         expected_sid,
         app_generation,
-        prior_focus: Some(prior_focus),
+        prior_focus,
         prior_frontmost: Some(prior_frontmost),
         proven_stamp: None,
         owner_queued: false,
@@ -4816,13 +4833,17 @@ fn bind_selection_focus_from_request(
     // baseline the release could never prove non-intervention.
     let baselines = {
         let guard = lock_shared(shared);
+        let frontmost = guard
+            .focus_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.frontmost_pid);
         FocusBaselines {
             app_generation: guard.apps.get(&fpid).map(|record| record.generation),
             prior_focus: observed_focus.map(|window| window.0),
-            prior_frontmost: guard
-                .focus_evidence
-                .as_ref()
-                .and_then(|evidence| evidence.frontmost_pid),
+            // Known-none claims only while the proving PID is still
+            // frontmost; a P proof under a Q frontmost reads unknown.
+            prior_focus_known: retained.observed_focus_known_for(frontmost),
+            prior_frontmost: frontmost,
         }
     };
     // Frozen arrival scope is exactly the request scope (never
@@ -5392,12 +5413,22 @@ pub(crate) fn release_selection_focus_after_arrival(
     // target app or arrived from elsewhere. An unchanged foreground
     // proceeds even when it names another app (hotkey select from
     // elsewhere is the ordinary restore path, not an intervention).
+    // One exception: a known-none baseline may move to the target's
+    // own app (arrival already focused it) — the owner gate then
+    // decides AlreadyTarget from the fresh read.
     // Unknown on either side fails closed: without a stability baseline
     // the release could never prove non-intervention. Same-app window
     // moves under a stable foreground are invisible here; the unified
     // owner re-checks the fallback baseline fresh before dispatching.
     match (deferred.prior_frontmost, frontmost_pid) {
         (Some(before), Some(now)) if before == now => {}
+        // Known-none only: arrival may already have made the target's
+        // own app frontmost (host focused the landed target). Release
+        // queues; the owner gate then decides AlreadyTarget on the
+        // target window itself and refuses target-PID reads naming no
+        // window or another window. A bound prior focus never gets
+        // this move.
+        (Some(_), Some(now)) if deferred.prior_focus.is_none() && now == fpid => {}
         (Some(_), Some(_)) => {
             return drop_stale_exact(
                 "user-focus-moved",
@@ -5536,6 +5567,7 @@ pub(crate) fn release_selection_focus_after_arrival(
                 .clone()
                 .map(tiler_core::directional::WindowId),
             fallback_known: true,
+            fallback_frontmost: deferred.prior_frontmost,
             expected_sid: Some(deferred.expected_sid),
             proven_stamp: deferred.proven_stamp,
         };
@@ -6117,7 +6149,11 @@ fn dispatch_close_focus(
         }),
     );
     let fallback_pre = retained.observed_focus.clone();
-    let fallback_known = retained.observed_focus_known;
+    let fallback_frontmost = lock_shared(shared)
+        .focus_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.frontmost_pid);
+    let fallback_known = retained.observed_focus_known_for(fallback_frontmost);
     // Diagnostic-only route record: one ring line per exit below with the
     // exact predicate token, the request cause, the target app identity (0
     // when unparsed/unknown), and the retained observed-focus evidence
@@ -6377,7 +6413,7 @@ fn dispatch_close_focus(
     }
     // Core resolves automatic fullscreen/game policy before publishing a
     // request. The owner still rechecks the target's live native safety.
-    if retained.observed_focus.is_none() && !retained.observed_focus_known {
+    if retained.observed_focus.is_none() && !fallback_known {
         no_call(
             session,
             shared,
@@ -6417,6 +6453,7 @@ fn dispatch_close_focus(
         topology_revision,
         fallback_pre: fallback_pre.clone(),
         fallback_known,
+        fallback_frontmost,
         expected_sid: None,
         proven_stamp: None,
     };
@@ -7972,6 +8009,90 @@ mod tests {
     }
 
     #[test]
+    fn withhold_clears_stale_known_none_and_bound_proving_pid_through_report() {
+        // Through the production report builder: a stale known claim
+        // must never ride a report built while a different app (>1) is
+        // frontmost. Empty known-none seeded by P with Q frontmost
+        // loses raw known + proving PID; withholding a bound focus
+        // also clears the proving PID; a proving PID still frontmost
+        // (or no frontmost evidence) keeps the claim.
+        fn shared_with_frontmost(frontmost: Option<u32>) -> Arc<Mutex<Shared>> {
+            let shared = focus_shared();
+            lock_shared(&shared).focus_evidence =
+                frontmost.map(|pid| crate::runtime_types::FocusEvidence {
+                    frontmost_pid: Some(pid),
+                    frontmost_bundle: None,
+                    ax_focus: None,
+                });
+            shared
+        }
+        fn built(retained: &RetainedCore) -> (String, bool) {
+            let mut session = focus_session();
+            let report = build_dispatch_report(
+                &mut session,
+                retained,
+                &DispatchContext::Synthetic,
+                &[],
+                0,
+                1,
+                None,
+                None,
+                None,
+                "req-withhold",
+            )
+            .expect("synthetic report builds");
+            (report.focused_global, report.foreground_known)
+        }
+        // Empty known-none, proving 100, frontmost 300: stale-known.
+        let mut retained = RetainedCore {
+            observed_focus: None,
+            observed_focus_known: true,
+            observed_focus_proving_pid: Some(100),
+            ..Default::default()
+        };
+        withhold_stale_observed_focus(&mut retained, &shared_with_frontmost(Some(300)));
+        assert_eq!(retained.observed_focus, None);
+        assert!(!retained.observed_focus_known, "raw known cleared");
+        assert_eq!(retained.observed_focus_proving_pid, None);
+        assert_eq!(built(&retained), (String::new(), false));
+        // Bound focus withheld by a differing frontmost: proving PID
+        // clears along with focus + known.
+        let mut retained = RetainedCore {
+            observed_focus: Some(WindowId("100_7".to_owned())),
+            observed_focus_known: true,
+            observed_focus_proving_pid: Some(100),
+            ..Default::default()
+        };
+        withhold_stale_observed_focus(&mut retained, &shared_with_frontmost(Some(300)));
+        assert_eq!(retained.observed_focus, None);
+        assert!(!retained.observed_focus_known);
+        assert_eq!(retained.observed_focus_proving_pid, None);
+        assert_eq!(built(&retained), (String::new(), false));
+        // Proving PID still frontmost: claim survives into the report.
+        let mut retained = RetainedCore {
+            observed_focus: None,
+            observed_focus_known: true,
+            observed_focus_proving_pid: Some(300),
+            ..Default::default()
+        };
+        withhold_stale_observed_focus(&mut retained, &shared_with_frontmost(Some(300)));
+        assert!(retained.observed_focus_known);
+        assert_eq!(retained.observed_focus_proving_pid, Some(300));
+        assert_eq!(built(&retained), (String::new(), true));
+        // No frontmost evidence: nothing is contradicted, claim kept.
+        let mut retained = RetainedCore {
+            observed_focus: None,
+            observed_focus_known: true,
+            observed_focus_proving_pid: Some(100),
+            ..Default::default()
+        };
+        withhold_stale_observed_focus(&mut retained, &shared_with_frontmost(None));
+        assert!(retained.observed_focus_known);
+        assert_eq!(retained.observed_focus_proving_pid, Some(100));
+        assert_eq!(built(&retained), (String::new(), true));
+    }
+
+    #[test]
     fn typed_ingress_refuses_invalid_and_over_cap_typed_reports() {
         // The typed twins of the old decoder refusals come from core
         // admission, not codec tokens: duplicate action-output ids fail the
@@ -8693,6 +8814,7 @@ mod tests {
         let baselines = || FocusBaselines {
             app_generation: Some(1),
             prior_focus: Some("4242_7".to_owned()),
+            prior_focus_known: true,
             prior_frontmost: Some(4242),
         };
         let req = || FocusRequest {
@@ -8772,18 +8894,31 @@ mod tests {
             resolve(&req(), &reply_with(Some("space-0")), baselines()).is_none(),
             "zero SID never resolves"
         );
-        // Missing baselines never resolve: without an observed-focus or
-        // foreground baseline, non-intervention is unprovable.
+        // An empty prior focus resolves only as proven windowless
+        // (known none, PID present); unknown focus never resolves.
+        let known_none = resolve(
+            &req(),
+            &reply_with(Some("space-3")),
+            FocusBaselines {
+                prior_focus: None,
+                ..baselines()
+            },
+        )
+        .expect("known-none prior binds with an empty baseline");
+        assert_eq!(known_none.prior_focus, None);
+        assert_eq!(known_none.prior_frontmost, Some(4242));
         assert!(
             resolve(
                 &req(),
                 &reply_with(Some("space-3")),
                 FocusBaselines {
                     prior_focus: None,
+                    prior_focus_known: false,
                     ..baselines()
                 },
             )
-            .is_none()
+            .is_none(),
+            "unknown prior focus never resolves"
         );
         assert!(
             resolve(
@@ -11169,6 +11304,39 @@ mod tests {
         assert_eq!(outcome, SelectionFocusRelease::Released);
         assert_eq!(lock_focus(&queue).len(), 1);
         assert!(slot.take().is_some());
+        // Known-none baseline: foreground may move to the target app
+        // itself (arrival already focused it); release still queues and
+        // the owner gate decides AlreadyTarget from there.
+        let (outcome, _, queue, slot) = release_with(
+            DeferredSelectionFocus {
+                prior_focus: None,
+                prior_frontmost: Some(9999),
+                ..pending_op3()
+            },
+            Some(3),
+            Some(4242),
+            0,
+            false,
+            &no_configure,
+        );
+        assert_eq!(outcome, SelectionFocusRelease::Released);
+        assert_eq!(lock_focus(&queue).len(), 1);
+        assert!(slot.take().is_some());
+        // The same move under a bound prior focus still drops.
+        let (outcome, _, queue, slot) = release_with(
+            DeferredSelectionFocus {
+                prior_frontmost: Some(9999),
+                ..pending_op3()
+            },
+            Some(3),
+            Some(4242),
+            0,
+            false,
+            &no_configure,
+        );
+        assert_eq!(outcome, SelectionFocusRelease::Dropped);
+        assert!(lock_focus(&queue).is_empty());
+        assert!(slot.take().is_none());
         // Unknown bind-time foreground drops even with a fresh release
         // read: stability needs both baselines.
         let (outcome, shared, queue, slot) = release_with(

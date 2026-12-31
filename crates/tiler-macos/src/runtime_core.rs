@@ -201,6 +201,12 @@ pub(crate) struct RetainedCore {
     /// `false` always pairs with empty focus; non-empty focus always pairs
     /// with true (see the world-runtime producer).
     pub(crate) observed_focus_known: bool,
+    /// PID whose proven-windowless read established a known-none
+    /// (`observed_focus` empty + known): that frontmost app had no
+    /// focused window at proof time. Only meaningful for known-none;
+    /// a later bind may claim known-none only when the live frontmost
+    /// still names this PID (mismatch reads as unknown).
+    pub(crate) observed_focus_proving_pid: Option<u32>,
     pub(crate) focus_seq: u64,
     /// Native-mode window→domain homing, keyed by runtime window id
     /// (`"<pid>_<wid>"`). Refreshed on every scoped observation (members
@@ -298,6 +304,24 @@ pub(crate) fn clear_focus_into(retained: &mut RetainedCore, pid: u32) {
     if inside {
         retained.observed_focus = None;
         retained.observed_focus_known = false;
+        retained.observed_focus_proving_pid = None;
+    }
+}
+
+impl RetainedCore {
+    /// Whether the retained focus provenance may be claimed as known
+    /// against a live frontmost PID. A bound focus claims known on its
+    /// own provenance bit. Known-none additionally requires the proving
+    /// PID to still be the frontmost: a proof made under app P never
+    /// binds as known-none while app Q is frontmost (mismatch is
+    /// unknown, never a guessed baseline).
+    pub(crate) fn observed_focus_known_for(&self, frontmost_pid: Option<u32>) -> bool {
+        if self.observed_focus.is_some() {
+            return self.observed_focus_known;
+        }
+        self.observed_focus_known
+            && frontmost_pid.is_some()
+            && self.observed_focus_proving_pid == frontmost_pid
     }
 }
 

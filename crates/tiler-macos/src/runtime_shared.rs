@@ -495,12 +495,19 @@ pub(crate) struct CloseFocusEpoch {
 
 /// Bind-time focus baselines for one deferred selection intent: the owning
 /// app generation, the engine's worker-gated observed global focus, and
-/// the main-thread foreground PID — all read at dispatch. `None` in any
-/// of them refuses the bind (no baseline, no intent): never guessed.
+/// the main-thread foreground PID — all read at dispatch. A missing
+/// frontmost PID refuses the bind (no stability baseline, no intent):
+/// never guessed. Not every baseline must be present, though: an
+/// empty prior focus binds as known-none when `prior_focus_known`
+/// proves the frontmost app had no focused window at bind; unknown
+/// focus refuses the same as a missing PID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FocusBaselines {
     pub app_generation: Option<u64>,
     pub prior_focus: Option<String>,
+    /// Frontmost app had no focused window when `prior_focus` is
+    /// `None`; meaningless (ignored) when a focus is present.
+    pub prior_focus_known: bool,
     pub prior_frontmost: Option<u32>,
 }
 
@@ -551,7 +558,10 @@ pub(crate) struct DeferredSelectionFocus {
     /// worker-gated observed truth: the owner worker refuses to dispatch
     /// when the agreed selected focus names neither this prior nor the
     /// target, closing the same-app window race the main thread cannot
-    /// see. `None` is never bound (bind refuses without a baseline).
+    /// see. `None` binds only as known-none (the frontmost app at bind
+    /// had no focused window): the worker then proceeds only while
+    /// that same PID is still frontmost windowless and refuses any
+    /// other app or focused window.
     pub prior_focus: Option<String>,
     /// Main-thread foreground PID at bind: release requires the same
     /// foreground at completion (a move in between proves user input and

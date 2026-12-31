@@ -82,6 +82,7 @@ pub(crate) enum CloseBaselineGate {
 pub(crate) fn gate_close_baseline(
     captured_known: bool,
     captured_pre: Option<&WindowId>,
+    captured_frontmost: Option<u32>,
     fresh: Option<(u32, Option<u32>)>,
     target: &WindowId,
 ) -> CloseBaselineGate {
@@ -106,12 +107,18 @@ pub(crate) fn gate_close_baseline(
             }
         }
         None => {
-            // Known-windowless baseline: only a still-windowless fresh read
-            // (no focused window anywhere) proceeds with an empty pre.
-            if fresh_wid.is_none() {
-                CloseBaselineGate::Proceed { pre: None }
-            } else {
-                CloseBaselineGate::Changed { fresh: fresh_id }
+            // Known-none baseline: at bind the captured frontmost app
+            // had no focused window. Only a fresh read naming that same
+            // PID still windowless proceeds with an empty pre; another
+            // app windowless (Q,None after a P baseline) or any focused
+            // window is a changed baseline. No captured frontmost means
+            // no proving PID, so the baseline is unproven.
+            match captured_frontmost {
+                Some(frontmost) if fresh_wid.is_none() && fresh_pid == frontmost => {
+                    CloseBaselineGate::Proceed { pre: None }
+                }
+                Some(_) => CloseBaselineGate::Changed { fresh: fresh_id },
+                None => CloseBaselineGate::Unproven,
             }
         }
     }
@@ -227,6 +234,7 @@ pub(crate) fn gate_close_owner(
     match gate_close_baseline(
         close.fallback_known,
         close.fallback_pre.as_ref(),
+        close.fallback_frontmost,
         fresh,
         &close.target,
     ) {
@@ -392,21 +400,39 @@ pub(crate) fn apply_unpromoted_focus(
         || (retained.observed_focus.is_none() && frontmost_is_self && snapshot.sys_focus.is_none())
     {
         retained.observed_focus_known = false;
+        retained.observed_focus_proving_pid = None;
     }
     if frontmost_contradicts_retained(retained, frontmost) {
         retained.observed_focus = None;
         retained.observed_focus_known = false;
+        retained.observed_focus_proving_pid = None;
     }
-    // Known-empty carries no source PID: a fresh unproven (unpromoted) read
-    // under an affirmative frontmost cannot sustain known-none — ownership
-    // is unknown, so fail conservative to unknown-empty. Absent/reserved
-    // frontmost withholds (no movement evidenced); proven windowless never
-    // reaches this unpromoted path, and proven bound focus is untouched.
+    // A fresh unproven read under an affirmative frontmost cannot
+    // sustain known-none — ownership is unknown, so fail conservative
+    // to unknown-empty (proving PID cleared with it) — unless this
+    // very snapshot's oracle leg still agrees with the proof:
+    // frontmost is the proving PID and `sys_focus` is
+    // `Some((frontmost, None))`. Production mints that pair only from
+    // genuine both-legs NoValue with a stable frontmost (failed reads
+    // map to `None`, never to `(pid, None)`), so the claim and its
+    // proving PID survive an unpromoted snapshot from another app.
+    // Absent/reserved frontmost withholds (no movement evidenced);
+    // proven windowless never reaches this unpromoted path, and proven
+    // bound focus is untouched.
     if retained.observed_focus.is_none()
         && retained.observed_focus_known
         && frontmost.is_some_and(|pid| pid > 1)
     {
-        retained.observed_focus_known = false;
+        let agreeing = matches!(
+            frontmost,
+            Some(fp)
+                if retained.observed_focus_proving_pid == Some(fp)
+                    && snapshot.sys_focus == Some((fp, None))
+        );
+        if !agreeing {
+            retained.observed_focus_known = false;
+            retained.observed_focus_proving_pid = None;
+        }
     }
 }
 
@@ -424,10 +450,14 @@ pub(crate) fn update_observed_focus(
         Some(wid) => {
             retained.observed_focus = Some(WindowId(window_id(pid, wid)));
             retained.observed_focus_known = true;
+            retained.observed_focus_proving_pid = None;
         }
         None if proven_windowless(pid, snapshot) => {
             retained.observed_focus = None;
             retained.observed_focus_known = true;
+            // The proof is pinned to this PID: it later binds as
+            // known-none only while this PID is still frontmost.
+            retained.observed_focus_proving_pid = Some(pid);
         }
         None => {
             apply_unpromoted_focus(retained, pid, snapshot);
@@ -1306,6 +1336,7 @@ mod tests {
             topology_revision: CLOSE_REV,
             fallback_pre: Some(WindowId(window_id(CLOSE_PID, 9))),
             fallback_known: true,
+            fallback_frontmost: Some(CLOSE_PID),
             expected_sid: None,
             proven_stamp: None,
         }
@@ -1315,48 +1346,116 @@ mod tests {
     fn close_baseline_matrix() {
         let target = WindowId(window_id(CLOSE_PID, CLOSE_WID));
         let bound = WindowId(window_id(CLOSE_PID, 9));
+        let frontmost = Some(CLOSE_PID);
+        let other_pid = CLOSE_PID + 1000;
         // Fresh already names the target: no write needed (even with an
         // unknown captured baseline — a stable target read is itself proof).
         assert_eq!(
-            gate_close_baseline(false, None, Some((CLOSE_PID, Some(CLOSE_WID))), &target),
+            gate_close_baseline(
+                false,
+                None,
+                None,
+                Some((CLOSE_PID, Some(CLOSE_WID))),
+                &target
+            ),
             CloseBaselineGate::AlreadyTarget,
         );
         // Captured bound still holds: dispatch with the proven pre.
         assert_eq!(
-            gate_close_baseline(true, Some(&bound), Some((CLOSE_PID, Some(9))), &target),
+            gate_close_baseline(
+                true,
+                Some(&bound),
+                frontmost,
+                Some((CLOSE_PID, Some(9))),
+                &target
+            ),
             CloseBaselineGate::Proceed {
                 pre: Some(bound.clone()),
             },
         );
-        // Known-windowless baseline with a still-windowless fresh read:
-        // proceed with an empty pre.
+        // Known-none baseline (frontmost app had no focused window) with
+        // that same PID still frontmost windowless: proceed empty.
         assert_eq!(
-            gate_close_baseline(true, None, Some((CLOSE_PID, None)), &target),
+            gate_close_baseline(true, None, frontmost, Some((CLOSE_PID, None)), &target),
             CloseBaselineGate::Proceed { pre: None },
         );
-        // Fresh moved to a third window: newer user input intervened.
+        // Q windowless after a P known-none baseline: the frontmost
+        // moved, so the baseline no longer holds even though nothing
+        // is focused anywhere.
+        assert_eq!(
+            gate_close_baseline(true, None, frontmost, Some((other_pid, None)), &target),
+            CloseBaselineGate::Changed { fresh: None },
+        );
+        // Known-none with no captured frontmost: no proving PID, unproven.
+        assert_eq!(
+            gate_close_baseline(true, None, None, Some((CLOSE_PID, None)), &target),
+            CloseBaselineGate::Unproven,
+        );
+        // Known-none user intervention: the frontmost app gained a
+        // focused window after the bind.
+        assert_eq!(
+            gate_close_baseline(true, None, frontmost, Some((CLOSE_PID, Some(8))), &target),
+            CloseBaselineGate::Changed {
+                fresh: Some(WindowId(window_id(CLOSE_PID, 8))),
+            },
+        );
+        // Known-none arrival on the target app's own window: the fresh
+        // read already names the target, so AlreadyTarget (no write).
+        assert_eq!(
+            gate_close_baseline(
+                true,
+                None,
+                frontmost,
+                Some((CLOSE_PID, Some(CLOSE_WID))),
+                &target
+            ),
+            CloseBaselineGate::AlreadyTarget,
+        );
+        // Target PID frontmost but naming no window or another window
+        // under a known-none baseline captured elsewhere: changed.
+        assert_eq!(
+            gate_close_baseline(
+                true,
+                None,
+                Some(other_pid),
+                Some((CLOSE_PID, None)),
+                &target
+            ),
+            CloseBaselineGate::Changed { fresh: None },
+        );
+        assert_eq!(
+            gate_close_baseline(
+                true,
+                None,
+                Some(other_pid),
+                Some((CLOSE_PID, Some(8))),
+                &target
+            ),
+            CloseBaselineGate::Changed {
+                fresh: Some(WindowId(window_id(CLOSE_PID, 8))),
+            },
+        );
+        // Fresh moved to a third window under a bound baseline: changed.
         let other = WindowId(window_id(CLOSE_PID, 8));
         assert_eq!(
-            gate_close_baseline(true, Some(&bound), Some((CLOSE_PID, Some(8))), &target),
+            gate_close_baseline(
+                true,
+                Some(&bound),
+                frontmost,
+                Some((CLOSE_PID, Some(8))),
+                &target
+            ),
             CloseBaselineGate::Changed { fresh: Some(other) },
-        );
-        // Known-windowless baseline with a freshly focused window: changed.
-        let elsewhere = WindowId(window_id(CLOSE_PID, 8));
-        assert_eq!(
-            gate_close_baseline(true, None, Some((CLOSE_PID, Some(CLOSE_WID))), &elsewhere),
-            CloseBaselineGate::Changed {
-                fresh: Some(target.clone()),
-            },
         );
         // Unknown captured baseline: unproven even when the fresh read
         // looks stable — never dispatch blind on an unproven baseline.
         assert_eq!(
-            gate_close_baseline(false, None, Some((CLOSE_PID, Some(9))), &target),
+            gate_close_baseline(false, None, frontmost, Some((CLOSE_PID, Some(9))), &target),
             CloseBaselineGate::Unproven,
         );
         // Unreadable fresh read: unproven even with a proven baseline.
         assert_eq!(
-            gate_close_baseline(true, Some(&bound), None, &target),
+            gate_close_baseline(true, Some(&bound), frontmost, None, &target),
             CloseBaselineGate::Unproven,
         );
     }
@@ -1860,8 +1959,9 @@ mod tests {
 
     #[test]
     fn unpromoted_known_empty_clears_on_fresh_unproven_frontmost() {
-        // Retained known-empty (proven windowless, no source PID). A fresh
-        // unpromoted read under an affirmative foreign frontmost — unknown
+        // Retained known-empty (proven windowless; this legacy fixture
+        // seeds no proving PID). A fresh unpromoted read under an
+        // affirmative foreign frontmost — unknown
         // oracle, unbound, or foreign — cannot sustain known-none: ownership
         // is unknown, so fail conservative to unknown-empty. The production
         // report then reads empty+unknown, never a false no-client claim.
@@ -2002,6 +2102,53 @@ mod tests {
     }
 
     #[test]
+    fn known_none_preserved_only_on_agreeing_sys_focus_none() {
+        // Retained known-none proven by P=100. An unpromoted snapshot
+        // from another app X that still agrees (frontmost P and the
+        // oracle leg `sys_focus == Some((P, None))` - genuine NoValue
+        // on both legs, never a failed read) preserves the claim and
+        // its proving PID. No oracle leg, a different frontmost, or
+        // P's own failed read still clears it.
+        fn proving_retained() -> RetainedCore {
+            RetainedCore {
+                observed_focus: None,
+                observed_focus_known: true,
+                observed_focus_proving_pid: Some(100),
+                ..Default::default()
+            }
+        }
+        // X agreeing: unpromoted for X (pid mismatch) but the oracle
+        // leg still proves the frontmost app windowless.
+        let mut retained = proving_retained();
+        let snapshot = windowless_snapshot(200, Some((100, None)), Some(100), None);
+        assert!(!proven_windowless(200, &snapshot), "unpromoted for X");
+        update_observed_focus(&mut retained, 200, &snapshot, None);
+        assert_eq!(retained.observed_focus, None);
+        assert!(retained.observed_focus_known, "agreeing read preserves");
+        assert_eq!(retained.observed_focus_proving_pid, Some(100));
+        // X with no oracle leg: unknown ownership, clears.
+        let mut retained = proving_retained();
+        let snapshot = windowless_snapshot(200, None, Some(100), None);
+        update_observed_focus(&mut retained, 200, &snapshot, None);
+        assert!(!retained.observed_focus_known);
+        assert_eq!(retained.observed_focus_proving_pid, None);
+        // X naming a different frontmost windowless: the proof's app
+        // is no longer frontmost, clears.
+        let mut retained = proving_retained();
+        let snapshot = windowless_snapshot(200, Some((300, None)), Some(300), None);
+        update_observed_focus(&mut retained, 200, &snapshot, None);
+        assert!(!retained.observed_focus_known);
+        assert_eq!(retained.observed_focus_proving_pid, None);
+        // P's own failed read (no oracle leg, frontmost self): clears
+        // via the owner-unknown block before the final guard.
+        let mut retained = proving_retained();
+        let snapshot = windowless_snapshot(100, None, Some(100), None);
+        update_observed_focus(&mut retained, 100, &snapshot, None);
+        assert!(!retained.observed_focus_known);
+        assert_eq!(retained.observed_focus_proving_pid, None);
+    }
+
+    #[test]
     fn promoted_candidate_binds_known_and_windowless_binds_known_empty() {
         // Genuine windowless proof (frontmost self, oracle no-client) binds
         // known-empty.
@@ -2011,12 +2158,24 @@ mod tests {
         update_observed_focus(&mut retained, 100, &snapshot, None);
         assert_eq!(retained.observed_focus, None);
         assert!(retained.observed_focus_known);
+        // The known-none claim is pinned to the proving PID: it holds
+        // only while that PID is frontmost, never for another app or
+        // for an unknown frontmost.
+        assert_eq!(retained.observed_focus_proving_pid, Some(100));
+        assert!(retained.observed_focus_known_for(Some(100)));
+        assert!(!retained.observed_focus_known_for(Some(200)));
+        assert!(!retained.observed_focus_known_for(None));
         // A currently bound candidate binds known.
         let mut retained = RetainedCore::default();
         let snapshot = windowless_snapshot(100, Some((100, Some(7))), Some(100), Some(7));
         update_observed_focus(&mut retained, 100, &snapshot, Some(7));
         assert_eq!(retained.observed_focus, Some(WindowId("100_7".to_owned())));
         assert!(retained.observed_focus_known);
+        // Bound focus claims known on its own provenance bit; the
+        // proving PID is meaningless and stays cleared.
+        assert_eq!(retained.observed_focus_proving_pid, None);
+        assert!(retained.observed_focus_known_for(Some(200)));
+        assert!(retained.observed_focus_known_for(None));
     }
 
     #[test]

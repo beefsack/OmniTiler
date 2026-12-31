@@ -921,6 +921,14 @@ pub struct CloseFocusBinding {
     pub topology_revision: u64,
     pub fallback_pre: Option<WindowId>,
     pub fallback_known: bool,
+    /// Frontmost PID captured beside the fallback at bind, filled on
+    /// both lanes (selection release and bare close). The gate reads
+    /// it only on the known-none branch — a known-none baseline
+    /// (frontmost app had no focused window) proceeds only while that
+    /// same PID is still frontmost windowless — and ignores it on
+    /// bound-focus baselines, where the pre window itself carries
+    /// the PID. `None` only when no frontmost evidence existed.
+    pub fallback_frontmost: Option<u32>,
     /// Expected native Space for the selection arrival scope, stamped from
     /// the deferred intent at release (verbatim, never re-resolved
     /// owner-side): the owner rechecks every capture's singleton home

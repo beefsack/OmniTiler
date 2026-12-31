@@ -1061,6 +1061,7 @@ pub(crate) fn handle_close_focus_command(
             match gate_close_baseline(
                 close.fallback_known,
                 close.fallback_pre.as_ref(),
+                close.fallback_frontmost,
                 fresh,
                 &close.target,
             ) {

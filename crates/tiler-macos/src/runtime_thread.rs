@@ -3196,6 +3196,7 @@ pub(crate) fn process_job(
                 Some(window) => {
                     retained.observed_focus = Some(window);
                     retained.observed_focus_known = true;
+                    retained.observed_focus_proving_pid = None;
                 }
                 None => crate::runtime_core::clear_focus_into(retained, pid),
             }
@@ -8811,6 +8812,306 @@ mod trailing_join_tests {
         assert_ne!(
             visible_after, visible_before,
             "shortcut changed the visible window (it acted somewhere)"
+        );
+    }
+
+    #[test]
+    fn known_none_prior_binds_lands_focuses_once_and_shortcut_acts_on_target() {
+        // Known-no-focus baseline: the frontmost app has no focused
+        // window (observed focus none but known, proving PID pinned),
+        // so the switch bind must succeed with an empty prior-focus
+        // baseline. The switch lands through the real drain, the
+        // arrival capture releases exactly one focus command, the
+        // real owner handler dispatches it exactly once, and the next
+        // implicit shortcut acts on the landed window.
+        let ctx = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), retained_send_subject());
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        close_app(&shared, 4243, 1);
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
+        });
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        // The interim user state: frontmost app (4242) has no focused
+        // window, proven by that PID, before the producer select
+        // builds its issuing report.
+        retained.observed_focus = None;
+        retained.observed_focus_known = true;
+        retained.observed_focus_proving_pid = Some(4242);
+        let _issuing_req = skipped_issuing_identical(&mut session, &mut retained, &shared, &ctx);
+        match dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
+            Vec::new(),
+            None,
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::Applied { .. } => {}
+            other => panic!("latest observation must apply, got {other:?}"),
+        }
+        let pending = lock_shared(&shared)
+            .selection_focus_pending
+            .clone()
+            .expect("known-none prior binds the deferred intent");
+        assert_eq!(pending.window.0, "4243_9");
+        assert_eq!(pending.prior_focus, None, "empty known prior baseline");
+        assert_eq!(
+            pending.prior_frontmost,
+            Some(4242),
+            "frontmost PID still required"
+        );
+        // Land the switch through the real drain + native echo.
+        {
+            let op = pending.operation_id.clone();
+            let mut claim = ClaimedSelect::tap(InputSemanticAction::WorkspaceSelect { index: 2 });
+            bind_select_plan(
+                &mut session,
+                &ctx,
+                &mut claim,
+                &op,
+                Some(pending.command_seq),
+            );
+            store_select_claim(&shared, claim, Some(&op));
+        }
+        let (settled_op, post) =
+            drain_settle_away(&mut session, &mut retained, &shared, &inbox, &focus_queue);
+        assert_eq!(settled_op, pending.operation_id);
+        assert_eq!(post, Some(SelectPhysical::Desktop(277)));
+        // Genuine arrival capture through the production mapper + apply:
+        // stamps and releases exactly one focus command.
+        let live_reply = session
+            .sequencer()
+            .last_reply()
+            .expect("settle keeps the latest reply");
+        let mut reads = Vec::new();
+        for member in &pending.after_shown.members {
+            let Some((mpid, mwid)) = crate::runtime_types::parse_window_id(&member.win.0) else {
+                panic!("frozen member parses");
+            };
+            let live_sid = live_reply
+                .workspaces
+                .iter()
+                .find(|ws| ws.output == member.out && ws.id == member.ws)
+                .and_then(|ws| ws.native_binding.clone())
+                .and_then(|binding| crate::workspace_select::parse_native_binding(binding.as_str()))
+                .expect("latest publishes the live member binding");
+            let frame = observed_or_desired_frame(&shared, &retained, mpid, mwid, &member.win.0)
+                .expect("frozen member has readable live geometry");
+            reads.push(crate::runtime_types::BracketRead {
+                wid: mwid,
+                owner_pid: Some(mpid),
+                before_minimized: Some(false),
+                before_hidden: Some(false),
+                spaces: vec![live_sid],
+                frame: Some(frame),
+                after_minimized: Some(false),
+                after_hidden: Some(false),
+            });
+        }
+        let (obs_now, revision_now, context_generation) = {
+            let guard = lock_shared(&shared);
+            (
+                guard.clock.get(),
+                guard.topology_revision,
+                guard.native_cell.generation(),
+            )
+        };
+        let captures = crate::runtime_worker::capture_member_brackets(
+            &reads,
+            &pending.after_shown.members,
+            4243,
+            1,
+            revision_now,
+            obs_now,
+            obs_now,
+            context_generation,
+            context_generation,
+            &pending.focus_id,
+            pending.issued_revision,
+            &pending.adapter_incarnation,
+            &pending.core_generation,
+        );
+        assert!(
+            !captures.is_empty(),
+            "genuine captures map for every member"
+        );
+        crate::world_dispatch::apply_arrival_capture(
+            &mut session,
+            &retained,
+            &shared,
+            &focus_queue,
+            4243,
+            1,
+            &pending.focus_id,
+            pending.issued_revision,
+            &pending.adapter_incarnation,
+            &pending.core_generation,
+            obs_now,
+            revision_now,
+            context_generation,
+            captures,
+        );
+        let queued = crate::runtime_shared::lock_focus(&focus_queue);
+        assert_eq!(queued.len(), 1, "exactly one focus command releases");
+        assert_eq!(queued[0].close_id, pending.focus_id);
+        assert_eq!(queued[0].window, "4243_9");
+        drop(queued);
+        // Past the queue: take the released command from the owner slot
+        // and run the real owner handler against a fake backend whose
+        // fresh read still shows the bind-time frontmost app with no
+        // focused window. Exactly one native dispatch must fire.
+        let cmd = lock_shared(&shared)
+            .apps
+            .get(&4243)
+            .and_then(|app| app.focus.take())
+            .expect("owner slot carries the release");
+        assert_eq!(cmd.window, "4243_9");
+        let close = cmd.close.clone().expect("unified close route");
+        assert_eq!(close.close_id, pending.focus_id);
+        let revision_now = lock_shared(&shared).topology_revision;
+        let mut fake = FakeFocusBackend {
+            fresh: Some((4242, None)),
+            post: Some((4243, Some(9))),
+            reads: 0,
+            dispatches: 0,
+            completion: crate::runtime_types::AxCompletion::Applied {
+                elapsed_ms: 3,
+                readback_xywh: None,
+            },
+        };
+        let job = crate::runtime_worker::handle_close_focus_command(
+            &mut fake,
+            &cmd,
+            &close,
+            4243,
+            1,
+            revision_now,
+            &shared,
+        );
+        assert_eq!(fake.dispatches, 1, "owner dispatches exactly once");
+        match &job {
+            EngineJob::CloseFocusResult {
+                disposition,
+                pre,
+                post,
+                foreground_proven,
+                close_id,
+                target,
+                issued_rev,
+                ..
+            } => {
+                assert_eq!(
+                    *disposition,
+                    tiler_core::world_report::FocusDisposition::Called {
+                        setter: tiler_core::world_report::FrameSetter::Accepted,
+                        reason: tiler_core::world_report::VisibilityReason::Empty,
+                    }
+                );
+                assert_eq!(*pre, None, "known-none baseline fires with empty pre");
+                assert_eq!(
+                    *post,
+                    Some(tiler_core::directional::WindowId("4243_9".to_owned()))
+                );
+                assert!(*foreground_proven);
+                assert_eq!(close_id, &pending.focus_id);
+                assert_eq!(*issued_rev, pending.issued_revision);
+                assert_eq!(target, &pending.window);
+            }
+            _ => panic!("expected CloseFocusResult"),
+        }
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            session.peek_close_feedback().expect("accepted stages").id,
+            pending.focus_id
+        );
+        // The native setter landed: W is now the observed focused window.
+        retained.observed_focus = Some(tiler_core::directional::WindowId("4243_9".to_owned()));
+        retained.observed_focus_known = true;
+        retained.observed_focus_proving_pid = None;
+        // Next implicit shortcut acts on the landed window W.
+        let moved_ctx = Arc::new(NativeContext {
+            revision: 10,
+            domains: vec![domain(1, false), domain(277, true)],
+            skipped: Vec::new(),
+            detached_spaces: std::collections::BTreeMap::new(),
+        });
+        match dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            9,
+            crate::world_runtime::DispatchContext::native(moved_ctx),
+            Vec::new(),
+            Some(tiler_core::world_report::WorldCommand::ToggleMaximize {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            }),
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::Applied { .. } => {}
+            other => panic!("shortcut observation must apply, got {other:?}"),
+        }
+        let reply = session
+            .sequencer()
+            .last_reply()
+            .expect("applied reply retained");
+        let maximized = |window: &str| {
+            reply.windows.iter().any(|row| {
+                row.lifetime.0 == window
+                    && row.effective_frame.is_some_and(|frame| {
+                        frame.x == 0 && frame.y == 25 && frame.w == 1440 && frame.h == 875
+                    })
+            })
+        };
+        assert!(
+            maximized("4243_9"),
+            "shortcut acts on landed W; windows: {:?} transfers: {:?} diagnostics: {:?}",
+            reply
+                .windows
+                .iter()
+                .map(|row| (row.lifetime.0.as_str(), row.effective_frame))
+                .collect::<Vec<_>>(),
+            reply.transfers,
+            reply.diagnostics
+        );
+        assert!(
+            !maximized("4242_7"),
+            "shortcut never acts on the prior window"
         );
     }
 
