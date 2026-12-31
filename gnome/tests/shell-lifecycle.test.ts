@@ -1526,6 +1526,10 @@ describe("extension enable/disable sequencing", () => {
         const nativeRow = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
             out: "o-A", order: ["w0", "w1"], current: "w0", occupancy: [], ...over,
         });
+        const outRow = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+            out: "o-A", connector: "HDMI-1", manufacturer: null, model: null,
+            serial: null, full: null, work: null, scale: 1, monitorIndex: 0, ...over,
+        });
         const snapshot = (over: Record<string, unknown> = {}): ObserveSnapshot => ({
             windows: [win()],
             native: [nativeRow()],
@@ -1534,8 +1538,8 @@ describe("extension enable/disable sequencing", () => {
             complete: true,
             workspaceCount: 2,
             primaryOnly: false,
-            displayConfig: { kind: "ready", rows: [] },
-            outputs: [],
+            displayConfig: { kind: "ready", rows: [outRow()] },
+            outputs: [outRow()],
             ...over,
         }) as unknown as ObserveSnapshot;
         // Coherent complete inventory on the exact granted roster passes.
@@ -1547,6 +1551,44 @@ describe("extension enable/disable sequencing", () => {
         // Incomplete or unsettled inventory never rides.
         assert.equal(proofRefusalReason(state, snapshot({ complete: false }), 0), "incomplete-inventory");
         assert.equal(proofRefusalReason(state, snapshot({ displayConfig: { kind: "pending" } }), 0), "displayconfig-unavailable");
+        // An incomplete DisplayConfig must never ride as proof: a
+        // short ready report leaves the extra monitor on its
+        // fallback output id (connector null). Ordinary captures
+        // keep the fallback; only the proof refuses locally.
+        const fallbackOut = outRow({ out: "o1", connector: null, monitorIndex: 1 });
+        assert.equal(proofRefusalReason(state, snapshot({
+            outputs: [outRow(), fallbackOut],
+            native: [nativeRow(), nativeRow({ out: "o1" })],
+        }), 0), "displayconfig-incomplete");
+        // Raw config rows are physical: mirrored connectors
+        // legitimately share one logical index and a disabled
+        // connector carries a null index, so neither may refuse.
+        // The sole observed output joined the first proved row
+        // at index 0 and carries its connector.
+        assert.equal(proofRefusalReason(state, snapshot({
+            displayConfig: { kind: "ready", rows: [
+                outRow(),
+                outRow({ out: "o-B", connector: "DP-1" }),
+                outRow({ out: "o-eDP-1", connector: "eDP-1", monitorIndex: null }),
+            ] },
+        }), 0), null);
+        // A proved primary change still admits locally: the new
+        // primary's roster echoes the grant verbatim (dock: former
+        // secondary promoted; undock: former secondary sole).
+        assert.equal(proofRefusalReason(state, snapshot({
+            primaryOnly: true,
+            outputs: [outRow(), outRow({ out: "o-B", connector: "DP-1", monitorIndex: 1 })],
+            displayConfig: { kind: "ready", rows: [outRow(), outRow({ out: "o-B", connector: "DP-1", monitorIndex: 1 })] },
+            native: [nativeRow({ order: ["w0"] }), nativeRow({ out: "o-B" })],
+            windows: [win({ out: "o-B" })],
+        }), 1), null);
+        assert.equal(proofRefusalReason(state, snapshot({
+            primaryOnly: true,
+            outputs: [outRow({ out: "o-B", connector: "DP-1" })],
+            displayConfig: { kind: "ready", rows: [outRow({ out: "o-B", connector: "DP-1" })] },
+            native: [nativeRow({ out: "o-B" })],
+            windows: [win({ out: "o-B" })],
+        }), 0), null);
         // Contradictory output projections refuse locally.
         assert.equal(proofRefusalReason(state, snapshot({
             native: [nativeRow(), nativeRow()],

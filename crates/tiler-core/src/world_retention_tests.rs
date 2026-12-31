@@ -4091,6 +4091,1761 @@ fn retention_retire_clears_skipped_close_fallback() {
     );
 }
 
+// --- Locked dock/undock changed-roster proof (GN5 display-change) ---
+
+fn flex_report(
+    seq: u64,
+    binding: (&str, &str),
+    screens: &[&str],
+    windows: Vec<WindowFact>,
+    natives: Vec<(&str, Vec<&str>, &str)>,
+    primary: Option<&str>,
+    focused: &str,
+) -> WorldReportV4 {
+    let mut report = report_full(
+        seq,
+        seq,
+        screens
+            .iter()
+            .enumerate()
+            .map(|(index, out)| screen(out, (index * 1920) as i32))
+            .collect(),
+        windows,
+        vec![],
+        focused,
+        None,
+        None,
+    );
+    report.adapter_incarnation = binding.0.to_owned();
+    report.core_generation = binding.1.to_owned();
+    report.primary_output = primary.map(|out| OutputId(out.to_owned()));
+    report.action_foreground = primary.map(|out| OutputId(out.to_owned()));
+    report.action_outputs = screens
+        .iter()
+        .map(|out| OutputId((*out).to_owned()))
+        .collect();
+    report.native = natives
+        .into_iter()
+        .map(|(out, order, current)| primary_obs(out, &order, current))
+        .collect();
+    report
+}
+
+fn po_fact(window: &str, output: &str, native: &str, x: i32, sticky: Option<bool>) -> WindowFact {
+    let mut row = primary_fact(window, output, native, x);
+    row.sticky = sticky;
+    row
+}
+
+/// Minimal exact singleton setup for demotion fixtures: the
+/// production boot always appends an unbound trailing spare to the
+/// old primary's ring, which a locked added-primary dock now
+/// refuses; pop it so the retained ring is exactly the one bound
+/// workspace.
+fn pop_unbound_trailing_spare(engine: &mut WorldEngine, output: &str) {
+    let ring = engine
+        .world
+        .workspace
+        .mapping
+        .get_mut(output)
+        .expect("output ring");
+    let popped = ring.pop().expect("unbound trailing spare");
+    assert_eq!(
+        ring.len(),
+        1,
+        "singleton ring after popping {output} spare {popped}"
+    );
+}
+
+/// Primary-only boot: out-a primary `[native-a1, native-a2]` holding
+/// win-a (a1), win-a2 (a2) and pinned win-p; out-b static with win-b
+/// (masked pin). Physical roster count 2.
+fn boot_po_undock_primary() -> WorldEngine {
+    let capabilities = primary_only_caps();
+    let mut engine = bound_engine(capabilities);
+    let mut pinned = po_fact("win-p", "out-a", "native-a1", 48, Some(true));
+    pinned.sticky = Some(true);
+    let boot = flex_report(
+        1,
+        ("adapter-1", "gen-1"),
+        &["out-a", "out-b"],
+        vec![
+            po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+            po_fact("win-a2", "out-a", "native-a2", 24, Some(false)),
+            pinned,
+            po_fact("win-b", "out-b", "native-a1", 1928, None),
+        ],
+        vec![
+            ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+            ("out-b", vec!["native-a1"], "native-a1"),
+        ],
+        Some("out-a"),
+        "win-a",
+    );
+    accepted(&mut engine, &boot);
+    engine
+}
+
+/// Sole-survivor undock proof: out-a removed, static secondary out-b
+/// is the only display and the new primary carrying the physical
+/// roster verbatim. Displaced windows report retained native tokens
+/// and pins; the promoted masked member now reports a readable pin.
+fn undock_primary_sole_proof(generation: &str) -> WorldReportV4 {
+    flex_report(
+        1,
+        ("adapter-2", generation),
+        &["out-b"],
+        vec![
+            po_fact("win-a", "out-b", "native-a1", 8, Some(false)),
+            po_fact("win-a2", "out-b", "native-a2", 24, Some(false)),
+            po_fact("win-p", "out-b", "native-a2", 40, Some(true)),
+            po_fact("win-b", "out-b", "native-a1", 1928, Some(false)),
+        ],
+        vec![("out-b", vec!["native-a1", "native-a2"], "native-a1")],
+        Some("out-b"),
+        "win-a",
+    )
+}
+
+/// Boot, suspend, resume (physical count 2), then present `proof`
+/// built from the grant generation and expect a sealed refusal.
+fn assert_po_proof_seals(
+    mut engine: WorldEngine,
+    capabilities: HostCapabilities,
+    build: impl FnOnce(&str) -> WorldReportV4,
+) {
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = build(&grant.generation.clone());
+    let before_members = engine.logical_members_all();
+    let before_rev = engine.world.state_revision;
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    assert_eq!(engine.logical_members_all(), before_members);
+    assert_eq!(engine.world.state_revision, before_rev);
+}
+
+#[test]
+fn retention_po_undock_primary_sole_survivor_retains_and_holds_once() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_po_undock_primary();
+    let winb_home = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-b".to_owned()));
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = undock_primary_sole_proof(&grant.generation.clone());
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    // One-capture hold: no automatic native workspace creation on the
+    // proof capture itself.
+    assert!(
+        reply.native_creations.is_empty(),
+        "role-change proof capture must hold automatic workspace writes: {:?}",
+        reply.native_creations
+    );
+    for window in ["win-a", "win-a2", "win-b"] {
+        assert!(
+            engine
+                .logical_members_all()
+                .contains(&WindowId(window.to_owned())),
+            "{window} survives undock: {:?}",
+            engine.logical_members_all()
+        );
+    }
+    assert_eq!(engine.logical_ring("out-b").len(), 2);
+    let home_a = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()))
+        .expect("win-a homed");
+    let home_a2 = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a2".to_owned()))
+        .expect("win-a2 homed");
+    assert_ne!(
+        home_a.workspace, home_a2.workspace,
+        "displaced ordinals stay distinct"
+    );
+    assert_eq!(home_a.output.0, "out-b");
+    assert_eq!(home_a2.output.0, "out-b");
+    // Surviving promoted member keeps its logical home; the displaced
+    // pinned lifetime keeps its readable pin.
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-b".to_owned())),
+        winb_home
+    );
+    assert_eq!(
+        engine
+            .world
+            .staged
+            .facts
+            .get(&WindowId("win-p".to_owned()))
+            .map(|fact| fact.sticky),
+        Some(Some(true))
+    );
+    // Writes resume on the next capture: no command is sent, so the
+    // automatic workspace creation the proof capture held must be
+    // emitted by this ordinary follow-up capture itself.
+    let next = flex_report(
+        2,
+        ("adapter-2", &grant.generation),
+        &["out-b"],
+        vec![
+            po_fact("win-a", "out-b", "native-a1", 8, Some(false)),
+            po_fact("win-a2", "out-b", "native-a2", 24, Some(false)),
+            po_fact("win-p", "out-b", "native-a2", 40, Some(true)),
+            po_fact("win-b", "out-b", "native-a1", 1928, Some(false)),
+        ],
+        vec![("out-b", vec!["native-a1", "native-a2"], "native-a2")],
+        Some("out-b"),
+        "win-a2",
+    );
+    let reply2 = accepted(&mut engine, &next);
+    assert!(
+        !reply2.native_creations.is_empty(),
+        "automatic writes resume on the capture after the proof: {:?}",
+        reply2.native_creations
+    );
+}
+
+#[test]
+fn retention_po_undock_primary_multiple_survivors_retains() {
+    let capabilities = primary_only_caps();
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-a2", "out-a", "native-a2", 24, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+                po_fact("win-c", "out-c", "native-a1", 3848, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+                ("out-c", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        ),
+    );
+    let winc_home = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-c".to_owned()));
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    // out-a removed; out-b promoted primary, out-c stays static.
+    let proof = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-b", "out-c"],
+        vec![
+            po_fact("win-a", "out-b", "native-a1", 8, Some(false)),
+            po_fact("win-a2", "out-b", "native-a2", 24, Some(false)),
+            po_fact("win-b", "out-b", "native-a1", 1928, Some(false)),
+            po_fact("win-c", "out-c", "native-a1", 3848, None),
+        ],
+        vec![
+            ("out-b", vec!["native-a1", "native-a2"], "native-a1"),
+            ("out-c", vec!["native-a1"], "native-a1"),
+        ],
+        Some("out-b"),
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    for window in ["win-a", "win-a2", "win-b", "win-c"] {
+        assert!(
+            engine
+                .logical_members_all()
+                .contains(&WindowId(window.to_owned())),
+            "{window} survives"
+        );
+    }
+    assert_eq!(engine.logical_ring("out-b").len(), 2);
+    assert_eq!(engine.logical_ring("out-c").len(), 1);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-c".to_owned())),
+        winc_home,
+        "unaffected static survivor keeps its home"
+    );
+}
+
+#[test]
+fn retention_po_dock_new_secondary_retains_and_history() {
+    // Planner workspace history on the surviving primary (primed by
+    // real selects, as in the logical-history test) must survive a
+    // changed-roster proof verbatim.
+    let mut capabilities = caps(false);
+    capabilities.native_selector_scope = NativeSelectorScope::PrimaryOnly;
+    let mut engine = boot_two_native(capabilities.clone());
+    let ring = engine.logical_ring("out-a");
+    assert_eq!(ring.len(), 2);
+    for (seq, target) in [(2u64, ring[1].clone()), (3, ring[0].clone())] {
+        let mut select = native_report(
+            seq,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        );
+        select.command_seq = Some(seq);
+        select.command = Some(WorldCommand::SelectWorkspace {
+            output: OutputId("out-a".to_owned()),
+            workspace: WorkspaceId(target),
+        });
+        let (_, dispositions) = accepted_with_dispositions(&mut engine, &select);
+        assert!(
+            !matches!(
+                dispositions[0].disposition,
+                CommandDisposition::Refused(_) | CommandDisposition::NotRun
+            ),
+            "select must execute: {dispositions:?}"
+        );
+    }
+    accepted(
+        &mut engine,
+        &native_report(
+            4,
+            "adapter-1",
+            "gen-1",
+            vec![host_fact("win-a", "native-1", 8)],
+            &["native-1", "native-2"],
+            "native-1",
+            "win-a",
+        ),
+    );
+    assert!(engine.world.settlement.retained.is_empty());
+    let history_before = (
+        engine.world.workspace.history.logical_previous("out-a"),
+        engine.world.workspace.history.previous("out-a"),
+        engine.world.workspace.history.baseline("out-a"),
+    );
+    assert_eq!(history_before.0.as_deref(), Some(ring[1].as_str()));
+    let home_before = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()));
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    // Dock a brand-new static secondary out-b while locked.
+    let proof = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b"],
+        vec![po_fact("win-a", "out-a", "native-1", 8, Some(false))],
+        vec![
+            ("out-a", vec!["native-1", "native-2"], "native-1"),
+            ("out-b", vec![], ""),
+        ],
+        Some("out-a"),
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.logical_ring("out-a").len(), 2);
+    assert_eq!(engine.logical_ring("out-b").len(), 1);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-a".to_owned())),
+        home_before
+    );
+    assert_eq!(
+        (
+            engine.world.workspace.history.logical_previous("out-a"),
+            engine.world.workspace.history.previous("out-a"),
+            engine.world.workspace.history.baseline("out-a"),
+        ),
+        history_before,
+        "planner workspace history survives the changed roster verbatim"
+    );
+
+    // Undock that secondary again on a fresh proof cycle is covered by
+    // the undock tests; here a second dock of another new secondary
+    // with a multi-row static roster must seal (see refusal test).
+}
+
+#[test]
+fn retention_po_dock_new_primary_single_workspace_old_retains() {
+    let capabilities = primary_only_caps();
+    let boot = |engine: &mut WorldEngine| {
+        accepted(
+            engine,
+            &flex_report(
+                1,
+                ("adapter-1", "gen-1"),
+                &["out-a", "out-b"],
+                vec![
+                    po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                    po_fact("win-b", "out-b", "native-a1", 1928, None),
+                ],
+                vec![
+                    ("out-a", vec!["native-a1"], "native-a1"),
+                    ("out-b", vec!["native-a1"], "native-a1"),
+                ],
+                Some("out-a"),
+                "win-a",
+            ),
+        )
+    };
+    let proof_for = |generation: &str| {
+        flex_report(
+            1,
+            ("adapter-2", generation),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, None),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+                ("out-c", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-c"),
+            "win-a",
+        )
+    };
+    // With the unbound trailing spare still on the old primary's
+    // retained ring, the locked added-primary dock seals
+    // (primary-mismatch): a demoted static secondary cannot rebind
+    // its proxy spelling from a 2-row ring once the new primary
+    // switches workspaces, so it must fall back to a fresh session.
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine);
+    assert_eq!(engine.logical_ring("out-a").len(), 2);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let mut sink = VecSink::new(false);
+    let (outcome, _) = engine.handle_report_with_diagnostics(
+        &proof_for(&grant.generation.clone()),
+        &[],
+        &mut sink,
+    );
+    assert_eq!(rejected_kind(&outcome), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    let lines = sink.lines(DiagnosticKind::ResumeProofRefused);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("reason=primary-mismatch"),
+        "exact proof reason: {}",
+        lines[0]
+    );
+
+    // True singleton: exactly one retained ring row under its one
+    // native binding (the production boot always appends the
+    // trailing spare, so the minimal exact setup pops it).
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine);
+    let home_a = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()));
+    assert_eq!(engine.logical_ring("out-a").len(), 2);
+    engine
+        .world
+        .workspace
+        .mapping
+        .get_mut("out-a")
+        .expect("out-a ring")
+        .pop()
+        .expect("unbound trailing spare");
+    assert_eq!(engine.logical_ring("out-a").len(), 1);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    // New primary out-c added; old primary out-a (single workspace)
+    // demoted to a static secondary, its pin now masked.
+    let reply = accepted(&mut engine, &proof_for(&grant.generation.clone()));
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+    assert_eq!(
+        engine.logical_ring("out-a").len(),
+        1,
+        "post-adoption singleton ring on the demoted display"
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-a".to_owned())),
+        home_a,
+        "demoted single-workspace primary keeps its home"
+    );
+    assert!(
+        engine
+            .logical_members_all()
+            .contains(&WindowId("win-b".to_owned()))
+    );
+    // Switch the new primary to its second native workspace: the
+    // demoted display's window still reports there (proxy
+    // spelling) and stays homed and tiled.
+    let switch = flex_report(
+        2,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b", "out-c"],
+        vec![
+            po_fact("win-a", "out-a", "native-a2", 8, None),
+            po_fact("win-b", "out-b", "native-a1", 1928, None),
+        ],
+        vec![
+            ("out-a", vec!["native-a2"], "native-a2"),
+            ("out-b", vec!["native-a1"], "native-a1"),
+            ("out-c", vec!["native-a1", "native-a2"], "native-a2"),
+        ],
+        Some("out-c"),
+        "win-a",
+    );
+    let reply2 = accepted(&mut engine, &switch);
+    assert!(reply2.ready);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-a".to_owned())),
+        home_a,
+        "win-a still homed after the new primary switches"
+    );
+    assert_eq!(
+        tiling_of(
+            &engine,
+            &home_a.clone().expect("win-a homed at boot").workspace.0
+        ),
+        Some(TilingMode::Tiled),
+        "win-a's workspace stays tiled after the switch"
+    );
+    // A NEW window born on the demoted display while the primary
+    // is on its second workspace must home on the singleton
+    // workspace and tile there (a stale binding that merely keeps
+    // existing windows homed does not prove this).
+    let mut born = flex_report(
+        3,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b", "out-c"],
+        vec![
+            po_fact("win-a", "out-a", "native-a2", 8, None),
+            po_fact("win-b", "out-b", "native-a1", 1928, None),
+            po_fact("win-new", "out-a", "native-a2", 3000, None),
+        ],
+        vec![
+            ("out-a", vec!["native-a2"], "native-a2"),
+            ("out-b", vec!["native-a1"], "native-a1"),
+            ("out-c", vec!["native-a1", "native-a2"], "native-a2"),
+        ],
+        Some("out-c"),
+        "win-a",
+    );
+    born.focused_global = "win-new".to_owned();
+    let reply3 = accepted(&mut engine, &born);
+    assert!(reply3.ready);
+    let new_home = engine
+        .world
+        .workspace
+        .members
+        .get(&WindowId("win-new".to_owned()))
+        .map(|state| state.home.clone());
+    assert_eq!(
+        new_home, home_a,
+        "new window on the demoted display homes on the singleton workspace"
+    );
+    let home_a_ws = home_a.expect("win-a homed at boot").workspace.0;
+    assert_eq!(
+        tiling_of(&engine, &home_a_ws),
+        Some(TilingMode::Tiled),
+        "new window's workspace is tiled"
+    );
+    let new_row = reply3
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == "win-new")
+        .expect("new window reply row");
+    assert_eq!(new_row.output.0, "out-a");
+    assert_eq!(new_row.workspace, home_a_ws);
+}
+
+#[test]
+fn retention_all_outputs_dock_and_undock_secondary_retains() {
+    let capabilities = caps(false);
+    // Dock: boot on out-a only, proof adds out-b with the shared row.
+    let mut engine = boot_two_native(capabilities.clone());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let dock = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b"],
+        vec![po_fact("win-a", "out-a", "native-1", 8, Some(false))],
+        vec![
+            ("out-a", vec!["native-1", "native-2"], "native-1"),
+            ("out-b", vec!["native-1", "native-2"], "native-1"),
+        ],
+        None,
+        "win-a",
+    );
+    let reply = accepted(&mut engine, &dock);
+    assert!(reply.ready);
+
+    // Undock: boot with out-b holding floating win-b and pinned
+    // win-p on native-2, proof drops out-b and both land on out-a
+    // at their retained ordinals.
+    let mut engine2 = bound_engine(capabilities.clone());
+    let mut float_b = float_fact("win-b", "out-b", 1928, 100);
+    float_b.suppression_available = Some(true);
+    float_b.native_workspace = NativeWorkspaceFact::Value("native-2".to_owned());
+    float_b.sticky = Some(false);
+    accepted(
+        &mut engine2,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+                float_b,
+                po_fact("win-p", "out-b", "native-2", 40, Some(true)),
+            ],
+            vec![
+                ("out-a", vec!["native-1", "native-2"], "native-1"),
+                ("out-b", vec!["native-1", "native-2"], "native-1"),
+            ],
+            None,
+            "win-a",
+        ),
+    );
+    let winb_original_home = engine2
+        .world
+        .workspace
+        .core_homing(&WindowId("win-b".to_owned()))
+        .expect("win-b homed at boot");
+    let winb_frame = engine2
+        .world
+        .staged
+        .facts
+        .get(&WindowId("win-b".to_owned()))
+        .map(|fact| fact.rect)
+        .expect("win-b staged fact");
+    suspended_engine(&mut engine2);
+    let grant2 = resumed(&mut engine2, &capabilities, 2);
+    let mut float_b = float_fact("win-b", "out-a", 1928, 100);
+    float_b.suppression_available = Some(true);
+    float_b.native_workspace = NativeWorkspaceFact::Value("native-2".to_owned());
+    float_b.sticky = Some(false);
+    let undock = flex_report(
+        1,
+        ("adapter-2", &grant2.generation),
+        &["out-a"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            float_b,
+            po_fact("win-p", "out-a", "native-2", 40, Some(true)),
+        ],
+        vec![("out-a", vec!["native-1", "native-2"], "native-1")],
+        None,
+        "win-a",
+    );
+    let reply2 = accepted(&mut engine2, &undock);
+    assert!(reply2.ready);
+    assert!(
+        engine2
+            .logical_members_all()
+            .contains(&WindowId("win-b".to_owned())),
+        "displaced win-b survives AllOutputs undock"
+    );
+    let home_a = engine2
+        .world
+        .workspace
+        .core_homing(&WindowId("win-a".to_owned()))
+        .expect("win-a homed");
+    let home_b = engine2
+        .world
+        .workspace
+        .core_homing(&WindowId("win-b".to_owned()))
+        .expect("win-b homed");
+    assert_ne!(home_a.workspace, home_b.workspace);
+    assert_eq!(
+        engine2
+            .world
+            .staged
+            .facts
+            .get(&WindowId("win-p".to_owned()))
+            .map(|fact| fact.sticky),
+        Some(Some(true)),
+        "pinned win-p survives AllOutputs undock still pinned"
+    );
+    assert_eq!(
+        engine2
+            .world
+            .staged
+            .facts
+            .get(&WindowId("win-b".to_owned()))
+            .map(|fact| fact.rect),
+        Some(winb_frame),
+        "floating frame preserved across undock"
+    );
+
+    // Replug: out-b returns live; win-b reclaims its original
+    // workspace and frame, win-p keeps its pin.
+    let mut float_b = float_fact("win-b", "out-b", 1928, 100);
+    float_b.suppression_available = Some(true);
+    float_b.native_workspace = NativeWorkspaceFact::Value("native-2".to_owned());
+    float_b.sticky = Some(false);
+    let replug = flex_report(
+        2,
+        ("adapter-2", &grant2.generation),
+        &["out-a", "out-b"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            float_b,
+            po_fact("win-p", "out-b", "native-2", 40, Some(true)),
+        ],
+        vec![
+            ("out-a", vec!["native-1", "native-2"], "native-1"),
+            ("out-b", vec!["native-1", "native-2"], "native-1"),
+        ],
+        None,
+        "win-a",
+    );
+    let reply3 = accepted(&mut engine2, &replug);
+    assert!(reply3.ready);
+    assert_eq!(
+        engine2
+            .world
+            .workspace
+            .core_homing(&WindowId("win-b".to_owned())),
+        Some(winb_original_home),
+        "win-b reclaims its original workspace on replug"
+    );
+    assert_eq!(
+        engine2
+            .world
+            .staged
+            .facts
+            .get(&WindowId("win-b".to_owned()))
+            .map(|fact| fact.rect),
+        Some(winb_frame),
+        "floating frame preserved across replug"
+    );
+    assert_eq!(
+        engine2
+            .world
+            .staged
+            .facts
+            .get(&WindowId("win-p".to_owned()))
+            .map(|fact| fact.sticky),
+        Some(Some(true)),
+        "pin preserved across undock and replug"
+    );
+}
+
+#[test]
+fn retention_changed_roster_wrong_proofs_seal_atomically() {
+    let caps_po = primary_only_caps();
+    // Zero surviving outputs (complete swap), windows otherwise exact.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        flex_report(
+            1,
+            ("adapter-2", generation_),
+            &["out-x", "out-y"],
+            vec![
+                po_fact("win-a", "out-x", "native-a1", 8, Some(false)),
+                po_fact("win-a2", "out-x", "native-a2", 24, Some(false)),
+                po_fact("win-p", "out-x", "native-a2", 40, Some(true)),
+                po_fact("win-b", "out-x", "native-a1", 1928, Some(false)),
+            ],
+            vec![
+                ("out-x", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-y", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-x"),
+            "win-a",
+        )
+    });
+    // Displaced window at the wrong workspace ordinal.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[1].native_workspace = NativeWorkspaceFact::Value("native-a1".to_owned());
+        proof
+    });
+    // Pin gained on a displaced mutable-home window.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[1].sticky = Some(true);
+        proof
+    });
+    // Pin lost on a displaced pinned lifetime.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[2].sticky = Some(false);
+        proof
+    });
+    // Pin gained on the masked-static promoted member (no semantic pin).
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[3].sticky = Some(true);
+        proof
+    });
+    // Unreadable pin on the new primary (promoted masked member).
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[3].sticky = None;
+        proof
+    });
+    // Unreadable native workspace on a displaced window.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[0].native_workspace = NativeWorkspaceFact::Null;
+        proof
+    });
+    // Birth on the sole surviving output.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof
+            .windows
+            .push(po_fact("win-new", "out-b", "native-a1", 60, Some(false)));
+        proof
+    });
+    // Old multi-row primary surviving a swap to an added primary.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        flex_report(
+            1,
+            ("adapter-2", generation_),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, None),
+                po_fact("win-a2", "out-a", "native-a2", 24, None),
+                po_fact("win-p", "out-a", "native-a1", 40, None),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+                ("out-c", vec!["native-a1", "native-a2"], "native-a1"),
+            ],
+            Some("out-c"),
+            "win-a",
+        )
+    });
+}
+
+#[test]
+fn retention_changed_roster_survivor_drift_birth_and_added_rows_seal() {
+    let capabilities = primary_only_caps();
+    // Boot occupied (out-a primary ring2, out-b static win-b), then
+    // dock out-c while depending on which wrong proof is presented.
+    let seal_with = |mutate: &dyn Fn(&mut WorldReportV4)| {
+        let mut engine = boot_primary_only_occupied(capabilities.clone());
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 2);
+        let mut proof = flex_report(
+            1,
+            ("adapter-2", &grant.generation),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-a2", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-b", vec!["native-a2"], "native-a2"),
+                ("out-c", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        );
+        mutate(&mut proof);
+        assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+        assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    };
+    // Survivor drift: win-b homed on surviving out-b moves to added out-c.
+    seal_with(&|proof| {
+        proof.windows[1] = po_fact("win-b", "out-c", "native-a1", 1928, None);
+    });
+    // Birth on the added secondary.
+    seal_with(&|proof| {
+        proof
+            .windows
+            .push(po_fact("win-new", "out-c", "native-a1", 2000, None));
+    });
+    // Added static secondary with multiple native rows.
+    seal_with(&|proof| {
+        proof.native[2].native_order = vec!["native-a1".to_owned(), "native-a2".to_owned()];
+        proof.native[2].occupancy = vec![
+            NativeOccupancy {
+                native: "native-a1".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "native-a2".to_owned(),
+                count: None,
+            },
+        ];
+    });
+    // Survivor static secondary with multiple native rows (unchanged primary).
+    seal_with(&|proof| {
+        proof.native[1].native_order = vec!["native-a2".to_owned(), "native-a1".to_owned()];
+        proof.native[1].occupancy = vec![
+            NativeOccupancy {
+                native: "native-a2".to_owned(),
+                count: None,
+            },
+            NativeOccupancy {
+                native: "native-a1".to_owned(),
+                count: None,
+            },
+        ];
+    });
+    // Unchanged static survivor with an unreadable native token: the
+    // static read-back still demands a readable spelling.
+    seal_with(&|proof| {
+        proof.windows[1].native_workspace = NativeWorkspaceFact::Null;
+    });
+}
+
+#[test]
+fn retention_changed_roster_all_outputs_wrong_ordinal_seals() {
+    let capabilities = caps(false);
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-2", 1928, Some(false)),
+            ],
+            vec![
+                ("out-a", vec!["native-1", "native-2"], "native-1"),
+                ("out-b", vec!["native-1", "native-2"], "native-1"),
+            ],
+            None,
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    // win-b displaced to out-a but at native-1 instead of its ordinal 1.
+    let proof = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-a"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            po_fact("win-b", "out-a", "native-1", 1928, Some(false)),
+        ],
+        vec![("out-a", vec!["native-1", "native-2"], "native-1")],
+        None,
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+
+    // Zero surviving outputs under AllOutputs (no primary rule to
+    // catch it): every window displaced with exact ordinal and pin,
+    // yet nothing corroborates the proof, so it must still seal.
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-2", 1928, Some(false)),
+            ],
+            vec![
+                ("out-a", vec!["native-1", "native-2"], "native-1"),
+                ("out-b", vec!["native-1", "native-2"], "native-1"),
+            ],
+            None,
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let swap = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-x", "out-y"],
+        vec![
+            po_fact("win-a", "out-x", "native-1", 8, Some(false)),
+            po_fact("win-b", "out-x", "native-2", 1928, Some(false)),
+        ],
+        vec![
+            ("out-x", vec!["native-1", "native-2"], "native-1"),
+            ("out-y", vec!["native-1", "native-2"], "native-1"),
+        ],
+        None,
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &swap), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_changed_roster_try_resume_prepare_failure_is_atomic() {
+    let capabilities = primary_only_caps();
+    let mut engine = boot_po_undock_primary();
+    suspended_engine(&mut engine);
+    let status_before = engine.retention_status();
+    let members_before = engine.logical_members_all();
+    let failed = engine.try_resume(
+        &ResumeRequest::from_handshake(&handshake("adapter-2", capabilities.clone()), 2),
+        |_grant| Err::<(), &'static str>("busy"),
+    );
+    assert_eq!(failed, Err("busy"));
+    assert_eq!(engine.retention_phase(), RetentionPhase::Suspended);
+    let status_after = engine.retention_status();
+    assert_eq!(status_after.generation, status_before.generation);
+    assert_eq!(status_after.adapter, status_before.adapter);
+    assert_eq!(engine.logical_members_all(), members_before);
+    // The suspended session still resumes and proves cleanly afterwards.
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = undock_primary_sole_proof(&grant.generation.clone());
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready);
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+}
+
+#[test]
+fn retention_changed_roster_displaced_pinned_token_must_be_in_dest_row() {
+    let caps_po = primary_only_caps();
+    // Externally pinned lifetime (win-p) displaced from removed out-a:
+    // a readable token named nowhere in the destination row seals.
+    assert_po_proof_seals(boot_po_undock_primary(), caps_po.clone(), |generation_| {
+        let mut proof = undock_primary_sole_proof(generation_);
+        proof.windows[2].native_workspace = NativeWorkspaceFact::Value("native-zzz".to_owned());
+        proof
+    });
+    // Homed member pinned after homing, then displaced: same rule on
+    // the homed-pinned path.
+    let mut engine = bound_engine(caps_po.clone());
+    accepted(
+        &mut engine,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-p", "out-a", "native-a2", 24, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        ),
+    );
+    accepted(
+        &mut engine,
+        &flex_report(
+            2,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-p", "out-a", "native-a1", 24, Some(true)),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &caps_po, 2);
+    let mut proof = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-b"],
+        vec![
+            po_fact("win-a", "out-b", "native-a1", 8, Some(false)),
+            po_fact("win-p", "out-b", "native-zzz", 24, Some(true)),
+            po_fact("win-b", "out-b", "native-a1", 1928, Some(false)),
+        ],
+        vec![("out-b", vec!["native-a1", "native-a2"], "native-a1")],
+        Some("out-b"),
+        "win-a",
+    );
+    proof.windows[1].native_workspace = NativeWorkspaceFact::Value("native-zzz".to_owned());
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_readable_recorded_pin_overrides_semantic_on_promotion() {
+    // win-b0s lock-time pin was readable (`false` on the secondary):
+    // semantic intent must not override it when it emerges on the
+    // promoted primary, in either direction.
+    let boot = |fresh_sticky: Option<bool>| {
+        let capabilities = primary_only_caps();
+        let mut engine = bound_engine(capabilities.clone());
+        let boot = flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, Some(false)),
+            ],
+            vec![
+                ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        );
+        accepted(&mut engine, &boot);
+        // Seed semantic intent directly: an intent record against a
+        // readable `false` fact would leave a pending sticky flight
+        // and make the session resume-ineligible.
+        engine
+            .world
+            .intent
+            .restored_sticky
+            .insert(WindowId("win-b".to_owned()), true);
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 2);
+        let mut proof = flex_report(
+            1,
+            ("adapter-2", &grant.generation),
+            &["out-b"],
+            vec![
+                po_fact("win-a", "out-b", "native-a1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, fresh_sticky),
+            ],
+            vec![("out-b", vec!["native-a1", "native-a2"], "native-a1")],
+            Some("out-b"),
+            "win-a",
+        );
+        proof.windows[1].sticky = fresh_sticky;
+        (engine, proof)
+    };
+    let (mut engine, proof) = boot(Some(true));
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    let (mut engine, proof) = boot(Some(false));
+    let reply = accepted(&mut engine, &proof);
+    assert!(
+        reply.ready,
+        "recorded readable false decides over semantic true"
+    );
+}
+
+#[test]
+fn retention_unchanged_static_survivor_keeps_baseline_pin_rule() {
+    // win-b homed on the static secondary, then pinned readable-true
+    // with no semantic intent. Unchanged primary: baseline applies
+    // (`true` only with semantic), so fresh `true` seals despite the
+    // recorded pin, while fresh `false` still proves.
+    let capabilities = primary_only_caps();
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    let mut pinned = primary_fact("win-b", "out-b", "native-a1", 1928);
+    pinned.sticky = Some(true);
+    accepted(
+        &mut engine,
+        &primary_only_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![primary_fact("win-a", "out-a", "native-a1", 8), pinned],
+            "native-a1",
+            &["native-a1"],
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = occupied_secondary_proof(&grant.generation.clone());
+    proof.windows[1].sticky = Some(true);
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+
+    let mut engine = boot_primary_only_occupied(capabilities.clone());
+    let mut pinned = primary_fact("win-b", "out-b", "native-a1", 1928);
+    pinned.sticky = Some(true);
+    accepted(
+        &mut engine,
+        &primary_only_report(
+            2,
+            "adapter-1",
+            "gen-1",
+            vec![primary_fact("win-a", "out-a", "native-a1", 8), pinned],
+            "native-a1",
+            &["native-a1"],
+            "win-a",
+        ),
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = occupied_secondary_proof(&grant.generation.clone());
+    proof.windows[1].sticky = Some(false);
+    let reply = accepted(&mut engine, &proof);
+    assert!(
+        reply.ready,
+        "baseline unchanged-static rule admits readable false"
+    );
+}
+
+#[test]
+fn retention_demoted_static_false_decides_over_semantic_pin() {
+    let capabilities = primary_only_caps();
+    let mut engine = bound_engine(capabilities.clone());
+    let boot = flex_report(
+        1,
+        ("adapter-1", "gen-1"),
+        &["out-a", "out-b"],
+        vec![
+            po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+            po_fact("win-b", "out-b", "native-a1", 1928, None),
+        ],
+        vec![
+            ("out-a", vec!["native-a1"], "native-a1"),
+            ("out-b", vec!["native-a1"], "native-a1"),
+        ],
+        Some("out-a"),
+        "win-a",
+    );
+    accepted(&mut engine, &boot);
+    engine
+        .world
+        .intent
+        .restored_sticky
+        .insert(WindowId("win-a".to_owned()), true);
+    pop_unbound_trailing_spare(&mut engine, "out-a");
+    // A readable recorded `false` decides alone at the demoted
+    // static destination: the semantic pin injected above only
+    // fills a masked or absent lock-time pin, so a fresh readable
+    // `false` proves the demotion.
+    let build_proof = |generation: &str, fresh_sticky: Option<bool>| {
+        flex_report(
+            1,
+            ("adapter-2", generation),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, fresh_sticky),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+                ("out-c", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-c"),
+            "win-a",
+        )
+    };
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let proof = build_proof(&grant.generation.clone(), Some(false));
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready, "recorded false decides over semantic pin");
+    assert_eq!(engine.retention_phase(), RetentionPhase::Active);
+
+    // The converse seals: a fresh readable `true` contradicts the
+    // recorded `false` even though semantic intent would allow it.
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        ),
+    );
+    engine
+        .world
+        .intent
+        .restored_sticky
+        .insert(WindowId("win-a".to_owned()), true);
+    pop_unbound_trailing_spare(&mut engine, "out-a");
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let proof = build_proof(&grant.generation.clone(), Some(true));
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_demoted_static_unreadable_lock_pin_seals() {
+    // Mutable-source window whose lock-time pin was unreadable
+    // (`sticky: null` recorded) demoted to a static secondary by an
+    // added primary: no fresh pin proves it, sealed either way.
+    let capabilities = primary_only_caps();
+    let boot = |engine: &mut WorldEngine| {
+        accepted(
+            engine,
+            &flex_report(
+                1,
+                ("adapter-1", "gen-1"),
+                &["out-a", "out-b"],
+                vec![
+                    po_fact("win-a", "out-a", "native-a1", 8, None),
+                    po_fact("win-b", "out-b", "native-a1", 1928, None),
+                ],
+                vec![
+                    ("out-a", vec!["native-a1"], "native-a1"),
+                    ("out-b", vec!["native-a1"], "native-a1"),
+                ],
+                Some("out-a"),
+                "win-a",
+            ),
+        );
+        pop_unbound_trailing_spare(engine, "out-a");
+    };
+    for fresh in [Some(false), None] {
+        let mut engine = bound_engine(capabilities.clone());
+        boot(&mut engine);
+        suspended_engine(&mut engine);
+        let grant = resumed(&mut engine, &capabilities, 1);
+        let proof = flex_report(
+            1,
+            ("adapter-2", &grant.generation),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, fresh),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+                ("out-c", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-c"),
+            "win-a",
+        );
+        assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+        assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    }
+}
+
+#[test]
+fn retention_demoted_static_absent_lock_pin_needs_fresh_false() {
+    // No recorded pin entry (held before lock) on a mutable source
+    // demoted to static: only a fresh readable `false` proves it.
+    let capabilities = primary_only_caps();
+    let boot = |engine: &mut WorldEngine| {
+        accepted(
+            engine,
+            &flex_report(
+                1,
+                ("adapter-1", "gen-1"),
+                &["out-a", "out-b"],
+                vec![
+                    po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                    po_fact("win-b", "out-b", "native-a1", 1928, None),
+                ],
+                vec![
+                    ("out-a", vec!["native-a1"], "native-a1"),
+                    ("out-b", vec!["native-a1"], "native-a1"),
+                ],
+                Some("out-a"),
+                "win-a",
+            ),
+        );
+        let mut held = flex_report(
+            2,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![po_fact("win-b", "out-b", "native-a1", 1928, None)],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-b",
+        );
+        held.inventory_complete = false;
+        held.held_windows = vec![HeldWindowRow {
+            window: WindowId("win-a".to_owned()),
+            ordinal: 0,
+            output: Some(OutputId("out-a".to_owned())),
+            has_native_workspace: true,
+            diagnostic: None,
+            kind: RowDiagnosticKind::InvalidFact,
+        }];
+        accepted(engine, &held);
+        pop_unbound_trailing_spare(engine, "out-a");
+    };
+    let proof_for = |generation: &str, fresh: Option<bool>| {
+        flex_report(
+            1,
+            ("adapter-2", generation),
+            &["out-a", "out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, fresh),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+                ("out-c", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-c"),
+            "win-a",
+        )
+    };
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let reply = accepted(
+        &mut engine,
+        &proof_for(&grant.generation.clone(), Some(false)),
+    );
+    assert!(reply.ready, "absent entry plus fresh false proves demotion");
+
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    assert_eq!(
+        report_rejected(
+            &mut engine,
+            &proof_for(&grant.generation.clone(), Some(true))
+        ),
+        "resume-proof-failed"
+    );
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+
+    // A fresh unreadable pin proves nothing either: absent entry
+    // passes only through a fresh readable `false`.
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 1);
+    assert_eq!(
+        report_rejected(&mut engine, &proof_for(&grant.generation.clone(), None)),
+        "resume-proof-failed"
+    );
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_displaced_to_static_survivor_pin_rules() {
+    // The removed primary's win-a lands on the surviving static
+    // secondary out-c while out-b is promoted: the readable
+    // recorded pin decides at that static destination, and an
+    // unreadable lock-time pin on the mutable source seals.
+    let capabilities = primary_only_caps();
+    let boot = |engine: &mut WorldEngine, win_a_sticky: Option<bool>| {
+        accepted(
+            engine,
+            &flex_report(
+                1,
+                ("adapter-1", "gen-1"),
+                &["out-a", "out-b", "out-c"],
+                vec![
+                    po_fact("win-a", "out-a", "native-a1", 8, win_a_sticky),
+                    po_fact("win-a2", "out-a", "native-a2", 24, Some(false)),
+                    po_fact("win-b", "out-b", "native-b1", 1928, None),
+                    po_fact("win-c", "out-c", "native-c1", 3848, None),
+                ],
+                vec![
+                    ("out-a", vec!["native-a1", "native-a2"], "native-a1"),
+                    ("out-b", vec!["native-b1"], "native-b1"),
+                    ("out-c", vec!["native-c1"], "native-c1"),
+                ],
+                Some("out-a"),
+                "win-a",
+            ),
+        );
+    };
+    let proof_for = |generation: &str, fresh: Option<bool>| {
+        flex_report(
+            1,
+            ("adapter-2", generation),
+            &["out-b", "out-c"],
+            vec![
+                po_fact("win-a", "out-c", "native-c1", 8, fresh),
+                po_fact("win-a2", "out-b", "native-a2", 24, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, Some(false)),
+                po_fact("win-c", "out-c", "native-c1", 3848, None),
+            ],
+            vec![
+                ("out-b", vec!["native-a1", "native-a2"], "native-a1"),
+                ("out-c", vec!["native-c1"], "native-c1"),
+            ],
+            Some("out-b"),
+            "win-a2",
+        )
+    };
+    // Readable recorded false plus fresh false proves.
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine, Some(false));
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let reply = accepted(
+        &mut engine,
+        &proof_for(&grant.generation.clone(), Some(false)),
+    );
+    assert!(reply.ready, "displaced-to-static readable false proves");
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-a".to_owned()))
+            .expect("win-a homed")
+            .output
+            .0,
+        "out-c"
+    );
+    // Fresh true contradicts the readable recorded false: seals.
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine, Some(false));
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    assert_eq!(
+        report_rejected(
+            &mut engine,
+            &proof_for(&grant.generation.clone(), Some(true))
+        ),
+        "resume-proof-failed"
+    );
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+    // Unreadable lock-time pin on the mutable source: seals even
+    // with a fresh readable false.
+    let mut engine = bound_engine(capabilities.clone());
+    boot(&mut engine, None);
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    assert_eq!(
+        report_rejected(
+            &mut engine,
+            &proof_for(&grant.generation.clone(), Some(false))
+        ),
+        "resume-proof-failed"
+    );
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_po_sole_survivor_multiworkspace_ring_seals() {
+    // Sole survivor promoted to primary with a retained ring above
+    // one workspace: ordinal verification is bypassed for a
+    // non-mutable source, so the transition must seal outright.
+    let capabilities = primary_only_caps();
+    let mut engine = boot_po_undock_primary();
+    engine
+        .world
+        .workspace
+        .mapping
+        .get_mut("out-b")
+        .expect("out-b ring")
+        .push("ws-extra".to_owned());
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let proof = undock_primary_sole_proof(&grant.generation.clone());
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
+#[test]
+fn retention_all_outputs_locked_return_reclaims_disconnected_output() {
+    // AllOutputs uses Shared mode: the disconnected output's ring stays
+    // in the mapping rather than entering displacement. Win-b proves on
+    // its hosted survivor and reclaims its home when observed back.
+    let capabilities = caps(false);
+    let identified = |report: &mut WorldReportV4| {
+        for screen in &mut report.screens {
+            screen.identity.manufacturer = Some("Acme".to_owned());
+            screen.identity.model = Some("PanelOne".to_owned());
+            screen.identity.serial = Some(format!("serial-{}", screen.output.0));
+            screen.identity.connector = Some(format!(
+                "DP-{}",
+                if screen.output.0 == "out-a" { 1 } else { 2 }
+            ));
+        }
+    };
+    let mut engine = bound_engine(capabilities.clone());
+    let mut boot = flex_report(
+        1,
+        ("adapter-1", "gen-1"),
+        &["out-a", "out-b"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            po_fact("win-b", "out-b", "native-2", 1928, Some(false)),
+        ],
+        vec![
+            ("out-a", vec!["native-1", "native-2"], "native-1"),
+            ("out-b", vec!["native-1", "native-2"], "native-1"),
+        ],
+        None,
+        "win-a",
+    );
+    identified(&mut boot);
+    accepted(&mut engine, &boot);
+    let original_home = engine
+        .world
+        .workspace
+        .core_homing(&WindowId("win-b".to_owned()))
+        .expect("win-b homed at boot");
+    assert_eq!(original_home.output.0, "out-b");
+    let mut undock = flex_report(
+        2,
+        ("adapter-1", "gen-1"),
+        &["out-a"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            po_fact("win-b", "out-a", "native-2", 1928, Some(false)),
+        ],
+        vec![("out-a", vec!["native-1", "native-2"], "native-1")],
+        None,
+        "win-a",
+    );
+    identified(&mut undock);
+    accepted(&mut engine, &undock);
+    assert!(
+        engine.world.workspace.displaced.is_empty(),
+        "Shared mode registers no DisplacedEntry even with proved identity: {:?}",
+        engine.world.workspace.displaced.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-b".to_owned()))
+            .map(|home| (home.output.0, home.workspace.0)),
+        Some(("out-a".to_owned(), original_home.workspace.0.clone())),
+        "win-b hosted on the survivor at its retained workspace"
+    );
+    suspended_engine(&mut engine);
+    let grant = resumed(&mut engine, &capabilities, 2);
+    let mut proof = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            po_fact("win-b", "out-a", "native-2", 1928, Some(false)),
+        ],
+        vec![
+            ("out-a", vec!["native-1", "native-2"], "native-1"),
+            ("out-b", vec!["native-1", "native-2"], "native-1"),
+        ],
+        None,
+        "win-a",
+    );
+    identified(&mut proof);
+    let reply = accepted(&mut engine, &proof);
+    assert!(reply.ready, "locked return proves with the hosted home");
+    let mut back = flex_report(
+        2,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b"],
+        vec![
+            po_fact("win-a", "out-a", "native-1", 8, Some(false)),
+            po_fact("win-b", "out-b", "native-2", 1928, Some(false)),
+        ],
+        vec![
+            ("out-a", vec!["native-1", "native-2"], "native-1"),
+            ("out-b", vec!["native-1", "native-2"], "native-1"),
+        ],
+        None,
+        "win-a",
+    );
+    identified(&mut back);
+    accepted(&mut engine, &back);
+    assert_eq!(
+        engine
+            .world
+            .workspace
+            .core_homing(&WindowId("win-b".to_owned())),
+        Some(original_home),
+        "win-b reclaimed onto its original workspace on the next live capture"
+    );
+}
+
+#[test]
+fn retention_dock_new_primary_rejects_extra_empty_retained_workspace() {
+    let capabilities = primary_only_caps();
+    let mut engine = bound_engine(capabilities.clone());
+    accepted(
+        &mut engine,
+        &flex_report(
+            1,
+            ("adapter-1", "gen-1"),
+            &["out-a", "out-b"],
+            vec![
+                po_fact("win-a", "out-a", "native-a1", 8, Some(false)),
+                po_fact("win-b", "out-b", "native-a1", 1928, None),
+            ],
+            vec![
+                ("out-a", vec!["native-a1"], "native-a1"),
+                ("out-b", vec!["native-a1"], "native-a1"),
+            ],
+            Some("out-a"),
+            "win-a",
+        ),
+    );
+    // A second empty retained workspace beyond the trailing spare:
+    // only the single trailing spare may be ignored.
+    engine
+        .world
+        .workspace
+        .mapping
+        .get_mut("out-a")
+        .expect("primary ring")
+        .push("logical-extra-empty".to_owned());
+    suspended_engine(&mut engine);
+    assert!(engine.retention_resume_eligible());
+    let grant = resumed(&mut engine, &capabilities, 1);
+    let proof = flex_report(
+        1,
+        ("adapter-2", &grant.generation),
+        &["out-a", "out-b", "out-c"],
+        vec![
+            po_fact("win-a", "out-a", "native-a1", 8, None),
+            po_fact("win-b", "out-b", "native-a1", 1928, None),
+        ],
+        vec![
+            ("out-a", vec!["native-a1"], "native-a1"),
+            ("out-b", vec!["native-a1"], "native-a1"),
+            ("out-c", vec!["native-a1"], "native-a1"),
+        ],
+        Some("out-c"),
+        "win-a",
+    );
+    assert_eq!(report_rejected(&mut engine, &proof), "resume-proof-failed");
+    assert_eq!(engine.retention_phase(), RetentionPhase::ProofSealed);
+}
+
 #[allow(dead_code)]
 fn _unused(_disposition: &BatchDisposition) {}
 

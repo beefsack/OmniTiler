@@ -1728,6 +1728,21 @@ export function proofRefusalReason(
     if (!snapshot.complete) {
         return "incomplete-inventory";
     }
+    // A ready-but-short DisplayConfig still leaves the uncovered
+    // monitors on buildOutputRows' fallback output ids (connector
+    // null) while the snapshot reads complete, so completeness
+    // alone cannot license a proof. Raw config rows must not be
+    // counted here: they are physical connectors, mirrored
+    // connectors legitimately share one logical index and
+    // disabled connectors carry a null index. An observed output
+    // only gains a non-null connector by joining a config row at
+    // its proved index, so that is the whole guard. Ordinary
+    // captures keep the fallback; only the proof refuses,
+    // locally and without consuming the proof slot.
+    if (snapshot.outputs.length === 0
+        || snapshot.outputs.some((row) => row.connector === null)) {
+        return "displayconfig-incomplete";
+    }
     const roster = state.resumeRoster;
     if (roster === null) {
         return "no-granted-roster";

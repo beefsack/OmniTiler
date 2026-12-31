@@ -536,7 +536,7 @@ impl WorldEngine {
         // verifies the commandless first capture before replay or any
         // adoption. Envelope, capability, size, and syntax refusals
         // above never reach here, so they never consume the proof slot.
-        let (proof_verified, proof_closes) = match self.retention_gate(
+        let (proof_verified, proof_role_changed, proof_closes) = match self.retention_gate(
             effective,
             report.command.is_some() || !queued.is_empty(),
             reborrow_sink(&mut diagnostics),
@@ -891,13 +891,18 @@ impl WorldEngine {
             .replay
             .as_ref()
             .map(|replay| replay.reply.state_revision);
-        let (outcome, dispositions, run_scratch) = WorldTransaction::new_with_diagnostics(
+        let mut transaction = WorldTransaction::new_with_diagnostics(
             &self.connection,
             prev_transfers,
             &mut staged,
             reborrow_sink(&mut diagnostics),
-        )
-        .run_accepted_v4_batched(
+        );
+        // A verified primary change across lock is a role-change edge
+        // on this capture even though suspend retired the staged
+        // capture staging would compare against: preset the one-capture
+        // automatic workspace write hold (staging OR-preserves it).
+        transaction.scratch.primary_only_role_changed = proof_role_changed;
+        let (outcome, dispositions, run_scratch) = transaction.run_accepted_v4_batched(
             report,
             effective,
             issue,

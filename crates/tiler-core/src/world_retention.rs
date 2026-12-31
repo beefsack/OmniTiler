@@ -147,9 +147,10 @@ pub(crate) struct RetainedSnapshot {
     pub(crate) physical_order: Vec<String>,
     /// Proved primary output under the primary-only selector scope
     /// (`None` for every other scope): proof requires the same proved
-    /// primary before and after lock, so a role change across
-    /// suspension fails closed instead of reinterpreting a former
-    /// primary's rings through the new designation.
+    /// primary before and after lock, except for the approved locked
+    /// dock/undock transitions in `verify_proof` (old primary removed
+    /// with a static/sole successor, or an added primary over an
+    /// effectively single-workspace old primary).
     pub(crate) primary_output: Option<OutputId>,
     pub(crate) native_map: BTreeMap<(String, String), String>,
     /// Retained member homes from the world model. Pinned
@@ -166,9 +167,11 @@ pub(crate) struct RetainedSnapshot {
     /// back: a recorded `None` (unreadable) or a flipped pin during
     /// suspension is contradictory evidence, while no entry passes
     /// only on a fresh readable `Some(false)`, which then continues
-    /// through the ordinary native ordinal check. The static
-    /// secondary path keeps its own rule (`null` admissible, `true`
-    /// only with retained semantic sticky intent).
+    /// through the ordinary native ordinal check. An unchanged
+    /// surviving static member keeps its baseline rule (`null`
+    /// admissible, `true` only with retained semantic sticky
+    /// intent); displaced and demoted members use the wider
+    /// non-contradiction rule in `verify_proof`.
     pub(crate) sticky: BTreeMap<WindowId, Option<bool>>,
     /// Externally pinned lifetimes with no model home (stable id
     /// -> output), observed at capture. Observed native pin truth
@@ -179,8 +182,10 @@ pub(crate) struct RetainedSnapshot {
     pub(crate) workspaces: Vec<DomainKey>,
     /// Lifetimes with retained semantic sticky intent (keys of
     /// `world.intent.restored_sticky`), primary-only snapshots only.
-    /// The proof admits `sticky: true` on a static secondary only for
-    /// these, not for every natively always-sticky surface.
+    /// Semantic intent supplies the pin value only where the
+    /// lock-time pin was masked; a readable recorded pin decides
+    /// alone, and an unchanged surviving static member still admits
+    /// `sticky: true` only for these.
     pub(crate) semantic_sticky: BTreeSet<WindowId>,
 }
 
@@ -1025,11 +1030,11 @@ impl WorldEngine {
         effective: &WorldReportV4,
         has_commands: bool,
         mut diagnostics: Option<&mut dyn DiagnosticSink>,
-    ) -> Result<(bool, Vec<WindowId>), (&'static str, &'static str)> {
+    ) -> Result<(bool, bool, Vec<WindowId>), (&'static str, &'static str)> {
         let unavailable = (KIND_LIFECYCLE_UNAVAILABLE, MSG_LIFECYCLE_UNAVAILABLE);
         let failed = (KIND_RESUME_PROOF_FAILED, MSG_RESUME_PROOF_FAILED);
         match self.retention.phase {
-            RetentionPhase::Active => Ok((false, Vec::new())),
+            RetentionPhase::Active => Ok((false, false, Vec::new())),
             RetentionPhase::Suspended => Err(unavailable),
             RetentionPhase::ProofSealed => Err(failed),
             RetentionPhase::AwaitingProof => {
@@ -1046,6 +1051,19 @@ impl WorldEngine {
                 }
                 match self.verify_proof(effective) {
                     Ok(()) => {
+                        // A verified primary change on this first
+                        // capture is a role-change edge even though
+                        // suspend retired the staged capture it would
+                        // normally be compared against: report it so
+                        // the caller holds automatic workspace writes
+                        // for this one capture, as for a live change.
+                        // `proved_primary_output` is `None` outside the
+                        // primary-only scope, matching the snapshot's
+                        // `None` there, so this is false off that scope.
+                        let caps = self.connection.capabilities.as_ref().expect("bound");
+                        let role_changed = self.retention.proof.as_ref().is_some_and(|proof| {
+                            proof.snapshot.primary_output != proved_primary_output(caps, effective)
+                        });
                         // Proof-verified absent retained lifetimes become
                         // ordinary closes at adoption (the clear close
                         // lane): without this, a lifetime already
@@ -1076,7 +1094,7 @@ impl WorldEngine {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        Ok((true, absent))
+                        Ok((true, role_changed, absent))
                     }
                     Err(reason) => {
                         // Seal first, exactly as before: the proof
@@ -1149,23 +1167,38 @@ impl WorldEngine {
     /// anchor evidence, and any existing model home is preserved
     /// verbatim, never constructed or rewritten from that proxy.
     ///
-    /// Primary-only exception (GN5 static-secondary proof): the same
-    /// proved primary must hold across lock, and a proved static
-    /// secondary whose retained ring is its single static workspace
-    /// proves members by exact stable ID plus output identity only.
-    /// The secondary's reported native order and each member's native
-    /// workspace spelling there are the primary's active-workspace
-    /// proxy, never home proof, so both are ignored as identity (a
-    /// multi-workspace native row on that output still contradicts
-    /// the static shape and fails closed). `sticky: null` there is
-    /// the ordinary unobservable pin and is admissible; `sticky:
-    /// true` for a member without retained semantic sticky intent
-    /// contradicts the retained home. An empty such secondary
-    /// rebinds by output identity with no live anchor. A
-    /// non-primary output whose retained ring is not
-    /// the single static workspace (a former primary) fails closed:
-    /// output identity alone cannot prove which logical workspace
-    /// holds a window there.
+    /// Primary-only exception (GN5 static-secondary proof): a proved
+    /// static secondary whose retained ring is its single static
+    /// workspace proves members by exact stable ID plus output
+    /// identity only. The secondary's reported native order and each
+    /// member's native workspace spelling there are the primary's
+    /// active-workspace proxy, never home or ordinal proof, so both
+    /// are ignored as identity (a multi-workspace native row on that
+    /// output still contradicts the static shape and fails closed).
+    /// `sticky: null` there is the ordinary unobservable pin and is
+    /// admissible; a readable pin fact must not contradict the
+    /// lock-time pin. An empty such secondary rebinds by output
+    /// identity with no live anchor. A surviving non-primary output
+    /// whose retained ring is not the single static workspace (a
+    /// former primary) fails closed: output identity alone cannot
+    /// prove which logical workspace holds a window there.
+    ///
+    /// Locked dock/undock: the display set may change with at least
+    /// one survivor, and the primary may change only under the
+    /// approved transitions checked in `verify_proof`. Windows homed
+    /// on a surviving output must still report it; windows homed on
+    /// a removed output must land on a live output. Where the
+    /// destination has a mutable roster, native workspaces identify
+    /// the home: a mutable-roster source must match its retained
+    /// token, ordinal and pin, while a masked static source must
+    /// report a readable pin matching its recorded/semantic pin and
+    /// a readable token named by the destination order (no ordinal:
+    /// its lock-time spelling was a proxy). A static destination
+    /// demands only a readable token named by its fresh order and a
+    /// non-contradictory readable pin, never sticky provenance or an
+    /// ordinal. The fresh physical roster must still echo the
+    /// granted roster verbatim, and adoption runs the ordinary
+    /// disconnect/return rules in the same transaction.
     fn verify_proof(&self, report: &WorldReportV4) -> Result<(), &'static str> {
         let proof = self.retention.proof.as_ref().ok_or("proof-slot-missing")?;
         let snapshot = &proof.snapshot;
@@ -1217,45 +1250,110 @@ impl WorldEngine {
             .ok_or("capabilities-missing")?;
         let screen_outputs: BTreeSet<&OutputId> =
             report.screens.iter().map(|screen| &screen.output).collect();
-        if screen_outputs.len() != snapshot.orders.len()
-            || !screen_outputs
-                .iter()
-                .all(|out| snapshot.orders.contains_key(*out))
-        {
+        // Locked dock/undock: the display set may change, but at
+        // least one display must survive so some retained home or
+        // order corroborates the proof (a complete swap proves
+        // nothing and fails closed).
+        let surviving: BTreeSet<&OutputId> = snapshot
+            .orders
+            .keys()
+            .filter(|out| screen_outputs.contains(*out))
+            .collect();
+        if surviving.is_empty() {
             return Err("output-set-mismatch");
         }
-        // Same proved primary across lock (primary-only only): any
-        // primary change, or an undesignated/held primary on the
-        // proof capture, fails closed to a fresh handshake.
         let primary_only =
             caps.host_owned_selector_scope() == Some(NativeSelectorScope::PrimaryOnly);
-        if primary_only
-            && proved_primary_output(caps, report).as_ref() != snapshot.primary_output.as_ref()
-        {
-            return Err("primary-mismatch");
-        }
-        // Proved single-workspace static secondaries: every
-        // non-primary output whose retained ring is exactly its one
-        // static workspace. A non-primary output with any other ring
-        // length (a former primary under D5.2(i)) can never prove by
-        // output identity and fails closed here.
-        let mut static_secondaries: BTreeSet<&OutputId> = BTreeSet::new();
-        if primary_only {
-            for output in snapshot.orders.keys() {
-                if snapshot.primary_output.as_ref() == Some(output) {
-                    continue;
+        let ring_len = |output: &OutputId| {
+            snapshot
+                .workspaces
+                .iter()
+                .filter(|domain| &domain.output == output)
+                .count()
+        };
+        // Approved primary transitions only (primary-only): the same
+        // proved primary, or (old primary removed and the new one
+        // was a single-workspace secondary), or (new primary added
+        // and the old one has a single workspace). An unproved
+        // primary always fails closed.
+        let proved_primary: Option<OutputId> = if primary_only {
+            let proved = proved_primary_output(caps, report).ok_or("primary-mismatch")?;
+            let old = snapshot.primary_output.as_ref().ok_or("primary-mismatch")?;
+            // Only an actual primary change needs the singleton
+            // question, and only on the added-primary leg: the old
+            // primary's retained native order holds exactly one
+            // row bound to exactly one retained domain (no trailing
+            // spare - a demoted static secondary cannot rebind its
+            // proxy spelling from a multi-row ring once the new
+            // primary switches, so a spare falls back to a fresh
+            // session), and every homed window sits on that domain.
+            // Snapshot capture already refuses bindings naming
+            // natives outside the verified orders, so under a
+            // one-row order the exact `(old, native)` binding lookup
+            // subsumes any bound-set size check.
+            if &proved != old {
+                let old_removed = !screen_outputs.contains(old);
+                let new_added = !snapshot.orders.contains_key(&proved);
+                let new_was_static =
+                    snapshot.orders.contains_key(&proved) && ring_len(&proved) == 1;
+                let old_singleton = new_added
+                    && snapshot
+                        .orders
+                        .get(old)
+                        .and_then(|order| match order.as_slice() {
+                            [native] => snapshot
+                                .native_map
+                                .iter()
+                                .find(|((out, bound), _)| out == &old.0 && bound == native)
+                                .map(|(_key, logical)| logical),
+                            _ => None,
+                        })
+                        .is_some_and(|logical| {
+                            let mut domains = snapshot
+                                .workspaces
+                                .iter()
+                                .filter(|domain| &domain.output == old);
+                            domains
+                                .next()
+                                .is_some_and(|only| &only.workspace.0 == logical)
+                                && domains.next().is_none()
+                                && snapshot
+                                    .homes
+                                    .values()
+                                    .filter(|home| &home.output == old)
+                                    .all(|home| &home.workspace.0 == logical)
+                        });
+                if !((old_removed && new_was_static) || old_singleton) {
+                    return Err("primary-mismatch");
                 }
-                let ring_len = snapshot
-                    .workspaces
-                    .iter()
-                    .filter(|domain| &domain.output == output)
-                    .count();
-                if ring_len != 1 {
+            }
+            // Every surviving non-primary output must be a proved
+            // single-workspace static secondary: a multi-workspace
+            // ring there (including a demoted former primary) can
+            // never prove by output identity and fails closed here.
+            for output in &surviving {
+                if *output != &proved && ring_len(output) != 1 {
                     return Err("static-secondary-ring");
                 }
-                static_secondaries.insert(output);
             }
-        }
+            Some(proved)
+        } else {
+            None
+        };
+        // Mutable-roster output under each scope, before and after
+        // the lock side of the proof.
+        let old_mutable = |output: &OutputId| match caps.host_owned_selector_scope() {
+            Some(NativeSelectorScope::AllOutputs) => true,
+            Some(NativeSelectorScope::PrimaryOnly) => {
+                snapshot.primary_output.as_ref() == Some(output)
+            }
+            _ => false,
+        };
+        let new_mutable = |output: &OutputId| match caps.host_owned_selector_scope() {
+            Some(NativeSelectorScope::AllOutputs) => true,
+            Some(NativeSelectorScope::PrimaryOnly) => proved_primary.as_ref() == Some(output),
+            _ => false,
+        };
         let mut fresh_orders: BTreeMap<OutputId, Vec<String>> = BTreeMap::new();
         for row in &report.native {
             if !screen_outputs.contains(&row.output)
@@ -1266,7 +1364,7 @@ impl WorldEngine {
             }
             fresh_orders.insert(row.output.clone(), row.native_order.clone());
         }
-        if fresh_orders.len() != snapshot.orders.len() {
+        if fresh_orders.len() != screen_outputs.len() {
             return Err("native-row-count");
         }
         // Exact granted echo, independently rechecked: the fresh physical
@@ -1281,23 +1379,34 @@ impl WorldEngine {
         {
             return Err("roster-mismatch");
         }
-        for (output, retained_order) in &snapshot.orders {
-            if static_secondaries.contains(output) {
-                // Never proof by the secondary's proxy roster: its
-                // fresh order is the primary's active-workspace
-                // projection (occupancy-derived, possibly empty), so
-                // only the static shape itself is checked - more
-                // than one distinct native row contradicts a single
-                // static workspace.
-                if fresh_orders
-                    .get(output)
-                    .is_some_and(|fresh| fresh.len() > 1)
-                {
-                    return Err("static-secondary-roster");
+        for output in &screen_outputs {
+            let fresh = fresh_orders.get(*output).ok_or("native-row-count")?;
+            if primary_only && !new_mutable(output) {
+                // Static destination (surviving or newly added): its
+                // fresh order is the primary's active-workspace proxy
+                // projection, never roster identity, so only the
+                // static shape itself is checked - more than one
+                // distinct native row contradicts a single static
+                // workspace.
+                if fresh.len() > 1 {
+                    return Err(if snapshot.orders.contains_key(*output) {
+                        "static-secondary-roster"
+                    } else {
+                        "added-static-roster"
+                    });
                 }
                 continue;
             }
-            if fresh_orders.get(output) != Some(retained_order) {
+            // Mutable destination that existed before the lock under a
+            // mutable roster must echo its retained order verbatim. A
+            // promoted static survivor's retained row was only a proxy,
+            // so the physical echo above is its roster proof instead;
+            // an added mutable destination likewise proves through the
+            // physical echo.
+            if old_mutable(output)
+                && let Some(retained_order) = snapshot.orders.get(*output)
+                && fresh_orders.get(*output) != Some(retained_order)
+            {
                 return Err("output-order-mismatch");
             }
         }
@@ -1341,10 +1450,24 @@ impl WorldEngine {
             let Some(fact) = facts.get(window) else {
                 continue;
             };
-            if fact.output.as_ref() != Some(&home.output) {
+            // A window homed on a surviving output must still report
+            // that output (never drift to an added or other surviving
+            // output); a window homed on a removed output must report
+            // some live output, where the destination checks below
+            // decide what its native workspace and pin must prove.
+            if screen_outputs.contains(&home.output) {
+                if fact.output.as_ref() != Some(&home.output) {
+                    return Err("home-output-mismatch");
+                }
+            } else if !fact
+                .output
+                .as_ref()
+                .is_some_and(|out| screen_outputs.contains(out))
+            {
                 return Err("home-output-mismatch");
             }
-            if static_secondaries.contains(&home.output) {
+            let dest: &OutputId = fact.output.as_ref().expect("checked above");
+            if !new_mutable(dest) {
                 // Output-identity proof only: exact stable ID (the
                 // index key, missing above) plus exact output (just
                 // checked). The native workspace spelling on a static
@@ -1362,13 +1485,97 @@ impl WorldEngine {
                     .as_deref()
                     .ok_or("native-unreadable")?;
                 if !fresh_orders
-                    .get(&home.output)
+                    .get(dest)
                     .is_some_and(|order| order.iter().any(|native| native == fresh_native))
                 {
                     return Err("static-secondary-native");
                 }
-                if fact.sticky == Some(true) && !snapshot.semantic_sticky.contains(window) {
-                    return Err("sticky-mismatch");
+                // Static destination: no ordinal is demanded (the
+                // spelling is a proxy), and `sticky: null` stays the
+                // ordinary unobservable pin. An unchanged surviving
+                // static member keeps the baseline rule exactly
+                // (`true` only with semantic intent). A displaced or
+                // demoted-to-static member is held to its lock-time
+                // pin: a readable recorded pin decides alone (a fresh
+                // readable value must not contradict it, semantic
+                // intent filling only a masked or absent entry), a
+                // mutable source with an unreadable lock-time pin
+                // proves nothing, and a mutable source with no
+                // recorded entry (held before lock) proves only
+                // through a fresh readable `false`. A masked static
+                // source keeps the wider non-contradiction rule.
+                if caps.native_sticky {
+                    let semantic = snapshot.semantic_sticky.contains(window);
+                    let unchanged_static =
+                        screen_outputs.contains(&home.output) && !old_mutable(&home.output);
+                    if unchanged_static {
+                        if fact.sticky == Some(true) && !semantic {
+                            return Err("sticky-mismatch");
+                        }
+                    } else if old_mutable(&home.output) {
+                        match snapshot.sticky.get(window) {
+                            Some(&Some(recorded)) => {
+                                if let Some(fresh) = fact.sticky
+                                    && fresh != recorded
+                                {
+                                    return Err("sticky-mismatch");
+                                }
+                            }
+                            Some(None) => return Err("sticky-unreadable"),
+                            None => {
+                                if fact.sticky != Some(false) {
+                                    return Err("sticky-mismatch");
+                                }
+                            }
+                        }
+                    } else {
+                        let expected_true = match snapshot.sticky.get(window) {
+                            Some(&Some(recorded)) => recorded,
+                            _ => semantic,
+                        };
+                        match fact.sticky {
+                            Some(true) if !expected_true => {
+                                return Err("sticky-mismatch");
+                            }
+                            Some(false) if expected_true => {
+                                return Err("sticky-mismatch");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            if !old_mutable(&home.output) {
+                // Masked static source reporting on a mutable
+                // destination: the lock-time pin was unobservable, so
+                // no ordinal is demanded (the spelling was a proxy),
+                // but the pin must now be readable and match the
+                // recorded/semantic pin (an ordinary masked member
+                // must report `false`). The native token must be
+                // readable and named by the destination's fresh order.
+                if caps.native_sticky {
+                    // A pin readable before the lock decides alone;
+                    // semantic intent only supplies the value where
+                    // the lock-time pin was masked (recorded `None`)
+                    // or absent.
+                    let expected_true = match snapshot.sticky.get(window) {
+                        Some(&Some(recorded)) => recorded,
+                        _ => snapshot.semantic_sticky.contains(window),
+                    };
+                    if fact.sticky != Some(expected_true) {
+                        return Err("sticky-mismatch");
+                    }
+                }
+                let fresh_native = fact
+                    .native_workspace
+                    .as_deref()
+                    .ok_or("native-unreadable")?;
+                if !fresh_orders
+                    .get(dest)
+                    .is_some_and(|order| order.iter().any(|native| native == fresh_native))
+                {
+                    return Err("home-native-mismatch");
                 }
                 continue;
             }
@@ -1400,8 +1607,20 @@ impl WorldEngine {
                             // closed). A pin never anchors its home
                             // workspace, and none is needed: the
                             // workspace rebinds by ordinal regardless.
-                            if fact.native_workspace.as_deref().is_none() {
-                                return Err("native-unreadable");
+                            let fresh_native = fact
+                                .native_workspace
+                                .as_deref()
+                                .ok_or("native-unreadable")?;
+                            // A pinned member displaced from a removed
+                            // output must still name a token present in
+                            // its destination's fresh order; a surviving
+                            // pinned member keeps the readable-only rule.
+                            if !screen_outputs.contains(&home.output)
+                                && !fresh_orders.get(dest).is_some_and(|order| {
+                                    order.iter().any(|native| native == fresh_native)
+                                })
+                            {
+                                return Err("home-native-mismatch");
                             }
                             continue;
                         }
@@ -1436,7 +1655,7 @@ impl WorldEngine {
                 return Err("home-native-mismatch");
             }
             let fresh_position = fresh_ordinal
-                .get(&(home.output.0.as_str(), fresh_native))
+                .get(&(dest.0.as_str(), fresh_native))
                 .copied()
                 .ok_or("fresh-position-missing")?;
             if fresh_position != retained_position {
@@ -1453,11 +1672,44 @@ impl WorldEngine {
             let Some(fact) = facts.get(window) else {
                 continue;
             };
-            if fact.output.as_ref() != Some(output) || fact.sticky != Some(true) {
+            // A pin on a surviving output stays on that output; a pin
+            // on a removed output must land on a live output.
+            if screen_outputs.contains(output) {
+                if fact.output.as_ref() != Some(output) {
+                    return Err("pinned-mismatch");
+                }
+            } else if !fact
+                .output
+                .as_ref()
+                .is_some_and(|out| screen_outputs.contains(out))
+            {
                 return Err("pinned-mismatch");
             }
-            if fact.native_workspace.as_deref().is_none() {
-                return Err("native-unreadable");
+            let dest: &OutputId = fact.output.as_ref().expect("checked above");
+            let fresh_native = fact
+                .native_workspace
+                .as_deref()
+                .ok_or("native-unreadable")?;
+            let pinned_survives = screen_outputs.contains(output);
+            if !pinned_survives
+                && !fresh_orders
+                    .get(dest)
+                    .is_some_and(|order| order.iter().any(|native| native == fresh_native))
+            {
+                return Err("pinned-mismatch");
+            }
+            // Unchanged-role surviving pins keep the baseline rule
+            // exactly (still `true`). Only a displaced or role-changed
+            // pin uses the destination rule: mutable destinations
+            // require `true`; a static destination accepts `null`
+            // (masked) or `true`, and a readable `false` is a lost pin.
+            let role_unchanged = pinned_survives && old_mutable(output) == new_mutable(dest);
+            if role_unchanged || new_mutable(dest) {
+                if fact.sticky != Some(true) {
+                    return Err("pinned-mismatch");
+                }
+            } else if fact.sticky == Some(false) {
+                return Err("pinned-mismatch");
             }
         }
         // Births during suspension cannot be homed from retained truth.

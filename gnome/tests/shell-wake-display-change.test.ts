@@ -607,4 +607,87 @@ describe("monitor change around actual lock disable/enable", () => {
             b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
         }
     });
+
+    it("proves an undocked primary when the prior secondary becomes the only display", async () => {
+        const b = await boot();
+        try {
+            const { floatFrame } = await baseline(b);
+            await lockDisable(b);
+            b.display.monitorGeometries = [DP_RECT];
+            b.primary.value = 0;
+            b.scales.splice(1);
+            b.winA.monitor = 0;
+            b.winB.monitor = 0;
+            b.winE.monitor = 0;
+            layoutManager.monitors = [{}];
+            const start = await unlockEnable(b, BOTH_ROWS.slice(0, 1));
+            const resumedGen = resumeGrant(b, start)?.["gen"];
+            assert.ok(typeof resumedGen === "string", "unlock did not grant resume");
+            assert.equal(segmentHandshakeCount(b, start), 0, "primary undock proof forced a fresh handshake");
+            const reply = lastCaptureReply(b.replies);
+            assert.equal(reply["gen"], resumedGen);
+            assert.equal(reply["ready"], true);
+            assert.deepEqual((reply["outputs"] as Array<Record<string, unknown>>).map((row) => row["out"]), ["o-DP-1"]);
+            assert.deepEqual(b.winB.rect, floatFrame);
+            assert.equal(lastReportedSticky(b.winC.stableSequence), true);
+            assert.deepEqual(b.oor, []);
+        } finally {
+            __setSessionLocked(false);
+            b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
+        }
+    });
+
+    it("does not send an unlock proof with an unnamed connected monitor", async () => {
+        const b = await boot();
+        try {
+            await lockDisable(b);
+            b.winC.monitor = 1;
+            const callsBefore = gjsFake.plannerCalls.length;
+            const start = await unlockEnable(b, HDMI_ONLY_ROWS);
+            const resumedGen = resumeGrant(b, start)?.["gen"];
+            assert.ok(typeof resumedGen === "string", "unlock did not reach proof eligibility");
+            assert.equal(gjsFake.plannerCalls.slice(callsBefore).some((call) =>
+                call.method === "DescribeWorld" && (JSON.parse(call.body) as Record<string, unknown>)["gen"] === resumedGen), false,
+                "an incomplete DisplayConfig roster was sent as proof");
+            assert.equal(segmentHandshakeCount(b, start), 1, "local refusal did not rebind through a fresh handshake");
+        } finally {
+            __setSessionLocked(false);
+            b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
+        }
+    });
+
+    it("proves a locked secondary undock and returns its workspace on replug", async () => {
+        const b = await boot();
+        try {
+            const { floatFrame, ratioAE, modeBefore } = await baseline(b);
+            const beforeRows = lastCaptureReply(b.replies)["workspaces"] as Array<Record<string, unknown>>;
+            const secondaryId = beforeRows.find((row) => row["out"] === "o-DP-1")?.["id"];
+            assert.ok(typeof secondaryId === "string", "baseline secondary workspace missing");
+
+            await lockDisable(b);
+            unplugSecondary(b);
+            const start = await unlockEnable(b, HDMI_ONLY_ROWS);
+            const grant = resumeGrant(b, start);
+            const resumedGen = grant?.["gen"];
+            assert.ok(typeof resumedGen === "string", "unlock did not grant resume");
+            assert.equal(segmentHandshakeCount(b, start), 0, "undock proof forced a fresh handshake");
+            const smaller = lastCaptureReply(b.replies);
+            assertRetained(b, smaller, floatFrame, modeBefore, "locked undock", { expectedGen: resumedGen });
+            assert.deepEqual((smaller["outputs"] as Array<Record<string, unknown>>).map((row) => row["out"]), ["o-HDMI-1"]);
+
+            replugBoth(b);
+            fireMonitorsChanged();
+            await flushMicrotasks();
+            completeDisplayConfig(BOTH_ROWS);
+            await drainPlannerToBroker(b.transport, b.replies);
+            const returned = lastCaptureReply(b.replies);
+            assert.equal(segmentHandshakeCount(b, start), 0, "replug forced a fresh handshake");
+            assertRetained(b, returned, floatFrame, modeBefore, "locked undock and return", { ratioAE, expectedGen: resumedGen });
+            const returnedRows = returned["workspaces"] as Array<Record<string, unknown>>;
+            assert.equal(returnedRows.find((row) => row["out"] === "o-DP-1")?.["id"], secondaryId, "secondary workspace did not return");
+        } finally {
+            __setSessionLocked(false);
+            b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
+        }
+    });
 });

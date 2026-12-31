@@ -116,7 +116,10 @@ impl WorldTransaction<'_> {
         // such an edge; the very first accepted capture is bootstrap and
         // must not delay its ordinary convergence.
         let prior_capture = self.world.staged.presentation_v4.is_some();
-        self.scratch.primary_only_role_changed = self.connection.primary_only_native_selector()
+        // OR-preserve a caller-preset edge (a verified primary change
+        // across a retained resume, whose prior staged capture suspend
+        // retired): staging must not clear the one-capture hold.
+        self.scratch.primary_only_role_changed |= self.connection.primary_only_native_selector()
             && prior_capture
             && match (
                 Self::primary_only_authority_in(&self.world.staged),
