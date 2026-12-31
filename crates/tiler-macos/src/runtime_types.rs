@@ -1940,8 +1940,8 @@ pub enum WorkerStartupFailureKind {
     /// worker's runloop park could not be installed (no identity read,
     /// nothing tallied), or its independent identity read found no
     /// bundle / executable path / launch date. Discovery launches only
-    /// live pids with a non-empty bundle (it does not require a date),
-    /// so each absence at the worker is a race, not a stable property.
+    /// live pids with a non-empty bundle. A missing date can be
+    /// permanent, so the single retry bounds that case.
     Temporary,
     /// Permanent refusal (every other backend or identity refusal,
     /// including out-of-scope): never retried.

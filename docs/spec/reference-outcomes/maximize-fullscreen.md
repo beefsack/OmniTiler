@@ -878,6 +878,25 @@ rectangles where geometry is load-bearing.
   tiling preservation. Alternate layout selection remains parked.
   [Decision](../../decisions/window-state.md#fullscreen-workspace-and-layout-actions).
 
+- Variant (send without follow, fullscreen window left behind): send a focused
+  ordinary window from WS1 to WS2 without following, when a fullscreen window
+  remains on WS1. Source only; native outcomes TBD.
+  - COSMIC (`epoch-1.11.0`): focuses the fullscreen window when it tops the
+    remaining focus stack; it's also the fallback when no window is mapped
+    (`src/shell/focus/mod.rs:829-881`).
+  - Hyprland/Dwindle (`v0.57.2`): chooses by position rather than recency; a
+    tiled choice on that workspace gives way to the fullscreen window by
+    default (`src/config/shared/actions/ConfigActions.cpp:383-404`,
+    `src/desktop/state/FocusState.cpp:33-88`).
+  - i3 (`4.25.1`): focuses the next window in the focus stack, with no
+    fullscreen check (`src/con.c:1355-1365,1458-1463,1651-1685`).
+  - sway (`1.12`): restores the most recently focused window left behind; a
+    fullscreen window isn't treated as obstructed
+    (`sway/commands/move.c:598-608`, `sway/tree/container.c:570-586`).
+  - Ours: core requests focus on the most recently used tile left behind,
+    fullscreen included. KDE, GNOME and Windows can dispatch that request;
+    macOS refuses focus on a fullscreen window.
+
 ### R-MAX-13: sticky toggle on fullscreen, and fullscreen on sticky
 
 - Given: One output; WS1 shown, WS2 occupied; default settings. Fresh legs:
