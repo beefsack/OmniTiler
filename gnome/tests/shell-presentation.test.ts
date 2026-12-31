@@ -841,6 +841,61 @@ describe("extension enable/disable sequencing", () => {
         assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.underlay.status, "hidden");
     });
 
+    it("M3: async zero-scale promotion survives an underlay-only fullscreen loss; async hide retires on the next loss", () => {
+        const { adapter, renderer, state } = makeAdapterHarness();
+        const manager = new FakeManager(1);
+        const win = new FakeWindow(71, "App", { x: 10, y: 20, width: 200, height: 150 }, manager.workspaces[0] as WorkspaceLike);
+        const snap = adapterSnapshot([win], win, manager);
+        const material = adapter.deriveIngress(snap, [], adapter.beginFence());
+        assert.ok(material !== null && material.witness !== null);
+        state.joins.set("71", {
+            window: win as unknown as LiveWindowJoin["window"],
+            actor: {} as LiveWindowJoin["actor"],
+            out: "o-HDMI-1",
+        });
+        const found: WorldReply["presentation"]["underlay"] = {
+            status: "found", reason: "", baseRev: "r1", homeOut: "o-HDMI-1", homeWs: "w0",
+            group: "g", leaf: "l", win: "71", union: [0, 0, 10, 10], outer: [0, 0, 10, 10], members: [],
+        };
+        // The reply parks the border at zero scale (animation
+        // still collapsed); it is not shown yet.
+        renderer.result = { ...renderer.result, borderShown: false, borderRefusal: "zero-scale", underlayShown: true };
+        adapter.acceptReply(replyShell([], {
+            presentation: { ...visibleBorderPresentation(material.witness), underlay: found },
+        }));
+        const acceptsBefore = renderer.accepts.length;
+        // The animation completes with no intervening reply: the
+        // frame-signal promotion shows the border asynchronously
+        // through onBorderShown.
+        renderer.result = { ...renderer.result, borderShown: true, borderRefusal: null };
+        renderer.host?.onBorderShown?.();
+        // Another (unfocused) window goes fullscreen: the
+        // monitor-wide gate shuts (underlay loss) while the
+        // focused-window border gate stays open. The border is
+        // neither targeted nor unshown, so it must survive.
+        state.paintable = (): boolean => false;
+        state.borderPaintable = (): boolean => true;
+        adapter.handleFullscreenChanged();
+        assert.equal(renderer.accepts.length, acceptsBefore);
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["underlay"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, true);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.underlay.status, "hidden");
+        // Symmetric async hide: a fresh reply re-shows border and
+        // underlay, then a frame signal hides the border for a
+        // real reason with no intervening reply. A later
+        // underlay-only loss must retire the now-hidden border
+        // from the retained copy instead of keeping it visible
+        // for a restack to resurrect.
+        renderer.result = { ...renderer.result, borderShown: true, borderRefusal: null, underlayShown: true };
+        adapter.acceptReply(replyShell([], {
+            presentation: { ...visibleBorderPresentation(material.witness), underlay: found },
+        }));
+        renderer.host?.onBorderHidden?.("subject-hidden");
+        adapter.handleFullscreenChanged();
+        assert.deepEqual(renderer.hideRetiredCalls.at(-1)?.kinds, ["border", "underlay"]);
+        assert.equal(renderer.hideRetiredCalls.at(-1)?.input.presentation.border.visible, false);
+    });
+
     it("appearance: theme token wins only when readable; malformed falls to configured", () => {
         const readers = (over: {
             bools?: Record<string, boolean | null>;

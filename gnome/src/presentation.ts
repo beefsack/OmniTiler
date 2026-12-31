@@ -802,7 +802,16 @@ export class GnomePresentationAdapter {
             },
             previewEnabled: (): boolean => this.currentAppearance().dragPreviewEnabled,
             onBorderHidden: (reason): void => {
-                if (this.disposed || reason === "zero-scale") {
+                if (this.disposed) {
+                    return;
+                }
+                // Frame-signal transitions land between replies:
+                // keep the retained result truthful for the
+                // fullscreen retirement read, not just the log.
+                if (this.lastResult !== null) {
+                    this.lastResult = { ...this.lastResult, borderShown: false, borderRefusal: reason };
+                }
+                if (reason === "zero-scale") {
                     return;
                 }
                 const border = this.lastPresentation?.border;
@@ -812,9 +821,13 @@ export class GnomePresentationAdapter {
                 this.noteBorderRefusal(border.subject, reason);
             },
             onBorderShown: (): void => {
-                if (!this.disposed) {
-                    this.clearBorderRefusal();
+                if (this.disposed) {
+                    return;
                 }
+                if (this.lastResult !== null) {
+                    this.lastResult = { ...this.lastResult, borderShown: true, borderRefusal: null };
+                }
+                this.clearBorderRefusal();
             },
         };
         this.renderer = options.createRenderer !== undefined
