@@ -30,10 +30,11 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::rc::Rc;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -251,6 +252,20 @@ fn complete_multi(
     event: &OpEvent,
     stops: &[&PipeStop],
 ) -> Completion {
+    complete_multi_until(handle, overlapped, event, stops, None)
+}
+
+/// [`complete_multi`] with an absolute deadline: the wait itself is
+/// timed (`WAIT_TIMEOUT` on the kernel wait, no polling), and an
+/// expired deadline cancels and reaps the operation exactly like a
+/// signaled stop, reporting [`Completion::Stopped`].
+fn complete_multi_until(
+    handle: HANDLE,
+    overlapped: *const OVERLAPPED,
+    event: &OpEvent,
+    stops: &[&PipeStop],
+    deadline: Option<Instant>,
+) -> Completion {
     // `WaitForMultipleObjects` accepts at most 64 handles; the stack
     // buffer covers that ceiling, so no allocation is needed on the wait
     // path (every caller here lists at most three stops).
@@ -265,11 +280,24 @@ fn complete_multi(
         *slot = stop.raw();
     }
     let count = listed as u32 + 1;
+    let timeout_ms = match deadline {
+        None => u32::MAX,
+        Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+            // Ceil so a sub-millisecond remainder still waits once
+            // instead of reporting an already-expired deadline.
+            Some(remaining) => remaining
+                .as_millis()
+                .saturating_add(1)
+                .min(u128::from(u32::MAX - 1)) as u32,
+            None => 0,
+        },
+    };
     // SAFETY: `handles` holds `count` live events for the wait;
     // `overlapped` points at the caller's live overlapped struct for
     // this operation.
-    let waited = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX) };
-    if (WAIT_OBJECT_0 + 1..WAIT_OBJECT_0 + count).contains(&waited) {
+    let waited = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
+    // Deadline expiry and a signaled stop take the same path.
+    if waited == WAIT_TIMEOUT || (WAIT_OBJECT_0 + 1..WAIT_OBJECT_0 + count).contains(&waited) {
         // SAFETY: cancelling our own pending operation; reaped just below
         // before the overlapped struct goes out of scope.
         unsafe {
@@ -423,6 +451,31 @@ impl PipeHandle {
     /// may be listed; naming more is an error before anything is
     /// submitted.
     pub fn write_all_until(&self, data: &[u8], stops: &[&PipeStop]) -> io::Result<PipeWrite> {
+        self.write_all_until_inner(data, stops, None)
+    }
+
+    /// [`Self::write_all_until`] bounded by an absolute deadline
+    /// propagated from the caller: each chunk's overlapped wait times
+    /// out at the deadline (kernel wait, no polling) and reports
+    /// `Stopped` with the pending chunk cancelled and reaped, exactly
+    /// like a signaled stop, so a peer that stops reading cannot park
+    /// the writer past the deadline. Bytes already transferred cannot
+    /// be retracted, so `Stopped` still means possibly-partial.
+    pub fn write_all_until_deadline(
+        &self,
+        data: &[u8],
+        stops: &[&PipeStop],
+        deadline: Instant,
+    ) -> io::Result<PipeWrite> {
+        self.write_all_until_inner(data, stops, Some(deadline))
+    }
+
+    fn write_all_until_inner(
+        &self,
+        data: &[u8],
+        stops: &[&PipeStop],
+        deadline: Option<Instant>,
+    ) -> io::Result<PipeWrite> {
         if stops.len() >= 64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -432,6 +485,9 @@ impl PipeHandle {
         let mut written: usize = 0;
         while written < data.len() {
             if stops.iter().any(|stop| stop.is_signaled()) {
+                return Ok(PipeWrite::Stopped);
+            }
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                 return Ok(PipeWrite::Stopped);
             }
             let event = OpEvent::new()?;
@@ -458,17 +514,19 @@ impl PipeHandle {
                 }
                 Issue::Done(n) => written += n as usize,
                 Issue::Failed(code) => return Err(io_error(code)),
-                Issue::Pending => match complete_multi(self.raw(), &overlapped, &event, stops) {
-                    Completion::Done(0) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "pipe write transferred zero bytes",
-                        ));
+                Issue::Pending => {
+                    match complete_multi_until(self.raw(), &overlapped, &event, stops, deadline) {
+                        Completion::Done(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "pipe write transferred zero bytes",
+                            ));
+                        }
+                        Completion::Done(n) => written += n as usize,
+                        Completion::Stopped => return Ok(PipeWrite::Stopped),
+                        Completion::Failed(code) => return Err(io_error(code)),
                     }
-                    Completion::Done(n) => written += n as usize,
-                    Completion::Stopped => return Ok(PipeWrite::Stopped),
-                    Completion::Failed(code) => return Err(io_error(code)),
-                },
+                }
             }
         }
         Ok(PipeWrite::Done)

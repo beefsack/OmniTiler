@@ -85,6 +85,8 @@ use crate::ffi::pipe::{
 
 /// Bounded client connect budget (kernel `WaitNamedPipe` waits, no polling).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+// Per-call bound is also `CONNECT_TIMEOUT`, taken as an absolute
+// deadline after `call_lock` (see `call`): covers connect/write/reply.
 /// Maximum live server connections (dispatch threads). The OS allows 255
 /// pipe instances, but each live connection costs a thread and an open
 /// handle set, so the transport caps far below that: 16 bounds same-user
@@ -197,8 +199,25 @@ impl<'a> LineIo<'a> {
     }
 }
 
+/// Write one line waiting only on `stop`. Test-only; the client uses
+/// [`write_line_until`].
+#[cfg(test)]
 fn write_line(pipe: &PipeHandle, stop: &PipeStop, line: &[u8]) -> Result<(), DaemonControlError> {
     match pipe.write_all(line, stop) {
+        Ok(PipeWrite::Done) => Ok(()),
+        Ok(PipeWrite::Stopped) | Err(_) => Err(transport()),
+    }
+}
+
+/// Write one line bounded by the call's absolute deadline; expiry
+/// reports `Stopped` (kernel wait, no polling).
+fn write_line_until(
+    pipe: &PipeHandle,
+    stop: &PipeStop,
+    line: &[u8],
+    deadline: Instant,
+) -> Result<(), DaemonControlError> {
+    match pipe.write_all_until_deadline(line, &[stop], deadline) {
         Ok(PipeWrite::Done) => Ok(()),
         Ok(PipeWrite::Stopped) | Err(_) => Err(transport()),
     }
@@ -881,6 +900,7 @@ fn send_error(
 struct ClientShared {
     endpoint: String,
     connect_timeout: Duration,
+    call_timeout: Duration,
     closed: AtomicBool,
     call_lock: Mutex<()>,
     conn: Mutex<Option<Arc<ClientConnection>>>,
@@ -943,10 +963,11 @@ struct Pending {
 }
 
 /// Windows named-pipe [`DaemonControlClient`]. One retained connection is
-/// established lazily and reused; calls are serialized so each request id
-/// is unique among outstanding requests (exactly one outstanding). A dead
-/// connection fails its pending call as `Transport`/`ProtocolMismatch` and
-/// the *next* call reconnects; the failed call is never silently retried.
+/// established lazily and reused; calls are serialized (exactly one
+/// outstanding). Each call has a `CONNECT_TIMEOUT` budget taken after
+/// the call lock: on expiry it fails as `Transport`, tears the
+/// connection down (so a late reply cannot answer a later call) and
+/// is never retried; the *next* call reconnects.
 pub struct PipeDaemonControlClient {
     shared: Arc<ClientShared>,
 }
@@ -965,11 +986,20 @@ impl PipeDaemonControlClient {
     }
 
     fn connect_at_timeout(endpoint: &str, timeout: Duration) -> Result<Self, DaemonControlError> {
+        Self::connect_at_timeouts(endpoint, timeout, CONNECT_TIMEOUT)
+    }
+
+    fn connect_at_timeouts(
+        endpoint: &str,
+        connect_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Result<Self, DaemonControlError> {
         validate_endpoint(endpoint).map_err(|_| DaemonControlError::InvalidArgument)?;
         Ok(Self {
             shared: Arc::new(ClientShared {
                 endpoint: endpoint.to_owned(),
-                connect_timeout: timeout,
+                connect_timeout,
+                call_timeout,
                 closed: AtomicBool::new(false),
                 call_lock: Mutex::new(()),
                 conn: Mutex::new(None),
@@ -1021,8 +1051,8 @@ impl PipeDaemonControlClient {
 
     /// Register (or clear with `None`) the handler invoked once per lost
     /// connection, after pending calls are failed and the lease cleared.
-    /// Runs on the reader thread: it must be non-blocking and must not
-    /// call back into this client with pipe I/O.
+    /// May run on the reader or a call thread: it must be
+    /// non-blocking and must not call back into this client.
     pub fn set_disconnect_handler(&self, handler: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut slot) = self.shared.disconnect_handler.lock() {
             *slot = handler;
@@ -1051,18 +1081,28 @@ impl PipeDaemonControlClient {
         }
     }
 
-    fn ensure_connection(&self) -> Result<Arc<ClientConnection>, DaemonControlError> {
+    fn ensure_connection(
+        &self,
+        deadline: Instant,
+    ) -> Result<Arc<ClientConnection>, DaemonControlError> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(transport());
         }
         if let Ok(slot) = self.shared.conn.lock()
             && let Some(conn) = &*slot
             && !conn.failed.load(Ordering::SeqCst)
+            // Stop-signaled means teardown started: never reuse it.
+            && !conn.stop.is_signaled()
         {
             return Ok(conn.clone());
         }
         let expected = current_identity().map_err(|_| transport())?;
-        let pipe = connect_with_timeout(&self.shared.endpoint, self.shared.connect_timeout)
+        // Clamp connect to the call deadline and the connect budget.
+        let connect_deadline = deadline.min(Instant::now() + self.shared.connect_timeout);
+        if connect_deadline <= Instant::now() {
+            return Err(transport());
+        }
+        let pipe = connect_with_timeout_deadline(&self.shared.endpoint, connect_deadline)
             .map_err(|_| transport())?;
         // Authenticate before spawning the reader or writing any byte: a
         // different-user/different-session/unverifiable server is refused.
@@ -1103,8 +1143,11 @@ impl PipeDaemonControlClient {
 
     fn call(&self, request: ControlRequestV1) -> Result<ControlReplyV1, DaemonControlError> {
         request.validate()?;
+        // `call_lock` acquisition cannot be timed out, so take the
+        // deadline right after it: bounds this call's transaction.
         let _call_guard = self.shared.call_lock.lock().map_err(|_| transport())?;
-        let conn = self.ensure_connection()?;
+        let deadline = Instant::now() + self.shared.call_timeout;
+        let conn = self.ensure_connection(deadline)?;
         let id = self.allocate_id();
         let frame = ControlRequestFrameV1 {
             id,
@@ -1119,18 +1162,33 @@ impl PipeDaemonControlClient {
             }
             *pending = Some(Pending { id, request, tx });
         }
+        if deadline.checked_duration_since(Instant::now()).is_none() {
+            // Nothing submitted yet: just drop this pending slot.
+            conn.clear_pending(id);
+            return Err(transport());
+        }
         let write_result = {
             let _guard = conn.writer.lock().map_err(|_| transport())?;
-            write_line(&conn.pipe, &conn.stop, line.as_bytes())
+            write_line_until(&conn.pipe, &conn.stop, line.as_bytes(), deadline)
         };
         if write_result.is_err() {
             conn.clear_pending(id);
             conn.fail_connection(transport());
+            conn.stop.signal();
             return Err(transport());
         }
-        match rx.recv() {
-            Ok(result) => result,
-            Err(_) => Err(transport()),
+        let remaining = deadline.checked_duration_since(Instant::now());
+        match remaining.and_then(|remaining| rx.recv_timeout(remaining).ok()) {
+            Some(result) => result,
+            None => {
+                // Timed out with the request possibly on the wire:
+                // tear the whole connection down so a late reply
+                // cannot answer the next call.
+                conn.clear_pending(id);
+                conn.fail_connection(transport());
+                conn.stop.signal();
+                Err(transport())
+            }
         }
     }
 
@@ -1156,8 +1214,14 @@ impl Drop for PipeDaemonControlClient {
     }
 }
 
+/// Test-only relative wrapper; production passes an absolute deadline.
+#[cfg(test)]
 fn connect_with_timeout(endpoint: &str, timeout: Duration) -> io::Result<PipeHandle> {
-    let deadline = Instant::now() + timeout;
+    connect_with_timeout_deadline(endpoint, Instant::now() + timeout)
+}
+
+/// Connect against an absolute deadline; retry waits clamp to it.
+fn connect_with_timeout_deadline(endpoint: &str, deadline: Instant) -> io::Result<PipeHandle> {
     loop {
         match connect_pipe_client(endpoint) {
             Ok(pipe) => return Ok(pipe),
@@ -1267,13 +1331,13 @@ impl ClientConnection {
         }
     }
 
-    /// Idempotent connection teardown: fail the pending call, clear the
-    /// lease, detach from the client slot, notify once. Lock order here is
-    /// pending -> lease -> slot -> handler slot, matching the reader path.
+    /// Idempotent connection teardown: fail the pending call, clear
+    /// the lease, detach from the client slot, notify once. Lock
+    /// order is pending -> lease -> slot -> handler slot. May run on
+    /// the reader or a call thread; the `failed` swap admits one.
     fn fail_connection(&self, pending_error: DaemonControlError) {
-        // Retire this connection's undrained keys first (scoped to its
-        // connection id, so a reconnect's keys survive even if this
-        // teardown runs late), before any caller observes the failure.
+        // Retire this connection's undrained keys first (scoped to
+        // its connection id, so a reconnect's keys survive).
         self.purge_queued_keys(None);
         if self.failed.swap(true, Ordering::SeqCst) {
             return;

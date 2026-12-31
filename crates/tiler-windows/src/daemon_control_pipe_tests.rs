@@ -49,6 +49,34 @@ fn recorded_scan(event: &RecordedKeyEventV1) -> u32 {
     }
 }
 
+/// A health reply withheld until the test opens the gate: the fake
+/// stuck peer for the client call-deadline regression.
+struct HealthGate {
+    open: Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+impl HealthGate {
+    fn new() -> Self {
+        Self {
+            open: Mutex::new(false),
+            cond: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait_open(&self) {
+        let mut open = self.open.lock().expect("gate lock");
+        while !*open {
+            open = self.cond.wait(open).expect("gate wait");
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().expect("gate lock") = true;
+        self.cond.notify_all();
+    }
+}
+
 struct TestHandler {
     calls: Mutex<Vec<String>>,
     begin_mode: Mutex<CapturePauseMode>,
@@ -59,6 +87,8 @@ struct TestHandler {
     capture_published_lease: Mutex<Option<NonZeroU64>>,
     capture_published_active: Mutex<Option<NonZeroU64>>,
     retained: Mutex<Option<Arc<DaemonControlConnection>>>,
+    health_gate: Mutex<Option<Arc<HealthGate>>>,
+    health_seen: AtomicUsize,
 }
 
 impl TestHandler {
@@ -73,7 +103,13 @@ impl TestHandler {
             capture_published_lease: Mutex::new(None),
             capture_published_active: Mutex::new(None),
             retained: Mutex::new(None),
+            health_gate: Mutex::new(None),
+            health_seen: AtomicUsize::new(0),
         }
+    }
+
+    fn install_health_gate(&self, gate: Arc<HealthGate>) {
+        *self.health_gate.lock().expect("health gate lock") = Some(gate);
     }
 
     fn record(&self, name: &str) {
@@ -96,9 +132,27 @@ impl DaemonControlPipeHandler for TestHandler {
         match request {
             ControlRequestV1::GetHealthSnapshot => {
                 self.record("health");
+                // The first health call on a gated handler stalls
+                // until released, so the client deadline (not the
+                // peer) decides the outcome; later calls answer.
+                let seen = self.health_seen.fetch_add(1, Ordering::SeqCst) + 1;
+                let gate = self.health_gate.lock().ok().and_then(|slot| slot.clone());
+                // Gated handlers answer distinguishably per call, so
+                // a reply can be attributed to the exact request that
+                // earned it; ungated handlers keep the original reply.
+                let daemon_version = match (&gate, seen) {
+                    (Some(_), 1) => "stuck-peer-first".to_owned(),
+                    (Some(_), _) => "after-reconnect".to_owned(),
+                    (None, _) => "test".to_owned(),
+                };
+                if seen == 1
+                    && let Some(gate) = &gate
+                {
+                    gate.wait_open();
+                }
                 Ok(ControlReplyV1::GetHealthSnapshot {
                     health: DaemonHealthSnapshot {
-                        daemon_version: "test".to_owned(),
+                        daemon_version,
                         active_log_level: ActiveLogLevel::Info,
                         active_host_preimages: 0,
                         compositor_version: None,
@@ -240,6 +294,166 @@ fn loopback_round_trip_and_begin_pid_binding() {
 
     client.close();
     server.join();
+}
+
+#[test]
+fn stuck_peer_call_times_out_and_late_reply_cannot_answer_next_call() {
+    let handler = Arc::new(TestHandler::new());
+    let gate = Arc::new(HealthGate::new());
+    handler.install_health_gate(gate.clone());
+    let (endpoint, server) = bind_test(handler.clone());
+
+    // Short call bound; calls run on a watchdog thread so a
+    // regression to an unbounded wait fails boundedly.
+    let client = Arc::new(
+        PipeDaemonControlClient::connect_at_timeouts(
+            &endpoint,
+            Duration::from_secs(5),
+            Duration::from_millis(150),
+        )
+        .expect("client ctor"),
+    );
+    let disconnects = Arc::new(AtomicUsize::new(0));
+    let disc_counter = disconnects.clone();
+    client.set_disconnect_handler(Some(Arc::new(move || {
+        disc_counter.fetch_add(1, Ordering::SeqCst);
+    })));
+    // On watchdog expiry, release the gate so a mutant unbounded
+    // call still returns (and fails the asserts) instead of hanging.
+    let gate_for_watchdog = gate.clone();
+    let health_bounded = move |client: Arc<PipeDaemonControlClient>| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(client.get_health_snapshot());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => result,
+            Err(_) => {
+                gate_for_watchdog.release();
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("health call must return after gate release")
+            }
+        }
+    };
+    let first = health_bounded(client.clone());
+    assert_eq!(first, Err(DaemonControlError::Transport));
+    // Synchronous teardown: the callback already fired on this call
+    // path, exactly once, before the failure was observed.
+    assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+
+    // Release the stuck handler: its late reply ("stuck-peer-first")
+    // now lands on the connection the timed-out call tore down.
+    gate.release();
+
+    // The next call reconnects and is answered by its own reply
+    // ("after-reconnect"), never by the late frame for request one.
+    let health = health_bounded(client.clone()).expect("next call reconnects");
+    assert_eq!(health.daemon_version, "after-reconnect");
+    assert_eq!(disconnects.load(Ordering::SeqCst), 1);
+    let health_calls = handler
+        .calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .filter(|call| call.as_str() == "health")
+        .count();
+    assert_eq!(health_calls, 2, "timed-out call is not silently retried");
+
+    client.close();
+    server.join();
+}
+
+#[test]
+fn blocked_write_hits_deadline_and_cancels() {
+    // Raw pipe pair with a peer that never reads: fill the client ->
+    // server buffer from a writer thread (mirrors the recorded-write
+    // fill pattern below), then prove a deadline-bounded write on
+    // the same handle cancels at its deadline instead of parking.
+    // Runs on a watchdog thread so a mutant ignoring the deadline
+    // fails boundedly rather than hanging the suite.
+    let endpoint = test_endpoint("write-deadline");
+    let security = PipeSecurity::owner_only().expect("pipe security");
+    let server_pipe =
+        Arc::new(create_server_instance(&endpoint, true, &security).expect("server instance"));
+    let stop = Arc::new(PipeStop::new().expect("stop"));
+    let client_pipe =
+        Arc::new(connect_with_timeout(&endpoint, Duration::from_secs(5)).expect("raw connect"));
+    let accept_pipe = server_pipe.clone();
+    let accept_stop = stop.clone();
+    let acceptor = std::thread::spawn(move || {
+        let _ = accept_pipe.connect(&accept_stop);
+    });
+    // Fill: chunked writes counted until the count stabilises with
+    // exactly one attempt outstanding, i.e. the writer is blocked
+    // inside that attempt on the full buffer (the same proof the
+    // recorded-write test below uses).
+    let successes = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let fill_pipe = client_pipe.clone();
+    let fill_stop = stop.clone();
+    let fill_counter = successes.clone();
+    let fill_attempts = attempts.clone();
+    let filler = std::thread::spawn(move || {
+        let chunk = [b'x'; 8 * 1024];
+        loop {
+            fill_attempts.fetch_add(1, Ordering::SeqCst);
+            match fill_pipe.write_all(&chunk, &fill_stop) {
+                Ok(PipeWrite::Done) => {
+                    fill_counter.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => return,
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let before = successes.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        let after = successes.load(Ordering::SeqCst);
+        if Instant::now() >= deadline {
+            stop.signal();
+            panic!("filler never blocked on the full pipe ({after} chunks)");
+        }
+        if before == after && after >= 16 && attempts.load(Ordering::SeqCst) == after + 1 {
+            break;
+        }
+    }
+    let started = Instant::now();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let write_pipe = client_pipe.clone();
+    let write_stop = stop.clone();
+    std::thread::spawn(move || {
+        let result = write_pipe.write_all_until_deadline(
+            b"x",
+            &[&*write_stop],
+            Instant::now() + Duration::from_millis(150),
+        );
+        let _ = done_tx.send(result);
+    });
+    // On watchdog expiry, signal stop so a mutant write still
+    // returns (respecting stop) instead of hanging the suite.
+    let bounded = match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(_) => {
+            stop.signal();
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("deadline write must return after stop")
+        }
+    };
+    stop.signal();
+    let _ = acceptor.join();
+    let _ = filler.join();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "blocked write outlived its deadline: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(bounded, Ok(PipeWrite::Stopped)),
+        "expected deadline Stopped, got {bounded:?}"
+    );
 }
 
 #[test]
