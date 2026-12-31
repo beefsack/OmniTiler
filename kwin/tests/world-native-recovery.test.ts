@@ -521,19 +521,35 @@ describe("world-native-recovery", () => {
         h.setFence({ watermark: "6", clock: "8" });
         note(h, "win-a", "fullscreen", true);
         assert.equal(h.bus.writeCount(), 1);
-        // Settings rotate before the ack: the ack proves nothing current.
-        h.setFence({ settingsRev: "2" });
+        // Generation rotates before the ack: the ack proves nothing current.
+        h.setFence({ generation: "gen-2" });
         assert.equal(answerFlushes(h.bus, true), 1);
         assert.equal(h.coord.isBlocked("win-a", "fullscreen", "gen-1"), true);
         assert.equal(h.coord.pendingCountForTest(), 1);
         // No retry: a fresh observation on current fences issues no new
         // attestation, and the single native attempt stands.
-        h.setFence({ settingsRev: "1", watermark: "7", clock: "9" });
+        h.setFence({ generation: "gen-1", watermark: "7", clock: "9" });
         note(h, "win-a", "fullscreen", true);
         assert.equal(h.bus.writeCount(), 1);
         assert.deepEqual(a.calls, ["set:fullScreen"]);
         assert.equal(h.coord.isBlocked("win-a", "fullscreen", "gen-1"), true);
         assert.equal(h.coord.pendingCountForTest(), 1);
+    });
+
+    it("settings revision advancing during outstanding ack still unblocks", () => {
+        const a = makeWin({ internalId: "win-a", fullScreen: false });
+        const h = setup([a]);
+        seedReady(h, [row("win-a", { fullscreen: true })]);
+        h.coord.restorePending(h.host);
+        h.setFence({ watermark: "6", clock: "8" });
+        note(h, "win-a", "fullscreen", true);
+        assert.equal(h.bus.writeCount(), 1);
+        // Settings rotate while the clear flush is outstanding: the ack
+        // still attests the cleared snapshot, so the lane must unblock.
+        h.setFence({ settingsRev: "2" });
+        assert.equal(answerFlushes(h.bus, true), 1);
+        assert.equal(h.coord.isBlocked("win-a", "fullscreen", "gen-1"), false);
+        assert.equal(h.coord.pendingCountForTest(), 0);
     });
 
     it("failed ack stays blocked with no retry", () => {

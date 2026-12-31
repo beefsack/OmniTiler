@@ -606,7 +606,6 @@ export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): Nativ
             log(`omnitiler:world:native-recovery-cleared slot=${slot} outcome=cleared`);
         }
         const frozenGen = seedGen;
-        const frozenSettings = live.settingsRev;
         const clearWm = fences.watermark;
         try {
             store.flush([], (ok) => {
@@ -615,8 +614,7 @@ export function createNativeRecoveryCoordinator(deps: NativeRecoveryDeps): Nativ
                 }
                 const current = readFences();
                 if (current === null || stopped || current.stopped ||
-                    current.generation !== frozenGen ||
-                    current.settingsRev !== frozenSettings) {
+                    current.generation !== frozenGen) {
                     return;
                 }
                 if (!isCanonicalU64(current.watermark) ||
