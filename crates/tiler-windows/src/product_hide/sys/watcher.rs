@@ -163,14 +163,14 @@ fn with_watcher_ready_cleanup<T>(
 
 pub fn stop_watcher(child: &mut std::process::Child, dir: &Path, owner_creation: &str) {
     let _ = child.kill();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(2000) {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => break,
-        }
-    }
+    // Block on the child's borrowed process handle instead of polling
+    // `try_wait`. The signaled state is persistent, so a watcher that
+    // already exited by the time we wait (or exited on its own) returns
+    // at once rather than missing the wakeup.
+    let _ = crate::ffi::wait_for_child_exit(child, 2000);
+    // Reap without blocking: `Some` after a signaled wait, `None`
+    // (still running) when the 2s wait timed out, as before.
+    let _ = child.try_wait();
     remove_watcher_ready_for_pid(dir, owner_creation, child.id());
 }
 

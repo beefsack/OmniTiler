@@ -6,6 +6,7 @@
 //! `native.rs` keeps its exact public errors.
 
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LocalFree};
@@ -178,6 +179,16 @@ impl Drop for OwnProcessHandle {
 fn wait_signaled(raw: HANDLE, timeout_ms: u32) -> bool {
     const WAIT_OBJECT_0: u32 = 0;
     unsafe { WaitForSingleObject(raw, timeout_ms) == WAIT_OBJECT_0 }
+}
+
+/// Wait up to `timeout_ms` for `child` to exit, on the child's own
+/// borrowed process handle. No PID lookup and no handle is opened,
+/// closed, or consumed here: the caller keeps ownership and reaps
+/// with `try_wait` afterwards. `true` only when the process signaled
+/// (a process that already exited signals immediately, so an exit
+/// before this wait is never missed).
+pub fn wait_for_child_exit(child: &std::process::Child, timeout_ms: u32) -> bool {
+    wait_signaled(child.as_handle().as_raw_handle(), timeout_ms)
 }
 
 impl OwnProcessHandle {

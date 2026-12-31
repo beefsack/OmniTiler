@@ -146,7 +146,7 @@ pub use process::{
     OwnOpenError, OwnProcessHandle, ProcError, ProcessHandle, creation_key_of, current_image_path,
     current_process_id, image_path_of, integrity_rid_current, integrity_rid_of, local_app_data_dir,
     open_own_lifecycle, open_process_query, process_liveness, session_of_pid, user_sid_current,
-    user_sid_of, windows_directory,
+    user_sid_of, wait_for_child_exit, windows_directory,
 };
 pub use pump::{
     MsgWaitOutcome, TimerMessage, drain_messages, drain_messages_bounded, msg_wait, msg_wait_raw,
