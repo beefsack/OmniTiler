@@ -5172,7 +5172,7 @@ mod native {
                         }
                         continue;
                     }
-                    if tracked.contains_key(&pid) {
+                    if tracked.remove(&pid).is_some() {
                         handle.terminate_app(pid);
                         border_store.invalidate_pid(pid);
                         terminated += 1;
