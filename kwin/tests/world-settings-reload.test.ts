@@ -498,6 +498,59 @@ describe("world settings reload", () => {
         h.handle.stop();
     });
 
+    it("flushes settings changed during a pending send at its correlated acceptance despite the in-flight capture", () => {
+        const h = makeHarness();
+        discover(h);
+        const settingsSends = () => h.calls.filter((c) => {
+            if (c.method !== "DiscoverWorld") return false;
+            try {
+                return (JSON.parse(c.payload) as Record<string, unknown>)["type"] === "settings";
+            } catch {
+                return false;
+            }
+        });
+        const fireConfig = (): void => {
+            for (const handler of [...h.configChanged.handlers]) {
+                handler();
+            }
+        };
+        // First change starts a settings send that stays pending.
+        h.settings.innerGap = 16;
+        fireConfig();
+        assert.equal(settingsSends().length, 2, "first change sends settings rev 2");
+        assert.equal(settingsValues(h)["gap"], 16);
+        const rev2 = settingsRev(h);
+        // A commandless capture goes in flight while that send is pending.
+        for (const handler of [...(h.signals.windowAdded as FakeSignal).handlers]) {
+            handler();
+        }
+        h.runTimers();
+        const capture = h.lastCall("DescribeWorld");
+        const captureBody = JSON.parse(capture.payload) as Record<string, unknown>;
+        assert.equal(captureBody["inlineCommands"], undefined, "capture is commandless");
+        // Second change during the pending send only queues the dirty retry.
+        h.settings.innerGap = 24;
+        fireConfig();
+        assert.equal(settingsSends().length, 2, "second change coalesces into the pending send");
+        // Settle the pending send first: its accept cannot dispatch past
+        // the in-flight capture, so the correlated acceptance itself
+        // flushes the queued dirty retry directly.
+        answerSettings(h);
+        assert.equal(settingsSends().length, 3, "correlated acceptance flushes the queued retry");
+        assert.equal(settingsValues(h)["gap"], 24, "second value is sent");
+        assert.notEqual(settingsRev(h), rev2, "changed content bumps the revision");
+        // The debounce armed by the second change fires during the flight
+        // and is eaten by the same fence: no duplicate flush.
+        h.runTimers();
+        assert.equal(settingsSends().length, 3, "eaten debounce sends nothing more");
+        // Settle the capture (transport loss): capture end must not send
+        // the settings again.
+        capture.callback(undefined);
+        h.runTimers();
+        assert.equal(settingsSends().length, 3, "capture end adds no settings send");
+        h.handle.stop();
+    });
+
     it("carries cursor-first fields through a revisioned configChanged reload and ack", () => {
         const h = makeHarness();
         discover(h);

@@ -3528,7 +3528,16 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                     log(`omnitiler:world:settings status=${token(parsed.status)} rev=${token(parsed.rev)} reason=${token(reason)}` +
                         (diag === "" ? "" : ` diagnostics=${token(diag)}`));
                     if (!stopped) {
-                        void dispatch(false);
+                        // Dispatch cannot flush coalesced settings during
+                        // a capture. Do it on acceptance instead, without
+                        // changing failed sends' next-event recovery.
+                        if (settingsDirty && state.inFlight !== null &&
+                            !discoverOutstanding && !sealResetRequired) {
+                            settingsDirty = false;
+                            void sendSettings("retry", true);
+                        } else {
+                            void dispatch(false);
+                        }
                     }
                 },
             );
