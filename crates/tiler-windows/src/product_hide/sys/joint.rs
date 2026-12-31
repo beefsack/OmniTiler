@@ -383,18 +383,25 @@ pub(crate) fn finish_reveal_guarded(
         crate::tiling_sys::trace::cost_span(crate::tiling_sys::trace::CostBucket::HideFinish);
     use super::ProductTeardown;
     let hwnd = claim.hwnd;
-    if let Some((held, pid)) = guard {
-        let _ = held;
-        if !held.is_alive() || !pid_current(hwnd, pid) {
-            return Err(err("uncertain: reveal post-pid changed"));
+    let back = match query_recovery(hwnd, owner) {
+        Ok(back) => back,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.starts_with("absent:") || msg.contains("sid/session mismatch") {
+                remove_product_note(store, owner, hwnd, ledger_ms)?;
+                return Ok(ProductTeardown::Retired);
+            }
+            return Err(err(format!("uncertain: reveal readback {e}")));
         }
+    };
+    if back.process != claim.process || back.nonce.as_deref() != Some(claim.tag.as_str()) {
+        remove_product_note(store, owner, hwnd, ledger_ms)?;
+        return Ok(ProductTeardown::Retired);
     }
-    let back =
-        query_recovery(hwnd, owner).map_err(|e| err(format!("uncertain: reveal readback {e}")))?;
-    if back.process != claim.process
-        || back.nonce.as_deref() != Some(claim.tag.as_str())
-        || !back.visible
-    {
+    if guard.is_some_and(|(held, pid)| !held.is_alive() || !pid_current(hwnd, pid)) {
+        return Err(err("uncertain: reveal post-pid changed"));
+    }
+    if !back.visible {
         return Err(err("uncertain: reveal readback mismatch (kept ledger)"));
     }
     remove_nonce_checked(hwnd, &claim.tag, &claim.process, owner)?;

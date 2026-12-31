@@ -218,18 +218,15 @@ fn reveal_claims_batch_with_deadline(
         }
     }
     // Finish per posted window, mirroring the single guarded finish:
-    // pid fence, exact visible readback, then nonce removal (which
-    // precedes the batched retirement commit below).
+    // exact recheck first (proven lifetime end retires even when
+    // the pid fence trips), then the fence gates the nonce removal
+    // (which precedes the batched retirement commit below).
     for slot in slots.iter_mut() {
         if !slot.finish {
             continue;
         }
         let claim = slot.claim.clone();
         let held = slot.held.as_ref().expect("finish slot holds its target");
-        if !held.is_alive() || !pid_current(slot.claim.hwnd, slot.pid) {
-            slot.outcome = Some(BatchRevealOutcome::Uncertain(claim));
-            continue;
-        }
         match recheck_exact(owner, &claim) {
             Err(_) => {
                 slot.outcome = Some(BatchRevealOutcome::Uncertain(claim));
@@ -239,7 +236,7 @@ fn reveal_claims_batch_with_deadline(
                 slot.retire = true;
             }
             Ok(Some(snap)) => {
-                if !snap.visible {
+                if !held.is_alive() || !pid_current(claim.hwnd, slot.pid) || !snap.visible {
                     slot.outcome = Some(BatchRevealOutcome::Uncertain(claim));
                     continue;
                 }

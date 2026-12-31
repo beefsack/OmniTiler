@@ -178,6 +178,10 @@ enum WaitAction {
     BumpAfter(Duration),
     Land(u64),
     Kill(u64),
+    /// Land the queued post but break the pid fence: the fake pid
+    /// changes while its process identity and nonce still match the
+    /// claim, so the finish recheck is `Some` with a failed fence.
+    Repid(u64, u32),
     LandAndCorrupt(u64, PathBuf),
 }
 
@@ -225,6 +229,12 @@ impl BatchVisibilityWaiter for ScriptedWaiter {
             }
             Some(WaitAction::Kill(hwnd)) => {
                 fake::with_mut(hwnd, |w| w.alive = false);
+                self.bump();
+                true
+            }
+            Some(WaitAction::Repid(hwnd, pid)) => {
+                fake::with_mut(hwnd, |w| w.pid = pid);
+                fake::land_queued_post(hwnd);
                 self.bump();
                 true
             }
@@ -1150,6 +1160,90 @@ fn reveal_batch_nonce_removed_before_failed_retirement_commit() {
         fake::with(10111, |w| w.nonce.clone()),
         Some(None),
         "nonce removal ran before the failing ledger commit"
+    );
+    assert_eq!(
+        clock.elapsed(),
+        Duration::ZERO,
+        "prompt wake blocks nothing"
+    );
+    cleanup(&dir);
+}
+
+/// Window disappears between the reveal post and the finish: the
+/// exact recheck proves lifetime end, so the outcome is `Retired`
+/// and the row is removed even though the pid fence trips.
+#[test]
+fn reveal_batch_disappears_between_post_and_finish_retires_row() {
+    let clock = FakeDeadline::new();
+    let owner = owner();
+    let c = claim(10161, 5261, false);
+    let dir = open_store("reveal-disappears", &owner, vec![c.clone()]);
+    let store = reopen(&dir);
+    register(10161, 5261, false, true, true);
+    let waiter = ScriptedWaiter::new(vec![WaitAction::Kill(10161)]);
+    let ctx = BatchRevealContext {
+        waiter: Some(&waiter),
+        ..Default::default()
+    };
+    let requests = vec![BatchRevealRequest {
+        claim: c,
+        minimized: false,
+    }];
+    let outcomes = reveal_claims_batch(&store, &owner, &requests, ctx);
+    assert!(
+        matches!(outcomes[0], BatchRevealOutcome::Retired(_)),
+        "proven lifetime end at finish retires: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        committed_rows(&store).is_empty(),
+        "dead row removed by the retirement commit"
+    );
+    assert_eq!(
+        clock.elapsed(),
+        Duration::ZERO,
+        "prompt kill wake blocks nothing"
+    );
+    cleanup(&dir);
+}
+
+/// Live window whose pid fence broke during settlement (identity
+/// and nonce still exact, now visible): the finish stays
+/// `Uncertain`, the row and nonce are kept, and no nonce removal
+/// runs before the fence verdict.
+#[test]
+fn reveal_batch_live_failed_fence_at_finish_stays_uncertain() {
+    let clock = FakeDeadline::new();
+    let owner = owner();
+    let c = claim(10162, 5262, false);
+    let dir = open_store("reveal-fence-fail", &owner, vec![c.clone()]);
+    let store = reopen(&dir);
+    register(10162, 5262, false, true, true);
+    let waiter = ScriptedWaiter::new(vec![WaitAction::Repid(10162, 9999)]);
+    let ctx = BatchRevealContext {
+        waiter: Some(&waiter),
+        ..Default::default()
+    };
+    let requests = vec![BatchRevealRequest {
+        claim: c,
+        minimized: false,
+    }];
+    let outcomes = reveal_claims_batch(&store, &owner, &requests, ctx);
+    assert!(
+        matches!(outcomes[0], BatchRevealOutcome::Uncertain(_)),
+        "live failed fence is genuine uncertain: {:?}",
+        outcomes[0]
+    );
+    assert!(outcomes[0].is_genuine_unresolved());
+    assert_eq!(
+        committed_rows(&store).len(),
+        1,
+        "row kept on a live failed fence"
+    );
+    assert_eq!(
+        fake::with(10162, |w| w.nonce.clone()),
+        Some(Some(tag(10162))),
+        "nonce untouched before the fence verdict"
     );
     assert_eq!(
         clock.elapsed(),
