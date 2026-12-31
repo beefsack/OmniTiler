@@ -459,9 +459,11 @@ and return rules in the same transaction. Otherwise require a fresh handshake.
 
 Under `primary-only`, the primary may change only if:
 
-- the old primary was removed, and the new one is the only display left or was
-  a secondary with a single workspace; or
-- the new primary was added, and the old one has a single workspace.
+- the old primary was removed, and the new one was a secondary with a single
+  workspace; or
+- the new primary was added, and the old one has a single workspace, not
+  counting an empty trailing spare that
+  [D5.2(i)](../decisions/workspaces.md#workspace-scope-vocabulary) removes.
 
 The physical workspace count and order must still match. Hold automatic
 workspace writes on that first capture, as for any other primary change.

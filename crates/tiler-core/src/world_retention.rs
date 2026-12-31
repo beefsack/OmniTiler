@@ -32,7 +32,7 @@ use crate::session::DomainKey;
 use crate::world_diagnostics::{DiagnosticKind, DiagnosticSink, diag_id, emit_refusal};
 use crate::world_engine::{WorldEngine, WorldState};
 use crate::world_report::{
-    AttemptOutcome, PresentationRowV4, StateProperty, TransferKind, WorldReportV4,
+    AttemptOutcome, PresentationRowV4, StateProperty, TilingMode, TransferKind, WorldReportV4,
 };
 use crate::world_settlement_state::AbovePolicy;
 use crate::world_state::StateBindingMeta;
@@ -149,9 +149,17 @@ pub(crate) struct RetainedSnapshot {
     /// (`None` for every other scope): proof requires the same proved
     /// primary before and after lock, except for the approved locked
     /// dock/undock transitions in `verify_proof` (old primary removed
-    /// with a static/sole successor, or an added primary over an
-    /// effectively single-workspace old primary).
+    /// and the new primary was a single-workspace static secondary,
+    /// or an added primary over a single-workspace old primary or a
+    /// clean `[used, spare]` old primary whose spare collapses on
+    /// demotion).
     pub(crate) primary_output: Option<OutputId>,
+    /// Frozen trailing-spare evidence per two-row ring (D5.2(i)):
+    /// the used/spare pair, whether the spare was positively clean at
+    /// freeze time (see `demoted_spare_clean`), and its tiling mode.
+    /// Only an added-primary proof whose old primary carries a clean
+    /// entry here may demote-collapse; anything else seals.
+    pub(crate) spares: BTreeMap<OutputId, RetainedSpare>,
     pub(crate) native_map: BTreeMap<(String, String), String>,
     /// Retained member homes from the world model. Pinned
     /// lifetimes keep any home they already have here; no home is
@@ -187,6 +195,39 @@ pub(crate) struct RetainedSnapshot {
     /// alone, and an unchanged surviving static member still admits
     /// `sticky: true` only for these.
     pub(crate) semantic_sticky: BTreeSet<WindowId>,
+}
+
+/// Frozen `[used, spare]` evidence for one output's two-row ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetainedSpare {
+    pub(crate) used: String,
+    pub(crate) spare: String,
+    pub(crate) clean: bool,
+    pub(crate) mode: Option<TilingMode>,
+}
+
+/// Freeze trailing-spare evidence over every two-row ring.
+fn freeze_spares(world: &WorldState) -> BTreeMap<OutputId, RetainedSpare> {
+    let mut spares = BTreeMap::new();
+    for (output, ring) in &world.workspace.mapping {
+        let [used, spare] = ring.as_slice() else {
+            continue;
+        };
+        let key = DomainKey {
+            output: OutputId(output.clone()),
+            workspace: crate::directional::WorkspaceId(spare.clone()),
+        };
+        spares.insert(
+            OutputId(output.clone()),
+            RetainedSpare {
+                used: used.clone(),
+                spare: spare.clone(),
+                clean: crate::world_native::demoted_spare_clean(world, output, used, spare),
+                mode: world.workspace.tiling.get(&key).copied(),
+            },
+        );
+    }
+    spares
 }
 
 /// Frozen proof slot installed by a successful resume. The snapshot is
@@ -455,6 +496,7 @@ fn capture_snapshot(
         orders,
         physical_order: physical,
         primary_output,
+        spares: freeze_spares(world),
         native_map,
         homes,
         sticky,
@@ -525,6 +567,7 @@ fn rebind_snapshot_to_world(snapshot: &mut RetainedSnapshot, world: &WorldState)
     let workspaces = snapshot_workspaces(world);
     let sticky = snapshot_sticky(world, &homes);
     let pinned = snapshot_pinned(world, &homes);
+    snapshot.spares = freeze_spares(world);
     snapshot.native_map = native_map;
     snapshot.homes = homes;
     snapshot.sticky = sticky;
@@ -1181,7 +1224,13 @@ impl WorldEngine {
     /// identity with no live anchor. A surviving non-primary output
     /// whose retained ring is not the single static workspace (a
     /// former primary) fails closed: output identity alone cannot
-    /// prove which logical workspace holds a window there.
+    /// prove which logical workspace holds a window there. The one
+    /// exception is a locked added-primary dock over a clean frozen
+    /// `[used, spare]` old primary (D5.2(i)): homes confined to the
+    /// used row plus the exact bound/unbound spare shape let the
+    /// same-transaction demotion collapse run before static
+    /// adoption, so the ring the proof admits is the singleton the
+    /// adoption sees.
     ///
     /// Locked dock/undock: the display set may change with at least
     /// one survivor, and the primary may change only under the
@@ -1274,19 +1323,24 @@ impl WorldEngine {
         // Approved primary transitions only (primary-only): the same
         // proved primary, or (old primary removed and the new one
         // was a single-workspace secondary), or (new primary added
-        // and the old one has a single workspace). An unproved
-        // primary always fails closed.
+        // and the old one has a single workspace or a clean
+        // `[used, spare]` ring). An unproved primary always fails
+        // closed.
+        let mut spare_collapses = false;
         let proved_primary: Option<OutputId> = if primary_only {
             let proved = proved_primary_output(caps, report).ok_or("primary-mismatch")?;
             let old = snapshot.primary_output.as_ref().ok_or("primary-mismatch")?;
             // Only an actual primary change needs the singleton
             // question, and only on the added-primary leg: the old
             // primary's retained native order holds exactly one
-            // row bound to exactly one retained domain (no trailing
-            // spare - a demoted static secondary cannot rebind its
-            // proxy spelling from a multi-row ring once the new
-            // primary switches, so a spare falls back to a fresh
-            // session), and every homed window sits on that domain.
+            // row bound to exactly one retained domain, every homed
+            // window sits on that domain, or the old primary carries
+            // frozen clean `[used, spare]` evidence (D5.2(i)) whose
+            // spare collapses on demotion in the same transaction:
+            // under a dynamic roster exactly two bound native rows
+            // matching the logicals by ordinal, otherwise one bound
+            // row plus the unbound spare, with homes confined to the
+            // used row and the spare at the configured default mode.
             // Snapshot capture already refuses bindings naming
             // natives outside the verified orders, so under a
             // one-row order the exact `(old, native)` binding lookup
@@ -1323,16 +1377,68 @@ impl WorldEngine {
                                     .filter(|home| &home.output == old)
                                     .all(|home| &home.workspace.0 == logical)
                         });
-                if !((old_removed && new_was_static) || old_singleton) {
+                spare_collapses = new_added
+                    && snapshot.spares.get(old).is_some_and(|evidence| {
+                        let default_mode = if self.connection.default_tiled() {
+                            TilingMode::Tiled
+                        } else {
+                            TilingMode::Floating
+                        };
+                        let ring: Vec<&str> = snapshot
+                            .workspaces
+                            .iter()
+                            .filter(|domain| &domain.output == old)
+                            .map(|domain| domain.workspace.0.as_str())
+                            .collect();
+                        let binding_shape = match snapshot.orders.get(old).map(Vec::as_slice) {
+                            Some([used_native]) => {
+                                snapshot
+                                    .native_map
+                                    .get(&(old.0.clone(), used_native.clone()))
+                                    .is_some_and(|logical| logical == &evidence.used)
+                                    && !snapshot.native_map.iter().any(|((out, _), logical)| {
+                                        out == &old.0 && logical == &evidence.spare
+                                    })
+                            }
+                            Some([used_native, spare_native]) => {
+                                snapshot
+                                    .native_map
+                                    .get(&(old.0.clone(), used_native.clone()))
+                                    .is_some_and(|logical| logical == &evidence.used)
+                                    && snapshot
+                                        .native_map
+                                        .get(&(old.0.clone(), spare_native.clone()))
+                                        .is_some_and(|logical| logical == &evidence.spare)
+                            }
+                            _ => false,
+                        };
+                        evidence.clean
+                            && evidence.mode.is_none_or(|mode| mode == default_mode)
+                            && ring.len() == 2
+                            && ring[0] == evidence.used
+                            && ring[1] == evidence.spare
+                            && snapshot
+                                .homes
+                                .values()
+                                .filter(|home| &home.output == old)
+                                .all(|home| home.workspace.0 == evidence.used)
+                            && binding_shape
+                    });
+                if !((old_removed && new_was_static) || old_singleton || spare_collapses) {
                     return Err("primary-mismatch");
                 }
             }
             // Every surviving non-primary output must be a proved
             // single-workspace static secondary: a multi-workspace
-            // ring there (including a demoted former primary) can
-            // never prove by output identity and fails closed here.
+            // ring there can never prove by output identity and
+            // fails closed here, except the demoted old primary
+            // whose clean spare collapses in this same transaction
+            // (verified above) before static adoption runs.
             for output in &surviving {
-                if *output != &proved && ring_len(output) != 1 {
+                if *output != &proved
+                    && ring_len(output) != 1
+                    && !(*output == old && spare_collapses)
+                {
                     return Err("static-secondary-ring");
                 }
             }
@@ -1384,10 +1490,12 @@ impl WorldEngine {
             if primary_only && !new_mutable(output) {
                 // Static destination (surviving or newly added): its
                 // fresh order is the primary's active-workspace proxy
-                // projection, never roster identity, so only the
+                // projection (a singleton naming the primary's shown
+                // native row), never roster identity, so only the
                 // static shape itself is checked - more than one
                 // distinct native row contradicts a single static
-                // workspace.
+                // workspace, including a demoted old primary whose
+                // clean spare collapses in this transaction.
                 if fresh.len() > 1 {
                     return Err(if snapshot.orders.contains_key(*output) {
                         "static-secondary-roster"

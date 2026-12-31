@@ -187,6 +187,13 @@ impl WorldLayout {
             .flat_map(|domain| domain.minimized_slots.keys())
     }
 
+    /// Whether one domain retains any intentional-float geometry.
+    #[must_use]
+    pub(crate) fn has_retained_float_geometry(&self, key: &DomainKey) -> bool {
+        self.domain(key)
+            .is_some_and(|domain| !domain.retained_float_geometry.is_empty())
+    }
+
     /// Retained tiled counts for one domain.
     #[must_use]
     pub(crate) fn tiled_count(&self, key: &DomainKey) -> usize {

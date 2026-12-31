@@ -1,9 +1,201 @@
 use crate::world_transaction::WorldTransaction;
 use std::collections::BTreeSet;
 
-use crate::directional::OutputId;
+use crate::directional::{OutputId, WorkspaceId};
+use crate::session::DomainKey;
+use crate::world_engine::WorldState;
+use crate::world_state::{ClearProvenance, StateBindingMeta};
 
 use super::shared_order_conflict;
+
+/// Positive cleanliness evidence for a demoted primary's trailing
+/// spare `[used, spare]` (D5.2(i)): the used row is the shown view,
+/// the spare has no homes, no prepared homes, no pending focus,
+/// creation, selection, transfer (member predecessors included),
+/// send or state work, no gesture or displacement, and no
+/// saved layout content (suppressed exceptions and retained float
+/// geometry included). Tiling mode is deliberately excluded:
+/// callers compare the frozen/live mode against the current
+/// default themselves, which subsumes any floating-scope marker.
+/// History entries naming the spare are not a fence; the collapse
+/// drops them. Unhomed held windows are not a fence either: with
+/// no core home they can lose nothing when the spare row drops.
+pub(crate) fn demoted_spare_clean(
+    world: &WorldState,
+    output: &str,
+    used: &str,
+    spare: &str,
+) -> bool {
+    let key = DomainKey {
+        output: OutputId(output.to_owned()),
+        workspace: WorkspaceId(spare.to_owned()),
+    };
+    if world.workspace.views.get(output).map(String::as_str) != Some(used) {
+        return false;
+    }
+    if world
+        .workspace
+        .members
+        .keys()
+        .any(|window| world.workspace.core_homing(window) == Some(key.clone()))
+    {
+        return false;
+    }
+    if world
+        .intent
+        .prepared_homes
+        .values()
+        .any(|home| home == &key)
+    {
+        return false;
+    }
+    if world
+        .focus
+        .pending_focus
+        .as_ref()
+        .is_some_and(|pending| pending.output.0 == output && pending.workspace == spare)
+    {
+        return false;
+    }
+    let layout = &world.layout;
+    if layout.tiled_count(&key) > 0
+        || layout.exception_count(&key) > 0
+        || layout.suppressed_exception_windows(&key).next().is_some()
+        || layout.has_retained_float_geometry(&key)
+        || layout.minimized_count(&key) > 0
+    {
+        return false;
+    }
+    // No `hold_reasons` fence: holds are recomputed only after
+    // converge_logical_pre (world_run_v4.rs), so at collapse time
+    // this map holds the preceding capture's holds. Every state a
+    // previous hold can name (unreadable/held homed window,
+    // incomplete-inventory migration, sweep failure, gesture
+    // barrier) is already fenced above or by fresh evidence.
+    if world
+        .gesture
+        .retained
+        .as_ref()
+        .is_some_and(|gesture| gesture.home == key)
+    {
+        return false;
+    }
+    // Scan every displaced entry, not only the one keyed by this
+    // output: an origin's units hosted on this output carry the
+    // spare in workspaces/owned/active_view under the origin key.
+    if world.workspace.displaced.values().any(|entry| {
+        entry.workspaces.iter().any(|id| id == spare)
+            || entry.owned.iter().any(|id| id == spare)
+            || entry.active_view.as_deref() == Some(spare)
+    }) {
+        return false;
+    }
+    let settlement = &world.settlement;
+    if settlement
+        .above_policy
+        .values()
+        .any(|policy| policy.home == key)
+    {
+        return false;
+    }
+    if settlement
+        .retained_creations
+        .iter()
+        .any(|creation| creation.target_output.0 == output && creation.logical_workspace == spare)
+        || settlement
+            .pending_source_releases
+            .iter()
+            .any(|(out, workspace)| out == output && workspace == spare)
+    {
+        return false;
+    }
+    if settlement.retained.iter().any(|transfer| {
+        (transfer.source_output.0 == output && transfer.source_workspace == spare)
+            || (transfer.target.target_output.0 == output
+                && transfer.target.target_workspace == spare)
+            || (transfer.source_output.0 == output
+                && transfer.migration_refill.as_deref() == Some(spare))
+            || transfer.member_predecessors.iter().any(|(target, _)| {
+                target.target_output.0 == output && target.target_workspace == spare
+            })
+    }) {
+        return false;
+    }
+    if settlement
+        .retained_floats
+        .iter()
+        .any(|float| float.output.0 == output && float.workspace == spare)
+    {
+        return false;
+    }
+    if settlement
+        .retained_states
+        .values()
+        .any(|binding| match &binding.meta {
+            StateBindingMeta::Sticky(meta) => meta.home == key || meta.dest == key,
+            StateBindingMeta::Fullscreen(meta) => meta.home == key,
+            StateBindingMeta::Maximize(meta) => meta.home == key,
+            StateBindingMeta::Above(meta) => meta.home == key,
+            StateBindingMeta::Clear(ClearProvenance::Directional(meta)) => {
+                meta.home == key
+                    || (meta.home.output.0 == output && meta.view.as_deref() == Some(spare))
+            }
+            StateBindingMeta::Clear(ClearProvenance::Born(meta)) => meta.home == key,
+            StateBindingMeta::Unattributed => false,
+        })
+    {
+        return false;
+    }
+    if settlement.retained_selection.values().any(|selection| {
+        selection.home == key
+            || selection.selected.contains(&key)
+            || selection
+                .switch_members
+                .iter()
+                .any(|member| member.home == key)
+            || selection
+                .view_targets
+                .values()
+                .any(|target| target.home == key)
+            || selection.members.iter().any(|member| member.home == key)
+    }) {
+        return false;
+    }
+    // `selection_scopes` is settled per-output policy that outlives
+    // its grant, not pending selection work: a scope naming the
+    // spare no longer fences the collapse. Likewise `last_views`
+    // and `switch_settled` are historical records of what was
+    // shown/settled, not pending work; the logical-view fence
+    // above (view must be the used row) is the shown evidence.
+    if settlement
+        .selection_targets
+        .values()
+        .chain(settlement.level_targets.values())
+        .any(|target| target.home == key)
+    {
+        return false;
+    }
+    let out_id = OutputId(output.to_owned());
+    if settlement
+        .view_predecessors
+        .get(&out_id)
+        .is_some_and(|entries| entries.iter().any(|entry| entry.target_workspace == spare))
+        || settlement
+            .view_follows
+            .get(&out_id)
+            .is_some_and(|follow| follow.target_workspace == spare)
+    {
+        return false;
+    }
+    if settlement
+        .retired_natives
+        .iter()
+        .any(|((retired_out, _), logical)| retired_out == output && logical == spare)
+    {
+        return false;
+    }
+    true
+}
 
 impl WorldTransaction<'_> {
     /// Adopt native bindings before ring/view settlement.
@@ -155,6 +347,11 @@ impl WorldTransaction<'_> {
             self.carry_return_bindings();
             for output in &live {
                 if self.primary_only_static_output(output) {
+                    // Demotion collapse (D5.2(i)) runs before static
+                    // adoption: dropping the clean trailing spare first
+                    // lets adoption rebind the singleton even when the
+                    // new primary already shows the spare's native row.
+                    self.collapse_demoted_primary_spare(output);
                     self.adopt_static_secondary_output(output);
                 } else {
                     self.adopt_native_output(output);
@@ -579,6 +776,102 @@ impl WorldTransaction<'_> {
                 .native_map
                 .remove(&(output.0.clone(), native));
         }
+    }
+
+    /// Drop a demoted primary's clean trailing spare (D5.2(i)): when
+    /// a former primary is now a static secondary whose ring is
+    /// exactly `[used, spare]` and the spare is positively clean
+    /// (see [`demoted_spare_clean`], default tiling mode only, used
+    /// bound exactly once, spare unbound or bound exactly once to a
+    /// distinct native row), pop the spare row, its tiling
+    /// entry, its binding on this output and history entries naming
+    /// it. Emits no native writes and records no retirement: under a
+    /// dynamic roster the spare's native row now belongs to the new
+    /// primary. Any other shape is kept verbatim.
+    fn collapse_demoted_primary_spare(&mut self, output: &str) {
+        // Proved-authority constraint, stateless: collapse fires
+        // on any valid static secondary whenever the incoming
+        // capture proves a primary elsewhere. No proved primary
+        // (None authority, held designation, ambiguity) means no
+        // collapse on this capture; a later proved capture retries,
+        // so authority gaps, held-then-valid returns, pending work
+        // that then settles, and stale holds only delay the
+        // collapse instead of missing it for good. A static
+        // secondary's ring is a single logical row in production,
+        // so an exact clean [used, spare] ring here is a demoted
+        // primary's leftover, never a legitimate static shape.
+        let Some(primary) = Self::primary_only_authority_in(&self.world.staged) else {
+            return;
+        };
+        if primary.0 == output {
+            return;
+        }
+        let Some([used, spare]) = self.world.workspace.mapping.get(output).map(Vec::as_slice)
+        else {
+            return;
+        };
+        let (used, spare) = (used.clone(), spare.clone());
+        if used == spare {
+            return;
+        }
+        let default_mode = if self.connection.default_tiled() {
+            crate::world_report::TilingMode::Tiled
+        } else {
+            crate::world_report::TilingMode::Floating
+        };
+        let key = DomainKey {
+            output: OutputId(output.to_owned()),
+            workspace: WorkspaceId(spare.clone()),
+        };
+        if !self
+            .world
+            .workspace
+            .tiling
+            .get(&key)
+            .is_none_or(|mode| *mode == default_mode)
+        {
+            return;
+        }
+        if !demoted_spare_clean(self.world, output, &used, &spare) {
+            return;
+        }
+        let bound_native = |logical: &str| -> Vec<String> {
+            self.world
+                .settlement
+                .native_map
+                .iter()
+                .filter(|((out, _), bound)| out == output && bound.as_str() == logical)
+                .map(|((_, native), _)| native.clone())
+                .collect()
+        };
+        let used_bound = bound_native(&used);
+        if used_bound.len() != 1 {
+            return;
+        }
+        let spare_bound = bound_native(&spare);
+        // The spare is either unbound (its creation never
+        // materialised) or bound exactly once to a distinct native
+        // row; that row belongs to the new primary after demotion.
+        let spare_native = match spare_bound.as_slice() {
+            [] => None,
+            [spare_native] if spare_native != &used_bound[0] => Some(spare_native.clone()),
+            _ => return,
+        };
+        if let Some(ring) = self.world.workspace.mapping.get_mut(output) {
+            ring.pop();
+        }
+        self.world.workspace.tiling.remove(&key);
+        self.world.focus.last_active_window.remove(&key);
+        if let Some(native) = spare_native {
+            self.world
+                .settlement
+                .native_map
+                .remove(&(output.to_owned(), native));
+        }
+        self.world
+            .workspace
+            .history
+            .drop_output_workspace(output, &spare);
     }
 
     /// Adopt a complete singleton native order onto the static output's

@@ -7,6 +7,8 @@
 //! receipts from native evidence for the existing homing/settlement path.
 //! No behavior change when `host_owned_workspace_domains` is off.
 
+pub(crate) use convergence::demoted_spare_clean;
+
 mod convergence;
 mod creation;
 mod lookup;

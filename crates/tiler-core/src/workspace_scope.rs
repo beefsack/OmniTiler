@@ -730,6 +730,26 @@ impl ScopeHistory {
         self.baseline.insert(output.to_owned(), current.to_owned());
     }
 
+    /// Drop only this output's history entries naming `leaving` (a
+    /// demoted primary's collapsed trailing spare): previous, logical
+    /// previous and baseline entries naming it clear, every other
+    /// entry (including ones naming surviving rows) is untouched.
+    pub fn drop_output_workspace(&mut self, output: &str, leaving: &str) {
+        if self.previous.get(output).is_some_and(|id| id == leaving) {
+            self.previous.remove(output);
+        }
+        if self
+            .logical_previous
+            .get(output)
+            .is_some_and(|id| id == leaving)
+        {
+            self.logical_previous.remove(output);
+        }
+        if self.baseline.get(output).is_some_and(|id| id == leaving) {
+            self.baseline.remove(output);
+        }
+    }
+
     /// Discard one output's history (disconnect handling), both pairs:
     /// observed previous/baseline and logical previous. The one shared
     /// pair is untouched: a surviving sibling keeps the shared history.

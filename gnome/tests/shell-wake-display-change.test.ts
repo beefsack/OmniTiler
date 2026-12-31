@@ -44,34 +44,39 @@ interface Boot {
     readonly gen1: string;
 }
 
-async function boot(): Promise<Boot> {
+async function boot(options: { dynamic?: boolean; hdmiOnly?: boolean } = {}): Promise<Boot> {
+    const hdmiOnly = options.hdmiOnly === true;
     gjsFake.reset();
     __resetMain();
     gjsFake.settings = shortcutSettings();
     gjsFake.mutterBooleans.set("workspaces-only-on-primary", true);
-    gjsFake.mutterBooleans.set("dynamic-workspaces", false);
-    const primary = { value: 1 };
-    const scales = [1, 1.5];
+    gjsFake.mutterBooleans.set("dynamic-workspaces", options.dynamic === true);
+    const primary = { value: hdmiOnly ? 0 : 1 };
+    const scales = hdmiOnly ? [1.5] : [1, 1.5];
     const oor: string[] = [];
     const manager = new FakeManager(2);
     const ws0 = manager.workspaces[0] as InstanceType<typeof FakeManager>["workspaces"][number];
-    ws0.workAreas.set(0, DP_WORK);
-    ws0.workAreas.set(1, HDMI_WORK);
+    if (hdmiOnly) {
+        ws0.workAreas.set(0, HDMI_WORK);
+    } else {
+        ws0.workAreas.set(0, DP_WORK);
+        ws0.workAreas.set(1, HDMI_WORK);
+    }
     const winA = new FakeWindow(401, "App", { x: 1300, y: 20, width: 200, height: 200 }, ws0);
     const winB = new FakeWindow(402, "App", { x: 1600, y: 20, width: 200, height: 200 }, ws0);
     const winC = new FakeWindow(403, "App", { x: 100, y: 20, width: 200, height: 200 }, ws0);
     winC.onAllWorkspaces = true; // pinned survivor
     winC.alwaysOnAll = true; // proved sticky even on the secondary (observe.ts nativeStickyOf)
-    winA.monitor = 1;
-    winB.monitor = 1;
+    winA.monitor = hdmiOnly ? 0 : 1;
+    winB.monitor = hdmiOnly ? 0 : 1;
     winC.monitor = 0;
     // Independent tiled pair with winA for split-ratio proof,
     // untouched by winB's float designation.
     const winE = new FakeWindow(404, "App", { x: 1850, y: 20, width: 200, height: 200 }, ws0);
-    winE.monitor = 1;
+    winE.monitor = hdmiOnly ? 0 : 1;
     const display = new FakeDisplay(manager, [winA, winB, winC, winE], winA);
-    display.monitorGeometries = [DP_RECT, HDMI_RECT];
-    layoutManager.monitors = [{}, {}];
+    display.monitorGeometries = hdmiOnly ? [HDMI_ALONE_RECT] : [DP_RECT, HDMI_RECT];
+    layoutManager.monitors = hdmiOnly ? [{}] : [{}, {}];
     const origGeometry = display.get_monitor_geometry.bind(display);
     display.get_monitor_geometry = (m: number) => {
         if (m < 0 || m >= display.get_n_monitors()) oor.push(`geometry:${m}`);
@@ -95,14 +100,18 @@ async function boot(): Promise<Boot> {
         };
     }
     const scope = installFakeGlobal(display, manager);
-    setMonitorConnectorIndex("DP-1", 0);
-    setMonitorConnectorIndex("HDMI-1", 1);
+    if (hdmiOnly) {
+        setMonitorConnectorIndex("HDMI-1", 0);
+    } else {
+        setMonitorConnectorIndex("DP-1", 0);
+        setMonitorConnectorIndex("HDMI-1", 1);
+    }
     const ext = new OmnitilerExtension();
     const transport = BrokerEvalTransport.start({ gnome: true });
     const replies: BrokerReplyRecord[] = [];
     __appearPlanner(":1.42");
     ext.enable();
-    completeDisplayConfig(BOTH_ROWS);
+    completeDisplayConfig(hdmiOnly ? HDMI_ONLY_ROWS : BOTH_ROWS);
     await drainPlannerToBroker(transport, replies);
     const first = lastCaptureReply(replies);
     assert.equal(first["ready"], true, `boot capture not ready: ${JSON.stringify(first).slice(0, 400)}`);
@@ -130,6 +139,19 @@ function lastReportedSticky(seq: number): unknown {
 function wsMode(reply: Record<string, unknown>, out: string): string | undefined {
     const rows = reply["workspaces"] as Array<Record<string, unknown>> | undefined;
     return rows?.find((row) => row["out"] === out)?.["mode"] as string | undefined;
+}
+
+function rowsFor(reply: Record<string, unknown>, out: string): Array<Record<string, unknown>> {
+    const rows = reply["workspaces"] as Array<Record<string, unknown>> | undefined;
+    assert.ok(Array.isArray(rows), `capture reply carries no workspaces: ${JSON.stringify(reply).slice(0, 400)}`);
+    return rows.filter((row) => row["out"] === out);
+}
+
+function windowHome(reply: Record<string, unknown>, seq: number): { out: unknown; ws: unknown } {
+    const windows = reply["windows"] as Array<Record<string, unknown>> | undefined;
+    const row = windows?.find((w) => w["win"] === String(seq));
+    assert.ok(row !== undefined, `window ${seq} absent from reply windows: ${JSON.stringify(reply).slice(0, 800)}`);
+    return { out: row["out"], ws: row["ws"] };
 }
 
 // Baseline state whose retention the wake cases assert: winB
@@ -685,6 +707,131 @@ describe("monitor change around actual lock disable/enable", () => {
             assertRetained(b, returned, floatFrame, modeBefore, "locked undock and return", { ratioAE, expectedGen: resumedGen });
             const returnedRows = returned["workspaces"] as Array<Record<string, unknown>>;
             assert.equal(returnedRows.find((row) => row["out"] === "o-DP-1")?.["id"], secondaryId, "secondary workspace did not return");
+        } finally {
+            __setSessionLocked(false);
+            b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
+        }
+    });
+
+    // D5.2(i) dock-add leg under nativeDynamicRoster: HDMI is
+    // the only display (and primary) at lock, with one used
+    // workspace plus a bound empty trailing spare. DP docks
+    // during the lock as the new primary. The first-capture
+    // proof must retain the generation and every window home,
+    // drop only the old primary's spare, and hold automatic
+    // workspace writes for that one capture.
+    it("lock dock-add under dynamic roster: new primary docks, old primary spare drops, homes retained, first capture writes nothing", async () => {
+        const b = await boot({ dynamic: true, hdmiOnly: true });
+        try {
+            const pre = lastCaptureReply(b.replies);
+            const hdmiPre = rowsFor(pre, "o-HDMI-1").sort((x, y) => Number(x["order"] ?? 0) - Number(y["order"] ?? 0));
+            assert.equal(hdmiPre.length, 2, `pre-lock dynamic HDMI ring is not [used, spare]: ${JSON.stringify(hdmiPre)}`);
+            assert.equal(hdmiPre[1]?.["trailing"], true, `pre-lock second HDMI row is not the trailing spare: ${JSON.stringify(hdmiPre)}`);
+            const usedId = hdmiPre[0]?.["id"];
+            assert.ok(typeof usedId === "string" && usedId !== "", "pre-lock used HDMI workspace id missing");
+            const seqs = [b.winA.stableSequence, b.winB.stableSequence, b.winC.stableSequence, b.winE.stableSequence];
+            const homesPre = seqs.map((seq) => windowHome(pre, seq));
+            for (const home of homesPre) {
+                assert.equal(home.out, "o-HDMI-1", `pre-lock window not homed on HDMI: ${JSON.stringify(homesPre)}`);
+            }
+
+            await lockDisable(b);
+
+            // Dock DP during the lock as the new primary;
+            // HDMI stays connected as the demoted output.
+            const ws0 = b.manager.workspaces[0] as InstanceType<typeof FakeManager>["workspaces"][number];
+            const ws1 = b.manager.workspaces[1] as InstanceType<typeof FakeManager>["workspaces"][number];
+            b.display.monitorGeometries = [HDMI_RECT, DP_RECT];
+            b.primary.value = 1;
+            b.scales.splice(0, b.scales.length, 1.5, 1);
+            ws0.workAreas.set(0, HDMI_WORK);
+            ws0.workAreas.set(1, DP_WORK);
+            ws1.workAreas.set(0, HDMI_WORK);
+            ws1.workAreas.set(1, DP_WORK);
+            // The new primary is already showing its trailing
+            // spare (ws1) when the unlock proof is captured.
+            // Under workspaces-only-on-primary every window on
+            // the demoted HDMI display now reads on-all-workspaces
+            // (Mutter re-evaluates on monitor change), so its home
+            // read tracks the active ws1; only winC's user pin
+            // (alwaysOnAll from boot) remains a proved sticky.
+            b.manager.activeIndex = 1;
+            for (const win of [b.winA, b.winB, b.winC, b.winE]) {
+                win.onAllWorkspaces = true;
+            }
+            layoutManager.monitors = [{}, {}];
+            setMonitorConnectorIndex("HDMI-1", 0);
+            setMonitorConnectorIndex("DP-1", 1);
+
+            const appendsBefore = b.manager.appendCalls.length;
+            const removesBefore = b.manager.removeCalls.length;
+            const rosterBefore = b.manager.get_n_workspaces();
+            const start = await unlockEnable(b, BOTH_ROWS);
+            const grant = resumeGrant(b, start);
+            const resumedGen = grant?.["gen"];
+            assert.ok(typeof resumedGen === "string" && resumedGen !== "", "dock-add unlock did not grant resume");
+            assert.equal(segmentHandshakeCount(b, start), 0, "dock-add proof forced a fresh handshake");
+            const proof = b.replies.slice(start).find((r) => r.method === "DescribeWorld" && r.reply["gen"] === resumedGen)?.reply;
+            assert.ok(proof !== undefined, "no first-capture proof reply on the resumed generation");
+            assert.equal(proof["ready"], true, `dock-add proof capture not ready: ${JSON.stringify(proof).slice(0, 800)}`);
+
+            // Spare loss on the old primary only: HDMI keeps
+            // exactly its used row. The newly docked primary
+            // is not stripped: it arrives with its own ring
+            // ([used, trailing spare]) bound to the existing
+            // host roster, which needs no creation write.
+            assert.deepEqual(rowsFor(proof, "o-HDMI-1").map((row) => row["id"]), [usedId],
+                `old primary ring after proof is not [used]: ${JSON.stringify(rowsFor(proof, "o-HDMI-1"))}`);
+            const dpPost = rowsFor(proof, "o-DP-1");
+            assert.equal(dpPost.length, 2, `new primary ring after proof is not [used, spare]: ${JSON.stringify(dpPost)}`);
+            assert.equal(dpPost[1]?.["trailing"], true, `new primary second row is not its trailing spare: ${JSON.stringify(dpPost)}`);
+            assert.notEqual(dpPost[0]?.["id"], usedId, "new primary used row reused the old primary workspace id");
+            // Precondition for the birth leg below: the new
+            // primary's shown view is its trailing spare row.
+            const dpSpare = dpPost.find((row) => row["trailing"] === true);
+            assert.ok(dpSpare !== undefined, `new primary has no trailing spare row: ${JSON.stringify(dpPost)}`);
+            const dpView = (proof["outputs"] as Array<Record<string, unknown>> | undefined)?.find((row) => row["out"] === "o-DP-1")?.["view"];
+            assert.equal(dpView, dpSpare?.["id"], `new primary view is not its trailing spare: view=${String(dpView)} rows=${JSON.stringify(dpPost)}`);
+
+            // Retained homes: every window keeps its pre-lock
+            // output and workspace identity.
+            seqs.forEach((seq, i) => {
+                assert.deepEqual(windowHome(proof, seq), homesPre[i], `window ${seq} home moved across dock-add proof`);
+            });
+
+            // One-capture workspace write hold on the proof
+            // reply, and no host roster mutation during unlock.
+            assert.deepEqual(proof["nativeCreations"], [], `first capture issued workspace creations: ${JSON.stringify(proof["nativeCreations"])}`);
+            assert.equal(b.manager.appendCalls.length, appendsBefore, "unlock appended a native workspace during the hold");
+            assert.equal(b.manager.removeCalls.length, removesBefore, "unlock removed a native workspace during the hold");
+            assert.equal(b.manager.get_n_workspaces(), rosterBefore, "native roster changed during the hold");
+            assert.deepEqual(b.oor, []);
+
+            // Birth on the demoted display while the primary
+            // stays on its spare: a newcomer there reports the
+            // active native workspace (ws1) with monitor 0. It
+            // must home to the demoted display's used logical
+            // and tile there with a positive allocation.
+            const winNew = new FakeWindow(405, "App", { x: 1700, y: 20, width: 200, height: 200 }, ws1 as InstanceType<typeof FakeManager>["workspaces"][number]);
+            winNew.monitor = 0;
+            winNew.onAllWorkspaces = true; // born on the secondary: on-all by policy, not user-pinned
+            b.display.addWindow(winNew);
+            b.display.fire("window-created", b.display as never, winNew as never);
+            await flushMicrotasks();
+            await drainPlannerToBroker(b.transport, b.replies);
+            const bornReply = lastCaptureReply(b.replies);
+            assert.equal(bornReply["ready"], true, `birth capture not ready: ${JSON.stringify(bornReply).slice(0, 800)}`);
+            assert.deepEqual(windowHome(bornReply, 405), { out: "o-HDMI-1", ws: usedId },
+                `newborn on demoted display not homed to its used logical: ${JSON.stringify(bornReply["windows"])}`);
+            const bornRow = (bornReply["windows"] as Array<Record<string, unknown>>).find((w) => w["win"] === "405");
+            assert.ok(bornRow !== undefined, "newborn absent from birth reply");
+            assert.equal(bornRow["floating"], false, `newborn is floating: ${JSON.stringify(bornRow)}`);
+            const alloc = bornRow["alloc"] as [number, number, number, number] | null;
+            assert.ok(alloc !== null && alloc[2] > 0 && alloc[3] > 0,
+                `newborn allocation not positive: ${JSON.stringify(bornRow)}`);
+            assert.ok(winNew.rect.width > 0 && winNew.rect.height > 0,
+                `newborn frame not positive after apply: ${JSON.stringify(winNew.rect)}`);
+            assert.deepEqual(b.oor, []);
         } finally {
             __setSessionLocked(false);
             b.ext.disable(); cleanGlobal(b.scope); await b.transport.close();
