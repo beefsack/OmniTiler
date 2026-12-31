@@ -705,9 +705,9 @@ describe("world fullscreen float toggle", () => {
         h.discover();
         const entry = h.nonNullHandle;
 
-        // Tiled fullscreen maximized: adapter submits (core refuses via
-        // float-refused-maximize); D5 forbids every subject write and B9
-        // never arms under fullscreen.
+        // The adapter submits the toggle; core refuses because the tiled
+        // subject is maximized. D5 forbids subject writes and B9 never
+        // arms under fullscreen.
         entry.requestFloat();
         h.runTimers();
         const filed = h.commandOf(h.lastCall("DescribeWorld").payload) as Record<string, unknown>;

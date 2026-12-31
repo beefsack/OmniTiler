@@ -176,16 +176,6 @@ fn shared_fixture_matches_windows_classify() {
                 // share-policy commit. Covered by core's own fixture tests.
                 continue;
             }
-            "float_toggle_refusal" => {
-                // No public Windows API: core-owned since the
-                // share-policy commit. Covered by core's own fixture tests.
-                continue;
-            }
-            "sticky_toggle_refusal" => {
-                // No public Windows API: core-owned since the
-                // share-policy commit. Covered by core's own fixture tests.
-                continue;
-            }
             "orientation_toggle_refusal" => {
                 // No public Windows API: core-owned since the
                 // share-policy commit. Covered by core's own fixture tests.

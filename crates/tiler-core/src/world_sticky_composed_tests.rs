@@ -1427,6 +1427,67 @@ fn minimized_and_excluded_subjects_refuse_without_mutation() {
     );
 }
 
+fn assert_sticky_overlay_refusals(native_sticky: bool) {
+    for (fullscreen, maximized) in [(true, false), (false, true), (true, true)] {
+        for (name, command) in [
+            ("SetSticky", set_sticky("win-a", true)),
+            ("ToggleSticky", toggle_sticky("win-a")),
+        ] {
+            let caps = HostCapabilities {
+                native_sticky,
+                ..composed_caps()
+            };
+            let mut engine =
+                WorldEngine::new_test_bound_with_capabilities("gen-1", "adapter-1", caps)
+                    .expect("generation");
+            let seed = if native_sticky {
+                fact("win-a", "out-a", 0)
+            } else {
+                cfact("win-a", "out-a", 0)
+            };
+            let mut overlay = seed.clone();
+            overlay.sticky = None;
+            overlay.fullscreen = Some(fullscreen);
+            overlay.maximized = Some(maximized);
+            accepted(&mut engine, &bootstrap(vec![seed]));
+            let was_tiled = is_tiled(&engine, "win-a");
+            let was_floated = is_floated(&engine, "win-a");
+
+            let (reply, settlements) =
+                accepted_with_settlements(&mut engine, &cmd(2, 1, vec![overlay], command));
+            assert_eq!(settlements.len(), 1);
+            assert_eq!(
+                settlements[0].disposition,
+                crate::world_report::CommandDisposition::Refused(
+                    CommandRejectKind::OperationRefused
+                ),
+                "{name}, fullscreen={fullscreen}, maximized={maximized}"
+            );
+            assert!(engine.world.intent.restored_sticky.is_empty());
+            assert!(reply.intent_desired.is_empty());
+            assert!(
+                !engine
+                    .world
+                    .settlement
+                    .retained_states
+                    .contains_key(&(WindowId("win-a".to_owned()), StateProperty::Sticky))
+            );
+            assert_eq!(is_tiled(&engine, "win-a"), was_tiled);
+            assert_eq!(is_floated(&engine, "win-a"), was_floated);
+        }
+    }
+}
+
+#[test]
+fn composed_sticky_overlay_refusals_preserve_membership() {
+    assert_sticky_overlay_refusals(false);
+}
+
+#[test]
+fn native_unknown_sticky_overlay_refusals_preserve_membership() {
+    assert_sticky_overlay_refusals(true);
+}
+
 #[test]
 fn unknown_window_refuses_without_mutation() {
     let mut engine = composed_engine();

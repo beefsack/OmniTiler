@@ -3,7 +3,7 @@ use tiler_core::geometry::Rect;
 use tiler_core::gesture::{GestureIntent, classify_gesture, prefer_modal_move};
 use tiler_core::window_policy::{
     MembershipVerdict, SafetyFacts, admission_clear_eligible, born_keep_latch, classify_membership,
-    float_toggle_refusal, focus_actuation_eligible, geometry_eligible, overlay_refusal,
+    focus_actuation_eligible, geometry_eligible, overlay_refusal,
     should_clear_maximize_at_admission, should_clear_maximize_at_admission_with_mode,
     should_hold_born_fullscreen,
 };
@@ -377,27 +377,6 @@ fn maximize_overlay_refusal_orders_fullscreen_first() {
     assert_eq!(overlay_refusal(false, true), Some("maximize"));
     assert_eq!(overlay_refusal(true, false), Some("fullscreen"));
     assert_eq!(overlay_refusal(true, true), Some("fullscreen"));
-}
-
-#[test]
-fn float_toggle_refusal_covers_both_directions() {
-    // KDE float-refused-fullscreen/float-refused-maximize parity: an overlay
-    // target never floats, and a float the user maximized or fullscreened
-    // natively never unfloats until it reads normal again. Fullscreen wins
-    // when both hold; a normal tiled window or a normal float proceeds.
-    assert_eq!(float_toggle_refusal(false, false), None);
-    assert_eq!(
-        float_toggle_refusal(false, true),
-        Some("float-refused-maximize")
-    );
-    assert_eq!(
-        float_toggle_refusal(true, false),
-        Some("float-refused-fullscreen")
-    );
-    assert_eq!(
-        float_toggle_refusal(true, true),
-        Some("float-refused-fullscreen")
-    );
 }
 
 #[test]
@@ -2560,7 +2539,7 @@ fn resize_repeat_tracks_focus_direction_mode_without_key_up_reset() {
 }
 
 use tiler_core::size_hints::WindowSizeHints;
-use tiler_core::window_policy::{sticky_toggle_refusal, unfloat_maximize_clear_eligible};
+use tiler_core::window_policy::unfloat_maximize_clear_eligible;
 use tiler_core::world_directional::{
     FloatFocusCandidate, float_half_snap_rect, half_snap_constraints_ok,
 };
@@ -3030,30 +3009,6 @@ fn unfloat_clear_lane_takes_only_ordinary_maximized_floats() {
     assert!(!unfloat_maximize_clear_eligible(false, true, false, false));
     assert!(!unfloat_maximize_clear_eligible(false, false, true, false));
     assert!(!unfloat_maximize_clear_eligible(false, false, false, false));
-}
-
-#[test]
-fn unfloat_clear_lane_matches_snapshot_vocabulary() {
-    // The lane it replaces still reports through the existing snapshot
-    // vocabulary: fullscreen wins, sticky keeps its own refusal, and only
-    // the ordinary maximized float reports the B9 entry refusal.
-    assert_eq!(
-        float_toggle_refusal(false, true),
-        Some("float-refused-maximize")
-    );
-    assert!(unfloat_maximize_clear_eligible(false, true, true, false));
-    assert_eq!(
-        float_toggle_refusal(true, true),
-        Some("float-refused-fullscreen")
-    );
-    assert!(!unfloat_maximize_clear_eligible(true, true, true, false));
-    assert_eq!(
-        sticky_toggle_refusal(false, true),
-        Some("sticky-refused-maximize")
-    );
-    assert!(!unfloat_maximize_clear_eligible(false, true, true, true));
-    assert_eq!(float_toggle_refusal(false, false), None);
-    assert!(!unfloat_maximize_clear_eligible(false, false, true, false));
 }
 
 #[test]

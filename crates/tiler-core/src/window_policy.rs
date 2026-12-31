@@ -276,36 +276,6 @@ pub const fn overlay_refusal(fullscreen: bool, maximized: bool) -> Option<&'stat
     }
 }
 
-/// Legacy native-float route refusal (`float-refused-fullscreen` /
-/// `float-refused-maximize` vocabulary). Fullscreen wins until callers can
-/// change membership without native fullscreen-subject writes. Session's
-/// model-only float toggle independently permits retained fullscreen.
-/// The B9 lane ([`unfloat_maximize_clear_eligible`]) is defined separately;
-/// this snapshot vocabulary still reports that lane.
-#[must_use]
-pub const fn float_toggle_refusal(fullscreen: bool, maximized: bool) -> Option<&'static str> {
-    if fullscreen {
-        Some("float-refused-fullscreen")
-    } else if maximized {
-        Some("float-refused-maximize")
-    } else {
-        None
-    }
-}
-
-/// Sticky-toggle refusal (`sticky-refused-fullscreen` /
-/// `sticky-refused-maximize` vocabulary). Fullscreen wins.
-#[must_use]
-pub const fn sticky_toggle_refusal(fullscreen: bool, maximized: bool) -> Option<&'static str> {
-    if fullscreen {
-        Some("sticky-refused-fullscreen")
-    } else if maximized {
-        Some("sticky-refused-maximize")
-    } else {
-        None
-    }
-}
-
 /// Orientation-toggle refusal for an overlay target (R-LAY-01; KDE reports the
 /// maximized token under `toggle-orient-refused-*` vocabulary). A focused
 /// fullscreen member keeps its reserved tiled leaf, so the parent-axis flip is
@@ -505,26 +475,6 @@ mod tests {
     fn toggle_refusal_precedence_pins() {
         for fullscreen in [false, true] {
             for maximized in [false, true] {
-                assert_eq!(
-                    float_toggle_refusal(fullscreen, maximized),
-                    if fullscreen {
-                        Some("float-refused-fullscreen")
-                    } else if maximized {
-                        Some("float-refused-maximize")
-                    } else {
-                        None
-                    }
-                );
-                assert_eq!(
-                    sticky_toggle_refusal(fullscreen, maximized),
-                    if fullscreen {
-                        Some("sticky-refused-fullscreen")
-                    } else if maximized {
-                        Some("sticky-refused-maximize")
-                    } else {
-                        None
-                    }
-                );
                 // Fullscreen keeps a flippable reserved leaf; only a
                 // maximized non-fullscreen overlay refuses orientation.
                 assert_eq!(
@@ -1079,20 +1029,6 @@ mod tests {
                 "overlay_refusal" => {
                     assert_eq!(
                         overlay_refusal(bit("fullscreen"), bit("maximized")),
-                        refusal,
-                        "{name}"
-                    );
-                }
-                "float_toggle_refusal" => {
-                    assert_eq!(
-                        float_toggle_refusal(bit("fullscreen"), bit("maximized")),
-                        refusal,
-                        "{name}"
-                    );
-                }
-                "sticky_toggle_refusal" => {
-                    assert_eq!(
-                        sticky_toggle_refusal(bit("fullscreen"), bit("maximized")),
                         refusal,
                         "{name}"
                     );
