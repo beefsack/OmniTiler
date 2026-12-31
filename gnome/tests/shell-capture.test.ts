@@ -2426,7 +2426,10 @@ describe("extension enable/disable sequencing", () => {
     // epoch fence decides the spend. A broken epoch (a focus
     // transition landed after the exact cut, same-window ABA
     // included) stands the spend down with no unset.
-    async function soleCloseClearRig(breakEpoch: boolean): Promise<number> {
+    async function soleCloseClearRig(
+        breakEpoch: boolean,
+        mode: "spend" | "unknown-then-spend" = "spend",
+    ): Promise<number> {
         gjsFake.reset();
         __resetMain();
         layoutManager.monitors = [{}, {}];
@@ -2445,7 +2448,12 @@ describe("extension enable/disable sequencing", () => {
         setMonitorConnectorIndex("HDMI-1", 0);
         setMonitorConnectorIndex("DP-1", 1);
         let unsetCalls = 0;
-        Object.assign(display, { unset_input_focus: (): void => { unsetCalls += 1; } });
+        Object.assign(display, {
+            unset_input_focus: (): void => {
+                unsetCalls += 1;
+                display.focus = null;
+            },
+        });
         const ext = new OmnitilerExtension();
         try {
             __appearPlanner(":1.42");
@@ -2469,12 +2477,29 @@ describe("extension enable/disable sequencing", () => {
                 const extWithState = ext as unknown as { readonly _state: RuntimeState };
                 extWithState._state.focusBreakEpoch += 2;
             }
-            await acceptCapture({
+            const clearReply = {
                 focusRequest: {
                     kind: "clear", id: "focus-2", rev: "2", cause: "positive-close",
                     out: "o0", ws: "ws-a", cmdSeq: null, afterShown: null,
                 },
-            });
+            } as const;
+            if (mode === "unknown-then-spend") {
+                const originalGetFocus = display.get_focus_window.bind(display);
+                display.get_focus_window = (): never => { throw new Error("focus unreadable"); };
+                await acceptCapture(clearReply);
+                assert.equal(unsetCalls, 0, "unknown live foreground defers the clear unspent");
+                display.get_focus_window = originalGetFocus;
+                // An ordinary later capture re-emits the retained
+                // clear; the readable foreground still equals the
+                // cut, so it spends exactly once.
+                display.fire("notify::focus-window");
+                await flushMicrotasks();
+                await acceptCapture(clearReply);
+                assert.equal(unsetCalls, 1, "ordinary capture after the unknown read spends the retained clear");
+                assert.equal(display.focus, null);
+                return unsetCalls;
+            }
+            await acceptCapture(clearReply);
             return unsetCalls;
         } finally {
             ext.disable();
@@ -2488,6 +2513,10 @@ describe("extension enable/disable sequencing", () => {
 
     it("core sole-close clear through runCapture stands down on a broken focus epoch (ABA)", async () => {
         assert.equal(await soleCloseClearRig(true), 0, "broken epoch refuses the clear superseded, no unset");
+    });
+
+    it("core sole-close clear through runCapture defers on unknown foreground, then spends on the next ordinary capture", async () => {
+        assert.equal(await soleCloseClearRig(false, "unknown-then-spend"), 1, "unknown foreground defers unspent, retained clear spends when readable");
     });
 
     it("sole close in owned mode clears the foreign fallback despite a suppressed off-view window", async () => {

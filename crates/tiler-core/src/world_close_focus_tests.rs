@@ -3394,6 +3394,69 @@ fn sole_close_capable_refusal_releases_clear() {
 }
 
 #[test]
+fn sole_close_capable_unproven_clear_feedback_retains() {
+    // An explicitly unproven foreground row is unproven silence,
+    // not a terminal disposition: the clear is retained and
+    // re-emitted on the next report, like a delayed (absent) row.
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![fact("win-a", "out-a", 0)],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(2, Vec::new(), vec!["win-a"], "win-a", true, None, None),
+    );
+    let request = closed.focus_request.clone().expect("sole close clear");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    let unproven = FocusFeedback {
+        id: request.id.clone(),
+        target: None,
+        revision: request.issued_revision,
+        disposition: crate::world_report::FocusDisposition::NotCalled {
+            reason: crate::world_report::FocusNoCallReason::ForegroundUnproven,
+        },
+        pre: None,
+        post: None,
+        foreground_proven: false,
+        arrival: Vec::new(),
+        attempt_ms: 7,
+    };
+    let retained = accepted(
+        &mut engine,
+        &with_feedback(
+            report(3, Vec::new(), vec![], "win-a", true, None, None),
+            vec![unproven],
+        ),
+    );
+    assert_eq!(
+        retained.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "unproven clear feedback retains the request"
+    );
+    assert!(
+        engine
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| pending.is_clear())
+    );
+    // Note: no later-row retirement is pinned here - core
+    // correlates only the first exact row, so a refused row after
+    // an unproven one is inert. GNOME therefore defers with no
+    // row at all, keeping the first real (refused) row decisive.
+}
+
+#[test]
 fn sole_close_capable_mismatched_feedback_is_inert() {
     let mut engine = clear_capable_engine();
     accepted(

@@ -385,12 +385,34 @@ export function compatActivateWorkspaceWithFocus(ws: WorkspaceLike, win: WindowL
 
 // Clear input focus entirely (nothing focused): the native shape of
 // a focusless arrival on an empty workspace. Absent setter refuses
-// (false); a throwing setter propagates.
+// (false); a throwing setter propagates. The native call is
+// synchronous and returns void, and Mutter silently drops an unset
+// carrying a stale timestamp (meta_display_unset_input_focus), so
+// bracket it with raw focus reads: the same non-null window reading
+// focused on both sides proves the call was a no-op and refuses
+// (false). Null, changed, absent, or throwing reads prove nothing
+// either way and keep the accepted (true) verdict.
 export function compatUnsetInputFocus(display: DisplayLike, time: number): boolean {
     if (typeof display.unset_input_focus !== "function") {
         return false;
     }
+    const readFocus = (): WindowLike | null | undefined => {
+        if (typeof display.get_focus_window !== "function") {
+            return undefined;
+        }
+        try {
+            return display.get_focus_window() ?? null;
+        } catch (error) {
+            void error;
+            return undefined;
+        }
+    };
+    const before = readFocus();
     display.unset_input_focus(time);
+    const after = readFocus();
+    if (before !== undefined && before !== null && after === before) {
+        return false;
+    }
     return true;
 }
 

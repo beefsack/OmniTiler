@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 import { applyWorldReply } from "../src/apply";
+import { compatUnsetInputFocus } from "../src/compat";
 import type { WorldReply } from "../../ts/world-client/src/index";
 import { FakeManager, FakeWindow, FakeWorkspace, applyHost, observedFact, replyShell } from "./support/shell-fakes";
 
@@ -465,14 +466,106 @@ describe("clear focus requests (kind clear)", () => {
         assert.equal(feedback.target, null);
     });
 
-    it("vetoes on unproved foreground without spending", () => {
+    it("defers on unproved foreground unspent, then spends on a readable reapply", () => {
         const { windows } = rig(55);
-        const { host, unsetCalls } = clearHost(windows, { focusedUnknown: true });
-        const outcome = applyWorldReply(host, clearReply(), observed(), false, "55");
+        const opts: Parameters<typeof applyHost>[0] = {
+            windows, focused: "55", focusedUnknown: true, scope: [],
+            liveView: { out: "o0", ws: "w0" }, primaryOut: "o0",
+        };
+        const unsetCalls = { value: 0 };
+        opts.unsetCalls = unsetCalls;
+        const host = applyHost(opts);
+        const deferred = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(unsetCalls.value, 0, "unknown foreground never unsets");
+        assert.equal(deferred.focusFeedback, null, "unknown foreground defers unspent with no feedback");
+        opts.focusedUnknown = false;
+        const spent = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(unsetCalls.value, 1, "readable foreground equal to the cut spends the retained clear");
+        const feedback = spent.focusFeedback;
+        assert.ok(feedback !== null && feedback.disposition.kind === "called");
+        assert.equal(feedback.pre, "55");
+        assert.equal(feedback.post, null);
+        assert.equal(feedback.foregroundProven, true);
+    });
+
+    it("unknown then readable unequal foreground refuses superseded without spending", () => {
+        const { windows } = rig(55);
+        const opts: Parameters<typeof applyHost>[0] = {
+            windows, focused: "66", focusedUnknown: true, scope: [],
+            liveView: { out: "o0", ws: "w0" }, primaryOut: "o0",
+        };
+        const unsetCalls = { value: 0 };
+        opts.unsetCalls = unsetCalls;
+        const host = applyHost(opts);
+        const deferred = applyWorldReply(host, clearReply(), observed(), false, "55");
         assert.equal(unsetCalls.value, 0);
+        assert.equal(deferred.focusFeedback, null, "unknown foreground defers unspent");
+        opts.focusedUnknown = false;
+        const outcome = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(unsetCalls.value, 0, "a newer foreground is never cleared over");
         const feedback = outcome.focusFeedback;
         assert.ok(feedback !== null && feedback.disposition.kind === "not-called");
-        assert.equal(feedback.disposition.reason, "focus-foreground-unproven");
+        assert.equal(feedback.disposition.reason, "focus-superseded");
+        assert.equal(feedback.pre, "66");
+        assert.equal(feedback.target, null);
+    });
+
+    it("unknown foreground defers, then a lock in between refuses scope-held without spending", () => {
+        const { windows } = rig(55);
+        const opts: Parameters<typeof applyHost>[0] = {
+            windows, focused: "55", focusedUnknown: true, scope: [],
+            liveView: { out: "o0", ws: "w0" }, primaryOut: "o0",
+        };
+        const unsetCalls = { value: 0 };
+        opts.unsetCalls = unsetCalls;
+        const host = applyHost(opts);
+        const deferred = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(deferred.focusFeedback, null, "unknown foreground defers unspent");
+        opts.focusedUnknown = false;
+        opts.locked = true;
+        const outcome = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(unsetCalls.value, 0, "locked session never unsets");
+        const feedback = outcome.focusFeedback;
+        assert.ok(feedback !== null && feedback.disposition.kind === "not-called");
+        assert.equal(feedback.disposition.reason, "focus-scope-held");
+        assert.equal(feedback.target, null);
+    });
+
+    it("reports a silent no-op setter as refused and never re-spends the same (id, rev)", () => {
+        const { windows } = rig(55);
+        const base = clearHost(windows);
+        let calls = 0;
+        const host = {
+            ...base.host,
+            unsetInputFocus: (): boolean => { calls += 1; return false; },
+        };
+        const outcome = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(calls, 1);
+        const feedback = outcome.focusFeedback;
+        assert.ok(feedback !== null, "clear feedback is produced");
+        assert.deepEqual(feedback.disposition, { kind: "called", setter: "refused" });
+        if (!("reason" in feedback)) {
+            assert.fail(`expected a called feedback row: ${JSON.stringify(feedback)}`);
+        }
+        assert.equal(feedback.reason, "native-refused");
+        assert.equal(feedback.pre, "55");
+        assert.equal(feedback.post, "55", "the actual window is still focused after the no-op");
+        assert.equal(feedback.foregroundProven, false);
+        const again = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(calls, 1, "retained re-emission does not unset again");
+        assert.equal(again.focusFeedback, null);
+    });
+
+    it("reports a throwing setter as threw without clearing focus", () => {
+        const { windows } = rig(55);
+        const { host, unsetCalls } = clearHost(windows, { unsetThrows: true });
+        const outcome = applyWorldReply(host, clearReply(), observed(), false, "55");
+        assert.equal(unsetCalls.value, 1);
+        const feedback = outcome.focusFeedback;
+        assert.ok(feedback !== null && feedback.disposition.kind === "called");
+        assert.deepEqual(feedback.disposition, { kind: "called", setter: "threw" });
+        assert.equal(feedback.pre, "55");
+        assert.equal(feedback.post, "55");
         assert.equal(feedback.foregroundProven, false);
     });
 
@@ -760,5 +853,57 @@ describe("clear focus requests (kind clear)", () => {
         assert.equal(feedback.post, null);
         assert.equal(feedback.foregroundProven, true);
         assert.equal(rigCross.win66.activated, false, "fallback window is never activated");
+    });
+});
+
+describe("compatUnsetInputFocus read-back", () => {
+    type FakeDisplayLike = Parameters<typeof compatUnsetInputFocus>[0];
+    const winA = { id: "a" } as unknown as WindowLike;
+    const winB = { id: "b" } as unknown as WindowLike;
+
+    function displayWith(read: () => unknown, unset: () => void): FakeDisplayLike {
+        return {
+            get_focus_window: read,
+            unset_input_focus: unset,
+        } as unknown as FakeDisplayLike;
+    }
+
+    it("returns false when the same window still reads focused after the call (silent no-op)", () => {
+        let calls = 0;
+        const display = displayWith(() => winA, () => { calls += 1; });
+        assert.equal(compatUnsetInputFocus(display, 1), false);
+        assert.equal(calls, 1);
+    });
+
+    it("returns true when focus clears, changes, or was already null", () => {
+        let focus: unknown = winA;
+        assert.equal(compatUnsetInputFocus(displayWith(() => focus, () => { focus = null; }), 1), true);
+        focus = winA;
+        assert.equal(compatUnsetInputFocus(displayWith(() => focus, () => { focus = winB; }), 1), true);
+        focus = null;
+        assert.equal(compatUnsetInputFocus(displayWith(() => focus, () => { focus = null; }), 1), true);
+    });
+
+    it("keeps true when either focus read is throwing or the reader is absent", () => {
+        const throwing = (): never => { throw new Error("unreadable"); };
+        assert.equal(compatUnsetInputFocus(displayWith(throwing, () => undefined), 1), true);
+        let reads = 0;
+        const afterThrows = (): unknown => {
+            reads += 1;
+            if (reads === 1) {
+                return winA;
+            }
+            throw new Error("unreadable");
+        };
+        assert.equal(compatUnsetInputFocus(displayWith(afterThrows, () => undefined), 1), true);
+        const noReader = { unset_input_focus: () => undefined } as unknown as FakeDisplayLike;
+        assert.equal(compatUnsetInputFocus(noReader, 1), true);
+    });
+
+    it("propagates a throwing setter and refuses when the setter is absent", () => {
+        const display = displayWith(() => winA, () => { throw new Error("unset failed"); });
+        assert.throws(() => compatUnsetInputFocus(display, 1), /unset failed/);
+        const noSetter = { get_focus_window: () => winA } as unknown as FakeDisplayLike;
+        assert.equal(compatUnsetInputFocus(noSetter, 1), false);
     });
 });

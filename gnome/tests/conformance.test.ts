@@ -44,7 +44,8 @@ import {
 } from "../src/presentation";
 import { FakeOverlayRenderer } from "./support/shell-harness";
 import { applyWorldReply } from "../src/apply";
-import { FakeManager, FakeWindow, applyHost, observedFact, replyShell } from "./support/shell-fakes";
+import { compatUnsetInputFocus } from "../src/compat";
+import { FakeDisplay, FakeManager, FakeWindow, applyHost, observedFact, replyShell } from "./support/shell-fakes";
 import type { WindowLike, WorkspaceLike } from "gi://Meta";
 
 function repoRoot(): string {
@@ -1019,6 +1020,159 @@ describe("gnome v4 conformance (broker_world_eval)", () => {
             await transport.close();
         }
     });
+    it("retires a silently dropped or throwing sole-close clear against the real broker, then an implicit shortcut acts on the live window", async () => {
+        // Real-broker sole-close clear lane: closing the focused
+        // win-a leaves ordinary host fallback win-b focused, so the
+        // broker mints a positive-close clear. The production
+        // setter path (compat bracket over a fake display, shell-host
+        // wrapper semantics) either silently drops the unset - the
+        // same window still reads focused, so compat refuses - or
+        // throws, which the wrapper turns into the same refusal.
+        // The actual refused feedback must retire the clear in the
+        // broker (no re-emission on the next capture), and the next
+        // implicit (currentFocus) shortcut must target win-b, the
+        // window actually focused.
+        for (const variant of ["noop", "throw"] as const) {
+            const transport = BrokerEvalTransport.start("gnome");
+            try {
+                const client = await boundClient(transport);
+                const base = reportInput();
+                const winA = base.windows[0] as WorldReportV4Input["windows"][number];
+                const screenB = {
+                    out: "out-b",
+                    full: { x: 1920, y: 0, w: 1920, h: 1080 },
+                    work: { x: 1920, y: 0, w: 1920, h: 1040 },
+                    complete: true, scale: 1,
+                    manufacturer: null, model: null, serial: null, connector: null,
+                };
+                const twoOutputReport = (over: {
+                    readonly windows: WorldReportV4Input["windows"];
+                    readonly closed: string[];
+                    readonly focused: string;
+                    readonly focusFeedbacks?: WorldReportV4Input["focusFeedbacks"];
+                }): WorldReportV4Input => ({
+                    ...base,
+                    screens: [(base.screens[0] as WorldReportV4Input["screens"][number]), screenB],
+                    windows: over.windows,
+                    closed: over.closed,
+                    native: [
+                        { out: "out-a", order: ["native-a"], current: "native-a", occupancy: [{ native: "native-a", count: 1 }] },
+                        { out: "out-b", order: ["native-b"], current: "native-b", occupancy: [{ native: "native-b", count: 1 }] },
+                    ],
+                    focusedGlobal: over.focused,
+                    actionForeground: over.focused,
+                    actionOutputs: ["out-a", "out-b"],
+                    presentation: {
+                        ...base.presentation,
+                        foreground: over.focused,
+                        pagerOrder: ["native-a", "native-b"],
+                        pagerFrames: over.windows.map((w) => ({ win: w.win, live: { x: w.rectV4.x, y: w.rectV4.y, w: w.rectV4.w, h: w.rectV4.h } })),
+                    },
+                    focusFeedbacks: over.focusFeedbacks ?? [],
+                });
+                const winBRow = { ...winA, win: "win-b", out: "out-b", nativeWsV4: "native-b", rectV4: { x: 1928, y: 8, w: 800, h: 600 } };
+                const capture = async (label: string, input: WorldReportV4Input, commands?: Parameters<typeof client.capture>[1]) => {
+                    const inner = buildWorldReportV4InnerJson(input);
+                    assert.ok(inner !== null, `${variant}/${label} report encodes`);
+                    const cap = commands === undefined ? await client.capture(inner) : await client.capture(inner, commands);
+                    assert.equal(cap.status, "ok", `${variant}/${label}: ${JSON.stringify(cap)}`);
+                    if (cap.status !== "ok") {
+                        throw new Error(`${variant}/${label}`);
+                    }
+                    return cap.value.reply;
+                };
+
+                const boot = await capture("boot", twoOutputReport({
+                    windows: [
+                        { ...winA, out: "out-a", nativeWsV4: "native-a" },
+                        winBRow,
+                    ],
+                    closed: [], focused: "win-a",
+                }));
+                assert.equal(boot.focusRequest, null, `${variant}: boot mints no clear`);
+
+                const closedReply = await capture("close", twoOutputReport({
+                    windows: [winBRow],
+                    closed: ["win-a"], focused: "win-b",
+                }));
+                const request = closedReply.focusRequest;
+                assert.ok(request !== null && request.kind === "clear", `${variant}: sole close mints the real core clear: ${JSON.stringify(request)}`);
+                assert.equal(request.cause, "positive-close");
+                assert.equal(request.out, "out-a");
+
+                // Production setter path over the fake display: the
+                // native unset is a silent no-op (or throws), so the
+                // live fallback window stays focused.
+                const manager = new FakeManager(1);
+                const winB = new FakeWindow(2, "org.example.App", { x: 1928, y: 8, width: 800, height: 600 }, manager.workspaces[0] as WorkspaceLike);
+                const display = new FakeDisplay(manager, [winB], winB);
+                let unsetCalls = 0;
+                display.unset_input_focus = (): void => {
+                    unsetCalls += 1;
+                    if (variant === "throw") {
+                        throw new Error("unset refused");
+                    }
+                };
+                const windows = new Map<string, WindowLike>([["win-b", winB]]);
+                const host = {
+                    ...applyHost({
+                        windows, focused: "win-b", scope: [],
+                        liveView: { out: "out-a", ws: "native-a" }, primaryOut: "out-a",
+                    }),
+                    unsetInputFocus: (): boolean => {
+                        try {
+                            return compatUnsetInputFocus(display, 42);
+                        } catch (error) {
+                            void error;
+                            return false;
+                        }
+                    },
+                };
+                const outcome = applyWorldReply(
+                    host, closedReply,
+                    new Map([["win-b", observedFact("win-b", { x: 1928, y: 8, w: 800, h: 600 })]]),
+                    false, "win-b",
+                );
+                assert.equal(unsetCalls, 1, `${variant}: the native unset ran exactly once`);
+                assert.equal(display.focus, winB, `${variant}: the actual fallback window is still focused`);
+                const feedback = outcome.focusFeedback;
+                assert.ok(feedback !== null, `${variant}: clear feedback is produced`);
+                assert.equal(feedback.id, request.id);
+                assert.equal(feedback.rev, request.rev);
+                assert.equal(feedback.target, null);
+                assert.deepEqual(feedback.disposition, { kind: "called", setter: "refused" });
+                if (!("reason" in feedback)) {
+                    assert.fail(`${variant}: expected a called feedback row: ${JSON.stringify(feedback)}`);
+                }
+                assert.equal(feedback.reason, "native-refused");
+                assert.equal(feedback.pre, "win-b");
+                assert.equal(feedback.post, "win-b");
+                assert.equal(feedback.foregroundProven, false);
+
+                const settled = await capture("settled", twoOutputReport({
+                    windows: [winBRow],
+                    closed: [], focused: "win-b",
+                    focusFeedbacks: [feedback],
+                }));
+                assert.equal(settled.focusRequest, null, `${variant}: refused feedback retires the clear, no re-emission: ${JSON.stringify(settled.focusRequest)}`);
+
+                const implicit: WorldCommand = { op: "toggle-maximize", win: { currentFocus: true } };
+                const acted = await capture("implicit", twoOutputReport({
+                    windows: [winBRow],
+                    closed: [], focused: "win-b",
+                }), { inlineCommands: [implicit] });
+                assert.equal(acted.inlineResults?.[0]?.outcome, "ready", `${variant}: implicit shortcut dispatches: ${JSON.stringify(acted.inlineResults)}`);
+                const actedRow = acted.windows.find((w) => w.win === "win-b");
+                assert.ok(
+                    actedRow?.state.some((s) => s.property === "maximized"),
+                    `${variant}: implicit shortcut targets the live win-b: ${JSON.stringify(actedRow?.state)}`,
+                );
+            } finally {
+                await transport.close();
+            }
+        }
+    });
+
     it("redelivers exact bytes after transport loss without re-execution", async () => {
         const transport = BrokerEvalTransport.start();
         try {

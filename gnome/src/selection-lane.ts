@@ -482,10 +482,11 @@ interface ClearBracket {
 // The clear arm (kind:"clear"): unset the foreground without naming
 // a window, or refuse through the ordinary feedback lane with
 // target:null. Waits (unspent, no feedback) while a correlated view
-// for the frozen scope is still pending in this reply or a frozen
-// afterShown scope is not yet showing. Refuses terminally - spent
-// once, latch first - on a locked or unproved session, an unproved
-// foreground read, a broken capture focus epoch, or a live
+// for the frozen scope is still pending in this reply, a frozen
+// afterShown scope is not yet showing, or the live foreground read
+// is unproved. Refuses terminally - spent
+// once, latch first - on a locked or unproved session,
+// a broken capture focus epoch, or a live
 // foreground that moved after this reply's cut (a newer independent
 // focus always wins; different-window ABA is caught by equality,
 // same-window ABA by the epoch fence). A proved windowless
@@ -504,7 +505,8 @@ interface ClearBracket {
 // after the bracket differing from its post read, a broken epoch
 // (ABA before this apply), or any unproved bracket read keeps the
 // ordinary superseded refusal, so a newer user choice always wins.
-// Lock and unproved-foreground vetoes are unchanged either way.
+// The lock veto is unchanged either way; an unproved live
+// foreground defers unspent (above) on both paths.
 function spendClearFocusRequest(
     ctx: SelectionLaneContext,
     out: ApplyOutcome,
@@ -583,7 +585,11 @@ function spendClearFocusRequest(
     }
     const proved = readProved();
     if (proved === undefined) {
-        refuse("focus-foreground-unproven", null, false);
+        // Unknown live foreground: defer unspent with no feedback
+        // (no latch, no row), mirroring the pending-view waits
+        // above. A later ordinary capture re-emits the retained
+        // request and rejudges it against a readable foreground;
+        // newer intent and lock vetoes still apply there.
         return;
     }
     if (proved === null) {
