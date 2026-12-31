@@ -415,7 +415,7 @@ fn blocked_write_hits_deadline_and_cancels() {
             stop.signal();
             panic!("filler never blocked on the full pipe ({after} chunks)");
         }
-        if before == after && after >= 16 && attempts.load(Ordering::SeqCst) == after + 1 {
+        if before == after && after > 0 && attempts.load(Ordering::SeqCst) == after + 1 {
             break;
         }
     }

@@ -384,7 +384,10 @@ impl CursorWake {
             drag_gid: gid,
             retired_gid: 0,
             suspended: false,
-            next_retry_at: None,
+            // As in production `configure`/`start`: signalling the
+            // service arms the retry backoff, so an owed retry does
+            // not report due immediately.
+            next_retry_at: Some(Instant::now() + RETRY),
             last_ok: None,
             diag_seq: 0,
             pending: None,
