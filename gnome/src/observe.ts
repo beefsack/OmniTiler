@@ -8,7 +8,7 @@
 
 import Meta from "gi://Meta";
 import type { DisplayLike, WindowActorLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
-import { isOpaqueId } from "../../ts/world-client/src/index";
+import { isOpaqueId, utf8ByteLength } from "../../ts/world-client/src/index";
 import { carriedRectOf, readFrameRect, readMaximizedFlags, readRawHidden, readTransientFor, TRANSIENT_OWNER_CLOSED, readWindowHints } from "./compat";
 import type { OmnitilerLogger } from "./log";
 
@@ -261,6 +261,11 @@ export interface ObserveSnapshot {
 
 function safeText(value: unknown): string | null {
     return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+// Omit oversized metadata rather than letting it hold the window out of tiling.
+function boundedMetadataText(value: string | null): string | null {
+    return value !== null && utf8ByteLength(value) <= 4096 ? value : null;
 }
 
 function boundedIdentityText(value: string | null): string | null {
@@ -917,7 +922,7 @@ export function captureObservation(
         }
         let title: string | null = null;
         try {
-            title = safeText(win.get_title());
+            title = boundedMetadataText(safeText(win.get_title()));
         } catch (error) {
             void error;
             title = null;
@@ -1053,7 +1058,7 @@ export function captureObservation(
             resizable,
             hints: readWindowHints(win),
             title,
-            appId: appIdFor(win),
+            appId: boundedMetadataText(appIdFor(win)),
             windowType: kind.type,
             wantsInput: kind.wantsInput,
             suppressedByUs,

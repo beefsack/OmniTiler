@@ -175,6 +175,39 @@ describe("observe scope and liveness", () => {
         assert.equal(snapshot.foregroundKnown, true);
         assert.equal(snapshot.windows[0]?.nativeWs, "w0");
     });
+    it("nulls title and appId over the 4096-byte UTF-8 metadata bound, keeping exact-boundary text", () => {
+        // Core bounds every metadata text field (role/appId/executable/
+        // class/title) at MAX_METADATA_TEXT_BYTES = 4096 UTF-8 bytes;
+        // GNOME emits only title and appId (class mirrors appId in the
+        // report projection). Overbound text rides null like KDE, never
+        // truncated, and the byte count is UTF-8, not JS characters.
+        const manager = new FakeManager(1);
+        const atBound = new FakeWindow(80, "a".repeat(4096), { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        atBound.titleText = "t".repeat(4096);
+        const overBound = new FakeWindow(81, "a".repeat(4097), { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        overBound.titleText = "t".repeat(4097);
+        // 2048 two-byte chars = exactly 4096 UTF-8 bytes at 2048 JS chars.
+        const multiAtBound = new FakeWindow(82, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        multiAtBound.titleText = "\u00e9".repeat(2048);
+        // 2049 two-byte chars = 4098 UTF-8 bytes: under any character
+        // count, over the byte bound, so it must still ride null.
+        const multiOverBound = new FakeWindow(83, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        multiOverBound.titleText = "\u00e9".repeat(2049);
+        // 1024 four-byte chars = exactly 4096 UTF-8 bytes.
+        const emojiAtBound = new FakeWindow(84, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
+        emojiAtBound.titleText = "\u{1F600}".repeat(1024);
+        const display = new FakeDisplay(manager, [atBound, overBound, multiAtBound, multiOverBound, emojiAtBound], null);
+        const snapshot = captureObservation(shellHost(display), [], readyConfig());
+        assert.ok(snapshot !== null);
+        const byId = new Map(snapshot.windows.map((w) => [w.win, w]));
+        assert.equal(byId.get("80")?.title, "t".repeat(4096));
+        assert.equal(byId.get("80")?.appId, "a".repeat(4096));
+        assert.equal(byId.get("81")?.title, null);
+        assert.equal(byId.get("81")?.appId, null);
+        assert.equal(byId.get("82")?.title, "\u00e9".repeat(2048));
+        assert.equal(byId.get("83")?.title, null);
+        assert.equal(byId.get("84")?.title, "\u{1F600}".repeat(1024));
+    });
     it("derives modal from Meta.WindowType.MODAL_DIALOG, not a window property", () => {
         const manager = new FakeManager(1);
         const modalWin = new FakeWindow(61, "App", { x: 0, y: 0, width: 100, height: 100 }, manager.workspaces[0] as WorkspaceLike);
