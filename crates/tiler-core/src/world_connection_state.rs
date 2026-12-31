@@ -114,6 +114,24 @@ impl WorldConnectionState {
             .is_some_and(|caps| caps.equal_count)
     }
 
+    /// KDE route gate for pinned-home predecessor retention: a
+    /// host-owned equal-count shared native roster with no native
+    /// dynamic roster. KDE declares exactly this combination under
+    /// both selector scopes (`per-output` on 6.7+, `all-outputs` on
+    /// the 6.6 floor; see `defaultKwinCapabilities`), so this covers
+    /// both modes without naming a platform. It excludes GNOME's
+    /// native route (same host-owned shared roster, but
+    /// `equal_count: false`) and every dynamic-roster host, where the
+    /// host is sole pruner and no synthetic or eager prune may keep
+    /// positional predecessors alive. On this route removing a
+    /// predecessor renumbers the positional native backing a pinned
+    /// window's home, so ordinary empty predecessors of a pinned home
+    /// stay retained until the pin leaves or homes earlier.
+    #[must_use]
+    pub(crate) fn pinned_predecessor_retention(&self) -> bool {
+        self.shared_native_roster() && self.equal_workspace_count() && !self.native_dynamic_roster()
+    }
+
     #[must_use]
     pub(crate) fn shared_native_roster(&self) -> bool {
         self.capabilities

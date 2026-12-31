@@ -1283,6 +1283,386 @@ fn held_sibling_scenario(equal_count: bool) {
 }
 
 #[test]
+fn pinned_predecessor_kept_in_shared_mode_then_prunes_on_unpin() {
+    // KDE all-outputs shape (host-owned, shared native roster, equal
+    // count): n0 vacates while pinned windows are homed on n1 and n2.
+    // Removing n0 would renumber both pinned homes, so the ordinary
+    // empty predecessor is kept; unpinning lets it prune at once.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            equal_count: true,
+            native_sticky: true,
+            native_selector_scope: crate::connection::NativeSelectorScope::AllOutputs,
+            window_suppression: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String(mode_token(WorkspaceMode::Shared).to_owned()),
+        )],
+    )
+    .expect("generation");
+    let boot = accepted(
+        &mut engine,
+        &report_host(
+            1,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                hfact("w-a", "out-a", "n0", 100, true),
+                hfact("w-pin1", "out-a", "n1", 200, true),
+                hfact("w-pin2", "out-a", "n2", 300, true),
+            ],
+            vec![
+                obs(
+                    "out-a",
+                    vec!["n0", "n1", "n2"],
+                    "n0",
+                    vec![("n0", Some(1)), ("n1", Some(1)), ("n2", Some(1))],
+                ),
+                obs(
+                    "out-b",
+                    vec!["n0", "n1", "n2"],
+                    "n0",
+                    vec![("n0", Some(1)), ("n1", Some(1)), ("n2", Some(1))],
+                ),
+            ],
+        ),
+    );
+    assert!(binding_for(&boot, "out-a", "n0").is_some(), "boot binds n0");
+    assert!(binding_for(&boot, "out-a", "n1").is_some(), "boot binds n1");
+
+    let mut pin1 = hfact("w-pin1", "out-a", "n1", 200, false);
+    pin1.sticky = Some(true);
+    let mut pin2 = hfact("w-pin2", "out-a", "n2", 300, true);
+    pin2.sticky = Some(true);
+    let mut vacated = report_host(
+        2,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![pin1, pin2],
+        vec![
+            obs(
+                "out-a",
+                vec!["n0", "n1", "n2"],
+                "n2",
+                vec![("n0", Some(0)), ("n1", Some(0)), ("n2", Some(0))],
+            ),
+            obs(
+                "out-b",
+                vec!["n0", "n1", "n2"],
+                "n2",
+                vec![("n0", Some(0)), ("n1", Some(0)), ("n2", Some(0))],
+            ),
+        ],
+    );
+    vacated.closed = vec![WindowId("w-a".to_owned())];
+    let kept = accepted(&mut engine, &vacated);
+    assert!(
+        binding_for(&kept, "out-a", "n0").is_some(),
+        "predecessor of pinned homes kept: {:?}",
+        kept.workspaces
+    );
+    // Wire-level retirement fence: no `existence:false` row may name
+    // the predecessor's native binding. This distinguishes the
+    // retirement-deletion publish (`retirement_deletion_set` doomed
+    // live rows, ring order) from a ring prune tombstone, which the
+    // binding assertion alone cannot.
+    assert!(
+        !kept.workspaces.iter().any(|row| {
+            row.output.0 == "out-a" && row.native_binding.as_deref() == Some("n0") && !row.existence
+        }),
+        "no retirement existence:false row for the kept predecessor: {:?}",
+        kept.workspaces
+    );
+    assert!(
+        binding_for(&kept, "out-a", "n1").is_some(),
+        "earliest pinned home kept"
+    );
+    assert!(
+        binding_for(&kept, "out-a", "n2").is_some(),
+        "later pinned home kept"
+    );
+
+    let unpinned = accepted(
+        &mut engine,
+        &report_host(
+            3,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                hfact("w-pin1", "out-a", "n1", 200, false),
+                hfact("w-pin2", "out-a", "n2", 300, true),
+            ],
+            vec![
+                obs(
+                    "out-a",
+                    vec!["n0", "n1", "n2"],
+                    "n2",
+                    vec![("n0", Some(0)), ("n1", Some(1)), ("n2", Some(1))],
+                ),
+                obs(
+                    "out-b",
+                    vec!["n0", "n1", "n2"],
+                    "n2",
+                    vec![("n0", Some(0)), ("n1", Some(1)), ("n2", Some(1))],
+                ),
+            ],
+        ),
+    );
+    assert!(
+        binding_for(&unpinned, "out-a", "n0").is_none(),
+        "predecessor prunes once no pin backs a later home: {:?}",
+        unpinned.workspaces
+    );
+    assert!(
+        binding_for(&unpinned, "out-a", "n1").is_some(),
+        "unpinned ordinary home stays occupied"
+    );
+}
+
+#[test]
+fn pinned_predecessor_retention_is_display_local() {
+    // Per-output-local rings are independent: out-a's pinned home on a1
+    // keeps its vacated predecessor a0, while out-b's equally empty,
+    // unpinned predecessor b0 prunes normally.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            equal_count: true,
+            native_sticky: true,
+            native_selector_scope: crate::connection::NativeSelectorScope::AllOutputs,
+            window_suppression: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String(mode_token(WorkspaceMode::PerOutputLocal).to_owned()),
+        )],
+    )
+    .expect("generation");
+    let boot = accepted(
+        &mut engine,
+        &report_host(
+            1,
+            vec![screen("out-a", 0), screen("out-b", 800)],
+            vec![
+                hfact("w-a0", "out-a", "a0", 100, true),
+                hfact("w-a1", "out-a", "a1", 200, true),
+                hfact("w-a2", "out-a", "a2", 300, true),
+                hfact("w-b1", "out-b", "b1", 900, true),
+            ],
+            vec![
+                obs(
+                    "out-a",
+                    vec!["a0", "a1", "a2"],
+                    "a0",
+                    vec![("a0", Some(1)), ("a1", Some(1)), ("a2", Some(1))],
+                ),
+                obs(
+                    "out-b",
+                    vec!["b0", "b1", "b2"],
+                    "b1",
+                    vec![("b0", Some(0)), ("b1", Some(1)), ("b2", Some(0))],
+                ),
+            ],
+        ),
+    );
+    assert!(binding_for(&boot, "out-a", "a0").is_some(), "boot binds a0");
+    assert!(binding_for(&boot, "out-b", "b1").is_some(), "boot binds b1");
+
+    let mut pin = hfact("w-a1", "out-a", "a1", 200, false);
+    pin.sticky = Some(true);
+    let mut step2 = report_host(
+        2,
+        vec![screen("out-a", 0), screen("out-b", 800)],
+        vec![
+            pin,
+            hfact("w-a2", "out-a", "a2", 300, true),
+            hfact("w-b1", "out-b", "b1", 900, true),
+        ],
+        vec![
+            obs(
+                "out-a",
+                vec!["a0", "a1", "a2"],
+                "a2",
+                vec![("a0", Some(0)), ("a1", Some(0)), ("a2", Some(1))],
+            ),
+            obs(
+                "out-b",
+                vec!["b0", "b1", "b2"],
+                "b1",
+                vec![("b0", Some(0)), ("b1", Some(1)), ("b2", Some(0))],
+            ),
+        ],
+    );
+    step2.closed = vec![WindowId("w-a0".to_owned())];
+    let reply = accepted(&mut engine, &step2);
+    assert!(
+        binding_for(&reply, "out-a", "a0").is_some(),
+        "out-a predecessor kept behind pinned a1: {:?}",
+        reply.workspaces
+    );
+    assert!(
+        binding_for(&reply, "out-b", "b0").is_none(),
+        "out-b unpinned predecessor prunes independently: {:?}",
+        reply.workspaces
+    );
+}
+
+#[test]
+fn pinned_home_moving_earlier_shrinks_protection_end_to_end() {
+    // Furthest-pin rule end to end on one per-output ring a0..a4:
+    // pins homed on a1 and a3 keep both a0 and the between-pins empty
+    // a2 (removing either renumbers the a3 pin). The a3 pin window
+    // then rehomes to a1 in a single report (sticky fact native
+    // change, the ordinary outside-move route): the latest pinned
+    // home is now a1, so a2 and the vacated a3 prune immediately
+    // while a0 stays kept behind a1.
+    let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            shared_native_roster: true,
+            equal_count: true,
+            native_sticky: true,
+            native_selector_scope: crate::connection::NativeSelectorScope::AllOutputs,
+            window_suppression: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            RawSettingValue::String(mode_token(WorkspaceMode::PerOutputLocal).to_owned()),
+        )],
+    )
+    .expect("generation");
+    let obs5 = |current: &str, counts: Vec<(&str, Option<u32>)>| -> NativeObservation {
+        obs("out-a", vec!["a0", "a1", "a2", "a3", "a4"], current, counts)
+    };
+    let boot = accepted(
+        &mut engine,
+        &report_host(
+            1,
+            vec![screen("out-a", 0)],
+            vec![
+                hfact("w0", "out-a", "a0", 100, true),
+                hfact("w-pin-a", "out-a", "a1", 200, true),
+                hfact("w2", "out-a", "a2", 300, true),
+                hfact("w-pin-b", "out-a", "a3", 400, true),
+                hfact("w4", "out-a", "a4", 500, true),
+            ],
+            vec![obs5(
+                "a0",
+                vec![
+                    ("a0", Some(1)),
+                    ("a1", Some(1)),
+                    ("a2", Some(1)),
+                    ("a3", Some(1)),
+                    ("a4", Some(1)),
+                ],
+            )],
+        ),
+    );
+    for native in ["a0", "a1", "a2", "a3", "a4"] {
+        assert!(
+            binding_for(&boot, "out-a", native).is_some(),
+            "boot binds {native}"
+        );
+    }
+
+    let mut pin_a = hfact("w-pin-a", "out-a", "a1", 200, false);
+    pin_a.sticky = Some(true);
+    let mut pin_b = hfact("w-pin-b", "out-a", "a3", 400, false);
+    pin_b.sticky = Some(true);
+    let mut step2 = report_host(
+        2,
+        vec![screen("out-a", 0)],
+        vec![pin_a, pin_b, hfact("w4", "out-a", "a4", 500, true)],
+        vec![obs5(
+            "a4",
+            vec![
+                ("a0", Some(0)),
+                ("a1", Some(0)),
+                ("a2", Some(0)),
+                ("a3", Some(0)),
+                ("a4", Some(1)),
+            ],
+        )],
+    );
+    step2.closed = vec![WindowId("w0".to_owned()), WindowId("w2".to_owned())];
+    let kept = accepted(&mut engine, &step2);
+    assert!(
+        binding_for(&kept, "out-a", "a0").is_some(),
+        "a0 kept behind furthest pin a3: {:?}",
+        kept.workspaces
+    );
+    assert!(
+        binding_for(&kept, "out-a", "a2").is_some(),
+        "between-pins empty a2 kept behind furthest pin a3: {:?}",
+        kept.workspaces
+    );
+    assert!(
+        binding_for(&kept, "out-a", "a3").is_some(),
+        "furthest pinned home a3 kept"
+    );
+
+    // The a3 pin rehomes to a1; both pins now homed on a1.
+    let mut pin_a = hfact("w-pin-a", "out-a", "a1", 200, false);
+    pin_a.sticky = Some(true);
+    let mut pin_b_rehomed = hfact("w-pin-b", "out-a", "a1", 400, false);
+    pin_b_rehomed.sticky = Some(true);
+    let moved = accepted(
+        &mut engine,
+        &report_host(
+            3,
+            vec![screen("out-a", 0)],
+            vec![pin_a, pin_b_rehomed, hfact("w4", "out-a", "a4", 500, true)],
+            vec![obs5(
+                "a4",
+                vec![
+                    ("a0", Some(0)),
+                    ("a1", Some(0)),
+                    ("a2", Some(0)),
+                    ("a3", Some(0)),
+                    ("a4", Some(1)),
+                ],
+            )],
+        ),
+    );
+    assert!(
+        binding_for(&moved, "out-a", "a0").is_some(),
+        "a0 still kept behind the rehoused a1 pin: {:?}",
+        moved.workspaces
+    );
+    assert!(
+        binding_for(&moved, "out-a", "a1").is_some(),
+        "rehoused pinned home a1 kept"
+    );
+    assert!(
+        binding_for(&moved, "out-a", "a2").is_none(),
+        "ordinary middle row after all pins prunes once the furthest home moves earlier: {:?}",
+        moved.workspaces
+    );
+    assert!(
+        binding_for(&moved, "out-a", "a3").is_none(),
+        "vacated former furthest home prunes: {:?}",
+        moved.workspaces
+    );
+    assert!(
+        binding_for(&moved, "out-a", "a4").is_some(),
+        "occupied final row stays"
+    );
+}
+
+#[test]
 fn held_sibling_output_never_authorizes_shared_native_removal() {
     held_sibling_scenario(false);
     held_sibling_scenario(true);

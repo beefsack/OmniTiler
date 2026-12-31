@@ -70,6 +70,23 @@ pub fn plan_trailing(facts: &[WorkspaceFacts]) -> TrailingPlan {
     }
 }
 
+/// Mark every row before the furthest pinned home retained, so
+/// [`plan_trailing`] cannot prune a row whose removal would renumber
+/// that home. Removing any row before the furthest pin renumbers it,
+/// even when an earlier pin exists, so the latest pinned index
+/// dictates retention and the pinned row itself is the caller's
+/// retained fact; with no pinned home this is a no-op and ordinary
+/// empty rows prune. Callers pass the latest index of their own ring
+/// (for example via `rposition`), so independent rings never protect
+/// each other's predecessors.
+pub fn retain_pinned_predecessors(facts: &mut [WorkspaceFacts], latest_pinned_home: Option<usize>) {
+    if let Some(last) = latest_pinned_home {
+        for fact in facts.iter_mut().take(last) {
+            fact.retained = true;
+        }
+    }
+}
+
 #[must_use]
 pub fn trailing_reusable(last_empty: bool, last_occupied: bool) -> bool {
     last_empty && !last_occupied
@@ -239,6 +256,85 @@ mod tests {
         assert!(plan.remove.is_empty() && !plan.need_append);
         let plan = plan_trailing(&[empty_visible(true)]);
         assert!(plan.remove.is_empty() && !plan.need_append);
+    }
+
+    fn retained_empty() -> WorkspaceFacts {
+        WorkspaceFacts {
+            empty: true,
+            visible: false,
+            occupied: false,
+            retained: true,
+        }
+    }
+
+    #[test]
+    fn pinned_predecessors_retained_until_home_moves_or_unpins() {
+        // Multiple pins: the furthest pinned home dictates retention.
+        // Removing the ordinary row between the pins (index 3) would
+        // renumber the pin at index 4, so every row before the latest
+        // pin is kept; only the ordinary middle row after all pins
+        // prunes.
+        let mut facts = vec![
+            empty_visible(false),
+            empty_visible(false),
+            retained_empty(),
+            empty_visible(false),
+            retained_empty(),
+            empty_visible(false),
+            empty_visible(false),
+        ];
+        retain_pinned_predecessors(&mut facts, Some(4));
+        assert_eq!(
+            plan_trailing(&facts).remove,
+            vec![5],
+            "rows before the latest pin are kept; the ordinary middle row after all pins prunes"
+        );
+
+        // Home moves earlier: protection shrinks to the rows before the
+        // new latest pin, and the vacated later row prunes again.
+        let mut facts = vec![
+            empty_visible(false),
+            retained_empty(),
+            empty_visible(false),
+            empty_visible(false),
+        ];
+        retain_pinned_predecessors(&mut facts, Some(1));
+        assert_eq!(plan_trailing(&facts).remove, vec![2]);
+
+        let mut facts = vec![retained_empty(), empty_visible(false), empty_visible(false)];
+        retain_pinned_predecessors(&mut facts, Some(0));
+        assert_eq!(
+            plan_trailing(&facts).remove,
+            vec![1],
+            "a pin on the first row protects nothing before it"
+        );
+
+        // Unpin/close: the home loses its retained fact too, so the
+        // whole ordinary run prunes immediately.
+        let mut facts = vec![
+            empty_visible(false),
+            empty_visible(false),
+            empty_visible(false),
+        ];
+        retain_pinned_predecessors(&mut facts, None);
+        assert_eq!(plan_trailing(&facts).remove, vec![0, 1]);
+    }
+
+    #[test]
+    fn pinned_predecessor_retention_is_per_ring() {
+        // Display isolation at the policy boundary: applying the
+        // helper to one ring leaves a second ring's identical leading
+        // empty prunable.
+        let mut pinned_ring = vec![empty_visible(false), retained_empty(), empty_visible(false)];
+        retain_pinned_predecessors(&mut pinned_ring, Some(1));
+        let mut plain_ring = vec![
+            empty_visible(false),
+            empty_visible(false),
+            empty_visible(false),
+        ];
+        retain_pinned_predecessors(&mut plain_ring, None);
+        assert!(plan_trailing(&pinned_ring).remove.is_empty());
+        assert_eq!(plan_trailing(&plain_ring).remove, vec![0, 1]);
     }
 
     #[test]

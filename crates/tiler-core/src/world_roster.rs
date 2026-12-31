@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::directional::{OutputId, WindowId, WorkspaceId};
 use crate::session::DomainKey;
-use crate::workspace::{WorkspaceFacts, plan_trailing};
+use crate::workspace::{WorkspaceFacts, plan_trailing, retain_pinned_predecessors};
 use crate::world_engine::WorldEngine;
 use crate::world_report::{FocusRequest, TransferKind, WindowFact};
 use crate::world_settlement_state::MAX_LIFETIME_RECOVERY_RETRIES;
@@ -983,7 +983,7 @@ impl WorldTransaction<'_> {
                 .padding_views
                 .get(out)
                 .is_some_and(|id| views.get(out) == Some(id));
-            let facts: Vec<_> =
+            let mut facts: Vec<_> =
                 ring.iter()
                     .map(|id| {
                         let home = DomainKey {
@@ -1012,6 +1012,20 @@ impl WorldTransaction<'_> {
                         }
                     })
                     .collect();
+            if self.connection.pinned_predecessor_retention() {
+                let latest_pinned = ring.iter().rposition(|id| {
+                    let home = DomainKey {
+                        output: out.clone(),
+                        workspace: WorkspaceId(id.clone()),
+                    };
+                    self.world
+                        .staged
+                        .homing
+                        .iter()
+                        .any(|(window, key)| key == &home && self.derived_for(window).sticky)
+                });
+                retain_pinned_predecessors(&mut facts, latest_pinned);
+            }
             let trailing = plan_trailing(&facts);
             if trailing.need_append {
                 append_spares.insert(out.clone());

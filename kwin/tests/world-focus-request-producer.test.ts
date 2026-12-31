@@ -1193,11 +1193,11 @@ describe("world retained focus requests genuine producer", () => {
         );
     }
 
-    async function makeSelectionHarness(pinMode: "none" | "kde" | "omnitiler", wide = false): Promise<Harness> {
+    async function makeSelectionHarness(pinMode: "none" | "kde" | "omnitiler", wide = false, withCreation = false): Promise<Harness> {
         const ids = wide ? ["win-a", "win-b", "win-c", "win-d"] : ["win-a", "win-b", "win-c"];
         return makeHarness("win-a", ids, pinMode === "omnitiler"
-            ? { desktops: ["ws1", "ws2", "ws3"], withIntentStore: true, withNativePreimage: true }
-            : { desktops: ["ws1", "ws2", "ws3"] });
+            ? { desktops: ["ws1", "ws2", "ws3"], withIntentStore: true, withNativePreimage: true, withNativeCreation: withCreation }
+            : { desktops: ["ws1", "ws2", "ws3"], withNativeCreation: withCreation });
     }
 
     // Two occupied desktops and no spare: the trailing leg must append a
@@ -1270,6 +1270,30 @@ describe("world retained focus requests genuine producer", () => {
         assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "subsequent numbered command is ready");
         assert.deepEqual(h.viewWrites.slice(before), [`out->${native}`], "subsequent numbered command writes its view");
         assert.equal(nativeCurrentOf(h), native, "native view shows the subsequent target");
+    }
+
+    // Logical-row oracles over the settled describe reply: live rows
+    // carry `exist: true`; a pruned row is absent or tombstoned
+    // (`exist: false`). Window rows name their logical workspace, so
+    // ordinal relations read from row `order` without pinning any
+    // incidental native desktop id chosen by a roster shrink.
+    function assertLogicalRowAbsent(h: Harness, id: string): void {
+        const rows = lastDescribeReply(h)["workspaces"] as Array<Record<string, unknown>>;
+        assert.ok(Array.isArray(rows), "settled reply carries workspace rows");
+        assert.ok(
+            !rows.some((row) => row["id"] === id && row["exist"] === true),
+            `logical row ${id} has left the settled reply`,
+        );
+    }
+
+    function workspaceRowOrderOfWin(h: Harness, win: string): number {
+        const wins = lastDescribeReply(h)["windows"] as Array<Record<string, unknown>>;
+        const entry = wins.find((w) => w["win"] === win);
+        assert.ok(entry !== undefined, `${win} carries a settled window row`);
+        const rows = lastDescribeReply(h)["workspaces"] as Array<Record<string, unknown>>;
+        const row = rows.find((r) => r["id"] === entry["ws"] && r["out"] === entry["out"] && r["exist"] === true);
+        assert.ok(row !== undefined, `${win} homes to a live logical row in the settled reply`);
+        return row["order"] as number;
     }
 
     async function landPinnedSelection(h: Harness, pinMode: "kde" | "omnitiler"): Promise<{ v0: number; f0: number }> {
@@ -1479,16 +1503,9 @@ describe("world retained focus requests genuine producer", () => {
         it(`${pinMode}-pinned ordinary non-follow move into the sticky-backed workspace completes without a selection beforehand`, async () => {
             // Non-follow separates member/roster settlement from the
             // follow selection: membership lands and no transfer stays
-            // held. (Follow move-in lands membership too, but its
-            // frozen shown proof never proves on a sticky board: the
-            // pinned member's strict live membership is legitimately
-            // null (empty native desktops) and the arrival bracket
-            // never consults the pinned-membership lane, so the home
-            // check defers forever and the transfer stays held. The
-            // unpinned control with the faithful windowAt installed
-            // completes, isolating the pinned member as the cause;
-            // characterised as a known contract limit in the
-            // follow-move leg below.)
+            // held. (The follow move-in leg below settles the same
+            // way now that the vacated sole-source predecessor is
+            // kept instead of pruned under the pinned home.)
             const h = await makeSelectionHarness(pinMode);
             try {
                 await preparePinnedSelection(h, pinMode, "ws1");
@@ -1534,9 +1551,9 @@ describe("world retained focus requests genuine producer", () => {
             // the remembered target is ordinary win-c. The view switch
             // lands and later numbered commands stay accepted, even
             // though the selection grant itself defers forever on the
-            // pinned member's strictly null live membership (the
-            // contract limit below). Prepared on ws2, away to ws1,
-            // then numbered back onto the sticky-backed workspace.
+            // pinned member's strictly null live membership. Prepared
+            // on ws2, away to ws1, then numbered back onto the
+            // sticky-backed workspace.
             const h = await makeSelectionHarness(pinMode);
             try {
                 await preparePinnedSelection(h, pinMode, "ws2");
@@ -1560,23 +1577,15 @@ describe("world retained focus requests genuine producer", () => {
             }
         });
 
-        it(`${pinMode}-pinned follow move into the sticky-backed workspace hits the known contract limit`, async () => {
-            // KNOWN CONTRACT LIMIT (will flip when the arrival bracket
-            // consults the pinned-membership lane): with the faithful
-            // windowAt installed, the member write and follow view
-            // switch land, but the frozen shown proof can never prove
-            // while a member is pinned - its strict live membership
-            // is legitimately null and the bracket never reads the
-            // pinned lane - so the grant stays deferred, the follow
-            // transfer stays held, and the next numbered command
-            // fails transfer-in-flight. Baseline (pre-waiver) differed
-            // one step earlier: no member write landed at all, and
-            // the same held transfer wedged the next command.
-            // Clearing, probed step-by-step identically at baseline
-            // phase and now: kde-native unpin does not clear (not
-            // even after mover refocus); omnitiler unpin clears at
-            // once; closing the pinned window clears only after a
-            // mover refocus. None of that is asserted here.
+        it(`${pinMode}-pinned follow move into the sticky-backed workspace settles with the predecessor kept`, async () => {
+            // Moving the sole ws1 window into the pinned home ws2
+            // vacates ws1, the sole-source predecessor of that home.
+            // The predecessor is now kept (removing it would renumber
+            // the pinned home), so no prune relabel is needed: with
+            // the faithful windowAt installed, the member write and
+            // follow view switch land and the follow transfer
+            // settles instead of staying held behind a deferred
+            // grant, and the next numbered command runs.
             const h = await makeSelectionHarness(pinMode);
             try {
                 await preparePinnedSelection(h, pinMode, "ws1");
@@ -1586,6 +1595,7 @@ describe("world retained focus requests genuine producer", () => {
                         return point.x >= f.x && point.x < f.x + f.width && point.y >= f.y && point.y < f.y + f.height;
                     });
                 try {
+                    const v0 = h.viewWrites.length;
                     const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(2));
                     assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "follow move in is ready");
                     assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "member write lands on ws2");
@@ -1596,15 +1606,13 @@ describe("world retained focus requests genuine producer", () => {
                     }
                     const transfers = lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
                     assert.ok(
-                        transfers.some((t) => t["win"] === "win-a" && t["held"] === true),
-                        "contract limit: follow transfer for win-a stays held",
+                        !transfers.some((t) => t["win"] === "win-a" && t["held"] === true),
+                        "follow transfer for win-a settles with the predecessor kept",
                     );
-                    const focus = lastDescribeReply(h)["focusRequest"] as Record<string, unknown> | null;
-                    assert.equal(focus?.["target"], "win-a", "contract limit: mover grant stays retained");
                     const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(1));
-                    const outcome = inlineOutcomeOf(h, after);
-                    assert.equal(outcome["outcome"], "failed", "contract limit: later numbered command refused");
-                    assert.equal(outcome["kind"], "transfer-in-flight", "contract limit: refusal is the held follow transfer");
+                    assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready after settlement");
+                    assert.deepEqual(h.viewWrites.slice(v0), ["out->ws2", "out->ws1"], "kept predecessor is selectable at ordinal 1 after settlement");
+                    assert.equal(nativeCurrentOf(h), "ws1", "native view shows the kept predecessor");
                 } finally {
                     delete (h.workspace as Record<string, unknown>)["windowAt"];
                 }
@@ -1697,15 +1705,16 @@ describe("world retained focus requests genuine producer", () => {
             }
         });
 
-        // Sole-ordinary-ws1 prune characterisation. REQ-WS-10 orders
-        // ordinary empty leading rows pruned once nothing shows them
-        // and protects only sticky homes; it does not classify the
-        // vacated predecessor (ws-1) as held. With ws2 backed by the
-        // pinned win-b, pruning ws-1 would relabel the sticky slot,
-        // the planner publishes no roster plan, and the follow/view
-        // transfer stays held: the inline command is ready but no
-        // membership or view write lands, and every later numbered
-        // command fails transfer-in-flight. Destination is never the
+        // Sole-ordinary-ws1 predecessor retention (approved
+        // 2026-12-31): on KDE keep an empty workspace while removing
+        // it would renumber a workspace that is a pinned window's
+        // home, and remove it once that no longer applies. With ws2
+        // backed by the pinned win-b (onAllDesktops, so KWin hides
+        // its home), the vacated predecessor (ws-1) is kept while
+        // win-b stays pinned, so the ordinary follow/view transfer
+        // lands normally and later numbered commands stay ready;
+        // unpinning or closing the pin lets the predecessor prune
+        // and the numbering relabels. Destination is never the
         // pinned ws2 (that arrival bracket is a separate limit).
         // Unpinned controls below complete by the prune relabel.
         async function stageSoleWs1(h: Harness, pinMode: "kde" | "omnitiler"): Promise<{ v0: number; f0: number }> {
@@ -1719,12 +1728,6 @@ describe("world retained focus requests genuine producer", () => {
             assert.equal(nativeCurrentOf(h), "ws1", "native view on ws1");
             assert.equal(h.activeRef?.internalId, "win-a", "sole ws1 window active");
             return marks;
-        }
-
-        async function nativeSwitchTo(h: Harness, id: string): Promise<void> {
-            (h.workspace["setCurrentDesktopForScreen"] as (d: FakeDesktop, s: { name: string }) => void)(deskById(h, id), { name: "out" });
-            h.runTimers();
-            await h.settle();
         }
 
         async function kdeUnpinWinB(h: Harness): Promise<void> {
@@ -1751,49 +1754,56 @@ describe("world retained focus requests genuine producer", () => {
             return lastDescribeReply(h)["transfers"] as Array<Record<string, unknown>>;
         }
 
-        async function expectLaterSelectRefused(h: Harness, index: number): Promise<void> {
-            const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(index));
-            const outcome = inlineOutcomeOf(h, dispatch);
-            assert.equal(outcome["outcome"], "failed", "later numbered command refused while transfer held");
-            assert.equal(outcome["kind"], "transfer-in-flight", "refusal is the held transfer");
-        }
-
-        it(`${pinMode}-pinned sole-ws1 follow move to existing ordinary ws3 hits the prune known limit`, async () => {
-            const h = await makeSelectionHarness(pinMode, true);
+        it(`${pinMode}-pinned sole-ws1 follow move to existing ordinary ws3 keeps the predecessor and lands`, async () => {
+            const h = await makeSelectionHarness(pinMode, true, true);
             try {
                 const marks = await stageSoleWs1(h, pinMode);
                 const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(3));
                 assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "follow move inline is ready");
-                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "known limit: no membership lands");
-                assert.equal(nativeCurrentOf(h), "ws1", "known limit: follow view does not land");
-                assert.deepEqual(h.viewWrites.slice(marks.v0), [], "known limit: no view write");
-                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[]) ?? []).map((d) => d.id), ["ws1", "ws2", "ws3"], "known limit: no desktop created or removed");
-                const transfers = heldTransfers(h);
-                assert.ok(transfers.some((t) => t["win"] === "win-a" && t["ws"] === "ws-3" && t["held"] === true), "known limit: follow transfer for win-a stays held");
-                await expectLaterSelectRefused(h, 1);
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws3"], "membership lands on the ordinary destination");
+                assert.equal(nativeCurrentOf(h), "ws3", "follow view lands on the destination");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), ["out->ws3"], "follow view actuates");
+                assert.deepEqual(((h.workspace["desktops"] as FakeDesktop[]) ?? []).map((d) => d.id), ["ws1", "ws2", "ws3", "ws-4"], "kept predecessor stays and the ordinary trailing spare is created");
+                assert.deepEqual(heldTransfers(h), [], "no follow transfer stays held");
+                // The kept empty predecessor behaves like any empty
+                // workspace: selectable at its own number, and the
+                // pinned home keeps its number too.
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertSubsequentNumbered(h, 2, "ws2");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                // A window can open on the kept row while it is shown.
+                const fresh = attachWindow(h, "win-new", { x: 600, y: 0, width: 200, height: 200 }, deskById(h, "ws1"));
+                h.fire("windowAdded", fresh);
                 h.runTimers();
                 await h.settle();
-                assert.ok(heldTransfers(h).some((t) => t["win"] === "win-a"), "further captures do not clear the held transfer");
-                await expectLaterSelectRefused(h, 2);
-                await nativeSwitchTo(h, "ws3");
-                assert.ok(heldTransfers(h).some((t) => t["win"] === "win-a"), "native switch to the destination does not clear the held transfer");
-                await expectLaterSelectRefused(h, 1);
+                assert.deepEqual(fresh.desktops.map((d) => d.id), ["ws1"], "newcomer opens on the kept predecessor");
+                assert.deepEqual(heldTransfers(h), [], "opening on the kept row holds no transfer");
+                await closeWindowNative(h, "win-new", "win-c");
+                await assertSubsequentNumbered(h, 2, "ws2");
+                // Unpinning removes the reason to keep the predecessor:
+                // it prunes and the numbering relabels.
                 if (pinMode === "kde") {
                     await kdeUnpinWinB(h);
                 } else {
                     await unpinWinB(h, pinMode);
                 }
-                assert.deepEqual(heldTransfers(h), [], "unpin clears the held transfer");
-                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws2"], "prune relabel lands win-a on ws2 once unpinned");
+                assertLogicalRowAbsent(h, "ws-1");
+                assert.ok(
+                    workspaceRowOrderOfWin(h, "win-b") < workspaceRowOrderOfWin(h, "win-a"),
+                    "settled reply relabels: the former pinned home precedes win-a once the predecessor leaves on unpin",
+                );
+                const winADesk = winById(h, "win-a").desktops.map((d) => d.id);
+                assert.equal(winADesk.length, 1, "win-a stays single-homed once unpinned and the predecessor prunes");
                 const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(2));
                 assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready after unpin");
+                assert.deepEqual(h.viewWrites.slice(-1), [`out->${winADesk[0]}`], "ordinal 2 is win-a's row once the predecessor prunes on unpin");
                 await assertCapturesSettled(h);
             } finally {
                 await h.stop();
             }
         });
 
-        it(`${pinMode}-pinned sole-ws1 follow move to a new trailing workspace hits the prune known limit`, async () => {
+        it(`${pinMode}-pinned sole-ws1 follow move to a new trailing workspace keeps the predecessor and lands`, async () => {
             const h = await makeTrailingHarness(pinMode);
             try {
                 const marks = await preparePinnedSelection(h, pinMode, "ws1");
@@ -1804,54 +1814,60 @@ describe("world retained focus requests genuine producer", () => {
                 assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "sole ordinary window on ws1");
                 const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceMove(0));
                 assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "trailing follow move inline is ready");
-                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws1"], "known limit: no membership lands");
-                assert.equal(nativeCurrentOf(h), "ws1", "known limit: follow view does not land");
-                assert.deepEqual(h.viewWrites.slice(marks.v0), [], "known limit: no view write");
-                const transfers = heldTransfers(h);
-                assert.ok(transfers.some((t) => t["win"] === "win-a" && t["ws"] === "ws-4" && t["held"] === true), "known limit: trailing follow transfer stays held");
-                await expectLaterSelectRefused(h, 1);
-                await nativeSwitchTo(h, "ws2");
-                assert.ok(heldTransfers(h).some((t) => t["win"] === "win-a"), "native switch does not clear the held transfer");
-                await expectLaterSelectRefused(h, 2);
+                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws-4"], "membership lands on the appended trailing destination");
+                assert.equal(nativeCurrentOf(h), "ws-4", "follow view lands on the trailing destination");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), ["out->ws-4"], "follow view actuates");
+                assert.deepEqual(heldTransfers(h), [], "no trailing follow transfer stays held");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertSubsequentNumbered(h, 2, "ws2");
                 await closeWindowNative(h, "win-b", "win-c");
                 assert.equal(h.wins.find((w) => w.internalId === "win-b"), undefined, "pinned window closed");
-                assert.deepEqual(heldTransfers(h), [], "closing the pin clears the held transfer");
-                assert.deepEqual(winById(h, "win-a").desktops.map((d) => d.id), ["ws-3"], "prune relabel lands win-a once the pin is gone");
-                assert.equal(nativeCurrentOf(h), "ws-3", "follow view lands once the pin is gone");
+                assert.deepEqual(heldTransfers(h), [], "closing the pin holds no transfer");
+                assertLogicalRowAbsent(h, "ws-1");
+                assert.ok(
+                    workspaceRowOrderOfWin(h, "win-d") < workspaceRowOrderOfWin(h, "win-a"),
+                    "settled reply relabels: win-d's row precedes win-a's once the kept predecessor leaves on pin close",
+                );
+                const winADesk = winById(h, "win-a").desktops.map((d) => d.id);
+                assert.equal(winADesk.length, 1, "win-a stays single-homed once the pin is gone");
                 const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
                 assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "later numbered command is ready after pin close");
+                assert.deepEqual(h.viewWrites.slice(-1), [`out->${winADesk[0]}`], "ordinal 3 is win-a's row once the kept predecessor leaves on pin close");
                 await assertCapturesSettled(h);
             } finally {
                 await h.stop();
             }
         });
 
-        it(`${pinMode}-pinned native close of the sole ws1 window then selecting away hits the prune known limit`, async () => {
-            const h = await makeSelectionHarness(pinMode, true);
+        it(`${pinMode}-pinned native close of the sole ws1 window then selecting away keeps the predecessor and lands`, async () => {
+            const h = await makeSelectionHarness(pinMode, true, true);
             try {
                 const marks = await stageSoleWs1(h, pinMode);
                 await closeWindowNative(h, "win-a", "win-c");
                 assert.deepEqual(heldTransfers(h), [], "no transfer held right after the native close");
                 const dispatch = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
                 assert.equal(inlineOutcomeOf(h, dispatch)["outcome"], "ready", "selection away inline is ready");
-                assert.equal(nativeCurrentOf(h), "ws1", "known limit: view does not land on ws3");
-                assert.deepEqual(h.viewWrites.slice(marks.v0), [], "known limit: no view write");
-                const transfers = heldTransfers(h);
-                assert.ok(transfers.some((t) => t["win"] === "" && t["ws"] === "ws-3" && t["held"] === true), "known limit: view transfer to ws-3 stays held");
-                await expectLaterSelectRefused(h, 2);
-                await nativeSwitchTo(h, "ws3");
-                assert.ok(heldTransfers(h).some((t) => t["ws"] === "ws-3"), "native switch to the destination does not clear the held view transfer");
-                await expectLaterSelectRefused(h, 1);
+                assert.equal(nativeCurrentOf(h), "ws3", "view lands on ws3");
+                assert.deepEqual(h.viewWrites.slice(marks.v0), ["out->ws3"], "selection actuates");
+                assert.deepEqual(heldTransfers(h), [], "no view transfer to ws-3 stays held");
+                assert.ok(((h.workspace["desktops"] as FakeDesktop[]) ?? []).some((d) => d.id === "ws-4"), "the ordinary trailing spare is created");
+                await assertSubsequentNumbered(h, 1, "ws1");
+                await assertSubsequentNumbered(h, 2, "ws2");
                 if (pinMode === "kde") {
-                    await nativeSwitchTo(h, "ws1");
                     await kdeUnpinWinB(h);
                 } else {
                     await unpinWinB(h, pinMode);
                 }
-                assert.deepEqual(heldTransfers(h), [], "unpin clears the held view transfer");
+                assert.deepEqual(heldTransfers(h), [], "unpin holds no view transfer");
+                assertLogicalRowAbsent(h, "ws-1");
+                assert.ok(
+                    workspaceRowOrderOfWin(h, "win-b") < workspaceRowOrderOfWin(h, "win-d"),
+                    "settled reply relabels: the former pinned home precedes win-d once the predecessor leaves on unpin",
+                );
+                const before = h.viewWrites.length;
                 const after = await selectAndDrain(h, () => h.handle.requestWorkspaceSelect(3));
                 assert.equal(inlineOutcomeOf(h, after)["outcome"], "ready", "selection away is ready after unpin");
-                assert.equal(nativeCurrentOf(h), "ws3", "view lands on ws3 after unpin");
+                assert.equal(h.viewWrites.length, before + 1, "selection actuates exactly one view write after unpin");
                 await assertCapturesSettled(h);
             } finally {
                 await h.stop();

@@ -366,6 +366,26 @@ impl WorldTransaction<'_> {
         if self.world.staged.homing.values().any(|key| key == &homed) {
             return false;
         }
+        // Pinned-home predecessor fence (KDE route): on this route a
+        // retirement publishes `existence:false` for the bound native,
+        // and deleting a predecessor native renumbers the positional
+        // native backing the furthest pinned window's home on this
+        // ring. Any sticky home after the candidate fences it (the
+        // candidate is before the latest pinned home); the row clears
+        // again as soon as no sticky window is homed after it.
+        if self.connection.pinned_predecessor_retention()
+            && let Some(ring) = self.world.workspace.mapping.get(output)
+            && let Some(at) = ring.iter().position(|id| id == logical)
+            && ring.iter().skip(at + 1).any(|id| {
+                self.world.staged.homing.iter().any(|(window, key)| {
+                    key.output.0 == output
+                        && key.workspace.0 == *id
+                        && self.derived_for(window).sticky
+                })
+            })
+        {
+            return false;
+        }
         if self
             .world
             .settlement

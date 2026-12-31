@@ -49,7 +49,7 @@ impl WorldTransaction<'_> {
     /// fallback. Caller owns the GN4 gate (see module docs); this
     /// never runs under a native dynamic roster.
     pub(crate) fn converge_synthetic_lifecycle(&mut self) {
-        use crate::workspace::{WorkspaceFacts, plan_trailing};
+        use crate::workspace::{WorkspaceFacts, plan_trailing, retain_pinned_predecessors};
         let inventory_complete = self.world.staged.observation.inventory_complete;
         let live: Vec<String> =
             Self::live_output_order(&self.world.staged.screens, &self.world.staged.held_screens);
@@ -110,6 +110,7 @@ impl WorldTransaction<'_> {
             // Union occupancy over logical ids across all live outputs.
             let mut occupied_ids: BTreeSet<String> = BTreeSet::new();
             let mut retained_ids: BTreeSet<String> = BTreeSet::new();
+            let mut sticky_ids: BTreeSet<String> = BTreeSet::new();
             for (window, key) in &self.world.staged.homing {
                 let Some(fact) = self.world.staged.facts.get(window) else {
                     continue;
@@ -117,6 +118,7 @@ impl WorldTransaction<'_> {
                 let _ = fact;
                 if self.derived_for(window).sticky {
                     retained_ids.insert(key.workspace.0.clone());
+                    sticky_ids.insert(key.workspace.0.clone());
                 } else {
                     occupied_ids.insert(key.workspace.0.clone());
                 }
@@ -149,7 +151,7 @@ impl WorldTransaction<'_> {
                 let visible = self
                     .effective_view(&OutputId(first.clone()))
                     .unwrap_or_default();
-                let facts: Vec<WorkspaceFacts> = ring
+                let mut facts: Vec<WorkspaceFacts> = ring
                     .iter()
                     .map(|id| WorkspaceFacts {
                         empty: !occupied_ids.contains(id),
@@ -175,6 +177,10 @@ impl WorldTransaction<'_> {
                                 .any(|retained| retained.logical_workspace == *id),
                     })
                     .collect();
+                if self.connection.pinned_predecessor_retention() {
+                    let latest_pinned = ring.iter().rposition(|id| sticky_ids.contains(id));
+                    retain_pinned_predecessors(&mut facts, latest_pinned);
+                }
                 let plan = plan_trailing(&facts);
                 let remove: BTreeSet<usize> = plan.remove.into_iter().collect();
                 if !remove.is_empty() {
@@ -285,7 +291,7 @@ impl WorldTransaction<'_> {
                 let Some(ring) = self.world.workspace.mapping.get(output).cloned() else {
                     continue;
                 };
-                let facts: Vec<WorkspaceFacts> = ring
+                let mut facts: Vec<WorkspaceFacts> = ring
                     .iter()
                     .map(|id| {
                         let scoped = format!("{output}/{id}");
@@ -320,6 +326,12 @@ impl WorldTransaction<'_> {
                         }
                     })
                     .collect();
+                if self.connection.pinned_predecessor_retention() {
+                    let latest_pinned = ring
+                        .iter()
+                        .rposition(|id| sticky_homed.contains(&format!("{output}/{id}")));
+                    retain_pinned_predecessors(&mut facts, latest_pinned);
+                }
                 let plan = plan_trailing(&facts);
                 plans.insert(output.clone(), (ring, plan));
             }
