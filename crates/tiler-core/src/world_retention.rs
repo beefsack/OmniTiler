@@ -968,6 +968,7 @@ impl WorldEngine {
         {
             let settlement = &mut world.settlement;
             settlement.retained.clear();
+            settlement.migration_lineages.clear();
             settlement.retained_floats.clear();
             settlement.retained_creations.clear();
             settlement.pending_source_releases.clear();

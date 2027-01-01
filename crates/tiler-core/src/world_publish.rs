@@ -723,7 +723,7 @@ impl WorldTransaction<'_> {
                 let window_flight = self.world.settlement.retained.iter().any(
                     |r| matches!(&r.target.kind, TransferKind::Window(w) if w == &geometry.window),
                 );
-                let migration_flight = self.world.settlement.retained.iter().any(|r| {
+                let migration_flight = self.world.settlement.retained.iter().find(|r| {
                     matches!(&r.target.kind, TransferKind::Migration)
                         && r.target.target_output == key.output
                         && r.target.target_workspace == key.workspace.0
@@ -733,11 +733,18 @@ impl WorldTransaction<'_> {
                     .get(&geometry.window.0)
                     .is_some_and(|target| *target == key);
                 let staged_home = self.staged_homing(&geometry.window);
-                let cross_output_flight = (window_flight || migration_flight)
-                    && redirect_target_is_here
-                    && staged_home
-                        .as_ref()
-                        .is_some_and(|home| home.output != key.output);
+                let successor = migration_flight.filter(|flight| {
+                    self.world
+                        .settlement
+                        .migration_lineages
+                        .contains_key(&flight.target.operation_id)
+                });
+                let cross_output_flight = redirect_target_is_here
+                    && (successor.is_some()
+                        || ((window_flight || migration_flight.is_some())
+                            && staged_home
+                                .as_ref()
+                                .is_some_and(|home| home.output != key.output)));
                 let arrived_here = redirect_target_is_here && staged_home.as_ref() == Some(&key);
                 if redirect.contains_key(&geometry.window.0)
                     && !arrived_here
@@ -750,6 +757,10 @@ impl WorldTransaction<'_> {
                 if flight_elsewhere {
                     continue;
                 }
+                // Keep the tile allocation while withholding ordinary frame
+                // writes that could move a refused member across outputs.
+                let successor_held = successor
+                    .is_some_and(|flight| flight.target.held && staged_home.as_ref() != Some(&key));
                 let fullscreen = fullscreen_windows.contains(geometry.window.0.as_str());
                 let suppressed_leaf = self
                     .world
@@ -856,6 +867,8 @@ impl WorldTransaction<'_> {
                     },
                     frame_authority: if suppressed_leaf || fullscreen {
                         ScopeAuthority::Untouched
+                    } else if successor_held {
+                        ScopeAuthority::Hold(HoldReason::Unreadable)
                     } else if composed_gated {
                         ScopeAuthority::Hold(HoldReason::ConstraintClamp)
                     } else if work_missing {

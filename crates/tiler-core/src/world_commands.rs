@@ -34,6 +34,7 @@ use crate::world_report::{
     CommandResult, DetachedDestination, FocusDirectionalSubject, OneShotEffect, SendSource,
     TransferKind, TransferTarget, WorldCommand,
 };
+use crate::world_settlement_state::SwapPeerRollback;
 
 impl WorldTransaction<'_> {
     fn global_swap_plan(
@@ -541,8 +542,8 @@ impl WorldTransaction<'_> {
                             output: out_a.clone(),
                             workspace: crate::directional::WorkspaceId(plan.target.clone()),
                         };
-                        let members_a = Self::swap_source_members(self, &src_a);
-                        let members_b = Self::swap_source_members(self, &src_b);
+                        let mut members_a = Self::swap_source_members(self, &src_a);
+                        let mut members_b = Self::swap_source_members(self, &src_b);
                         // Unknown sticky never partially swaps: a source
                         // member without proven sticky state refuses with
                         // the migration vocabulary and no mutation.
@@ -560,6 +561,13 @@ impl WorldTransaction<'_> {
                             && !has_domain_b
                             && members_a.is_empty()
                             && members_b.is_empty()
+                            && !self.world.settlement.retained.iter().any(|flight| {
+                                flight.target.kind == TransferKind::Migration
+                                    && [&src_a, &src_b].iter().any(|source| {
+                                        flight.target.target_output == source.output
+                                            && flight.target.target_workspace == source.workspace.0
+                                    })
+                            })
                         {
                             let next = crate::workspace_scope::apply_swap_assignments(
                                 &self.world.workspace.mapping,
@@ -570,6 +578,8 @@ impl WorldTransaction<'_> {
                             // ring and the fallback would misname them.
                             let departing_active = self.logical_command_view(&out_a);
                             let departing_other = self.logical_command_view(&out_b);
+                            self.supersede_empty_swap_peer(&src_a);
+                            self.supersede_empty_swap_peer(&src_b);
                             self.world.workspace.mapping = next;
                             // Execution-time logical rotation on both
                             // outputs, against the post-swap rings: each
@@ -759,6 +769,11 @@ impl WorldTransaction<'_> {
                             .get(&out_b.0)
                             .and_then(|ring| ring.iter().position(|id| id == &plan.target));
                         let swap_parent = format!("op-{command_seq}");
+                        let op_a = format!("{swap_parent}-swap-a");
+                        let op_b = format!("{swap_parent}-swap-b");
+                        self.supersede_migration(&src_a, &tgt_a.output, &op_a, &mut members_a);
+                        self.supersede_migration(&src_b, &tgt_b.output, &op_b, &mut members_b);
+                        members_b.retain(|member| members_a.binary_search(member).is_err());
                         let swap_leg_a = !members_a.is_empty();
                         let swap_leg_b = !members_b.is_empty();
                         self.world.workspace.mapping = next;
@@ -821,7 +836,7 @@ impl WorldTransaction<'_> {
                         if !members_a.is_empty() {
                             self.world.settlement.retained.push(RetainedTransfer {
                                 target: TransferTarget {
-                                    operation_id: format!("op-{command_seq}-swap-a"),
+                                    operation_id: op_a,
                                     kind: TransferKind::Migration,
                                     target_output: tgt_a.output.clone(),
                                     target_workspace: tgt_a.workspace.0.clone(),
@@ -854,15 +869,18 @@ impl WorldTransaction<'_> {
                                     parent_target_workspace: plan.target.clone(),
                                     peer_workspace: plan.target.clone(),
                                     peer_rollback_view_on_source: None,
-                                    peer_has_flight: swap_leg_b,
-                                    peer_index: index_b,
+                                    peer_rollback: if swap_leg_b {
+                                        SwapPeerRollback::OwnFlight
+                                    } else {
+                                        SwapPeerRollback::Empty(index_b)
+                                    },
                                 }),
                             });
                         }
                         if !members_b.is_empty() {
                             self.world.settlement.retained.push(RetainedTransfer {
                                 target: TransferTarget {
-                                    operation_id: format!("op-{command_seq}-swap-b"),
+                                    operation_id: op_b,
                                     kind: TransferKind::Migration,
                                     target_output: tgt_b.output.clone(),
                                     target_workspace: tgt_b.workspace.0.clone(),
@@ -895,8 +913,11 @@ impl WorldTransaction<'_> {
                                     parent_target_workspace: plan.target.clone(),
                                     peer_workspace: plan.active_current.clone(),
                                     peer_rollback_view_on_source: None,
-                                    peer_has_flight: swap_leg_a,
-                                    peer_index: index_a,
+                                    peer_rollback: if swap_leg_a {
+                                        SwapPeerRollback::OwnFlight
+                                    } else {
+                                        SwapPeerRollback::Empty(index_a)
+                                    },
                                 }),
                             });
                         }
@@ -1546,7 +1567,11 @@ impl WorldTransaction<'_> {
     ) -> Vec<WindowId> {
         let mut members: Vec<WindowId> = Vec::new();
         for (window, state) in &engine.world.workspace.members {
-            if state.home == *source {
+            if state.home == *source
+                && engine.world.staged.homing.get(window).is_none_or(|home| {
+                    home == source || !engine.known_workspace(&home.output, &home.workspace.0)
+                })
+            {
                 members.push(window.clone());
             }
         }
@@ -1688,15 +1713,16 @@ impl WorldTransaction<'_> {
                 message: MSG_MIGRATION_FLIGHT,
             };
         }
-        // Target residue refuses as occupied: a homed fact at the target
-        // key means newer external input already claims it.
-        if self
-            .world
-            .staged
-            .homing
-            .values()
-            .any(|key| key == &target_key)
-        {
+        // The superseded leg's own members may still be on the destination
+        // of a return move. Only foreign residents make that target occupied.
+        let superseded = self.world.settlement.retained.iter().find(|flight| {
+            flight.target.kind == TransferKind::Migration
+                && flight.target.target_output == *source_output
+                && flight.target.target_workspace == workspace
+        });
+        if self.world.staged.homing.iter().any(|(window, key)| {
+            key == &target_key && superseded.is_none_or(|flight| !flight.members.contains(window))
+        }) {
             return CommandApplied::Rejected {
                 kind: KIND_MIGRATION,
                 message: MSG_MIGRATION_RESIDUE,
@@ -1876,7 +1902,7 @@ impl WorldTransaction<'_> {
         target_output: &OutputId,
         workspace: &str,
         direction_token: &str,
-        members: Vec<WindowId>,
+        mut members: Vec<WindowId>,
         floats: usize,
         held_scopes: &BTreeSet<DomainKey>,
     ) -> CommandApplied {
@@ -1888,6 +1914,8 @@ impl WorldTransaction<'_> {
             output: target_output.clone(),
             workspace: crate::directional::WorkspaceId(workspace.to_owned()),
         };
+        let operation_id = format!("op-{command_seq}");
+        self.supersede_migration(&source_key, target_output, &operation_id, &mut members);
         self.world.command_result = Some(CommandResult::Migration {
             direction: match direction_token {
                 "left" => Direction::Left,
@@ -2153,7 +2181,7 @@ impl WorldTransaction<'_> {
         if !(selection_route && initial_empty) {
             self.world.settlement.retained.push(RetainedTransfer {
                 target: TransferTarget {
-                    operation_id: format!("op-{command_seq}"),
+                    operation_id,
                     kind: TransferKind::Migration,
                     target_output: target_output.clone(),
                     target_workspace: workspace.to_owned(),

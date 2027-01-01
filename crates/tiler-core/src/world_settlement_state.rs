@@ -26,6 +26,34 @@ use crate::world_state::RetainedStateBinding;
 /// and its immediate call source or arrival is established.
 pub(crate) const MAX_MEMBER_PREDECESSORS: usize = 8;
 
+pub(crate) fn push_bounded_member_predecessor<T>(
+    predecessors: &mut Vec<T>,
+    next: T,
+    same_destination: impl Fn(&T, &T) -> bool,
+    evidenced: impl Fn(&T) -> bool,
+) -> bool {
+    if let Some(index) = predecessors
+        .iter()
+        .position(|held| same_destination(held, &next))
+    {
+        if !evidenced(&predecessors[index]) || evidenced(&next) {
+            predecessors.remove(index);
+            predecessors.push(next);
+        }
+        return false;
+    }
+    let overflowed = predecessors.len() == MAX_MEMBER_PREDECESSORS;
+    if overflowed {
+        let evict = predecessors
+            .iter()
+            .position(|held| !evidenced(held))
+            .unwrap_or(0);
+        predecessors.remove(evict);
+    }
+    predecessors.push(next);
+    overflowed
+}
+
 /// Keep the oldest published operation (which may still owe its receipt)
 /// and recent correlations, without fencing on unevidenced publications.
 const MAX_VIEW_PREDECESSORS: usize = 8;
@@ -95,14 +123,16 @@ pub(crate) struct SwapFlight {
     /// never a newer selection owning the output. Stamped onto
     /// this flight by the peer rollback; `None` until then.
     pub(crate) peer_rollback_view_on_source: Option<String>,
-    /// Whether the peer side minted its own migration leg at commit.
-    /// False only on a sole half-empty leg (the empty peer side has
-    /// no flight): that leg's rollback un-swaps the peer's ring
-    /// membership itself, since no peer rollback will.
-    pub(crate) peer_has_flight: bool,
-    /// Ring index the peer workspace held on the target output before
-    /// the swap (sole-leg peer membership restore).
-    pub(crate) peer_index: Option<usize>,
+    pub(crate) peer_rollback: SwapPeerRollback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapPeerRollback {
+    OwnFlight,
+    /// The sole leg restores its empty peer to this original ring index.
+    Empty(Option<usize>),
+    /// A later committed move owns the peer, even if it has returned here.
+    Superseded,
 }
 
 /// Retained transfer plus the source homing needed for shielding and
@@ -261,9 +291,25 @@ pub(crate) struct AbovePolicy {
     pub(crate) latched: bool,
 }
 
+/// Physical history only for workspaces moved again before membership settled.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MigrationLineage {
+    pub(crate) baselines: BTreeMap<WindowId, OutputId>,
+    pub(crate) predecessors: BTreeMap<WindowId, Vec<(String, OutputId, MigrationPredecessor)>>,
+    pub(crate) former_sources: BTreeSet<OutputId>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MigrationPredecessor {
+    Published,
+    Called,
+    Landed(OutputId),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SettlementState {
     pub(crate) retained: Vec<RetainedTransfer>,
+    pub(crate) migration_lineages: BTreeMap<String, MigrationLineage>,
     pub(crate) retained_floats: Vec<RetainedFloat>,
     pub(crate) retained_states: BTreeMap<(WindowId, StateProperty), RetainedStateBinding>,
     /// Settled Above policy surviving lifecycle retirement; empty on
@@ -333,6 +379,7 @@ impl SettlementState {
     pub(crate) fn new() -> Self {
         Self {
             retained: Vec::new(),
+            migration_lineages: BTreeMap::new(),
             retained_floats: Vec::new(),
             retained_states: BTreeMap::new(),
             above_policy: BTreeMap::new(),

@@ -2630,9 +2630,16 @@ impl WorldTransaction<'_> {
                 // are already absent here.
                 !self.world.settlement.retained.iter().any(|r| {
                     matches!(&r.target.kind, TransferKind::Migration)
-                        && r.source_output == key.output
-                        && r.source_workspace == key.workspace.0
                         && r.members.iter().any(|m| m.0 == window.window.0)
+                        && ((r.source_output == key.output
+                            && r.source_workspace == key.workspace.0)
+                            || (self
+                                .world
+                                .settlement
+                                .migration_lineages
+                                .contains_key(&r.target.operation_id)
+                                && (r.target.target_output != key.output
+                                    || r.target.target_workspace != key.workspace.0)))
                 })
             })
             .cloned()
@@ -2708,10 +2715,11 @@ impl WorldTransaction<'_> {
             {
                 continue;
             }
-            let source_key = DomainKey {
-                output: retained.source_output.clone(),
-                workspace: crate::directional::WorkspaceId(retained.source_workspace.clone()),
-            };
+            let overlapping = self
+                .world
+                .settlement
+                .migration_lineages
+                .contains_key(&retained.target.operation_id);
             for member in &retained.members {
                 if out.iter().any(|entry| entry.window == *member) {
                     continue;
@@ -2719,14 +2727,14 @@ impl WorldTransaction<'_> {
                 let Some(observed) = by_id.get(member) else {
                     continue;
                 };
-                let observed_output = &observed.output;
-                let observed_homing = self.staged_homing(member);
-                // Inject only members still observed at the source: homed
-                // at the source key (raw output on the source screen, not
-                // yet arrived). Members observed elsewhere stay out (newer
-                // input wins, never fought).
-                if observed_output == &source_key.output
-                    && observed_homing.as_ref() == Some(&source_key)
+                // Successors retain the members not released by settlement.
+                // An ordinary migration injects only from its logical source.
+                if overlapping
+                    || (observed.output == retained.source_output
+                        && self.staged_homing(member).is_some_and(|home| {
+                            home.output == retained.source_output
+                                && home.workspace.0 == retained.source_workspace
+                        }))
                 {
                     let mut injected = (*observed).clone();
                     injected.output = key.output.clone();

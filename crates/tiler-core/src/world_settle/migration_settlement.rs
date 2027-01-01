@@ -1,12 +1,389 @@
 use crate::world_transaction::WorldTransaction;
 
-use crate::directional::WindowId;
+use crate::directional::{OutputId, WindowId};
 use crate::session::DomainKey;
-use crate::world_attempts::{RetentionPolicy, retain_matching_attempt, view_evidence_matches};
+use crate::world_attempts::{
+    MemberAttemptEvidence, RetentionPolicy, member_evidence_matches, retain_matching_attempt,
+    view_evidence_matches,
+};
 use crate::world_engine::RetainedTransfer;
 use crate::world_report::{AttemptOutcome, TransferKind};
+use crate::world_settlement_state::{
+    MigrationPredecessor, SwapPeerRollback, push_bounded_member_predecessor,
+};
 
 impl WorldTransaction<'_> {
+    pub(crate) fn supersede_empty_swap_peer(&mut self, source: &DomainKey) {
+        for flight in &mut self.world.settlement.retained {
+            if flight.source_output == source.output
+                && let Some(swap) = &mut flight.swap
+                && swap.peer_workspace == source.workspace.0
+                && matches!(swap.peer_rollback, SwapPeerRollback::Empty(_))
+            {
+                swap.peer_rollback = SwapPeerRollback::Superseded;
+            }
+        }
+    }
+
+    pub(crate) fn supersede_migration(
+        &mut self,
+        source: &DomainKey,
+        destination: &OutputId,
+        successor_op: &str,
+        members: &mut Vec<WindowId>,
+    ) {
+        self.supersede_empty_swap_peer(source);
+        let mut old = self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .position(|flight| {
+                flight.target.kind == TransferKind::Migration
+                    && flight.target.target_output == source.output
+                    && flight.target.target_workspace == source.workspace.0
+            })
+            .map(|index| self.world.settlement.retained.remove(index));
+        let overlapping = old.is_some();
+        let eligible =
+            |member: &WindowId| {
+                !self.world.staged.closes.contains(member)
+                    && !self.derived_for(member).sticky
+                    && !self.world.settlement.retained.iter().any(|flight| {
+                        match &flight.target.kind {
+                            TransferKind::Window(window) => {
+                                window == member
+                                    && (overlapping
+                                        || flight.target.target_output != source.output
+                                        || flight.target.target_workspace != source.workspace.0)
+                            }
+                            TransferKind::Migration => flight.members.contains(member),
+                            TransferKind::View => false,
+                        }
+                    })
+            };
+        members.retain(|member| {
+            eligible(member)
+                && (!overlapping
+                    || self
+                        .world
+                        .staged
+                        .homing
+                        .get(member)
+                        .is_none_or(|home| home == source))
+        });
+        let mut old_members = Vec::new();
+        if let Some(old) = &mut old {
+            old_members = std::mem::take(&mut old.members);
+            old_members.retain(|member| {
+                eligible(member) && !self.migration_member_moved_externally(old, member)
+            });
+        }
+        // Use the same readable home that member collection used, so
+        // the committed rekey cannot carry a stale home onto the other leg.
+        let mapping = &self.world.workspace.mapping;
+        for (member, state) in &mut self.world.workspace.members {
+            if state.home == *source
+                && !old_members.contains(member)
+                && !members.contains(member)
+                && !self
+                    .world
+                    .staged
+                    .derived
+                    .get(member)
+                    .is_some_and(|state| state.sticky)
+                && let Some(home) = self.world.staged.homing.get(member)
+                && *home != *source
+                && mapping
+                    .get(&home.output.0)
+                    .is_some_and(|ring| ring.contains(&home.workspace.0))
+            {
+                state.home = home.clone();
+            }
+        }
+        let Some(old) = old else {
+            return;
+        };
+        if old.swap.is_none() {
+            self.cancel_active_arrival(old.command_seq);
+        }
+        let op = &old.target.operation_id;
+        let mut lineage = self
+            .world
+            .settlement
+            .migration_lineages
+            .remove(op)
+            .unwrap_or_default();
+        let host_owned = self.connection.host_owned_workspace_domains();
+        if host_owned {
+            lineage.former_sources.insert(old.source_output.clone());
+        }
+        let published = self
+            .prev_reply_transfers
+            .iter()
+            .any(|row| row.operation_id == *op);
+        for member in &old_members {
+            if !members.contains(member) {
+                members.push(member.clone());
+            }
+            if let Some(output) = self
+                .world
+                .staged
+                .facts
+                .get(member)
+                .and_then(|fact| fact.output.as_ref())
+            {
+                lineage.baselines.insert(member.clone(), output.clone());
+            } else {
+                lineage
+                    .baselines
+                    .entry(member.clone())
+                    .or_insert_with(|| old.source_output.clone());
+            }
+            let attempt = old
+                .pending_members
+                .get(member)
+                .and_then(|row| row.as_member());
+            let predecessor =
+                match attempt.and_then(|attempt| self.migration_predecessor_result(attempt)) {
+                    Some(Some(output)) if lineage.baselines.get(member) != Some(&output) => {
+                        Some(MigrationPredecessor::Landed(output))
+                    }
+                    Some(_) => None,
+                    None if attempt.is_some_and(Self::migration_predecessor_called) => {
+                        Some(MigrationPredecessor::Called)
+                    }
+                    None if published => Some(MigrationPredecessor::Published),
+                    None => None,
+                };
+            if let Some(predecessor) = predecessor {
+                push_bounded_member_predecessor(
+                    lineage.predecessors.entry(member.clone()).or_default(),
+                    (op.clone(), old.target.target_output.clone(), predecessor),
+                    |(_, first, _), (_, second, _)| first == second,
+                    |(_, _, state)| !matches!(state, MigrationPredecessor::Published),
+                );
+            }
+        }
+        members.sort();
+        let mut retained = std::mem::take(&mut self.world.settlement.retained);
+        for view in retained.extract_if(.., |view| {
+            view.target.kind == TransferKind::View
+                && ((view.migration_parent_op.as_deref() == Some(op.as_str())
+                    && (view.target.target_output == source.output
+                        || &view.target.target_output == destination))
+                    || old.swap.as_ref().is_some_and(|swap| {
+                        view.target.operation_id == swap.parent_op
+                            && swap.parent_target_workspace == source.workspace.0
+                    }))
+        }) {
+            if host_owned
+                && (view.pending_view.is_some()
+                    || self
+                        .prev_reply_transfers
+                        .iter()
+                        .any(|row| row.operation_id == view.target.operation_id))
+            {
+                self.world.settlement.retain_view_predecessor(view);
+            }
+        }
+        self.world.settlement.retained = retained;
+        if host_owned && published && old.swap.is_none() {
+            self.world.settlement.retain_view_predecessor(old);
+        }
+        self.world
+            .settlement
+            .migration_lineages
+            .insert(successor_op.to_owned(), lineage);
+    }
+
+    fn migration_member_moved_externally(
+        &self,
+        flight: &RetainedTransfer,
+        member: &WindowId,
+    ) -> bool {
+        self.staged_homing(member).is_some_and(|key| {
+            key.output != flight.target.target_output
+                && (!(key.output == flight.source_output
+                    || key.output == *self.migration_physical_output(flight, member))
+                    || key.workspace.0 != flight.source_workspace)
+                && self.known_workspace(&key.output, &key.workspace.0)
+        })
+    }
+
+    fn migration_predecessor_called(attempt: &MemberAttemptEvidence) -> bool {
+        matches!(
+            attempt.disposition,
+            super::MemberAttemptDisposition::Called(_)
+        )
+    }
+
+    // An exact receipt can retire a predecessor identity without proving the
+    // successor has arrived. Return the observed post output only for proof
+    // that the predecessor changed (or reached) the member's physical home.
+    fn migration_predecessor_result(
+        &self,
+        attempt: &MemberAttemptEvidence,
+    ) -> Option<Option<OutputId>> {
+        use super::{AttemptDisposition, MemberAttemptDisposition};
+        use crate::world_report::WorkspaceRef;
+
+        let host_owned = self.connection.host_owned_workspace_domains();
+        let pre_output = attempt.pre.as_ref().map(|pre| match pre {
+            WorkspaceRef::Logical { output, .. } | WorkspaceRef::Native { output, .. } => output,
+        });
+        if pre_output.is_some_and(|output| {
+            self.member_refused(
+                attempt,
+                output,
+                &attempt.target_output,
+                &attempt.target_workspace,
+                host_owned,
+            )
+        }) {
+            return Some(None);
+        }
+        if self.member_post_proves_target(attempt, host_owned) {
+            return Some(Some(attempt.target_output.clone()));
+        }
+        if attempt.disposition == MemberAttemptDisposition::RefusedBeforeCall
+            && attempt.pre.is_none()
+            && self.effective_member_post(attempt, host_owned).is_some()
+        {
+            return Some(None);
+        }
+        if attempt.disposition == MemberAttemptDisposition::Called(AttemptDisposition::Accepted)
+            && attempt.pre.is_some()
+            && attempt.pre != attempt.post
+        {
+            let (output, workspace) = self.effective_member_post(attempt, host_owned)?;
+            if self.known_workspace(&output, &workspace)
+                && (output != attempt.target_output || workspace != attempt.target_workspace)
+            {
+                return Some(Some(output));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn refresh_migration_lineages(&mut self) {
+        let mut lineages = std::mem::take(&mut self.world.settlement.migration_lineages);
+        for flight in &self.world.settlement.retained {
+            let Some(lineage) = lineages.get_mut(&flight.target.operation_id) else {
+                continue;
+            };
+            lineage
+                .baselines
+                .retain(|member, _| flight.members.contains(member));
+            lineage.predecessors.retain(|member, predecessors| {
+                let Some(baseline) = lineage.baselines.get_mut(member) else {
+                    return false;
+                };
+                let observed = self
+                    .world
+                    .staged
+                    .facts
+                    .get(member)
+                    .and_then(|fact| fact.output.as_ref());
+                predecessors.retain_mut(|(old_op, destination, predecessor)| {
+                    if !matches!(predecessor, MigrationPredecessor::Landed(_))
+                        && let Some(attempt) = self
+                            .world
+                            .staged
+                            .observation
+                            .property_attempts
+                            .iter()
+                            .rev()
+                            .filter_map(|row| row.as_member())
+                            .find(|attempt| {
+                                member_evidence_matches(
+                                    attempt,
+                                    old_op,
+                                    member,
+                                    destination,
+                                    &flight.target.target_workspace,
+                                )
+                            })
+                    {
+                        match self.migration_predecessor_result(attempt) {
+                            Some(Some(output)) => {
+                                *predecessor = MigrationPredecessor::Landed(output)
+                            }
+                            Some(None) => return false,
+                            None if Self::migration_predecessor_called(attempt) => {
+                                *predecessor = MigrationPredecessor::Called;
+                            }
+                            None => {}
+                        }
+                    }
+                    let expected = match predecessor {
+                        MigrationPredecessor::Landed(output) => &*output,
+                        _ => destination,
+                    };
+                    if observed != Some(expected) {
+                        return true;
+                    }
+                    baseline.clone_from(expected);
+                    !matches!(predecessor, MigrationPredecessor::Landed(_))
+                });
+                !predecessors.is_empty()
+            });
+        }
+        self.world.settlement.migration_lineages = lineages;
+    }
+
+    pub(crate) fn migration_physical_output<'a>(
+        &'a self,
+        flight: &'a RetainedTransfer,
+        member: &WindowId,
+    ) -> &'a OutputId {
+        self.world
+            .settlement
+            .migration_lineages
+            .get(&flight.target.operation_id)
+            .and_then(|lineage| lineage.baselines.get(member))
+            .unwrap_or(&flight.source_output)
+    }
+
+    fn successor_member_arrived(&self, flight: &RetainedTransfer, member: &WindowId) -> bool {
+        let Some(lineage) = self
+            .world
+            .settlement
+            .migration_lineages
+            .get(&flight.target.operation_id)
+        else {
+            return true;
+        };
+        if !self
+            .world
+            .staged
+            .facts
+            .get(member)
+            .is_some_and(|fact| fact.output.as_ref() == Some(&flight.target.target_output))
+        {
+            return false;
+        }
+        !lineage
+            .predecessors
+            .get(member)
+            .is_some_and(|predecessors| {
+                predecessors.iter().any(|(_, output, predecessor)| {
+                    output == &flight.target.target_output
+                        || !matches!(predecessor, MigrationPredecessor::Published)
+                })
+            })
+            || flight
+                .pending_members
+                .get(member)
+                .and_then(|row| row.as_member())
+                .is_some_and(|attempt| {
+                    self.member_post_proves_target(
+                        attempt,
+                        self.connection.host_owned_workspace_domains(),
+                    )
+                })
+    }
+
     /// Settle one outstanding whole-workspace migration against staged
     /// member homing plus both view proofs (no premature settlement):
     /// every surviving member is at the target key, externally superseded,
@@ -50,6 +427,19 @@ impl WorldTransaction<'_> {
         let target_ws = retained.target.target_workspace.clone();
         let op = retained.target.operation_id.clone();
         let attempts = &self.world.staged.observation.property_attempts;
+        let overlapping = self.world.settlement.migration_lineages.contains_key(&op);
+        if overlapping {
+            // A genuine external move is not a refusal at the previous source.
+            // Drop it even if the successor is already held by an attempt.
+            let mut members = std::mem::take(&mut retained.members);
+            members.retain(|member| !self.migration_member_moved_externally(&retained, member));
+            retained.members = members;
+            if retained.members.is_empty() && !retained.migration_initial_empty {
+                self.release_migrated_source_backing(&retained.source_output, &target_ws);
+                keep.retain(|r| r.migration_parent_op.as_deref() != Some(op.as_str()));
+                return;
+            }
+        }
         let mut parent_slot = retained.pending_view.take();
         retain_matching_attempt(
             attempts,
@@ -234,7 +624,8 @@ impl WorldTransaction<'_> {
                 retained.pending_members.get(member).and_then(
                     crate::world_attempts::PropertyAttempt::as_member
                 ).is_some_and(|attempt| {
-                    self.member_refused(attempt, &retained.source_output, &target_out, &target_ws, self.connection.host_owned_workspace_domains())
+                    let output = self.migration_physical_output(&retained, member);
+                    self.member_refused(attempt, output, &target_out, &target_ws, self.connection.host_owned_workspace_domains())
                 })
             })
         {
@@ -362,8 +753,21 @@ impl WorldTransaction<'_> {
             let mut gap = 0usize;
             for member in &pruned {
                 match self.staged_homing(member) {
-                    Some(key) if key == target_key => arrived += 1,
-                    Some(key) if key == source_key => proven += 1,
+                    Some(key)
+                        if key == target_key
+                            && self.successor_member_arrived(&retained, member) =>
+                    {
+                        arrived += 1
+                    }
+                    Some(key)
+                        if key == source_key
+                            && (!overlapping
+                                || self.world.staged.facts.get(member).is_some_and(|fact| {
+                                    fact.output.as_ref() == Some(&source_key.output)
+                                })) =>
+                    {
+                        proven += 1;
+                    }
                     Some(_) | None => gap += 1,
                 }
             }
@@ -440,11 +844,12 @@ impl WorldTransaction<'_> {
                         .swap_guard_views
                         .get(&retained.source_output.0)
                         .is_some_and(|view| {
-                            view != &flight.peer_workspace
-                                && flight
-                                    .peer_rollback_view_on_source
-                                    .as_ref()
-                                    .is_none_or(|fallback| fallback != view)
+                            flight.peer_rollback == SwapPeerRollback::Superseded
+                                || (view != &flight.peer_workspace
+                                    && flight
+                                        .peer_rollback_view_on_source
+                                        .as_ref()
+                                        .is_none_or(|fallback| fallback != view))
                         })
                 });
                 let mut target_guarded = swap.as_ref().is_some_and(|_| {
@@ -503,7 +908,7 @@ impl WorldTransaction<'_> {
                 // ring, back into the target ring at its pre-swap
                 // index).
                 if let Some(flight) = &swap
-                    && !flight.peer_has_flight
+                    && let SwapPeerRollback::Empty(peer_index) = flight.peer_rollback
                 {
                     if let Some(ring) = self
                         .world
@@ -529,8 +934,7 @@ impl WorldTransaction<'_> {
                             .entry(retained.target.target_output.0.clone())
                             .or_default();
                         if !peer_target.iter().any(|id| id == &flight.peer_workspace) {
-                            let at = flight
-                                .peer_index
+                            let at = peer_index
                                 .unwrap_or(peer_target.len())
                                 .min(peer_target.len());
                             peer_target.insert(at, flight.peer_workspace.clone());
@@ -706,7 +1110,7 @@ impl WorldTransaction<'_> {
                 // the peer leg's source, so the peer must not read
                 // this fallback as a newer selection later.
                 if let Some(flight) = &swap
-                    && flight.peer_has_flight
+                    && flight.peer_rollback == SwapPeerRollback::OwnFlight
                     && let Some(view) = &published_target
                 {
                     self.scratch.swap_peer_fallbacks.insert(
@@ -960,10 +1364,18 @@ impl WorldTransaction<'_> {
                 continue;
             }
             match self.staged_homing(member) {
-                Some(key) if key == target_key => {
+                Some(key)
+                    if key == target_key && self.successor_member_arrived(&retained, member) =>
+                {
                     surviving.push(member.clone());
                 }
-                Some(key) if key == source_key => {
+                Some(key)
+                    if key == source_key
+                        || (overlapping
+                            && key.output
+                                == *self.migration_physical_output(&retained, member)
+                            && key.workspace.0 == retained.source_workspace) =>
+                {
                     outstanding.push(member.clone());
                     surviving.push(member.clone());
                 }

@@ -3210,6 +3210,238 @@ fn global_unique_host_owned_swap_arrival_keeps_crossed_views() {
     );
 }
 
+#[test]
+fn global_swap_back_keeps_every_workspace_member_live() {
+    assert_newest_global_swap_keeps_members_live("out-a", false);
+}
+
+#[test]
+fn global_swap_back_with_late_refusal_keeps_every_workspace_member_live() {
+    assert_newest_global_swap_keeps_members_live("out-a", true);
+}
+
+#[test]
+fn global_swap_overlapping_new_pair_keeps_every_workspace_member_live() {
+    assert_newest_global_swap_keeps_members_live("out-c", false);
+}
+
+fn assert_newest_global_swap_keeps_members_live(other: &str, late_refusal: bool) {
+    let mut engine = global_unique_engine();
+    let screens = vec![
+        screen("out-a", 0),
+        screen("out-b", 800),
+        screen("out-c", 1600),
+    ];
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-b", 800),
+        fact("win-c", "out-c", 1600),
+    ];
+    let input = |seq, cmd: Option<WorldCommand>, attempts| {
+        let mut input = report(
+            seq,
+            seq,
+            screens.clone(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            cmd.as_ref().map(|_| seq + 20),
+            cmd,
+        );
+        input.member_attempts = attempts;
+        input
+    };
+    let seed = accepted(&mut engine, &input(1, None, vec![]));
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    let first = accepted(
+        &mut engine,
+        &input(2, Some(swap_command("out-a", &b)), vec![]),
+    );
+    assert_eq!(view_of(&first, "out-b"), Some(a.clone()));
+    let second = accepted(
+        &mut engine,
+        &input(3, Some(swap_command(other, &a)), vec![]),
+    );
+    let assert_home = |reply: &crate::world_report::WorldReplyV4| {
+        for (id, output, ws) in [
+            ("win-a", other, &a),
+            (
+                "win-b",
+                if other == "out-a" { "out-b" } else { "out-a" },
+                &b,
+            ),
+            (
+                "win-c",
+                if other == "out-a" { "out-c" } else { "out-b" },
+                &c,
+            ),
+        ] {
+            let mut rows = reply.windows.iter().filter(|row| row.lifetime.0 == id);
+            let row = rows.next().expect(id);
+            assert!(rows.next().is_none());
+            assert_eq!(
+                (row.output.0.as_str(), &row.workspace),
+                (output, ws),
+                "{row:?}"
+            );
+            assert!(row.allocation.is_some(), "{row:?}");
+            assert!(ring_ids_of(reply, output).contains(ws), "{row:?}");
+        }
+    };
+    assert_home(&second);
+    if late_refusal {
+        let failed = accepted(
+            &mut engine,
+            &input(
+                4,
+                None,
+                vec![
+                    member_refused_swap("op-22-swap-a", "win-a", "out-a", "out-b", &a),
+                    member_refused_swap("op-22-swap-b", "win-b", "out-b", "out-a", &b),
+                ],
+            ),
+        );
+        assert_home(&failed);
+    } else {
+        assert_home(&accepted(&mut engine, &input(4, None, vec![])));
+    }
+}
+
+#[test]
+fn overlapping_ordinary_migration_keeps_workspace_member_live() {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let input = |seq, command: Option<WorldCommand>| {
+        report(
+            seq,
+            seq,
+            vec![
+                screen("out-a", 0),
+                screen("out-b", 800),
+                screen("out-c", 1600),
+            ],
+            windows.clone(),
+            vec![],
+            "win-a",
+            command.as_ref().map(|_| seq + 20),
+            command,
+        )
+    };
+    let seed = accepted(&mut engine, &input(1, None));
+    let workspace = view_of(&seed, "out-a").unwrap();
+    for (seq, source, target) in [(2, "out-a", "out-b"), (3, "out-b", "out-c")] {
+        let moved = accepted(
+            &mut engine,
+            &input(
+                seq,
+                Some(WorldCommand::MigrateWorkspace {
+                    source_output: OutputId(source.into()),
+                    target_output: OutputId(target.into()),
+                    workspace: crate::directional::WorkspaceId(workspace.clone()),
+                }),
+            ),
+        );
+        assert_eq!(view_of(&moved, target), Some(workspace.clone()));
+    }
+    let observed = accepted(&mut engine, &input(4, None));
+    let mut rows = observed
+        .windows
+        .iter()
+        .filter(|row| row.lifetime.0 == "win-a");
+    let row = rows.next().expect("win-a");
+    assert!(rows.next().is_none());
+    assert_eq!(row.output.0, "out-c", "{row:?}");
+    assert_eq!(row.workspace, workspace);
+    assert!(row.allocation.is_some(), "{row:?}");
+}
+
+#[test]
+fn ordinary_held_migration_ambiguous_called_return_executes_and_onward_routes_execute() {
+    use crate::world_v4_support_tests::accepted_with_dispositions;
+
+    for route in ["return", "forward", "swap"] {
+        let mut engine = global_unique_engine();
+        let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+        let input = |seq, command: Option<WorldCommand>| {
+            report(
+                seq,
+                seq,
+                vec![
+                    screen("out-a", 0),
+                    screen("out-b", 800),
+                    screen("out-c", 1600),
+                ],
+                windows.clone(),
+                vec![],
+                "win-a",
+                command.as_ref().map(|_| seq + 20),
+                command,
+            )
+        };
+        let seed = accepted(&mut engine, &input(1, None));
+        let workspace = view_of(&seed, "out-a").unwrap();
+        let migrate = |source: &str, target: &str| WorldCommand::MigrateWorkspace {
+            source_output: OutputId(source.into()),
+            target_output: OutputId(target.into()),
+            workspace: crate::directional::WorkspaceId(workspace.clone()),
+        };
+        let outbound = accepted(&mut engine, &input(2, Some(migrate("out-a", "out-b"))));
+        assert_eq!(view_of(&outbound, "out-b"), Some(workspace.clone()));
+        let mut ambiguous = input(3, None);
+        let mut attempt = member_refused_swap("op-22", "win-a", "out-a", "out-b", &workspace);
+        attempt.pre = None;
+        attempt.post = None;
+        ambiguous.member_attempts.push(attempt);
+        let held = accepted(&mut engine, &ambiguous);
+        assert!(
+            held.transfers
+                .iter()
+                .any(|flight| flight.operation_id == "op-22" && flight.held)
+        );
+        let command = match route {
+            "return" => migrate("out-b", "out-a"),
+            "forward" => migrate("out-b", "out-c"),
+            _ => swap_command("out-c", &workspace),
+        };
+        let (reply, dispositions) =
+            accepted_with_dispositions(&mut engine, &input(4, Some(command)));
+        if route == "return" {
+            assert!(
+                matches!(dispositions[0].disposition, CommandDisposition::Executed(_)),
+                "return: {dispositions:?}"
+            );
+            superseded_overlap_home(&reply, "win-a", "out-a", &workspace);
+            assert_eq!(view_of(&reply, "out-a"), Some(workspace.clone()));
+            let unchanged = accepted(&mut engine, &input(5, None));
+            let successor = superseded_overlap_op(&unchanged, &workspace);
+            let mut late = input(6, None);
+            late.windows[0] = fact("win-a", "out-b", 800);
+            late.member_attempts.push(review_landed_attempt(
+                "op-22", "win-a", "out-a", "out-b", &workspace,
+            ));
+            let landed = accepted(&mut engine, &late);
+            superseded_overlap_home(&landed, "win-a", "out-a", &workspace);
+            assert!(
+                landed
+                    .transfers
+                    .iter()
+                    .any(|row| row.operation_id == successor)
+            );
+            let arrived = accepted(&mut engine, &input(7, None));
+            superseded_overlap_home(&arrived, "win-a", "out-a", &workspace);
+            overlap_edge_no_migration_for(&arrived, &[&workspace]);
+        } else {
+            assert!(
+                matches!(dispositions[0].disposition, CommandDisposition::Executed(_)),
+                "{route}: {dispositions:?}"
+            );
+            assert_eq!(view_of(&reply, "out-c"), Some(workspace));
+        }
+    }
+}
+
 /// B3 overlap, three outputs: swap A<->B executes, then swap B<->C
 /// executes while the first is pending, then the first swap's legs
 /// refuse. Swap2 selected B and C only: B/C keep swap2's selection
@@ -6504,4 +6736,1699 @@ fn global_unique_swap_separate_refusals_genuine_newer_selection_survives() {
         Some(home_a.as_str()),
         "peer output restores"
     );
+}
+
+/// Windows for the superseded-leg scenes: `win-a` optionally omitted
+/// (closed), the other residents physically stay home throughout.
+fn superseded_overlap_windows(win_a: Option<&str>) -> Vec<WindowFact> {
+    let mut windows = Vec::new();
+    if let Some(output) = win_a {
+        let x = match output {
+            "out-a" => 0,
+            "out-b" => 800,
+            _ => 1600,
+        };
+        windows.push(fact("win-a", output, x));
+    }
+    windows.push(fact("win-b", "out-b", 800));
+    windows.push(fact("win-c", "out-c", 1600));
+    windows
+}
+
+fn superseded_overlap_report(
+    seq: u64,
+    win_a: Option<&str>,
+    attempts: Vec<MemberAttempt>,
+) -> WorldReportV4 {
+    let mut input = report(
+        seq,
+        seq,
+        vec![
+            screen("out-a", 0),
+            screen("out-b", 800),
+            screen("out-c", 1600),
+        ],
+        superseded_overlap_windows(win_a),
+        vec![],
+        if win_a.is_some() { "win-a" } else { "win-b" },
+        None,
+        None,
+    );
+    input.member_attempts = attempts;
+    if win_a.is_none() {
+        input.closed = vec![WindowId("win-a".to_owned())];
+    }
+    input
+}
+
+fn superseded_overlap_home(
+    reply: &crate::world_report::WorldReplyV4,
+    window: &str,
+    output: &str,
+    workspace: &str,
+) {
+    let mut rows = reply.windows.iter().filter(|row| row.lifetime.0 == window);
+    let row = rows.next().expect(window);
+    assert!(rows.next().is_none(), "{window}: duplicate rows {row:?}");
+    assert_eq!(
+        (row.output.0.as_str(), row.workspace.as_str()),
+        (output, workspace),
+        "{row:?}"
+    );
+    assert!(row.allocation.is_some(), "{row:?}");
+    assert!(
+        ring_ids_of(reply, output).contains(&workspace.to_owned()),
+        "{row:?} ring={:?}",
+        ring_ids_of(reply, output)
+    );
+}
+
+fn superseded_overlap_op(reply: &crate::world_report::WorldReplyV4, workspace: &str) -> String {
+    reply
+        .transfers
+        .iter()
+        .filter(|t| matches!(t.kind, TransferKind::Migration) && t.target_workspace == workspace)
+        .map(|t| t.operation_id.clone())
+        .next()
+        .unwrap_or_else(|| panic!("no migration flight for {workspace}: {:?}", reply.transfers))
+}
+
+/// Builds an unsettled workspace `a` (win-a, physically still on
+/// out-a): a first leg A->B (migration) or A<->B swap, then a newer
+/// whole-workspace leg B->C (migration) or B<->C swap superseding
+/// only win-a's leg. Returns the engine, this scene's three logical
+/// workspaces, and the predecessor/successor operation ids for `a`.
+fn superseded_overlap_scene(kind: &str) -> (WorldEngine, String, String, String, String, String) {
+    let mut engine = global_unique_engine();
+    let seed = accepted(
+        &mut engine,
+        &superseded_overlap_report(1, Some("out-a"), vec![]),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    let migrate = |source: &str, target: &str, workspace: &str| WorldCommand::MigrateWorkspace {
+        source_output: OutputId(source.to_owned()),
+        target_output: OutputId(target.to_owned()),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    };
+    let mut first = superseded_overlap_report(2, Some("out-a"), vec![]);
+    first.command_seq = Some(22);
+    first.command = Some(match kind {
+        "swap" => swap_command("out-a", &b),
+        _ => migrate("out-a", "out-b", &a),
+    });
+    let first = accepted(&mut engine, &first);
+    let pred_op = superseded_overlap_op(&first, &a);
+    let mut second = superseded_overlap_report(3, Some("out-a"), vec![]);
+    second.command_seq = Some(23);
+    second.command = Some(match kind {
+        "swap" => swap_command("out-b", &c),
+        _ => migrate("out-b", "out-c", &a),
+    });
+    let second = accepted(&mut engine, &second);
+    assert_eq!(view_of(&second, "out-c"), Some(a.clone()), "{kind}");
+    let succ_op = superseded_overlap_op(&second, &a);
+    (engine, a, b, c, pred_op, succ_op)
+}
+
+/// The unaffected swap leg keeps its home and rollback throughout:
+/// in the swap route win-b rode the first swap to out-a and win-c
+/// rides the second to out-b; migration leaves both home.
+fn superseded_overlap_unaffected(
+    reply: &crate::world_report::WorldReplyV4,
+    kind: &str,
+    b: &str,
+    c: &str,
+) {
+    if kind == "swap" {
+        superseded_overlap_home(reply, "win-b", "out-a", b);
+        superseded_overlap_home(reply, "win-c", "out-b", c);
+    } else {
+        superseded_overlap_home(reply, "win-b", "out-b", b);
+        superseded_overlap_home(reply, "win-c", "out-c", c);
+    }
+}
+
+/// Late uncorrelated arrival at the superseded predecessor
+/// destination B rebases win-a's physical baseline without changing
+/// logical ownership: home, view and allocation stay with the
+/// successor target C until the correlated arrival there settles.
+/// An unspent successor (no attempt staged yet) stays unheld and
+/// still dispatches from the rebased baseline; once a coherent
+/// successor attempt is spent (accepted call, unreadable readback),
+/// the same late B observation fences it held instead.
+#[test]
+fn superseded_overlap_late_uncorrelated_at_b_then_c_holds_home() {
+    for kind in ["migration", "swap"] {
+        for spent in [false, true] {
+            let (mut engine, a, b, c, _pred, succ_op) = superseded_overlap_scene(kind);
+            let mut seq = 4;
+            if spent {
+                let attempt = MemberAttempt {
+                    operation_id: succ_op.clone(),
+                    window: WindowId("win-a".to_owned()),
+                    target_output: OutputId("out-c".to_owned()),
+                    target_workspace: a.clone(),
+                    disposition: FrameSetter::Accepted.into(),
+                    pre: Some(WorkspaceRef::Logical {
+                        output: OutputId("out-a".to_owned()),
+                        workspace: crate::directional::WorkspaceId(a.clone()),
+                    }),
+                    post: None,
+                    attempt_ms: 5,
+                };
+                accepted(
+                    &mut engine,
+                    &superseded_overlap_report(seq, Some("out-a"), vec![attempt]),
+                );
+                seq += 1;
+            }
+            let at_b = accepted(
+                &mut engine,
+                &superseded_overlap_report(seq, Some("out-b"), vec![]),
+            );
+            seq += 1;
+            superseded_overlap_home(&at_b, "win-a", "out-c", &a);
+            assert_eq!(
+                view_of(&at_b, "out-c"),
+                Some(a.clone()),
+                "{kind} spent={spent}: {at_b:?}"
+            );
+            if spent {
+                assert!(
+                    at_b.transfers
+                        .iter()
+                        .any(|t| t.operation_id == succ_op && t.held),
+                    "{kind}: spent successor fences held at B: {:?}",
+                    at_b.transfers
+                );
+            } else {
+                assert!(
+                    at_b.transfers
+                        .iter()
+                        .any(|t| t.operation_id == succ_op && !t.held),
+                    "{kind}: unspent successor still dispatches unheld from rebased baseline: {:?}",
+                    at_b.transfers
+                );
+            }
+            superseded_overlap_unaffected(&at_b, kind, &b, &c);
+            let at_c = accepted(
+                &mut engine,
+                &superseded_overlap_report(seq, Some("out-c"), vec![]),
+            );
+            superseded_overlap_home(&at_c, "win-a", "out-c", &a);
+            assert!(
+                !at_c.transfers.iter().any(|t| t.operation_id == succ_op),
+                "{kind} spent={spent}: successor settles on arrival: {:?}",
+                at_c.transfers
+            );
+            superseded_overlap_unaffected(&at_c, kind, &b, &c);
+        }
+    }
+}
+
+#[test]
+fn superseded_overlap_late_correlated_arrival_cannot_settle_successor() {
+    let (mut engine, a, b, c, pred_op, succ_op) = superseded_overlap_scene("swap");
+    let mut old_arrival = member_refused_swap(&pred_op, "win-a", "out-a", "out-b", &a);
+    old_arrival.disposition = FrameSetter::Accepted.into();
+    old_arrival.post = Some(WorkspaceRef::Logical {
+        output: OutputId("out-b".to_owned()),
+        workspace: crate::directional::WorkspaceId(a.clone()),
+    });
+    let late = accepted(
+        &mut engine,
+        &superseded_overlap_report(4, Some("out-b"), vec![old_arrival]),
+    );
+    superseded_overlap_home(&late, "win-a", "out-c", &a);
+    superseded_overlap_unaffected(&late, "swap", &b, &c);
+    assert!(late.transfers.iter().any(|row| row.operation_id == succ_op));
+    assert!(late.transfers.iter().all(|row| row.operation_id != pred_op));
+}
+
+/// A correlated refusal for the superseded predecessor leg is
+/// fenced: it must not roll the successor back. Once that result
+/// is known, a later native move to B releases the successor as an
+/// external move and win-a homes on B.
+#[test]
+fn superseded_overlap_predecessor_refusal_fenced_then_move_to_b_releases() {
+    for kind in ["migration", "swap"] {
+        let (mut engine, a, b, c, pred_op, succ_op) = superseded_overlap_scene(kind);
+        let refused = accepted(
+            &mut engine,
+            &superseded_overlap_report(
+                4,
+                Some("out-a"),
+                vec![
+                    member_refused_swap(&pred_op, "win-a", "out-a", "out-b", &a),
+                    member_refused_swap(&succ_op, "win-a", "out-a", "out-c", &a),
+                ],
+            ),
+        );
+        superseded_overlap_home(&refused, "win-a", "out-c", &a);
+        assert_eq!(
+            view_of(&refused, "out-c"),
+            Some(a.clone()),
+            "{kind}: predecessor refusal fenced: {refused:?}"
+        );
+        superseded_overlap_unaffected(&refused, kind, &b, &c);
+        assert!(
+            refused
+                .transfers
+                .iter()
+                .any(|row| row.operation_id == succ_op && row.held)
+        );
+        let moved = accepted(
+            &mut engine,
+            &superseded_overlap_report(5, Some("out-b"), vec![]),
+        );
+        let external_home = view_of(&moved, "out-b").expect("B has a live view");
+        assert_ne!(external_home, a);
+        superseded_overlap_home(&moved, "win-a", "out-b", &external_home);
+        assert!(
+            !moved.transfers.iter().any(|t| t.operation_id == succ_op),
+            "{kind}: native move to B releases successor: {:?}",
+            moved.transfers
+        );
+    }
+}
+
+/// A successor refusal while win-a is still physically on the
+/// earlier output A (not at its logical source B) cannot roll
+/// back: the target view and home on C hold, held without
+/// re-actuation, until win-a arrives at C or closes.
+fn assert_superseded_successor_refusal_at_a_holds(release_on_close: bool) {
+    for kind in ["migration", "swap"] {
+        let (mut engine, a, b, c, _pred, succ_op) = superseded_overlap_scene(kind);
+        let refused = accepted(
+            &mut engine,
+            &superseded_overlap_report(
+                4,
+                Some("out-a"),
+                vec![member_refused_swap(&succ_op, "win-a", "out-a", "out-c", &a)],
+            ),
+        );
+        superseded_overlap_home(&refused, "win-a", "out-c", &a);
+        assert_eq!(
+            view_of(&refused, "out-c"),
+            Some(a.clone()),
+            "{kind}: successor refusal at A holds target view: {refused:?}"
+        );
+        assert!(
+            refused
+                .transfers
+                .iter()
+                .any(|t| t.operation_id == succ_op && t.held),
+            "{kind}: held without re-actuation: {:?}",
+            refused.transfers
+        );
+        superseded_overlap_unaffected(&refused, kind, &b, &c);
+        if release_on_close {
+            let closed = accepted(&mut engine, &superseded_overlap_report(5, None, vec![]));
+            assert!(
+                closed.windows.iter().all(|row| row.lifetime.0 != "win-a"),
+                "{kind}: closed member has no row: {closed:?}"
+            );
+            assert!(
+                ring_ids_of(&closed, "out-c").contains(&a),
+                "{kind}: logical home stays live and ringed on C: {:?}",
+                ring_ids_of(&closed, "out-c")
+            );
+            assert!(
+                !closed.transfers.iter().any(|t| t.operation_id == succ_op),
+                "{kind}: close releases successor: {:?}",
+                closed.transfers
+            );
+        } else {
+            let arrived = accepted(
+                &mut engine,
+                &superseded_overlap_report(5, Some("out-c"), vec![]),
+            );
+            superseded_overlap_home(&arrived, "win-a", "out-c", &a);
+            assert!(
+                !arrived.transfers.iter().any(|t| t.operation_id == succ_op),
+                "{kind}: arrival releases successor: {:?}",
+                arrived.transfers
+            );
+        }
+    }
+}
+
+#[test]
+fn superseded_overlap_successor_refusal_at_a_holds_then_arrival_releases() {
+    assert_superseded_successor_refusal_at_a_holds(false);
+}
+
+#[test]
+fn superseded_overlap_successor_refusal_at_a_holds_then_close_releases() {
+    assert_superseded_successor_refusal_at_a_holds(true);
+}
+
+fn overlap_edge_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    focused: &str,
+    command: Option<WorldCommand>,
+) -> WorldReportV4 {
+    report(
+        seq,
+        seq,
+        vec![
+            screen("out-a", 0),
+            screen("out-b", 800),
+            screen("out-c", 1600),
+        ],
+        windows,
+        vec![],
+        focused,
+        command.as_ref().map(|_| seq + 20),
+        command,
+    )
+}
+
+/// Exactly one row per window, homed and ringed on its expected output,
+/// with an allocation only for tiled members; every logical workspace is
+/// ringed on exactly one output (no stale ownership anywhere).
+#[track_caller]
+fn overlap_edge_assert(
+    reply: &crate::world_report::WorldReplyV4,
+    homes: &[(&str, &str, &str, bool)],
+) {
+    let mut seen: Vec<(String, String)> = reply
+        .workspaces
+        .iter()
+        .map(|row| (row.id.clone(), row.output.0.clone()))
+        .collect();
+    seen.sort();
+    seen.dedup_by(|next, prev| {
+        let dup = next.0 == prev.0;
+        if dup {
+            next.1 = format!("{}+{}", prev.1, next.1);
+        }
+        dup
+    });
+    assert!(
+        seen.iter().all(|(_, outputs)| !outputs.contains('+')),
+        "logical workspace ringed on more than one output: {seen:?}"
+    );
+    for &(window, output, workspace, tiled) in homes {
+        let mut rows = reply.windows.iter().filter(|row| row.lifetime.0 == window);
+        let row = rows
+            .next()
+            .unwrap_or_else(|| panic!("missing row {window}"));
+        assert!(rows.next().is_none(), "{window}: duplicate rows {row:?}");
+        assert_eq!(
+            (row.output.0.as_str(), row.workspace.as_str()),
+            (output, workspace),
+            "{window}: {row:?}"
+        );
+        assert_eq!(
+            row.membership_authority,
+            ScopeAuthority::Controlled,
+            "{window}: {row:?}"
+        );
+        assert_eq!(row.allocation.is_some(), tiled, "{window}: {row:?}");
+        assert!(
+            ring_ids_of(reply, output).contains(&workspace.to_owned()),
+            "{window}: {workspace} not ringed on {output}: {:?}",
+            ring_ids_of(reply, output)
+        );
+    }
+}
+
+fn overlap_edge_no_migration_for(reply: &crate::world_report::WorldReplyV4, workspaces: &[&str]) {
+    for transfer in &reply.transfers {
+        if workspaces.contains(&transfer.target_workspace.as_str()) {
+            assert!(
+                matches!(transfer.kind, TransferKind::View),
+                "cross-output native movement retained for {}: {transfer:?} in {reply:?}",
+                transfer.target_workspace
+            );
+        }
+    }
+}
+
+/// A third swap issued before anything settles supersedes the moved
+/// legs on its outputs only: each logical home follows the newest swap,
+/// and physical arrival at those homes settles with no stale operations.
+#[test]
+fn overlap_edge_third_swap_before_anything_settles() {
+    let mut engine = global_unique_engine();
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-b", "out-b", 800),
+        fact("win-c", "out-c", 1600),
+    ];
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, windows.clone(), "win-a", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    accepted(
+        &mut engine,
+        &overlap_edge_report(2, windows.clone(), "win-a", Some(swap_command("out-a", &b))),
+    );
+    let second = accepted(
+        &mut engine,
+        &overlap_edge_report(3, windows.clone(), "win-a", Some(swap_command("out-b", &c))),
+    );
+    overlap_edge_assert(
+        &second,
+        &[
+            ("win-a", "out-c", &a, true),
+            ("win-b", "out-a", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+    // Third swap, still with every window physically at its birth output.
+    let third = accepted(
+        &mut engine,
+        &overlap_edge_report(4, windows, "win-a", Some(swap_command("out-c", &b))),
+    );
+    overlap_edge_assert(
+        &third,
+        &[
+            ("win-a", "out-a", &a, true),
+            ("win-b", "out-c", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+    let arrived = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            5,
+            vec![
+                fact("win-a", "out-a", 0),
+                fact("win-b", "out-c", 1600),
+                fact("win-c", "out-b", 800),
+            ],
+            "win-a",
+            None,
+        ),
+    );
+    overlap_edge_assert(
+        &arrived,
+        &[
+            ("win-a", "out-a", &a, true),
+            ("win-b", "out-c", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+    overlap_edge_no_migration_for(&arrived, &[&a, &b, &c]);
+    assert!(
+        !arrived
+            .transfers
+            .iter()
+            .any(|t| t.operation_id.starts_with("op-22") || t.operation_id.starts_with("op-23")),
+        "superseded first/second swap operations linger: {:?}",
+        arrived.transfers
+    );
+}
+
+/// Mixed arrived/unarrived members of workspace `a` when the second swap
+/// lands: the arrived member is physically at the logical source, the
+/// other still at the birth output. A successor refusal for the mixed
+/// set (not every member at its logical source) holds the target instead
+/// of rolling back.
+#[test]
+fn overlap_edge_mixed_arrived_unarrived_then_successor_refusal_holds() {
+    let mut engine = global_unique_engine();
+    let at = |win_a1: &str, win_a2: &str| {
+        let x = |output: &str| match output {
+            "out-a" => 0,
+            "out-b" => 800,
+            _ => 1600,
+        };
+        vec![
+            fact("win-a1", win_a1, x(win_a1)),
+            fact("win-a2", win_a2, x(win_a2)),
+            fact("win-b", "out-b", 800),
+            fact("win-c", "out-c", 1600),
+        ]
+    };
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, at("out-a", "out-a"), "win-a1", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    accepted(
+        &mut engine,
+        &overlap_edge_report(
+            2,
+            at("out-a", "out-a"),
+            "win-a1",
+            Some(swap_command("out-a", &b)),
+        ),
+    );
+    let mixed = accepted(
+        &mut engine,
+        &overlap_edge_report(3, at("out-b", "out-a"), "win-a1", None),
+    );
+    overlap_edge_assert(
+        &mixed,
+        &[
+            ("win-a1", "out-b", &a, true),
+            ("win-a2", "out-b", &a, true),
+            ("win-b", "out-a", &b, true),
+            ("win-c", "out-c", &c, true),
+        ],
+    );
+    let second = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            4,
+            at("out-b", "out-a"),
+            "win-a1",
+            Some(swap_command("out-b", &c)),
+        ),
+    );
+    overlap_edge_assert(
+        &second,
+        &[
+            ("win-a1", "out-c", &a, true),
+            ("win-a2", "out-c", &a, true),
+            ("win-b", "out-a", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+    let succ_op = superseded_overlap_op(&second, &a);
+    let mut refusal_report = overlap_edge_report(5, at("out-b", "out-a"), "win-a1", None);
+    refusal_report.member_attempts = vec![
+        member_refused_swap(&succ_op, "win-a1", "out-b", "out-c", &a),
+        member_refused_swap(&succ_op, "win-a2", "out-b", "out-c", &a),
+    ];
+    let refused = accepted(&mut engine, &refusal_report);
+    overlap_edge_assert(
+        &refused,
+        &[
+            ("win-a1", "out-c", &a, true),
+            ("win-a2", "out-c", &a, true),
+            ("win-b", "out-a", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+    assert!(
+        refused
+            .transfers
+            .iter()
+            .any(|t| t.operation_id == succ_op && t.held),
+        "mixed successor refusal holds without rollback: {:?}",
+        refused.transfers
+    );
+    let calm = accepted(
+        &mut engine,
+        &overlap_edge_report(6, at("out-b", "out-a"), "win-a1", None),
+    );
+    overlap_edge_assert(
+        &calm,
+        &[
+            ("win-a1", "out-c", &a, true),
+            ("win-a2", "out-c", &a, true),
+            ("win-b", "out-a", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+}
+
+/// Minimized and floating members keep their own lanes through two
+/// unsettled swaps: tiled allocation only for the tiled member, the
+/// float stays membership-controlled with untouched frame authority,
+/// and the minimized member stays membership-controlled under the
+/// minimized hold with no allocation.
+#[test]
+fn overlap_edge_minimized_and_floating_lanes_through_unsettled_swaps() {
+    let mut engine = global_unique_engine();
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        float_fact("win-af", "out-a", 100),
+        minimized_fact("win-am", "out-a"),
+        fact("win-b", "out-b", 800),
+        fact("win-c", "out-c", 1600),
+    ];
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, windows.clone(), "win-a", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    accepted(
+        &mut engine,
+        &overlap_edge_report(2, windows.clone(), "win-a", Some(swap_command("out-a", &b))),
+    );
+    let second = accepted(
+        &mut engine,
+        &overlap_edge_report(3, windows, "win-a", Some(swap_command("out-b", &c))),
+    );
+    assert_eq!(second.windows.len(), 5, "{second:?}");
+    overlap_edge_assert(
+        &second,
+        &[
+            ("win-a", "out-c", &a, true),
+            ("win-af", "out-c", &a, false),
+            ("win-am", "out-c", &a, false),
+            ("win-b", "out-a", &b, true),
+            ("win-c", "out-b", &c, true),
+        ],
+    );
+    let float_row = window_row(&second, "win-af");
+    assert!(float_row.floating, "{float_row:?}");
+    assert_eq!(
+        float_row.frame_authority,
+        ScopeAuthority::Untouched,
+        "{float_row:?}"
+    );
+    let minimized_row = window_row(&second, "win-am");
+    assert!(!minimized_row.floating, "{minimized_row:?}");
+    assert_eq!(
+        minimized_row.frame_authority,
+        ScopeAuthority::Hold(crate::world_report::HoldReason::Minimized),
+        "{minimized_row:?}"
+    );
+    let tiled_row = window_row(&second, "win-a");
+    assert!(!tiled_row.floating, "{tiled_row:?}");
+    assert_eq!(
+        tiled_row.frame_authority,
+        ScopeAuthority::Controlled,
+        "{tiled_row:?}"
+    );
+}
+
+/// A held successor (refused while its member is physically before the
+/// logical source) superseded by a newer user swap or an ordinary
+/// migration: the old operation is neither restarted nor retained, and
+/// the member homes at the newest target.
+#[test]
+fn overlap_edge_held_successor_superseded_by_newer_swap_or_migration() {
+    for route in ["swap", "migration"] {
+        let (mut engine, a, b, c, _pred, succ_op) = superseded_overlap_scene("swap");
+        let refused = accepted(
+            &mut engine,
+            &superseded_overlap_report(
+                4,
+                Some("out-a"),
+                vec![member_refused_swap(&succ_op, "win-a", "out-a", "out-c", &a)],
+            ),
+        );
+        assert!(
+            refused
+                .transfers
+                .iter()
+                .any(|t| t.operation_id == succ_op && t.held),
+            "{route}: held before supersession: {:?}",
+            refused.transfers
+        );
+        superseded_overlap_home(&refused, "win-a", "out-c", &a);
+        let (command, a_home, b_home) = if route == "swap" {
+            (swap_command("out-c", &b), "out-a", "out-c")
+        } else {
+            (
+                WorldCommand::MigrateWorkspace {
+                    source_output: OutputId("out-c".to_owned()),
+                    target_output: OutputId("out-b".to_owned()),
+                    workspace: crate::directional::WorkspaceId(a.clone()),
+                },
+                "out-b",
+                "out-a",
+            )
+        };
+        let newer_report = overlap_edge_report(
+            5,
+            superseded_overlap_windows(Some("out-a")),
+            "win-a",
+            Some(command),
+        );
+        let newer = accepted(&mut engine, &newer_report);
+        assert!(
+            !newer.transfers.iter().any(|t| t.operation_id == succ_op),
+            "{route}: old successor not restarted/retained: {:?}",
+            newer.transfers
+        );
+        overlap_edge_assert(
+            &newer,
+            &[
+                ("win-a", a_home, &a, true),
+                ("win-b", b_home, &b, true),
+                ("win-c", "out-b", &c, true),
+            ],
+        );
+        assert_eq!(
+            view_of(&newer, a_home),
+            Some(a.clone()),
+            "{route}: {newer:?}"
+        );
+        let calm = accepted(
+            &mut engine,
+            &superseded_overlap_report(6, Some("out-a"), vec![]),
+        );
+        assert!(
+            !calm.transfers.iter().any(|t| t.operation_id == succ_op),
+            "{route}: old successor stays retired: {:?}",
+            calm.transfers
+        );
+        overlap_edge_assert(
+            &calm,
+            &[
+                ("win-a", a_home, &a, true),
+                ("win-b", b_home, &b, true),
+                ("win-c", "out-b", &c, true),
+            ],
+        );
+    }
+}
+
+/// Swap-back before anything moved: the target rows already match the
+/// physical homes, and an unchanged observation settles both legs without
+/// a membership attempt.
+#[test]
+fn overlap_edge_swap_back_at_physical_home_leaves_a_safe_late_landing() {
+    let mut engine = global_unique_engine();
+    let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
+    let seed = accepted(
+        &mut engine,
+        &report(
+            1,
+            1,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            None,
+            None,
+        ),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    accepted(
+        &mut engine,
+        &report(
+            2,
+            2,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            Some(22),
+            Some(swap_command("out-a", &b)),
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &report(
+            3,
+            3,
+            two_screens(),
+            windows.clone(),
+            vec![],
+            "win-a",
+            Some(23),
+            Some(swap_command("out-a", &a)),
+        ),
+    );
+    assert_eq!(view_of(&back, "out-a"), Some(a.clone()), "{back:?}");
+    assert_eq!(view_of(&back, "out-b"), Some(b.clone()), "{back:?}");
+    for (window, output, workspace) in [("win-a", "out-a", &a), ("win-b", "out-b", &b)] {
+        let row = window_row(&back, window);
+        assert_eq!(
+            (row.output.0.as_str(), row.workspace.as_str()),
+            (output, workspace.as_str()),
+            "{row:?}"
+        );
+        assert!(row.allocation.is_some(), "{row:?}");
+        assert!(ring_ids_of(&back, output).contains(workspace), "{row:?}");
+    }
+    let observed = accepted(
+        &mut engine,
+        &report(4, 4, two_screens(), windows, vec![], "win-a", None, None),
+    );
+    overlap_edge_no_migration_for(&observed, &[&a, &b]);
+
+    // Core cannot see whether the older move was dispatched.
+    for seq in [5, 6] {
+        let late = accepted(
+            &mut engine,
+            &report(
+                seq,
+                seq,
+                two_screens(),
+                vec![fact("win-a", "out-b", 800), fact("win-b", "out-b", 800)],
+                vec![],
+                "win-a",
+                None,
+                None,
+            ),
+        );
+        let mut homes = late.windows.iter().filter(|row| row.lifetime.0 == "win-a");
+        let home = homes.next().unwrap();
+        assert!(homes.next().is_none(), "{late:?}");
+        assert!(
+            ring_ids_of(&late, &home.output.0).contains(&home.workspace),
+            "{home:?}"
+        );
+        assert!(home.allocation.is_some(), "{home:?}");
+        assert!(
+            !late
+                .transfers
+                .iter()
+                .any(|t| t.kind == TransferKind::Migration)
+        );
+    }
+}
+
+// --- Review regressions (findings 1-4 plus the ambiguous-landed
+// case and the ordinary-migration round trip). ---
+
+fn review_x(output: &str) -> i32 {
+    match output {
+        "out-a" => 0,
+        "out-b" => 800,
+        _ => 1600,
+    }
+}
+
+fn review_migrate(source: &str, target: &str, workspace: &str) -> WorldCommand {
+    WorldCommand::MigrateWorkspace {
+        source_output: OutputId(source.to_owned()),
+        target_output: OutputId(target.to_owned()),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    }
+}
+
+fn review_landed_attempt(
+    op: &str,
+    window: &str,
+    source: &str,
+    target: &str,
+    workspace: &str,
+) -> MemberAttempt {
+    let mut attempt = member_refused_swap(op, window, source, target, workspace);
+    attempt.disposition = FrameSetter::Accepted.into();
+    attempt.post = Some(WorkspaceRef::Logical {
+        output: OutputId(target.to_owned()),
+        workspace: crate::directional::WorkspaceId(workspace.to_owned()),
+    });
+    attempt
+}
+
+fn review_home(
+    reply: &crate::world_report::WorldReplyV4,
+    window: &str,
+    output: &str,
+    workspace: &str,
+) {
+    let row = window_row(reply, window);
+    assert_eq!(
+        (row.output.0.as_str(), row.workspace.as_str()),
+        (output, workspace),
+        "{window}: {row:?}"
+    );
+    assert!(
+        ring_ids_of(reply, output).contains(&workspace.to_owned()),
+        "{window}: {workspace} not ringed on {output}: {:?}",
+        ring_ids_of(reply, output)
+    );
+}
+
+#[test]
+fn swap_uses_dragged_members_staged_home_before_rekeying() {
+    let mut engine = global_unique_engine();
+    let windows = |first: &str, second: &str, third: &str| {
+        vec![
+            fact("w1", first, review_x(first)),
+            fact("w2", second, review_x(second)),
+            fact("wb", third, review_x(third)),
+        ]
+    };
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, windows("out-a", "out-a", "out-b"), "w1", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let swap = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            2,
+            windows("out-b", "out-a", "out-b"),
+            "w1",
+            Some(swap_command("out-a", &b)),
+        ),
+    );
+    superseded_overlap_home(&swap, "w1", "out-a", &b);
+    superseded_overlap_home(&swap, "wb", "out-a", &b);
+    superseded_overlap_home(&swap, "w2", "out-b", &a);
+    assert_eq!(
+        window_row(&swap, "w2")
+            .allocation
+            .map(|allocation| allocation.w),
+        Some(784),
+        "the source workspace must not carry the dragged member's tile"
+    );
+    let arrived = accepted(
+        &mut engine,
+        &overlap_edge_report(3, windows("out-a", "out-b", "out-a"), "w1", None),
+    );
+    superseded_overlap_home(&arrived, "w1", "out-a", &b);
+    superseded_overlap_home(&arrived, "wb", "out-a", &b);
+    superseded_overlap_home(&arrived, "w2", "out-b", &a);
+    overlap_edge_no_migration_for(&arrived, &[&a, &b]);
+}
+
+/// Finding 1 scene: w1+w2 on A, wb on B, wc on C. Swap A<->C, report
+/// w1 arrived at C, then in one report move w1 externally to out-b
+/// and issue the last move of A (swap with B, or ordinary migration
+/// C->B). Returns the reply after two idle reports, plus (a, b, c).
+fn review_external_rehome_scene(
+    fullscreen_w1: bool,
+    migrate_last: bool,
+) -> (crate::world_report::WorldReplyV4, String, String, String) {
+    let mut engine = global_unique_engine();
+    let at = |w1: &str, w2: &str| {
+        let w1_fact = if fullscreen_w1 {
+            fullscreen_fact("w1", w1, review_x(w1))
+        } else {
+            fact("w1", w1, review_x(w1))
+        };
+        vec![
+            w1_fact,
+            fact("w2", w2, review_x(w2)),
+            fact("wb", "out-b", 800),
+            fact("wc", "out-c", 1600),
+        ]
+    };
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, at("out-a", "out-a"), "w1", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    accepted(
+        &mut engine,
+        &overlap_edge_report(
+            2,
+            at("out-a", "out-a"),
+            "w1",
+            Some(swap_command("out-c", &a)),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &overlap_edge_report(3, at("out-c", "out-a"), "w1", None),
+    );
+    let last = if migrate_last {
+        review_migrate("out-c", "out-b", &a)
+    } else {
+        swap_command("out-b", &a)
+    };
+    accepted(
+        &mut engine,
+        &overlap_edge_report(4, at("out-b", "out-a"), "w1", Some(last)),
+    );
+    accepted(
+        &mut engine,
+        &overlap_edge_report(5, at("out-b", "out-a"), "w1", None),
+    );
+    let idle = accepted(
+        &mut engine,
+        &overlap_edge_report(6, at("out-b", "out-a"), "w1", None),
+    );
+    (idle, a, b, c)
+}
+
+/// Finding 1, fullscreen: the externally re-homed fullscreen w1 must
+/// not be claimed by both swap legs; idle reports stay accepted (no
+/// `duplicate-window` rejection) and w2 takes the full tile on A.
+#[test]
+fn review_finding1_fullscreen_external_rehome_then_swap_idle_accepted() {
+    let (idle, a, b, c) = review_external_rehome_scene(true, false);
+    review_home(&idle, "w1", "out-c", &b);
+    review_home(&idle, "wb", "out-c", &b);
+    review_home(&idle, "w2", "out-b", &a);
+    review_home(&idle, "wc", "out-a", &c);
+    assert_eq!(
+        window_row(&idle, "w2").allocation.map(|rect| rect.w),
+        Some(784),
+        "w2 alone on A takes the full tile (no phantom half): {:?}",
+        window_row(&idle, "w2")
+    );
+}
+
+/// Finding 1, tiled: same scene with w1 tiled. Its external move to
+/// out-b homes it on B (which then swaps to out-c); A keeps only w2,
+/// so w2's tile is full width, not a phantom half tile.
+#[test]
+fn review_finding1_tiled_external_rehome_then_swap_no_phantom_half_tile() {
+    let (idle, a, b, c) = review_external_rehome_scene(false, false);
+    review_home(&idle, "w1", "out-c", &b);
+    review_home(&idle, "wb", "out-c", &b);
+    review_home(&idle, "w2", "out-b", &a);
+    review_home(&idle, "wc", "out-a", &c);
+    assert_eq!(
+        window_row(&idle, "w2").allocation.map(|rect| rect.w),
+        Some(784),
+        "w2 alone on A takes the full tile (no phantom half): {:?}",
+        window_row(&idle, "w2")
+    );
+}
+
+/// Finding 1, ordinary migration as the last move: the external move
+/// homes w1 on B/out-b and the migration of A must not pull it into
+/// A on the following idle reports.
+#[test]
+fn review_finding1_tiled_external_rehome_then_ordinary_migration_keeps_external_home() {
+    let (idle, a, b, c) = review_external_rehome_scene(false, true);
+    review_home(&idle, "w1", "out-b", &b);
+    review_home(&idle, "wb", "out-b", &b);
+    review_home(&idle, "w2", "out-b", &a);
+    review_home(&idle, "wc", "out-a", &c);
+    assert_eq!(
+        window_row(&idle, "w2").allocation.map(|rect| rect.w),
+        Some(784),
+        "w2 alone on A takes the full tile: {:?}",
+        window_row(&idle, "w2")
+    );
+}
+
+/// Finding 2 scene: A->B then B->C (migration or swap), with the
+/// predecessor's landed receipt arriving either in the report after
+/// the second command (`with_second=false`) or riding the second
+/// command's own report (`true`), while the fact still lags at A.
+/// Returns engine, (a, b, c), successor op and the next free seq.
+fn review_landed_older_scene(
+    kind: &str,
+    with_second: bool,
+) -> (WorldEngine, String, String, String, String, u64) {
+    let mut engine = global_unique_engine();
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, superseded_overlap_windows(Some("out-a")), "win-a", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    let first_cmd = if kind == "swap" {
+        swap_command("out-a", &b)
+    } else {
+        review_migrate("out-a", "out-b", &a)
+    };
+    let first = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            2,
+            superseded_overlap_windows(Some("out-a")),
+            "win-a",
+            Some(first_cmd),
+        ),
+    );
+    let pred_op = superseded_overlap_op(&first, &a);
+    let landed = review_landed_attempt(&pred_op, "win-a", "out-a", "out-b", &a);
+    let second_cmd = if kind == "swap" {
+        swap_command("out-b", &c)
+    } else {
+        review_migrate("out-b", "out-c", &a)
+    };
+    let (second, next_seq) = if with_second {
+        let mut report = overlap_edge_report(
+            3,
+            superseded_overlap_windows(Some("out-a")),
+            "win-a",
+            Some(second_cmd),
+        );
+        report.member_attempts = vec![landed];
+        (accepted(&mut engine, &report), 4)
+    } else {
+        let second = accepted(
+            &mut engine,
+            &overlap_edge_report(
+                3,
+                superseded_overlap_windows(Some("out-a")),
+                "win-a",
+                Some(second_cmd),
+            ),
+        );
+        let mut receipt = superseded_overlap_report(4, Some("out-a"), vec![landed]);
+        receipt.focused_global = "win-a".to_owned();
+        accepted(&mut engine, &receipt);
+        (second, 5)
+    };
+    let succ_op = superseded_overlap_op(&second, &a);
+    (engine, a, b, c, succ_op, next_seq)
+}
+
+/// Finding 2: an early landed receipt for the superseded older leg
+/// (fact still at A) must not make the later sighting at B look like
+/// an external move. The successor keeps win-a homed on C until the
+/// fact reaches C and settles.
+#[test]
+fn review_finding2_early_landed_receipt_keeps_successor_home() {
+    for kind in ["migration", "swap"] {
+        for with_second in [false, true] {
+            let label = format!("{kind} with_second={with_second}");
+            let (mut engine, a, _b, _c, succ_op, seq) =
+                review_landed_older_scene(kind, with_second);
+            let at_b = accepted(
+                &mut engine,
+                &superseded_overlap_report(seq, Some("out-b"), vec![]),
+            );
+            superseded_overlap_home(&at_b, "win-a", "out-c", &a);
+            assert!(
+                at_b.transfers.iter().any(|t| t.operation_id == succ_op),
+                "{label}: successor still owns win-a at B sighting: {:?}",
+                at_b.transfers
+            );
+            let at_c = accepted(
+                &mut engine,
+                &superseded_overlap_report(seq + 1, Some("out-c"), vec![]),
+            );
+            superseded_overlap_home(&at_c, "win-a", "out-c", &a);
+            assert!(
+                !at_c.transfers.iter().any(|t| t.operation_id == succ_op),
+                "{label}: successor settles on arrival at C: {:?}",
+                at_c.transfers
+            );
+        }
+    }
+}
+
+/// Finding 2 companion: while the landed older receipt is still
+/// ambiguous (fact has not caught up at B), the successor keeps the
+/// home, but an ordinary newer user command still escapes: swapping
+/// A back to out-a re-homes win-a there.
+#[test]
+fn review_ambiguous_landed_older_keeps_successor_but_swap_escape_works() {
+    let (mut engine, a, _b, _c, succ_op, seq) = review_landed_older_scene("migration", false);
+    let mut escape = superseded_overlap_report(seq, Some("out-a"), vec![]);
+    escape.focused_global = "win-a".to_owned();
+    escape.request_seq = seq;
+    escape.observation_seq = seq;
+    escape.command_seq = Some(seq + 20);
+    escape.command = Some(swap_command("out-a", &a));
+    let escaped = accepted(&mut engine, &escape);
+    superseded_overlap_home(&escaped, "win-a", "out-a", &a);
+    assert!(
+        !escaped.transfers.iter().any(|t| t.operation_id == succ_op),
+        "escape supersedes the ambiguous successor: {:?}",
+        escaped.transfers
+    );
+}
+
+/// Ordinary migration round trip before arrival: migrate A->B, then,
+/// before any receipt and while the facts still show win-a on out-a,
+/// migrate the same workspace back B->A. No member flight was spent
+/// or held, so the return must execute and win-a stays homed on A.
+#[test]
+fn review_ordinary_migration_can_reverse_before_arrival() {
+    use crate::world_v4_support_tests::accepted_with_dispositions;
+
+    let mut engine = global_unique_engine();
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, superseded_overlap_windows(Some("out-a")), "win-a", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let outbound = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            2,
+            superseded_overlap_windows(Some("out-a")),
+            "win-a",
+            Some(review_migrate("out-a", "out-b", &a)),
+        ),
+    );
+    assert_eq!(view_of(&outbound, "out-b"), Some(a.clone()), "{outbound:?}");
+    let (back, dispositions) = accepted_with_dispositions(
+        &mut engine,
+        &overlap_edge_report(
+            3,
+            superseded_overlap_windows(Some("out-a")),
+            "win-a",
+            Some(review_migrate("out-b", "out-a", &a)),
+        ),
+    );
+    assert!(
+        matches!(dispositions[0].disposition, CommandDisposition::Executed(_)),
+        "return before any receipt executes: {dispositions:?}"
+    );
+    superseded_overlap_home(&back, "win-a", "out-a", &a);
+    assert_eq!(view_of(&back, "out-a"), Some(a), "{back:?}");
+}
+
+/// Finding 4 (fuzz seed 8431, reduced replay): ws-4 is moving to
+/// out-b under a swap leg, its window w3 has been re-homed to ws-2,
+/// and w3 lands on out-b in the same report as a swap of ws-4 to
+/// out-c. The empty-side early return must not leave the stale leg
+/// targeting out-b, whose ring no longer holds ws-4.
+#[test]
+fn review_finding4_empty_stale_leg_retired_on_early_return_swap() {
+    let x = review_x;
+    let mut engine = global_unique_engine();
+    let wins = |w1: &str, w2: Option<&str>, w3: &str| {
+        let mut rows = vec![
+            fullscreen_fact("w1", w1, x(w1)),
+            fullscreen_fact("w3", w3, x(w3)),
+        ];
+        if let Some(w2_out) = w2 {
+            rows.push(minimized_fact("w2", w2_out));
+        }
+        rows
+    };
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, wins("out-a", Some("out-b"), "out-a"), "w1", None),
+    );
+    let a_ws = view_of(&seed, "out-a").unwrap();
+    let b_ws = view_of(&seed, "out-b").unwrap();
+    let c_ws = view_of(&seed, "out-c").unwrap();
+
+    // Swap B<->C, then migrate C's workspace out-b->out-a->out-b
+    // while w3 moves externally to out-b (fuzz steps 2-5).
+    accepted(
+        &mut engine,
+        &overlap_edge_report(
+            2,
+            wins("out-a", Some("out-b"), "out-a"),
+            "w1",
+            Some(swap_command("out-c", &b_ws)),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &overlap_edge_report(
+            3,
+            wins("out-a", Some("out-b"), "out-a"),
+            "w1",
+            Some(review_migrate("out-b", "out-a", &c_ws)),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &overlap_edge_report(
+            4,
+            wins("out-a", Some("out-b"), "out-b"),
+            "w1",
+            Some(review_migrate("out-a", "out-b", &c_ws)),
+        ),
+    );
+    accepted(
+        &mut engine,
+        &overlap_edge_report(5, wins("out-a", Some("out-b"), "out-b"), "w1", None),
+    );
+    // w2's swap-back leg refuses; select C's workspace on out-c.
+    let mut refuse = overlap_edge_report(
+        6,
+        wins("out-a", Some("out-b"), "out-b"),
+        "w1",
+        Some(swap_command("out-c", &c_ws)),
+    );
+    refuse.member_attempts = vec![member_refused_swap(
+        "op-22-swap-b",
+        "w2",
+        "out-b",
+        "out-c",
+        &b_ws,
+    )];
+    let refused = accepted(&mut engine, &refuse);
+    accepted(
+        &mut engine,
+        &overlap_edge_report(7, wins("out-a", Some("out-b"), "out-b"), "w1", None),
+    );
+    // Swap out-a's current workspace (ws-4) with out-b's: a leg
+    // targeting out-b/ws-4 is minted (fuzz step 8).
+    let a_current = view_of(&refused, "out-a").unwrap();
+    let swapped = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            8,
+            wins("out-a", Some("out-b"), "out-a"),
+            "w1",
+            Some(swap_command("out-b", &a_current)),
+        ),
+    );
+    assert!(
+        swapped
+            .transfers
+            .iter()
+            .any(|t| matches!(t.kind, TransferKind::Migration)
+                && t.target_output.0 == "out-b"
+                && t.target_workspace == a_current),
+        "precondition: leg targeting out-b/{a_current} exists: {:?}",
+        swapped.transfers
+    );
+    // w2 closes, w3 lands on out-b, and ws-4 swaps to out-c in the
+    // same report (fuzz step 11).
+    let mut landed = overlap_edge_report(
+        9,
+        wins("out-a", None, "out-b"),
+        "w1",
+        Some(swap_command("out-c", &a_current)),
+    );
+    landed.closed = vec![WindowId("w2".to_owned())];
+    landed.member_attempts = vec![review_landed_attempt(
+        &superseded_overlap_op(&swapped, &a_current),
+        "w3",
+        "out-a",
+        "out-b",
+        &a_current,
+    )];
+    let moved = accepted(&mut engine, &landed);
+    assert_eq!(
+        view_of(&moved, "out-c"),
+        Some(a_current.clone()),
+        "{moved:?}"
+    );
+    assert!(
+        ring_ids_of(&moved, "out-c").contains(&a_current),
+        "{moved:?}"
+    );
+    assert!(
+        !moved
+            .transfers
+            .iter()
+            .any(|t| matches!(t.kind, TransferKind::Migration)
+                && t.target_output.0 == "out-b"
+                && t.target_workspace == a_current),
+        "stale leg still targets out-b/{a_current} after it moved to out-c: {:?}",
+        moved.transfers
+    );
+    let calm = accepted(
+        &mut engine,
+        &overlap_edge_report(10, wins("out-a", None, "out-b"), "w1", None),
+    );
+    assert!(
+        !calm
+            .transfers
+            .iter()
+            .any(|t| matches!(t.kind, TransferKind::Migration)
+                && t.target_output.0 == "out-b"
+                && t.target_workspace == a_current),
+        "stale leg persists on idle report: {:?}",
+        calm.transfers
+    );
+    let _ = a_ws;
+}
+
+/// Residual seed 14915 (reduced): a half-empty swap mints one leg
+/// for the populated workspace (B -> A) while its empty peer maps
+/// to B. The peer is then populated, brought back to A by a swap
+/// leg, and moved on to B (the old leg's source output) by a newer
+/// live flight. When the old leg finally refuses, its rollback
+/// must not undo the peer's newer assignment to B: the peer stays
+/// ringed on B and its tiled member keeps an allocation there.
+#[test]
+fn seed14915_old_half_empty_leg_refusal_preserves_newer_peer_assignment() {
+    let mut engine = global_unique_engine();
+    // `peer_member_at` places w-c externally; once it sits on the
+    // peer workspace it is that workspace's member.
+    let wins = |peer_member_at: Option<&str>| {
+        let w_c_at = peer_member_at.unwrap_or("out-c");
+        vec![
+            fact("w-a", "out-a", 0),
+            fact("w-b", "out-b", 800),
+            fact(
+                "w-c",
+                w_c_at,
+                match w_c_at {
+                    "out-a" => 0,
+                    "out-b" => 800,
+                    _ => 1600,
+                },
+            ),
+        ]
+    };
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, wins(None), "w-a", None),
+    );
+    let ws_a = view_of(&seed, "out-a").expect("ws-a");
+    let ws_b = view_of(&seed, "out-b").expect("ws-b");
+    let ws_c = view_of(&seed, "out-c").expect("ws-c");
+    let ring_a = ring_ids_of(&seed, "out-a");
+    let peer = ring_a
+        .iter()
+        .find(|id| Some(*id) != view_of(&seed, "out-a").as_ref())
+        .expect("empty spare peer on out-a")
+        .clone();
+
+    // Show the empty peer on out-a, then select out-b's populated
+    // workspace there: half-empty swap, sole leg targets out-a/ws-b.
+    accepted(
+        &mut engine,
+        &overlap_edge_report(2, wins(None), "w-a", Some(swap_command("out-a", &peer))),
+    );
+    let half_empty = accepted(
+        &mut engine,
+        &overlap_edge_report(3, wins(None), "w-a", Some(swap_command("out-a", &ws_b))),
+    );
+    assert_eq!(
+        view_of(&half_empty, "out-b").as_deref(),
+        Some(peer.as_str())
+    );
+    let old_op = half_empty
+        .transfers
+        .iter()
+        .find(|t| {
+            matches!(t.kind, TransferKind::Migration)
+                && t.target_output.0 == "out-a"
+                && t.target_workspace == ws_b
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "precondition: old half-empty leg: {:?}",
+                half_empty.transfers
+            )
+        })
+        .operation_id
+        .clone();
+
+    // w-c moves externally onto the peer on out-b, populating it.
+    let populated = accepted(
+        &mut engine,
+        &overlap_edge_report(4, wins(Some("out-b")), "", None),
+    );
+    review_home(&populated, "w-c", "out-b", &peer);
+    // Make ws-a out-a's current (ws-b becomes its previous,
+    // untouched), then bring the peer back to out-a by swap:
+    // select ws-a on out-b, minting a swap leg for the peer.
+    accepted(
+        &mut engine,
+        &overlap_edge_report(
+            5,
+            wins(Some("out-b")),
+            "w-a",
+            Some(swap_command("out-a", &ws_a)),
+        ),
+    );
+    let back = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            6,
+            wins(Some("out-b")),
+            "w-a",
+            Some(swap_command("out-b", &ws_a)),
+        ),
+    );
+    assert!(
+        back.transfers.iter().any(|t| {
+            matches!(t.kind, TransferKind::Migration)
+                && t.target_output.0 == "out-a"
+                && t.target_workspace == peer
+        }),
+        "precondition: peer flight back to out-a: {:?}",
+        back.transfers
+    );
+    // Onward by swap back to out-b (the old leg's source output,
+    // as in the fuzz step): select the peer on out-b, swapping
+    // it with out-a's current workspace.
+    let onward = accepted(
+        &mut engine,
+        &overlap_edge_report(
+            7,
+            wins(Some("out-b")),
+            "w-a",
+            Some(swap_command("out-b", &peer)),
+        ),
+    );
+    assert!(
+        onward.transfers.iter().any(|t| {
+            matches!(t.kind, TransferKind::Migration)
+                && t.target_output.0 == "out-b"
+                && t.target_workspace == peer
+        }),
+        "precondition: newer peer flight to out-b: {:?}",
+        onward.transfers
+    );
+    // The peer member arrives at out-b (newer flight settles);
+    // only in the next report does the old leg refuse, followed
+    // by an idle report.
+    accepted(
+        &mut engine,
+        &overlap_edge_report(8, wins(Some("out-b")), "w-a", None),
+    );
+    let mut refused = overlap_edge_report(
+        9,
+        wins(Some("out-b")),
+        "w-a",
+        Some(review_migrate("out-c", "out-a", &ws_c)),
+    );
+    refused.member_attempts = vec![member_refused_swap(&old_op, "w-b", "out-b", "out-a", &ws_b)];
+    accepted(&mut engine, &refused);
+    let calm = accepted(
+        &mut engine,
+        &overlap_edge_report(10, wins(Some("out-b")), "w-a", None),
+    );
+    assert!(
+        ring_ids_of(&calm, "out-b").contains(&peer),
+        "old leg rollback undid newer peer assignment: peer not ringed on out-b: {:?}",
+        ring_ids_of(&calm, "out-b")
+    );
+    assert!(
+        !ring_ids_of(&calm, "out-a").contains(&peer),
+        "old leg rollback dragged peer back to out-a ring: {:?}",
+        ring_ids_of(&calm, "out-a")
+    );
+    assert!(
+        !ring_ids_of(&calm, "out-c").contains(&peer),
+        "peer stale-ringed on out-c: {:?}",
+        ring_ids_of(&calm, "out-c")
+    );
+    overlap_edge_assert(&calm, &[("w-c", "out-b", &peer, true)]);
+    overlap_edge_no_migration_for(&calm, &[peer.as_str()]);
+}
+
+#[test]
+fn half_empty_swap_refusal_keeps_externally_rehomed_member_on_restored_workspace() {
+    let mut engine = global_unique_engine();
+    let scene = |output| vec![fact("w", output, review_x(output))];
+    let seed = accepted(
+        &mut engine,
+        &overlap_edge_report(1, scene("out-a"), "", None),
+    );
+    let a = view_of(&seed, "out-a").unwrap();
+    let c = view_of(&seed, "out-c").unwrap();
+    let swapped = accepted(
+        &mut engine,
+        &overlap_edge_report(2, scene("out-c"), "", Some(swap_command("out-a", &c))),
+    );
+    let leg = swapped
+        .transfers
+        .iter()
+        .find(|flight| flight.kind == TransferKind::Migration && flight.target_workspace == c)
+        .expect("the workspace just populated by a drag must move");
+    let mut refused = overlap_edge_report(3, scene("out-c"), "", None);
+    refused.member_attempts = vec![member_refused_swap(
+        &leg.operation_id,
+        "w",
+        "out-c",
+        "out-a",
+        &c,
+    )];
+    let rolled_back = accepted(&mut engine, &refused);
+    overlap_edge_assert(&rolled_back, &[("w", "out-c", &c, true)]);
+    assert_eq!(view_of(&rolled_back, "out-a").as_deref(), Some(a.as_str()));
+    assert_eq!(view_of(&rolled_back, "out-c").as_deref(), Some(c.as_str()));
+}
+
+#[test]
+fn fresh_flight_retires_when_swap_rollback_unrings_its_target() {
+    let mut engine = global_unique_engine();
+    let scene = |w1: &str, w2: &str, w4: &str, fresh: bool| {
+        let mut windows = vec![
+            fact("w1", w1, review_x(w1)),
+            fact("w2", w2, review_x(w2)),
+            float_fact("w3", "out-b", 800),
+            fact("w4", w4, review_x(w4)),
+            float_fact("w5", "out-c", 1600),
+            fact("w6", "out-c", 1600),
+        ];
+        if fresh {
+            windows.push(fact("fresh", "out-c", 1600));
+        }
+        windows
+    };
+    let initial = || scene("out-a", "out-a", "out-b", false);
+    let seed = accepted(&mut engine, &overlap_edge_report(1, initial(), "", None));
+    let a = view_of(&seed, "out-a").unwrap();
+    let b = view_of(&seed, "out-b").unwrap();
+    let swap = accepted(
+        &mut engine,
+        &overlap_edge_report(4, initial(), "", Some(swap_command("out-b", &a))),
+    );
+    let leg = |ws: &str| {
+        &swap
+            .transfers
+            .iter()
+            .find(|flight| flight.kind == TransferKind::Migration && flight.target_workspace == ws)
+            .unwrap()
+            .operation_id
+    };
+    let mut partial = overlap_edge_report(5, scene("out-a", "out-a", "out-a", false), "", None);
+    partial.member_attempts = vec![
+        review_landed_attempt(leg(&b), "w4", "out-b", "out-a", &b),
+        member_refused_swap(leg(&b), "w3", "out-b", "out-a", &b),
+        member_refused_swap(leg(&a), "w2", "out-a", "out-b", &a),
+    ];
+    accepted(&mut engine, &partial);
+    accepted(
+        &mut engine,
+        &overlap_edge_report(6, scene("out-a", "out-a", "out-a", false), "", None),
+    );
+    let mut migrate = overlap_edge_report(
+        7,
+        scene("out-b", "out-a", "out-a", true),
+        "",
+        Some(review_migrate("out-b", "out-c", &a)),
+    );
+    migrate.member_attempts = vec![review_landed_attempt(leg(&a), "w1", "out-a", "out-b", &a)];
+    let pending = accepted(&mut engine, &migrate);
+    let fresh = WindowId("fresh".to_owned());
+    let fresh_flight = pending
+        .transfers
+        .iter()
+        .find(|flight| matches!(&flight.kind, TransferKind::Window(window) if window == &fresh))
+        .expect("fresh window must first be assigned a flight");
+    assert_eq!(
+        (
+            fresh_flight.target_output.0.as_str(),
+            fresh_flight.target_workspace.as_str()
+        ),
+        ("out-a", b.as_str())
+    );
+    let migration = pending
+        .transfers
+        .iter()
+        .find(|flight| flight.kind == TransferKind::Migration && flight.target_workspace == a)
+        .unwrap();
+    let mut returned = overlap_edge_report(
+        8,
+        scene("out-b", "out-c", "out-c", true),
+        "",
+        Some(swap_command("out-b", &a)),
+    );
+    returned.member_attempts = vec![review_landed_attempt(
+        &migration.operation_id,
+        "w2",
+        "out-a",
+        "out-c",
+        &a,
+    )];
+    accepted(&mut engine, &returned);
+    let settled = accepted(
+        &mut engine,
+        &overlap_edge_report(9, scene("out-b", "out-c", "out-c", true), "", None),
+    );
+    assert!(!ring_ids_of(&settled, "out-a").contains(&b));
+    assert!(
+        !settled
+            .transfers
+            .iter()
+            .any(|flight| matches!(&flight.kind, TransferKind::Window(window) if window == &fresh))
+    );
+    let view = view_of(&settled, "out-c").unwrap();
+    overlap_edge_assert(&settled, &[("fresh", "out-c", &view, true)]);
 }

@@ -20,7 +20,7 @@ use crate::world_engine::{
 };
 use crate::world_layout::LocalOperationContext;
 use crate::world_report::{CommandResult, OneShotEffect, TransferKind, TransferTarget};
-use crate::world_settlement_state::MAX_MEMBER_PREDECESSORS;
+use crate::world_settlement_state::push_bounded_member_predecessor;
 use crate::world_transaction::WorldTransaction;
 
 impl WorldTransaction<'_> {
@@ -366,7 +366,7 @@ impl WorldTransaction<'_> {
     /// Target-keyed destination retention for one published predecessor.
     /// The newer published row for the same `(output, workspace)` replaces an older row
     /// without possibly-executed evidence; evidence is never lost to a newer
-    /// unevidenced row. A distinct target past [`MAX_MEMBER_PREDECESSORS`]
+    /// unevidenced row. A distinct target past the predecessor limit
     /// evicts the oldest row without evidence, else index 0, and latches the
     /// overflow fence because the evicted execution is no longer tracked.
     /// Returns whether the overflow latch must be set.
@@ -375,27 +375,15 @@ impl WorldTransaction<'_> {
         target: TransferTarget,
         attempt: Option<PropertyAttempt>,
     ) -> bool {
-        if let Some(index) = predecessors.iter().position(|(held, _)| {
-            held.target_output == target.target_output
-                && held.target_workspace == target.target_workspace
-        }) {
-            if predecessors[index].1.is_none() || attempt.is_some() {
-                predecessors.remove(index);
-                predecessors.push((target, attempt));
-            }
-            return false;
-        }
-        let mut overflowed = false;
-        while predecessors.len() >= MAX_MEMBER_PREDECESSORS {
-            let evict = predecessors
-                .iter()
-                .position(|(_, attempt)| attempt.is_none())
-                .unwrap_or(0);
-            predecessors.remove(evict);
-            overflowed = true;
-        }
-        predecessors.push((target, attempt));
-        overflowed
+        push_bounded_member_predecessor(
+            predecessors,
+            (target, attempt),
+            |(held, _), (next, _)| {
+                held.target_output == next.target_output
+                    && held.target_workspace == next.target_workspace
+            },
+            |(_, attempt)| attempt.is_some(),
+        )
     }
 
     fn settle_float_retention(

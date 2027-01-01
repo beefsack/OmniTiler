@@ -411,6 +411,7 @@ impl WorldTransaction<'_> {
         self.converge_logical_pre();
         self.prepare_stored_homes();
         self.settle_views_pre();
+        self.refresh_migration_lineages();
         self.build_staged_domains();
         let escaped = self.gesture_cancel_esc();
         self.gesture_bind(&BTreeSet::new());
@@ -1289,6 +1290,12 @@ impl WorldTransaction<'_> {
         self.world.staged.batch_committed_homes.clear();
         self.world.staged.batch_committed_homes_live = false;
         self.prune_lifetime_state();
+        let retained = &self.world.settlement.retained;
+        self.world.settlement.migration_lineages.retain(|op, _| {
+            retained
+                .iter()
+                .any(|flight| &flight.target.operation_id == op)
+        });
         self.note_focused_output();
         self.reconcile_members();
         let mut ringed: BTreeSet<DomainKey> = BTreeSet::new();

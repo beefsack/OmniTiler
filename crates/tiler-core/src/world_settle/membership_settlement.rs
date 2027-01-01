@@ -187,8 +187,12 @@ impl WorldTransaction<'_> {
             match &retained.target.kind {
                 TransferKind::Window(window) => {
                     let lost_fresh_target = retained.fresh_placement
-                        && !crate::world_engine::RawRouting::from_staged(&self.world.staged)
-                            .output_present(&retained.target.target_output);
+                        && (!crate::world_engine::RawRouting::from_staged(&self.world.staged)
+                            .output_present(&retained.target.target_output)
+                            || !self.known_workspace(
+                                &retained.target.target_output,
+                                &retained.target.target_workspace,
+                            ));
                     if lost_fresh_target
                         || (retained.fresh_placement
                             && self.scratch.fresh_state_windows.contains(window))
@@ -659,7 +663,21 @@ impl WorldTransaction<'_> {
                     }
                 }
                 TransferKind::Migration => {
+                    let lineage = self
+                        .world
+                        .settlement
+                        .migration_lineages
+                        .get_key_value(&retained.target.operation_id)
+                        .map(|(op, _)| (op.clone(), retained.target.target_workspace.clone()));
                     self.settle_migration(retained, &mut keep);
+                    if let Some((op, workspace)) = lineage
+                        && keep.last().is_none_or(|row| row.target.operation_id != op)
+                        && let Some(lineage) = self.world.settlement.migration_lineages.remove(&op)
+                    {
+                        for output in lineage.former_sources {
+                            self.release_migrated_source_backing(&output, &workspace);
+                        }
+                    }
                 }
             }
         }

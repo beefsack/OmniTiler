@@ -3882,3 +3882,608 @@ fn host_owned_migration_newer_focus_command_before_settlement_wins() {
         "a newer focus command before settlement must win over the migration latch"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Host-owned overlap: a newer whole-workspace leg supersedes only the
+// moved workspace's earlier leg. A late correlated refusal (and view
+// evidence) for the predecessor is fenced and must not roll the
+// survivor back; the survivor (successor) rolls back only when every
+// live member refuses while physically at its real logical source,
+// and otherwise holds its live target with no new calls.
+// ---------------------------------------------------------------------------
+
+fn host_overlap_engine() -> WorldEngine {
+    WorldEngine::new_test_bound_with_initial_settings(
+        "gen-1",
+        "adapter-1",
+        crate::connection::HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            ..Default::default()
+        },
+        vec![(
+            "mode".to_owned(),
+            crate::connection::RawSettingValue::String("global-unique".to_owned()),
+        )],
+    )
+    .expect("generation")
+}
+
+fn host_overlap_native_row(
+    output: &str,
+    current: &str,
+    bound_b9: bool,
+) -> crate::world_report::NativeObservation {
+    let prefix = output.rsplit('-').next().expect("output suffix");
+    let mut natives = vec![format!("native-{prefix}-0"), format!("native-{prefix}-1")];
+    if bound_b9 && output == "out-b" {
+        natives.push("native-b-9".to_owned());
+    }
+    crate::world_report::NativeObservation {
+        output: OutputId(output.to_owned()),
+        native_order: natives.clone(),
+        current_native: Some(current.to_owned()),
+        occupancy: natives
+            .into_iter()
+            .map(|native| crate::world_report::NativeOccupancy {
+                native,
+                count: None,
+            })
+            .collect(),
+        current_known: true,
+        detached_current: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_overlap_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    member_attempts: Vec<MemberAttempt>,
+    view_attempts: Vec<ViewAttempt>,
+) -> WorldReportV4 {
+    host_overlap_report_ex(
+        seq,
+        windows,
+        focused,
+        command_seq,
+        command,
+        member_attempts,
+        view_attempts,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_overlap_report_ex(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    member_attempts: Vec<MemberAttempt>,
+    view_attempts: Vec<ViewAttempt>,
+    bound_b9: bool,
+) -> WorldReportV4 {
+    let mut report = report_with_screens(
+        seq,
+        seq,
+        vec![
+            screen("out-a", 0),
+            screen("out-b", 800),
+            screen("out-c", 1600),
+        ],
+        windows,
+        focused,
+        command_seq,
+        command,
+        member_attempts,
+        view_attempts,
+        true,
+        vec![],
+    );
+    report.action_outputs = vec![
+        OutputId("out-a".to_owned()),
+        OutputId("out-b".to_owned()),
+        OutputId("out-c".to_owned()),
+    ];
+    report.native = vec![
+        host_overlap_native_row("out-a", "native-a-0", false),
+        host_overlap_native_row("out-b", "native-b-0", bound_b9),
+        host_overlap_native_row("out-c", "native-c-0", false),
+    ];
+    report
+}
+
+fn host_overlap_windows_at_a() -> Vec<WindowFact> {
+    vec![
+        host_fact("win-a", "out-a", 0, "native-a-0"),
+        host_fact("win-b", "out-b", 800, "native-b-0"),
+        host_fact("win-c", "out-c", 1600, "native-c-0"),
+    ]
+}
+
+fn host_overlap_windows_at_b() -> Vec<WindowFact> {
+    vec![
+        host_fact("win-a", "out-b", 800, "native-b-9"),
+        host_fact("win-b", "out-b", 900, "native-b-0"),
+        host_fact("win-c", "out-c", 1600, "native-c-0"),
+    ]
+}
+
+fn host_overlap_view(reply: &crate::world_report::WorldReplyV4, output: &str) -> Option<String> {
+    reply
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == output)
+        .and_then(|row| row.logical_view.clone())
+}
+
+fn host_overlap_ring(reply: &crate::world_report::WorldReplyV4, output: &str) -> Vec<String> {
+    let mut rows: Vec<_> = reply
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == output)
+        .collect();
+    rows.sort_by_key(|row| row.order);
+    rows.iter().map(|row| row.id.clone()).collect()
+}
+
+fn host_overlap_home(
+    reply: &crate::world_report::WorldReplyV4,
+    window: &str,
+    output: &str,
+    workspace: &str,
+) {
+    let mut rows = reply.windows.iter().filter(|row| row.lifetime.0 == window);
+    let row = rows.next().expect(window);
+    assert!(rows.next().is_none(), "{window}: duplicate rows {row:?}");
+    assert_eq!(
+        (row.output.0.as_str(), row.workspace.as_str()),
+        (output, workspace),
+        "{row:?}"
+    );
+    assert!(row.allocation.is_some(), "{row:?}");
+    assert!(
+        host_overlap_ring(reply, output).contains(&workspace.to_owned()),
+        "{row:?} ring={:?}",
+        host_overlap_ring(reply, output)
+    );
+}
+
+fn host_overlap_member(
+    op: &str,
+    window: &str,
+    target_output: &str,
+    target_ws: &str,
+    source_output: &str,
+    source_native: &str,
+) -> MemberAttempt {
+    let source = WorkspaceRef::Native {
+        output: OutputId(source_output.to_owned()),
+        workspace: crate::ids::NativeWorkspaceId::parse(source_native).expect("native id"),
+    };
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId(target_output.to_owned()),
+        target_workspace: target_ws.to_owned(),
+        disposition: FrameSetter::Refused.into(),
+        pre: Some(source.clone()),
+        post: Some(source),
+        attempt_ms: 5,
+    }
+}
+
+fn host_overlap_view_attempt(op: &str, output: &str, ws: &str, native: &str) -> ViewAttempt {
+    let desk = native_ref(output, native);
+    ViewAttempt {
+        operation_id: op.to_owned(),
+        target_output: OutputId(output.to_owned()),
+        target_workspace: ws.to_owned(),
+        disposition: FrameSetter::Refused,
+        pre: Some(desk.clone()),
+        post: Some(desk.clone()),
+        baseline: Some(desk),
+        attempt_ms: 5,
+        post_member: None,
+    }
+}
+
+fn host_overlap_op(reply: &crate::world_report::WorldReplyV4, workspace: &str) -> String {
+    reply
+        .transfers
+        .iter()
+        .filter(|t| matches!(t.kind, TransferKind::Migration) && t.target_workspace == workspace)
+        .map(|t| t.operation_id.clone())
+        .next()
+        .unwrap_or_else(|| panic!("no migration flight for {workspace}: {:?}", reply.transfers))
+}
+
+fn host_overlap_swap_command(output: &str, workspace: &str) -> WorldCommand {
+    WorldCommand::SelectWorkspace {
+        output: OutputId(output.to_owned()),
+        workspace: WorkspaceId(workspace.to_owned()),
+    }
+}
+
+fn host_overlap_migrate(source: &str, target: &str, workspace: &str) -> WorldCommand {
+    WorldCommand::MigrateWorkspace {
+        source_output: OutputId(source.to_owned()),
+        target_output: OutputId(target.to_owned()),
+        workspace: WorkspaceId(workspace.to_owned()),
+    }
+}
+
+/// Host-owned three-output overlap scene: workspace `a` (win-a,
+/// physically on out-a) gets a first leg A->B (migration) or A<->B
+/// (global-unique swap, op-22), then a newer leg B->C (migration)
+/// or B<->C (swap, op-23) superseding only win-a's leg. With
+/// `at_b`, win-a is placed physically on out-b before the second
+/// leg, so out-b is its real logical source for the successor.
+fn host_overlap_scene(
+    kind: &str,
+    at_b: bool,
+) -> (WorldEngine, String, String, String, String, String) {
+    let mut engine = host_overlap_engine();
+    let seed = accepted(
+        &mut engine,
+        &host_overlap_report(1, vec![], "win-a", None, None, vec![], vec![]),
+    );
+    let a = host_overlap_view(&seed, "out-a").expect("view a");
+    let b = host_overlap_view(&seed, "out-b").expect("view b");
+    let c = host_overlap_view(&seed, "out-c").expect("view c");
+    accepted(
+        &mut engine,
+        &host_overlap_report(
+            2,
+            host_overlap_windows_at_a(),
+            "win-a",
+            None,
+            None,
+            vec![],
+            vec![],
+        ),
+    );
+    let first_command = match kind {
+        "swap" => host_overlap_swap_command("out-a", &b),
+        _ => host_overlap_migrate("out-a", "out-b", &a),
+    };
+    let first = accepted(
+        &mut engine,
+        &host_overlap_report(
+            3,
+            host_overlap_windows_at_a(),
+            "win-a",
+            Some(22),
+            Some(first_command),
+            vec![],
+            vec![],
+        ),
+    );
+    let pred_op = host_overlap_op(&first, &a);
+    let before_second = if at_b {
+        // Bind a fresh desk for `a` on out-b through the creation
+        // lane the first leg desired, so win-a physically on
+        // out-b is unambiguously at `a`'s desk there.
+        let creation = engine
+            .world
+            .settlement
+            .retained_creations
+            .iter()
+            .find(|retained| retained.logical_workspace == a && retained.target_output.0 == "out-b")
+            .unwrap_or_else(|| panic!("no retained creation for {a} on out-b"));
+        let creation_op = creation.operation_id.clone();
+        let order_before = creation.order_before.clone();
+        let mut binding = host_overlap_report_ex(
+            4,
+            host_overlap_windows_at_b(),
+            "win-a",
+            None,
+            None,
+            vec![],
+            vec![],
+            true,
+        );
+        let mut order_after = order_before.clone();
+        order_after.push("native-b-9".to_owned());
+        binding.creation_attempts = vec![crate::world_report::NativeCreationAttempt {
+            operation_id: creation_op,
+            logical_workspace: a.clone(),
+            target_output: OutputId("out-b".to_owned()),
+            setter: FrameSetter::Accepted,
+            order_before,
+            order_after,
+            created_native: Some("native-b-9".to_owned()),
+            attempt_ms: 5,
+        }];
+        accepted(&mut engine, &binding);
+        assert!(
+            engine
+                .world
+                .settlement
+                .native_map
+                .iter()
+                .any(|((out, desk), bound)| {
+                    out == "out-b" && desk == "native-b-9" && *bound == a
+                }),
+            "creation binds a's desk on out-b: {:?}",
+            engine.world.settlement.native_map
+        );
+        let moved = accepted(
+            &mut engine,
+            &host_overlap_report_ex(
+                5,
+                host_overlap_windows_at_b(),
+                "win-a",
+                None,
+                None,
+                vec![],
+                vec![],
+                true,
+            ),
+        );
+        assert_eq!(
+            host_overlap_view(&moved, "out-b"),
+            Some(a.clone()),
+            "{kind}: premise win-a rebased onto its logical source out-b"
+        );
+        6
+    } else {
+        4
+    };
+    let second_command = match kind {
+        "swap" => host_overlap_swap_command("out-b", &c),
+        _ => host_overlap_migrate("out-b", "out-c", &a),
+    };
+    let second = accepted(
+        &mut engine,
+        &host_overlap_report_ex(
+            before_second,
+            if at_b {
+                host_overlap_windows_at_b()
+            } else {
+                host_overlap_windows_at_a()
+            },
+            "win-a",
+            Some(23),
+            Some(second_command),
+            vec![],
+            vec![],
+            at_b,
+        ),
+    );
+    assert_eq!(
+        host_overlap_view(&second, "out-c").as_deref(),
+        Some(a.as_str()),
+        "{kind}: successor target view stands"
+    );
+    let succ_op = host_overlap_op(&second, &a);
+    (engine, a, b, c, pred_op, succ_op)
+}
+
+fn host_overlap_retained(engine: &WorldEngine, op: &str) -> bool {
+    engine
+        .world
+        .settlement
+        .retained
+        .iter()
+        .any(|flight| flight.target.operation_id == op)
+}
+
+/// Late correlated predecessor refusal + view evidence is fenced:
+/// the successor keeps its live target (out-c), ring and home, and
+/// the predecessor flight is gone.
+#[test]
+fn host_owned_overlap_migration_predecessor_refusal_fenced_successor_holds() {
+    let (mut engine, a, b, c, pred_op, succ_op) = host_overlap_scene("migration", false);
+    let refused = accepted(
+        &mut engine,
+        &host_overlap_report(
+            5,
+            host_overlap_windows_at_a(),
+            "win-a",
+            None,
+            None,
+            vec![host_overlap_member(
+                &pred_op,
+                "win-a",
+                "out-b",
+                &a,
+                "out-a",
+                "native-a-0",
+            )],
+            vec![host_overlap_view_attempt(
+                &pred_op,
+                "out-b",
+                &a,
+                "native-b-0",
+            )],
+        ),
+    );
+    assert_eq!(
+        host_overlap_view(&refused, "out-c").as_deref(),
+        Some(a.as_str()),
+        "predecessor refusal must not roll the successor back: {:?}",
+        refused.transfers
+    );
+    host_overlap_home(&refused, "win-a", "out-c", &a);
+    host_overlap_home(&refused, "win-b", "out-b", &b);
+    host_overlap_home(&refused, "win-c", "out-c", &c);
+    assert!(
+        !host_overlap_retained(&engine, &pred_op),
+        "predecessor flight retained after fencing: {:?}",
+        engine.world.settlement.retained
+    );
+    assert!(
+        !refused.transfers.iter().any(|t| t.operation_id == pred_op),
+        "predecessor republished after fencing: {:?}",
+        refused.transfers
+    );
+    assert!(
+        host_overlap_retained(&engine, &succ_op),
+        "successor flight dropped by predecessor refusal: {:?}",
+        engine.world.settlement.retained
+    );
+}
+
+/// Every live successor member refuses while physically at its real
+/// logical source (out-b): the successor rolls back to out-b, and
+/// the late predecessor refusal + view evidence in the same report
+/// changes nothing further.
+#[test]
+fn host_owned_overlap_migration_successor_refusal_at_real_source_rolls_back() {
+    let (mut engine, a, b, c, pred_op, succ_op) = host_overlap_scene("migration", true);
+    let refused = accepted(
+        &mut engine,
+        &host_overlap_report_ex(
+            7,
+            host_overlap_windows_at_b(),
+            "win-a",
+            None,
+            None,
+            vec![
+                host_overlap_member(&pred_op, "win-a", "out-b", &a, "out-a", "native-a-0"),
+                host_overlap_member(&succ_op, "win-a", "out-c", &a, "out-b", "native-b-9"),
+            ],
+            vec![host_overlap_view_attempt(
+                &pred_op,
+                "out-b",
+                &a,
+                "native-b-9",
+            )],
+            true,
+        ),
+    );
+    assert_eq!(
+        host_overlap_view(&refused, "out-b").as_deref(),
+        Some(a.as_str()),
+        "successor refusal at its real source must roll back to out-b: {:?}",
+        refused.transfers
+    );
+    host_overlap_home(&refused, "win-a", "out-b", &a);
+    host_overlap_home(&refused, "win-b", "out-b", &b);
+    host_overlap_home(&refused, "win-c", "out-c", &c);
+    for op in [&pred_op, &succ_op] {
+        assert!(
+            !host_overlap_retained(&engine, op),
+            "{op} retained after rollback: {:?}",
+            engine.world.settlement.retained
+        );
+        assert!(
+            !refused.transfers.iter().any(|t| t.operation_id == *op),
+            "{op} republished after rollback: {:?}",
+            refused.transfers
+        );
+    }
+}
+
+/// Swap flavour: the win-a leg of the first swap is superseded by
+/// the second swap. Its late correlated refusal is fenced, the
+/// successor target holds, and the unaffected swap legs keep their
+/// crossed homes.
+#[test]
+fn host_owned_overlap_swap_predecessor_refusal_fenced_successor_holds() {
+    let (mut engine, a, b, c, pred_op, succ_op) = host_overlap_scene("swap", false);
+    let refused = accepted(
+        &mut engine,
+        &host_overlap_report(
+            5,
+            host_overlap_windows_at_a(),
+            "win-a",
+            None,
+            None,
+            vec![host_overlap_member(
+                &pred_op,
+                "win-a",
+                "out-b",
+                &a,
+                "out-a",
+                "native-a-0",
+            )],
+            vec![host_overlap_view_attempt(
+                "op-22",
+                "out-a",
+                &b,
+                "native-a-0",
+            )],
+        ),
+    );
+    assert_eq!(
+        host_overlap_view(&refused, "out-c").as_deref(),
+        Some(a.as_str()),
+        "superseded swap leg refusal must not roll the successor back: {:?}",
+        refused.transfers
+    );
+    host_overlap_home(&refused, "win-a", "out-c", &a);
+    host_overlap_home(&refused, "win-b", "out-a", &b);
+    host_overlap_home(&refused, "win-c", "out-b", &c);
+    assert!(
+        !host_overlap_retained(&engine, &pred_op),
+        "predecessor leg retained after fencing: {:?}",
+        engine.world.settlement.retained
+    );
+    assert!(
+        host_overlap_retained(&engine, &succ_op),
+        "successor leg dropped by predecessor refusal: {:?}",
+        engine.world.settlement.retained
+    );
+}
+
+/// Swap successor leg refuses while win-a is still physically on
+/// the earlier output A (not its real logical source B): it cannot
+/// roll back, so the live target holds, held without re-actuation.
+#[test]
+fn host_owned_overlap_swap_successor_refusal_at_a_holds_target() {
+    let (mut engine, a, b, c, pred_op, succ_op) = host_overlap_scene("swap", false);
+    let refused = accepted(
+        &mut engine,
+        &host_overlap_report(
+            5,
+            host_overlap_windows_at_a(),
+            "win-a",
+            None,
+            None,
+            vec![host_overlap_member(
+                &succ_op,
+                "win-a",
+                "out-c",
+                &a,
+                "out-a",
+                "native-a-0",
+            )],
+            vec![host_overlap_view_attempt(
+                "op-22",
+                "out-a",
+                &b,
+                "native-a-0",
+            )],
+        ),
+    );
+    assert_eq!(
+        host_overlap_view(&refused, "out-c").as_deref(),
+        Some(a.as_str()),
+        "successor refusal away from its source must hold the target: {:?}",
+        refused.transfers
+    );
+    assert!(
+        refused
+            .transfers
+            .iter()
+            .any(|t| t.operation_id == succ_op && t.held),
+        "successor holds without re-actuation: {:?}",
+        refused.transfers
+    );
+    host_overlap_home(&refused, "win-a", "out-c", &a);
+    host_overlap_home(&refused, "win-b", "out-a", &b);
+    host_overlap_home(&refused, "win-c", "out-b", &c);
+    assert!(
+        !host_overlap_retained(&engine, &pred_op),
+        "predecessor leg retained: {:?}",
+        engine.world.settlement.retained
+    );
+}

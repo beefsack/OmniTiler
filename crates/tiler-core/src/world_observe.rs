@@ -1060,16 +1060,17 @@ impl WorldTransaction<'_> {
         // (arrival); observed at the source screen homes to the source
         // cell (delayed, never yanked by the committed target session or
         // a view change).
-        if let Some((source_key, target_key)) =
+        if let Some((source_key, logical_source, target_key)) =
             self.world.settlement.retained.iter().find_map(|r| {
                 if matches!(&r.target.kind, TransferKind::Migration)
                     && r.members.iter().any(|m| m == window)
                 {
                     Some((
                         DomainKey {
-                            output: r.source_output.clone(),
+                            output: self.migration_physical_output(r, window).clone(),
                             workspace: WorkspaceId(r.source_workspace.clone()),
                         },
+                        &r.source_output,
                         DomainKey {
                             output: r.target.target_output.clone(),
                             workspace: WorkspaceId(r.target.target_workspace.clone()),
@@ -1101,7 +1102,10 @@ impl WorldTransaction<'_> {
                         return Some(target_key);
                     }
                     None => {
-                        return Some(source_key);
+                        return Some(DomainKey {
+                            output: logical_source.clone(),
+                            workspace: source_key.workspace,
+                        });
                     }
                 }
             }
