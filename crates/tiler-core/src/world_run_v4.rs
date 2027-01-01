@@ -877,18 +877,11 @@ impl WorldTransaction<'_> {
                 self.freeze_command_sources(Some(command), &routing)
             };
             first = false;
-            if !self.retire_fresh_workspace_transfers(
+            let workspace_ready = self.retire_fresh_workspace_transfers(
                 command,
                 migration_source.as_ref(),
                 &mut held_scopes,
-            ) {
-                self.note_command(command_seq);
-                dispositions.push(BatchDisposition {
-                    seq: command_seq,
-                    disposition: CommandDisposition::Refused(CommandRejectKind::MigrationRefused),
-                });
-                continue;
-            }
+            );
             // A refusal restores the command's preimage, after any automatic
             // placement it superseded has been retired.
             let precommand = self.world.clone();
@@ -936,16 +929,23 @@ impl WorldTransaction<'_> {
                 }) => Some(window.clone()),
                 _ => None,
             };
-            let applied = self.execute_resolved_command(
-                issue,
-                command_seq,
-                dispatched.as_ref(),
-                resolved_focus,
-                command.is_current_focus(),
-                &held_scopes,
-                send_source,
-                migration_source,
-            );
+            let applied = if workspace_ready {
+                self.execute_resolved_command(
+                    issue,
+                    command_seq,
+                    dispatched.as_ref(),
+                    resolved_focus,
+                    command.is_current_focus(),
+                    &held_scopes,
+                    send_source,
+                    migration_source,
+                )
+            } else {
+                CommandApplied::Rejected {
+                    kind: crate::world_engine::KIND_MIGRATION,
+                    message: crate::world_engine::MSG_MIGRATION_SOURCE_UNREADABLE,
+                }
+            };
             // Directional actions may resolve to local layout work or to a
             // native transfer. Only the latter conflicts with a frozen plan.
             if roster_in_flight && self.world.settlement.retained != precommand.settlement.retained

@@ -36,6 +36,24 @@ use crate::world_report::{
 };
 
 impl WorldTransaction<'_> {
+    fn global_swap_plan(
+        &self,
+        output: &OutputId,
+        workspace: &WorkspaceId,
+    ) -> Option<crate::workspace_scope::SwapPlan> {
+        let current = self
+            .world
+            .staged
+            .screens
+            .iter()
+            .filter_map(|screen| {
+                self.logical_command_view(&screen.output)
+                    .map(|view| (screen.output.0.clone(), view))
+            })
+            .collect();
+        crate::workspace_scope::plan_global_swap(&current, &output.0, &workspace.0)
+    }
+
     pub(crate) fn retire_fresh_workspace_transfers(
         &mut self,
         command: &WorldCommand,
@@ -67,19 +85,7 @@ impl WorldTransaction<'_> {
                 if self.connection.workspace_mode_setting()
                     == crate::workspace_scope::WorkspaceMode::GlobalUnique =>
             {
-                let current = self
-                    .world
-                    .staged
-                    .screens
-                    .iter()
-                    .filter_map(|screen| {
-                        self.logical_command_view(&screen.output)
-                            .map(|view| (screen.output.0.clone(), view))
-                    })
-                    .collect();
-                let Some(plan) =
-                    crate::workspace_scope::plan_global_swap(&current, &output.0, &workspace.0)
-                else {
+                let Some(plan) = self.global_swap_plan(output, workspace) else {
                     return true;
                 };
                 (
@@ -241,14 +247,15 @@ impl WorldTransaction<'_> {
             WorldCommand::MoveDirectional { .. }
                 | WorldCommand::Operation(CoreCommand::Move { .. })
         );
-        let fresh_mover = self.world.settlement.retained.iter()
-            .any(|flight| flight.fresh_placement)
-            && crate::world_operations::command_window(command).is_some_and(|window| {
-                self.world.settlement.retained.iter().any(|flight| {
-                    flight.fresh_placement
-                        && matches!(&flight.target.kind, TransferKind::Window(mover) if mover == &window)
-                })
-            });
+        let fresh_mover = crate::world_operations::command_window(command).is_some_and(|window| {
+            self.world.settlement.retained.iter().any(|flight| {
+                flight.fresh_placement
+                    && matches!(
+                        &flight.target.kind,
+                        TransferKind::Window(mover) if mover == &window
+                    )
+            })
+        });
         let mut owned: Vec<EngineWindow> = Vec::new();
         for domain in &self.world.staged.domains {
             if directional_move || fresh_mover {
@@ -507,17 +514,7 @@ impl WorldTransaction<'_> {
                     // departing views the history rotation below reads:
                     // a prior select still awaiting its native echo must
                     // swap the logical current, not the stale echo.
-                    let mut current_by_output: BTreeMap<String, String> = BTreeMap::new();
-                    for screen in &self.world.staged.screens {
-                        if let Some(view) = self.logical_command_view(&screen.output) {
-                            current_by_output.insert(screen.output.0.clone(), view);
-                        }
-                    }
-                    if let Some(plan) = crate::workspace_scope::plan_global_swap(
-                        &current_by_output,
-                        &output.0,
-                        &workspace.0,
-                    ) {
+                    if let Some(plan) = self.global_swap_plan(output, workspace) {
                         // Nonempty swap must move complete logical units:
                         // Engine sessions rekey to the moved outputs (tree,
                         // order/shares, focus, floats, minimized slots ride

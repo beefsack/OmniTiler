@@ -802,6 +802,13 @@ impl WorldTransaction<'_> {
         }
     }
 
+    fn user_window_transfer_open(&self, window: &WindowId) -> bool {
+        self.world.settlement.retained.iter().any(|flight| {
+            !flight.fresh_placement
+                && matches!(&flight.target.kind, TransferKind::Window(mover) if mover == window)
+        })
+    }
+
     fn retain_send_transfer(&mut self, retained: RetainedTransfer) {
         if matches!(&retained.target.kind, TransferKind::Window(window) if self.world.settlement.retained.iter().any(|old|
             old.fresh_placement && matches!(&old.target.kind, TransferKind::Window(mover) if mover == window)))
@@ -1044,16 +1051,7 @@ impl WorldTransaction<'_> {
                 return Err((KIND_VIEW_OUTPUT, MSG_VIEW_OUTPUT));
             }
         }
-        if self
-            .world
-            .settlement
-            .retained
-            .iter()
-            .any(|r| match &r.target.kind {
-                TransferKind::Window(w) => w == window && !r.fresh_placement,
-                TransferKind::View | TransferKind::Migration => false,
-            })
-        {
+        if self.user_window_transfer_open(window) {
             return Err((KIND_IN_FLIGHT, MSG_IN_FLIGHT));
         }
         let source_row = by_id.get(window);
@@ -1503,16 +1501,7 @@ impl WorldTransaction<'_> {
                 message: MSG_SEND_WINDOW,
             };
         }
-        if self
-            .world
-            .settlement
-            .retained
-            .iter()
-            .any(|r| match &r.target.kind {
-                TransferKind::Window(w) => w == window && !r.fresh_placement,
-                TransferKind::View | TransferKind::Migration => false,
-            })
-        {
+        if self.user_window_transfer_open(window) {
             return CommandApplied::Rejected {
                 kind: KIND_IN_FLIGHT,
                 message: MSG_IN_FLIGHT,

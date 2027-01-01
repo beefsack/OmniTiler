@@ -3720,7 +3720,60 @@ fn fresh_crossing_review_migration_during_flight_keeps_newcomer_home() {
 }
 
 #[test]
+fn fresh_crossing_directional_migration_retires_even_when_refused() {
+    use tiler_core::world_report::CommandDisposition;
+    for direction in [Direction::Left, Direction::Right] {
+        let mut engine = engine_for(SwitchTarget::Active, FreshPlacement::ActiveOutputMru);
+        let (mut windows, source, target) = seed_ab(&mut engine);
+        let placed = probe_fresh(&mut engine, &mut windows, 3, "win-new", "win-b", CURSOR_R);
+        assert_eq!(placed.transfers.len(), 1);
+        let mut input = report(
+            4,
+            windows.clone(),
+            "win-b",
+            Some(CURSOR_R),
+            Some(21),
+            Some(WorldCommand::MigrateDirectional { direction }),
+        );
+        input.action_outputs = vec![OutputId(OUT_A.into()), OutputId(OUT_B.into())];
+        let run = engine
+            .handle_report_with_gate_and_prepare(&input, &[], &TestGate, |_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+        let tiler_core::world_engine::WorldOutcome::Accepted(reply) = run.outcome else {
+            panic!("directional migration report should be accepted");
+        };
+        assert_eq!(homed(&reply, "win-new"), (OUT_A.into(), source.clone()));
+        assert_live_fresh_review_homes(&reply);
+        if direction == Direction::Left {
+            assert_eq!(view_of(&reply, OUT_A), Some(target));
+            assert!(
+                reply
+                    .transfers
+                    .iter()
+                    .all(|row| row.operation_id != placed.transfers[0].operation_id)
+            );
+        } else {
+            assert!(matches!(
+                run.dispositions[0].disposition,
+                CommandDisposition::Refused(_)
+            ));
+            assert_eq!(view_of(&reply, OUT_A), Some(source.clone()));
+            assert!(reply.transfers.is_empty());
+            let next = confirm_focus(&mut engine, &windows, 5, "win-b", CURSOR_R);
+            assert_eq!(homed(&next, "win-new"), (OUT_A.into(), source));
+            assert!(next.transfers.is_empty());
+        }
+    }
+}
+
+#[test]
 fn fresh_crossing_review_swap_does_not_orphan_flight_target() {
+    use tiler_core::world_report::{
+        CommandDisposition, CommandRejectKind, FocusRequestCause, FocusTarget,
+    };
+
     const OUT_C: &str = "out-c";
     for (left, right, hold, arrives) in [
         (OUT_A, OUT_B, false, false),
@@ -3735,6 +3788,7 @@ fn fresh_crossing_review_swap_does_not_orphan_flight_target() {
             .find(|(key, _)| key == "mode")
             .unwrap()
             .1 = RawSettingValue::String("global-unique".into());
+        settings.push(("focusFollowsCursor".into(), RawSettingValue::Bool(true)));
         let mut engine = WorldEngine::new_test_bound_with_initial_settings(
             "gen-1",
             "adapter-1",
@@ -3759,6 +3813,9 @@ fn fresh_crossing_review_swap_does_not_orphan_flight_target() {
             captured
         };
         let mut windows = vec![fact("win-a", OUT_A, 0), fact("win-b", OUT_B, 800)];
+        if hold && !arrives {
+            windows.push(fact("win-c", OUT_C, 1600));
+        }
         accepted(&mut engine, &capture(1, &windows, None));
         let seeded = accepted(&mut engine, &capture(2, &windows, None));
         let source = view_of(&seeded, OUT_A).unwrap();
@@ -3797,8 +3854,48 @@ fn fresh_crossing_review_swap_does_not_orphan_flight_target() {
         };
         if hold && !arrives {
             let mut incomplete = capture(seq, &windows, Some(swap.clone()));
-            incomplete.inventory_complete = false;
-            let unready = accepted(&mut engine, &incomplete);
+            incomplete.screens[0].complete = false;
+            incomplete.cursor = Some((1620, 30));
+            incomplete.cursor_hit = Some(WindowId("win-c".into()));
+            #[derive(Default)]
+            struct Refusals(Vec<String>);
+            impl tiler_core::DiagnosticSink for Refusals {
+                fn debug_enabled(&self) -> bool {
+                    false
+                }
+
+                fn emit(&mut self, record: tiler_core::DiagnosticRecord<'_>) {
+                    if record.kind == tiler_core::DiagnosticKind::CommandRefused {
+                        self.0.push(record.fields.to_owned());
+                    }
+                }
+            }
+            let mut refusals = Refusals::default();
+            let result = engine
+                .handle_report_with_gate_and_prepare_with_diagnostics(
+                    &incomplete,
+                    &[],
+                    &TestGate,
+                    Some(&mut refusals),
+                    |_| Ok::<(), std::convert::Infallible>(()),
+                )
+                .unwrap();
+            let tiler_core::world_engine::WorldOutcome::Accepted(unready) = result.outcome else {
+                panic!("report with an incomplete screen should be accepted");
+            };
+            assert_eq!(
+                result.dispositions[0].disposition,
+                CommandDisposition::Refused(CommandRejectKind::MigrationRefused)
+            );
+            let focus = unready.focus_request.as_ref().expect("hover focus request");
+            assert_eq!(focus.cause, FocusRequestCause::FocusFollowsCursor);
+            assert_eq!(focus.target, FocusTarget::Window(WindowId("win-c".into())));
+            assert!(
+                refusals
+                    .0
+                    .iter()
+                    .any(|line| line.contains("migration-refused"))
+            );
             assert_eq!(view_of(&unready, left), Some(a.clone()));
             assert_eq!(view_of(&unready, right), Some(b.clone()));
             assert!(
