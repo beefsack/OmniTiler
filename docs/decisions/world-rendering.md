@@ -5,6 +5,7 @@
 - Why: intermediate rendering causes slowness and jank.
 - Assumes / revisit if: intentional foreground changes can be attributed; click/app activation versus OS fallback remains unresolved. Safety gates, exact-desktop authority and no-forced-refocus remain unchanged. Fresh authority for never-issued focus intent is separate.
 - Status: active, 2026-10-27
+- Principle: [Ordering and Races](../principles.md#ordering-and-races).
 - Evidence: [Layering](../principles.md#layering), [investigation](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/windows-workspace-return-focus.md#prompt-intent-and-render-side-effects-2026-10-27).
 
 ### Arrival disturbance reduction

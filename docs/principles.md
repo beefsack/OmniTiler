@@ -235,6 +235,13 @@ Durable project trade-off rules, approved by the user.
 - Intent: behavior is correct under any event order the host can produce,
   without guessing from timing.
 - Rule:
+  - Process every user action, in the order it was made, against the state the
+    previous action left. Never refuse, drop or delay one because the desktop
+    hasn't caught up with an earlier one. Platforms apply only the latest
+    world, and skipping an intermediate world never skips an action.
+  - Applying a world never changes what the user asked for. When one of our own
+    earlier changes lands late, correct the desktop to the latest world; don't
+    treat it as a new user action.
   - Never assume an ordering the host does not guarantee; in particular,
     never assume an event, reply or observation reflects state after a
     request we sent.
