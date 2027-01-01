@@ -466,3 +466,42 @@ ancestry claims. Ours cells cite Engine + adapter source at `9241c94`
   supersedes the historical shared-core audit above, not reference evidence;
   exact native burst ordering remains TBD. See the
   [capacity discriminators](../reference-outcomes.md#best-effort-capacity-discriminators-ours-to-be-open).
+
+### R-INS-10: open a window that is already fullscreen on another display
+
+- Given: displays L and R; R is active. W asks for fullscreen before it first
+  appears. Leg `named`: W names L (Wayland `set_fullscreen` with an output, or
+  on X11 a position and size covering L). Leg `unnamed`: W names no display.
+- When: open W. No window rules, assignments or startup/activation workspace.
+- Observe: the display W opens on.
+- Source reading only, at the release tags below; live runs TBD.
+- Then COSMIC epoch-1.11.0: Wayland `named` opens on L. Wayland `unnamed`
+  opens on the seat's focused output, else its active output. XWayland
+  geometry doesn't choose the display: a window that maps fullscreen opens on
+  the active output in both legs
+  (`src/wayland/handlers/xdg_shell/mod.rs:287-317`; `src/xwayland.rs:812`;
+  `src/shell/mod.rs:2998-3048`; `src/shell/seats.rs:279-282`).
+- Then Hyprland v0.57.2: Wayland `named` opens on L and focus moves to L; a
+  monitor or workspace rule, or output-request suppression, overrides it.
+  `unnamed` opens on the focused monitor. XWayland windows never pass a
+  monitor, so they always take the `unnamed` route
+  (`src/desktop/view/window/Window.cpp:1168,1246,1276,1298,1418-1434`;
+  `src/desktop/view/window/X11Backend.cpp:193-197`).
+- Then i3 4.25.1: `named` moves W to the output whose dimensions its requested
+  geometry matches. `unnamed` opens at the focused position
+  (`src/manage.c:344-350,406-419`).
+- Then sway 1.12: `named` opens on L's active workspace, ahead of assignments.
+  `unnamed` opens on the focused workspace. XWayland windows never pass a
+  display, so they always take the `unnamed` route
+  (`sway/tree/view.c:675-680,830-838`; `sway/desktop/xwayland.c:532`).
+- Then Ours GNOME, tiler-owned workspaces: both legs stay on the display the
+  host opened W on. Mutter 51.2 targets the named display when it handles the
+  Wayland request, or from the requested geometry on X11
+  (`src/wayland/meta-wayland-xdg-shell.c:504-518`;
+  `src/x11/window-x11.c:4721-4741`), so `named` is kept.
+  `unnamed` can differ from Tier 1 when the host's choice isn't the active
+  display. Core regression only (`crates/tiler-core/tests/cursor_targeting.rs`).
+- Then Ours Windows: same shared-core rule; native behaviour TBD.
+- Then Ours KDE and macOS: host-owned workspaces, rule not applied; native
+  behaviour TBD.
+- Other reference profiles: not checked, TBD.

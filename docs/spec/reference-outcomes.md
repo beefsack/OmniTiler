@@ -6803,7 +6803,7 @@ Legend:
 
 ## Coverage accounting
 
-- 163 scenarios: 58 historical plus 67 expansion additions (125), 14
+- 169 scenarios: 58 historical plus 67 expansion additions (125), 14
   discriminators for USER selections 2026-10-07 (items 1-5, including 1.5;
   R-WS-15..20, R-MOV-09..13, R-LAY-05/06, R-OUT-07), 8 Q2 discriminators
   R-SPC-06..13, 2 Q3 restart research discriminators, 6 Q4 migration
@@ -6818,12 +6818,12 @@ Legend:
   outputs and preserve eligible fullscreen/maximized destination state;
   native acceptance and unsupported reference details remain TBD):
   plus R-MAX-13 sticky on fullscreen (selected 2026-12-28),
-  plus 5 numbered backfill scenarios from Tier 1 checks
+  plus 6 numbered backfill scenarios from Tier 1 checks
   (R-OUT-12, R-MOU-04, R-WS-28; 2026-12-28; R-MOU-05; 2026-12-30;
-  R-MOU-06; 2026-12-31) and 1 lettered
+  R-MOU-06; 2026-12-31; R-INS-10; 2027-01-02) and 1 lettered
   sub-scenario (R-OUT-06b, counted like R-OUT-05a/06a outside the
   numbered total):
-  58+67+14+8+2+6+1+2+2+2+1+5 = 168.
+  58+67+14+8+2+6+1+2+2+2+1+6 = 169.
   Their 238 Then bullets distinguish selected targets (with delivery evidence where available)
   from reference outcomes that were TBD at addition. Established source-fill
   legs now vote under the ordinary evidence rule; current counts are in the
@@ -6856,7 +6856,8 @@ Legend:
 - 522 historical wide-table cells at baseline `e160894` (eight references
   plus combined Ours per row) are migrated to GWT without retrospectively
   assigning the new status classes. Present form: 58 historical scenarios
-  x 14 profiles = 812 Then bullets; 168 scenarios x 14 = 2352 Then bullets
+  x 14 profiles = 812 Then bullets; 168 scenarios x 14 = 2352 Then bullets,
+  plus 8 in R-INS-10 (Tier 1, Ours and one combined TBD line)
   (+28 explicit-swap-leg bullets; variant and lettered-sub-scenario
   legs noted separately: R-OUT-06b 14, R-SPC-01 send 14, R-CLOSE-04
   modal-dialog 14, R-WS-09 minimised 14, R-MOU-02 minimum 14 and
@@ -6888,16 +6889,17 @@ decision 2026-10-09 with reference outcomes TBD), plus R-MIN-04 and
   (162 total; combined outcomes partly source-traced, remaining details TBD),
   plus R-MAX-13 (163 total; Tier 1 source-traced, native outcomes TBD),
   plus 5 numbered backfill scenarios (168 total; R-OUT-12, R-MOU-04, R-MOU-05,
-  R-MOU-06, R-WS-28) and lettered R-OUT-06b.
+  R-MOU-06, R-WS-28) and lettered R-OUT-06b, plus R-INS-10 (169 total; Tier 1
+  source-traced, native outcomes TBD).
 This index retains purpose, row-addition rule, notation,
-profiles, evidence tags/legend, variant hooks, and deferred. All 168
+profiles, evidence tags/legend, variant hooks, and deferred. All 169
 scenarios use the GWT form below; no wide-table rows remain.
 Areas follow the approved priority order; column mechanics follows, and
 minimum-size stays a supplemental file (not nested in resize).
 
 | Area | File | Scenarios | Candidates |
 |---|---|---|---|
-| Insertion | [insertion.md](reference-outcomes/insertion.md) | R-INS-01..09 (9) | R-INS-09 fit-first/spatial-focus-last atomic mixed seed selected D8, core/KDE delivered offline; exact native burst order TBD; R-INS-03..08 landed in piece B1 |
+| Insertion | [insertion.md](reference-outcomes/insertion.md) | R-INS-01..10 (10) | R-INS-09 fit-first/spatial-focus-last atomic mixed seed selected D8, core/KDE delivered offline; exact native burst order TBD; R-INS-03..08 landed in piece B1 |
 | Focus | [focus.md](reference-outcomes/focus.md) | R-FOC-01..04 (4) | none (landed in piece B2) |
 | Move | [move.md](reference-outcomes/move.md) | R-MOV-01..13 (13) | R-MOV-09..13 added 2026-10-07; reference source legs filled, unsupported legs TBD; KDE items 3/5 delivered offline; Windows item 3 delivered 2026-10-11 (`755aab8`), native Settings/no-rebuild observed, physical moves pending; Windows item 5 pending |
 | Resize | [resize.md](reference-outcomes/resize.md) | R-RSZ-01..04 (4) | none (landed in piece B4) |
