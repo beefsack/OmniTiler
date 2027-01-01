@@ -567,12 +567,15 @@ pub fn apply_scoped_frame(
     (completion, report)
 }
 
-/// Fence a scoped focus dispatch: the full membership fence plus the same
-/// show-state recheck as geometry. Minimized, hidden-app, and
-/// fullscreen-overlay windows take no focus dispatch either (conservative:
-/// focusing a window the compositor hides has no verifiable arrival — the
-/// agreement oracle can never confirm it — so the fence withholds rather
-/// than dispatch blind). Unknown/out-of-scope never dispatches.
+/// Fence a scoped focus dispatch: the full membership fence plus the
+/// show-state recheck. Minimized and hidden-app windows take no focus
+/// dispatch for any cause (the compositor hides them, so no arrival is
+/// verifiable and the fence withholds rather than dispatching blind). A
+/// visible fullscreen window dispatches only for a proven
+/// `ExplicitCommand` cause: the focus came from a user command, which
+/// may still select the target indirectly. All other causes, including
+/// a missing cause, refuse fullscreen focus. Unknown/out-of-scope never
+/// dispatches.
 pub fn fence_scoped_focus(
     scope: &TileScope,
     identity: &ProcessIdentity,
@@ -580,8 +583,22 @@ pub fn fence_scoped_focus(
     pid: u32,
     wid: u32,
     expect_revision: u64,
+    cause: Option<tiler_core::world_report::FocusRequestCause>,
 ) -> Result<(), String> {
-    fence_scoped_effect(scope, identity, gates, pid, wid, expect_revision).map(|_| ())
+    fence_membership(scope, identity, gates, pid, wid, expect_revision)?;
+    let state = gates.show_state(wid)?;
+    if state.minimized {
+        return Err("minimized: withholding focus dispatch".to_owned());
+    }
+    if state.hidden_app {
+        return Err("hidden app: withholding focus dispatch".to_owned());
+    }
+    if state.fullscreen
+        && cause != Some(tiler_core::world_report::FocusRequestCause::ExplicitCommand)
+    {
+        return Err("fullscreen overlay: withholding focus dispatch".to_owned());
+    }
+    Ok(())
 }
 
 /// Route classified window IDs into their scoped tile domain for one
@@ -2934,6 +2951,7 @@ mod native {
                 self.pid,
                 cmd.wid,
                 cmd.revision,
+                cmd.cause(),
             ) {
                 emit_native_window_write(
                     self.pid,
@@ -3481,10 +3499,9 @@ mod native {
             let minimized = crate::ffi::ax_bool_attribute(&window, "AXMinimized")
                 .map_err(|_| "minimized unreadable; refusing".to_owned())?;
             let hidden = crate::ffi::app_hidden_for_pid(self.pid as i32).unwrap_or(true);
-            // The fence refuses minimized/hidden/native-fullscreen windows
-            // regardless of derived evidence, so skip the extra frame and
-            // caption work for them. Only a plain raw-false window can be a
-            // derived cover worth revalidating.
+            // Minimized and hidden windows never dispatch. Native fullscreen
+            // always fences geometry and needs no borderless probe for focus:
+            // only a visible raw-false window can be a derived cover.
             if minimized || hidden || fullscreen {
                 return Ok(WindowShowState {
                     fullscreen,

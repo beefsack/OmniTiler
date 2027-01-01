@@ -894,8 +894,8 @@ rectangles where geometry is load-bearing.
     fullscreen window isn't treated as obstructed
     (`sway/commands/move.c:598-608`, `sway/tree/container.c:570-586`).
   - Ours: core requests focus on the most recently used tile left behind,
-    fullscreen included. KDE, GNOME and Windows can dispatch that request;
-    macOS refuses focus on a fullscreen window.
+    fullscreen included. KDE, GNOME, Windows and macOS can dispatch that
+    request; macOS still refuses a native fullscreen window on its own Space.
 
 ### R-MAX-13: sticky toggle on fullscreen, and fullscreen on sticky
 

@@ -902,8 +902,8 @@ pub struct FocusEvidence {
 /// `cmd_seq` correlates exactly the explicit-command origin (`None`
 /// otherwise) and `after_shown` carries the frozen selection dependencies
 /// for selection-backed explicit requests (`None` otherwise). `None` on
-/// [`FocusCommand::close`] is the legacy deferred-selection path, which
-/// dispatches unchanged and never carries request identity.
+/// [`FocusCommand::close`] carries no request identity and no proven cause,
+/// so the fence refuses fullscreen focus for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseFocusBinding {
     pub close_id: String,
@@ -953,11 +953,11 @@ pub struct CloseFocusBinding {
 /// dispatch when the agreed selected focus names neither the prior nor the
 /// target, so a same-app user focus move the main thread cannot see never
 /// gets fought. Never guessed: `None` means no prior check.
-/// `close` carries the typed retained-focus context above (`Some` only on
-/// the retained-focus route, never on explicit/deferred commands): the owner
+/// `close` carries the typed retained-focus context above for every retained
+/// request, including explicit and deferred-selection ones: the owner
 /// worker rechecks the captured baseline fresh plus the liveness fences
 /// before dispatching, and reports a narrowly typed close result back.
-/// Existing explicit/deferred selection paths keep `close: None`.
+/// `None` has no proven cause, so fullscreen focus is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusCommand {
     pub pid: u32,
@@ -969,6 +969,17 @@ pub struct FocusCommand {
     pub route: FocusRoute,
     pub expect_prior: Option<String>,
     pub close: Option<CloseFocusBinding>,
+}
+
+impl FocusCommand {
+    /// Retained focus cause carried by `close` (`Some` only when the
+    /// context is present): `ExplicitCommand` proves the request
+    /// originated from a user command, not that this window was the
+    /// exact user-selected target. `None` carries no proven origin.
+    #[must_use]
+    pub fn cause(&self) -> Option<tiler_core::world_report::FocusRequestCause> {
+        self.close.as_ref().map(|close| close.cause)
+    }
 }
 
 /// Typed semantic input action. Produced by the input thread from exact
@@ -2210,6 +2221,50 @@ mod tests {
         assert_eq!(ctx.domains.len(), 1);
         assert_eq!(ctx.domains[0].space, 31);
         assert!(!ctx.domains[0].current);
+    }
+
+    #[test]
+    fn focus_command_cause_mirrors_close_binding() {
+        use tiler_core::world_report::FocusRequestCause;
+        let command = |close| FocusCommand {
+            pid: 1,
+            generation: 1,
+            request_id: 1,
+            wid: 7,
+            window: "1_7".to_owned(),
+            revision: 9,
+            route: FocusRoute::Slps,
+            expect_prior: None,
+            close,
+        };
+        assert_eq!(command(None).cause(), None);
+        let binding = CloseFocusBinding {
+            close_id: "close-1".to_owned(),
+            target: WindowId("1_7".to_owned()),
+            issued_revision: 9,
+            cause: FocusRequestCause::ExplicitCommand,
+            cmd_seq: Some(1),
+            after_shown: None,
+            adapter_incarnation: "adapter-1".to_owned(),
+            core_generation: "gen-1".to_owned(),
+            output: OutputId("out".to_owned()),
+            workspace: WorkspaceId("ws".to_owned()),
+            domain: DomainKey {
+                output: OutputId("out".to_owned()),
+                workspace: WorkspaceId("ws".to_owned()),
+            },
+            generation: 1,
+            topology_revision: 9,
+            fallback_pre: None,
+            fallback_known: false,
+            fallback_frontmost: None,
+            expected_sid: None,
+            proven_stamp: None,
+        };
+        assert_eq!(
+            command(Some(binding)).cause(),
+            Some(FocusRequestCause::ExplicitCommand)
+        );
     }
 
     #[test]

@@ -15,7 +15,8 @@ use tiler_macos::focus_route::FocusRoute;
 use tiler_macos::native_facts::NativeWindowFacts;
 use tiler_macos::native_tile_backend::{
     AxSetter, LegOutcome, ScopedAxFactory, TileGates, WindowShowState, apply_scoped_frame,
-    build_scoped_snapshot, fence_scoped_focus, session_safe_verdict, validate_identity_triple,
+    build_scoped_snapshot, fence_scoped_effect, fence_scoped_focus, session_safe_verdict,
+    validate_identity_triple,
 };
 use tiler_macos::runtime_backend::AxBackendFactory;
 use tiler_macos::runtime_types::AxCompletion;
@@ -854,17 +855,80 @@ fn build_scoped_snapshot_refuses_unhomed_and_incomplete_reads() {
 }
 
 #[test]
-fn focus_fence_refuses_hidden_minimized_and_fullscreen() {
-    // Conservative by code, not just by geometry: the focus fence carries
-    // the same show-state recheck as the frame fence (a focus dispatch to a
-    // window the compositor hides has no verifiable arrival, so the fence
-    // withholds rather than dispatching blind).
+fn focus_fence_allows_only_explicit_visible_fullscreen() {
+    // The focus fence keeps the show-state recheck, but a proven explicit
+    // command may dispatch to a visible fullscreen window: the cause
+    // proves user-command origin, not that this window was the exact
+    // user-selected target. Every other cause, and a command with no
+    // retained cause (`close: None`, which cannot prove explicit origin),
+    // still takes no fullscreen focus dispatch. Minimized and hidden-app
+    // windows refuse every cause, and fullscreen geometry stays refused.
+    use tiler_core::world_report::FocusRequestCause;
     let scope = scope();
     let identity = identity();
-    let gates = FakeGates::healthy(11, 9);
+    let gates_with = |state: WindowShowState| {
+        let mut gates = FakeGates::healthy(11, 9);
+        gates.state = Ok(state);
+        gates
+    };
+    let visible = WindowShowState {
+        fullscreen: false,
+        minimized: false,
+        hidden_app: false,
+    };
+    let fullscreen = WindowShowState {
+        fullscreen: true,
+        minimized: false,
+        hidden_app: false,
+    };
     assert!(
-        fence_scoped_focus(&scope, &identity, &gates, 4242, 7, 9).is_ok(),
+        fence_scoped_focus(
+            &scope,
+            &identity,
+            &gates_with(visible),
+            4242,
+            7,
+            9,
+            Some(FocusRequestCause::ExplicitCommand),
+        )
+        .is_ok(),
         "visible window dispatches"
+    );
+    assert!(
+        fence_scoped_focus(
+            &scope,
+            &identity,
+            &gates_with(fullscreen),
+            4242,
+            7,
+            9,
+            Some(FocusRequestCause::ExplicitCommand),
+        )
+        .is_ok(),
+        "explicit visible fullscreen window dispatches"
+    );
+    for cause in [
+        FocusRequestCause::AutomaticAdmission,
+        FocusRequestCause::FocusFollowsCursor,
+        FocusRequestCause::PositiveClose,
+    ] {
+        assert!(
+            fence_scoped_focus(
+                &scope,
+                &identity,
+                &gates_with(fullscreen),
+                4242,
+                7,
+                9,
+                Some(cause)
+            )
+            .is_err(),
+            "{cause:?} takes no fullscreen focus dispatch"
+        );
+    }
+    assert!(
+        fence_scoped_focus(&scope, &identity, &gates_with(fullscreen), 4242, 7, 9, None).is_err(),
+        "close: None (no proven cause) takes no fullscreen focus dispatch"
     );
     for (name, state) in [
         (
@@ -883,22 +947,25 @@ fn focus_fence_refuses_hidden_minimized_and_fullscreen() {
                 hidden_app: true,
             },
         ),
-        (
-            "fullscreen",
-            WindowShowState {
-                fullscreen: true,
-                minimized: false,
-                hidden_app: false,
-            },
-        ),
     ] {
-        let mut gates = FakeGates::healthy(11, 9);
-        gates.state = Ok(state);
         assert!(
-            fence_scoped_focus(&scope, &identity, &gates, 4242, 7, 9).is_err(),
-            "{name} takes no focus dispatch"
+            fence_scoped_focus(
+                &scope,
+                &identity,
+                &gates_with(state),
+                4242,
+                7,
+                9,
+                Some(FocusRequestCause::ExplicitCommand),
+            )
+            .is_err(),
+            "explicit {name} takes no focus dispatch"
         );
     }
+    assert!(
+        fence_scoped_effect(&scope, &identity, &gates_with(fullscreen), 4242, 7, 9).is_err(),
+        "fullscreen takes no geometry write"
+    );
 }
 
 #[test]
@@ -976,7 +1043,16 @@ fn unscoped_effect_boundary_parity_with_scoped() {
     let mut gates = FakeGates::healthy(11, 9);
     gates.bundle = Some("com.mitchellh.ghostty".to_owned());
     assert!(
-        fence_scoped_focus(&unscoped, &ghostty, &gates, 4242, 7, 9).is_ok(),
+        fence_scoped_focus(
+            &unscoped,
+            &ghostty,
+            &gates,
+            4242,
+            7,
+            9,
+            Some(tiler_core::world_report::FocusRequestCause::ExplicitCommand),
+        )
+        .is_ok(),
         "Ghostty passes the unscoped effect fence"
     );
     assert!(
