@@ -652,6 +652,9 @@ pub(crate) fn encode_command_v4(command: &WorldCommand) -> Result<String> {
             push_json_string(&mut out, &workspace.0);
             out.push('}');
         }
+        WorldCommand::ToggleActiveWorkspaceTiling => {
+            out.push_str("{\"op\":\"toggle-workspace-tiling\"}");
+        }
         WorldCommand::MigrateWorkspace {
             source_output,
             target_output,

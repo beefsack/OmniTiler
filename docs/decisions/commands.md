@@ -4,7 +4,7 @@
 - R18 scripting surface lives only in [contract.md](contract.md#scripting-command-surface-r18).
 
 ### Workspace tiling intent
-- Decision: `ToggleWorkspaceTiling { output, workspace }` flips retained core mode at execution; `SetWorkspaceTiling` is for genuine explicit choices. KDE shortcut/tray and Windows toggle callers use neutral intent; repeated queued toggles compose. Wire is `toggle-workspace-tiling` with `out/ws`, never `tiled`.
+- Decision: `ToggleWorkspaceTiling { output, workspace }` flips retained core mode at execution; `SetWorkspaceTiling` is for genuine explicit choices. KDE shortcut/tray and Windows toggle callers use neutral intent; repeated queued toggles compose. Wire is `toggle-workspace-tiling`, never `tiled`. User 2027-01-01: `out` and `ws` are given together or both left out. When both are left out, core uses the active output and the workspace it's showing. Giving only one is refused.
 - Why: not recorded.
 - Assumes / revisit if: explicit set remains distinct from toggle.
 - Status: active, 2026-10-26

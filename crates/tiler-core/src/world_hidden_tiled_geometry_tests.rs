@@ -4,6 +4,37 @@
 
 use super::*;
 
+#[test]
+fn revealing_on_the_provisional_output_does_not_change_the_reply() {
+    let mut engine = engine_with_caps(caps_both());
+    let capture = |seq, new_window| {
+        let mut windows = vec![sfact("resident", "out-a", 50), sfact("peer", "out-b", 900)];
+        windows.extend(new_window);
+        let mut report = report(seq, windows, None, None, "resident");
+        report.cursor = Some((100, 100));
+        two_screens(&mut report);
+        report
+    };
+    accepted(&mut engine, &capture(1, None));
+    let mut newcomer = hidden_fact("newcomer", "out-a", 200);
+    newcomer.visibility.suppression_owned = Some(false);
+    accepted(&mut engine, &capture(2, Some(newcomer)));
+    let mut control = engine.clone();
+    assert!(
+        control
+            .world
+            .workspace
+            .hidden_fresh_homes
+            .remove(&WindowId("newcomer".into()))
+    );
+
+    let reveal = capture(3, Some(sfact("newcomer", "out-a", 200)));
+    let expected = accepted(&mut control, &reveal);
+    let actual = accepted(&mut engine, &reveal);
+    assert_eq!(actual, expected);
+    assert!(actual.transfers.is_empty());
+}
+
 fn reveal_hidden_tiled_peers(
     settled: bool,
     follow: bool,
@@ -1131,8 +1162,6 @@ fn workspace_swap_carries_suppressed_tiled_leaves() {
             two_screens(&mut r);
             r
         };
-    let first = accepted(&mut engine, &report2(seq, vec![], None, ""));
-    seq += 1;
     let view_of = |reply: &crate::world_report::WorldReplyV4, out: &str| {
         reply
             .outputs
@@ -1140,7 +1169,6 @@ fn workspace_swap_carries_suppressed_tiled_leaves() {
             .find(|o| o.output.0 == out)
             .and_then(|o| o.logical_view.clone())
     };
-    let _ = (view_of(&first, "out-a"), view_of(&first, "out-b"));
     let all = |hidden_peers: bool| {
         let mut v = all_visible();
         v.push(sfact("b1", "out-b", 800));
@@ -1160,6 +1188,8 @@ fn workspace_swap_carries_suppressed_tiled_leaves() {
         }
         v
     };
+    accepted(&mut engine, &report2(seq, all(false), None, ""));
+    seq += 1;
     let boot = accepted(&mut engine, &report2(seq, all(false), None, "mover"));
     seq += 1;
     let source = row(&boot, "mover").workspace.clone();

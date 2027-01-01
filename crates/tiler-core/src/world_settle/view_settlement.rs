@@ -1357,6 +1357,7 @@ impl WorldTransaction<'_> {
     /// with it. Newer selections carry their own parent/revision and are
     /// never revoked, and a mismatched parent leaves all bindings untouched.
     pub(crate) fn retire_refused_follow(&mut self, parent_op: &str, command_seq: Option<u64>) {
+        self.cancel_active_arrival(command_seq);
         let matches_refused_follow = |binding: &RetainedSelection| {
             binding.parent_op == parent_op
                 && binding.effect.as_ref().is_none_or(|effect| {

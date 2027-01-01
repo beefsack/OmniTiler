@@ -293,7 +293,7 @@ impl WorldTransaction<'_> {
         applied
     }
 
-    pub(super) fn retain_latest_window_transfer(&mut self, mut next: RetainedTransfer) {
+    pub(crate) fn retain_latest_window_transfer(&mut self, mut next: RetainedTransfer) {
         // Retain the latest window transfer: older same-window entries
         // are retired into `member_predecessors` so skipped same-batch
         // publications add no predecessor, while published predecessors
@@ -721,6 +721,7 @@ mod tests {
                 held: false,
             },
             policy: false,
+            fresh_placement: false,
             command_seq: Some(7),
             source_output: OutputId("out-a".to_owned()),
             source_workspace: "ws-9".to_owned(),

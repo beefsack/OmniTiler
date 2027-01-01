@@ -592,6 +592,30 @@ fn all_commands_decode_typed_and_refuse_bad_vocab() {
     // The neutral toggle carries no preselected mode: `tiled` refuses.
     let bad_toggle_extra = serde_json::json!({"op": "toggle-workspace-tiling", "out": "o", "ws": "ws-1", "tiled": true});
     assert!(decode_request(&with_command(&bad_toggle_extra, "7")).is_err());
+    // The implicit arm carries neither `out` nor `ws`: the core resolves
+    // the active output and its genuinely shown workspace at execution.
+    let implicit_toggle = serde_json::json!({"op": "toggle-workspace-tiling"});
+    let report =
+        decode_request(&with_command(&implicit_toggle, "7")).expect("implicit toggle decodes");
+    assert!(
+        matches!(report.command, Some(C::ToggleActiveWorkspaceTiling)),
+        "implicit toggle decoded to the distinct variant"
+    );
+    // Mixed and null spellings refuse: both legs together or both absent.
+    for mixed in [
+        serde_json::json!({"op": "toggle-workspace-tiling", "out": "o"}),
+        serde_json::json!({"op": "toggle-workspace-tiling", "ws": "ws-1"}),
+        serde_json::json!({"op": "toggle-workspace-tiling", "out": null, "ws": null}),
+        serde_json::json!({"op": "toggle-workspace-tiling", "out": null, "ws": "ws-1"}),
+        serde_json::json!({"op": "toggle-workspace-tiling", "out": "o", "ws": null}),
+        serde_json::json!({"op": "toggle-workspace-tiling", "out": null}),
+        serde_json::json!({"op": "toggle-workspace-tiling", "ws": null}),
+    ] {
+        assert!(
+            decode_request(&with_command(&mixed, "7")).is_err(),
+            "mixed/null toggle refuses: {mixed}"
+        );
+    }
     // A null selection output resolves in core: it decodes to `None`,
     // never to an invented output.
     for (op, extra) in [
@@ -647,6 +671,29 @@ fn all_commands_decode_typed_and_refuse_bad_vocab() {
         }
         _ => panic!("toggle-workspace-tiling decoded"),
     }
+    // Encode: the explicit arm keeps its exact bytes; the implicit arm
+    // encodes the op alone (no invented legs).
+    let explicit = decode_report_v4(&with_command(&toggle, "7")).expect("explicit decodes");
+    let encoded =
+        tiler_protocol::world_protocol::encode_report_v4(&explicit).expect("explicit encodes");
+    assert!(
+        encoded.contains(
+            "\"command\":{\"op\":\"toggle-workspace-tiling\",\"out\":\"o\",\"ws\":\"ws-1\"}"
+        ),
+        "explicit toggle bytes unchanged: {encoded}"
+    );
+    let implicit =
+        decode_report_v4(&with_command(&implicit_toggle, "7")).expect("implicit decodes");
+    let encoded =
+        tiler_protocol::world_protocol::encode_report_v4(&implicit).expect("implicit encodes");
+    assert!(
+        encoded.contains("\"command\":{\"op\":\"toggle-workspace-tiling\"}"),
+        "implicit toggle encodes op alone: {encoded}"
+    );
+    assert!(
+        report_estimate_v4(&implicit.report) >= encoded.len(),
+        "estimate covers the implicit toggle wire"
+    );
     // A send source carries an explicit output or a named implicit
     // fallback; legacy string/null `out` shapes refuse as malformed.
     use tiler_core::world_report::SendSource as S;
@@ -5272,4 +5319,36 @@ fn inline_and_queue_entry_proof_decode() {
     let mut unknown_key = with_proof;
     unknown_key["bogus"] = serde_json::json!(1);
     assert!(decode_inline_entry_v4(6, &unknown_key).is_err());
+}
+
+#[test]
+#[ignore = "golden generator: run explicitly to (re)write the v4-active implicit-toggle fixture"]
+fn generate_implicit_toggle_golden() {
+    let explicit = fixture_text("report-command-toggle-workspace-tiling");
+    let mut decoded =
+        tiler_protocol::world_protocol::decode_report_v4(&explicit).expect("explicit decodes");
+    decoded.report.command =
+        Some(tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling);
+    let encoded =
+        tiler_protocol::world_protocol::encode_report_v4(&decoded).expect("implicit encodes");
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-fixtures/world-wire/v4-active/messages/report-command-toggle-active-workspace-tiling.json");
+    std::fs::write(&path, &encoded).expect("golden writes");
+}
+
+#[test]
+fn implicit_toggle_golden_matches_genuine_codec() {
+    let wire = fixture_text("report-command-toggle-active-workspace-tiling");
+    let decoded =
+        tiler_protocol::world_protocol::decode_report_v4(&wire).expect("implicit golden decodes");
+    assert!(
+        matches!(
+            decoded.report.command,
+            Some(tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling)
+        ),
+        "golden carries the implicit arm"
+    );
+    let encoded =
+        tiler_protocol::world_protocol::encode_report_v4(&decoded).expect("golden re-encodes");
+    assert_eq!(encoded, wire, "golden bytes are genuine-codec canonical");
 }

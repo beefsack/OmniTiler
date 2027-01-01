@@ -232,7 +232,7 @@ interface BinderFixture {
     submitOk: boolean;
     submitThrows: boolean;
     resizeSignature: string | null;
-    tilingTarget: { out: string; scope: string } | null;
+    tilingCommand: WorldCommand | null;
 }
 
 function makeBinder(overrides?: {
@@ -288,7 +288,7 @@ function makeBinder(overrides?: {
         submitOk: true,
         submitThrows: false,
         resizeSignature: null,
-        tilingTarget: null,
+        tilingCommand: null,
         binder: null as unknown as GnomeShortcutBinder,
     };
     fixture.runNativeIdle = () => {
@@ -330,7 +330,7 @@ function makeBinder(overrides?: {
         env: {
             readPressStamp: () => fixture.pressStamp,
             readResizeSignature: () => fixture.resizeSignature,
-            toggleWorkspaceTilingTarget: () => fixture.tilingTarget,
+            toggleWorkspaceTilingCommand: () => fixture.tilingCommand,
         },
     };
     fixture.binder = new GnomeShortcutBinder(binderOptions);
@@ -1147,17 +1147,23 @@ describe("GnomeShortcutBinder execution", () => {
         fixture.binder.dispose();
     });
 
-    it("refuses workspace tiling without an environment target", () => {
+    it("refuses workspace tiling without an environment command and submits explicit and implicit arms", () => {
         const fixture = makeBinder();
         fixture.binder.bindAll();
         fixture.wm.press("toggle-workspace-tiling");
         assert.equal(fixture.submitted.length, 0);
         assert.deepEqual(fixture.failed, ["toggle-workspace-tiling"]);
-        fixture.tilingTarget = { out: "HDMI-A-1", scope: "workspace" };
+        fixture.tilingCommand = { op: "toggle-workspace-tiling", out: "HDMI-A-1", ws: "workspace" };
         fixture.wm.press("toggle-workspace-tiling");
         assert.deepEqual(fixture.submitted, [
             { token: "toggle-workspace-tiling", command: { op: "toggle-workspace-tiling", out: "HDMI-A-1", ws: "workspace" } },
         ]);
+        fixture.tilingCommand = { op: "toggle-workspace-tiling" };
+        fixture.wm.press("toggle-workspace-tiling");
+        assert.deepEqual(fixture.submitted[1], {
+            token: "toggle-workspace-tiling",
+            command: { op: "toggle-workspace-tiling" },
+        });
         fixture.binder.dispose();
     });
 

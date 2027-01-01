@@ -733,6 +733,7 @@ impl WorldTransaction<'_> {
     /// ring/view convergence and view settlement, so homing assigns
     /// against adapter truth.
     pub(crate) fn build_staged_domains(&mut self) {
+        self.scratch.fresh_crossings.clear();
         let mut homing: BTreeMap<WindowId, DomainKey> = BTreeMap::new();
         // Stage admitted facts only: own-process exclusion and known
         // safety exclusions never home (logical_homing enforces both).
@@ -744,6 +745,10 @@ impl WorldTransaction<'_> {
             }
         }
         self.world.staged.homing = homing;
+        self.project_staged_domains();
+    }
+
+    fn project_staged_domains(&mut self) {
         let mut domains: Vec<StagedDomain> = Vec::new();
         let mut rings: Vec<(String, Vec<String>)> = self
             .world
@@ -1303,9 +1308,24 @@ impl WorldTransaction<'_> {
             && !derived.sticky
             && !derived.fixed_auto
             && !derived.fixed_suppress
+            && (self.connection.host_owned_workspace_domains()
+                || (fact.fullscreen != Some(true)
+                    && !self.scratch.fresh_command_windows.contains(window)))
             && fact.rect.is_some()
             && let Some(key) = self.resolve_fresh_key_staged()
         {
+            if key.output != *fact_output
+                && !self.connection.host_owned_workspace_domains()
+                && let Some(view) = self.effective_view(fact_output)
+            {
+                self.scratch.fresh_crossings.insert(
+                    window.clone(),
+                    DomainKey {
+                        output: fact_output.clone(),
+                        workspace: WorkspaceId(view),
+                    },
+                );
+            }
             return Some(key);
         }
         if let Some(key) = self.core_homing(window) {
@@ -1360,6 +1380,18 @@ impl WorldTransaction<'_> {
         self.world.layout.knows_window_any(window)
     }
 
+    /// Active output sampled against the staged topology, or the cursor fallback.
+    pub(crate) fn active_output_for(
+        &self,
+        ctx: &crate::world_engine::RawRouting<'_>,
+    ) -> Option<OutputId> {
+        self.world
+            .focus
+            .active_output
+            .clone()
+            .or_else(|| self.fresh_cursor_output(ctx))
+    }
+
     /// Cursor output for one report: the reported cursor position looked
     /// up over the report's FULL screen rectangles. `None` when the
     /// adapter could not read the cursor or the point falls outside every
@@ -1369,13 +1401,13 @@ impl WorldTransaction<'_> {
         ctx: &crate::world_engine::RawRouting<'_>,
     ) -> Option<OutputId> {
         let _ = self;
-        let cursor = ctx.cursor?;
-        let screens: Vec<(OutputId, Rect)> = ctx
-            .screens
-            .iter()
-            .filter_map(|screen| screen.full_rect.map(|rect| (screen.output.clone(), rect)))
-            .collect();
-        crate::cursor_targeting::output_at_cursor(&screens, cursor)
+        crate::cursor_targeting::cursor_output(
+            ctx.screens
+                .iter()
+                .filter_map(|screen| screen.full_rect.as_ref().map(|rect| (&screen.output, rect))),
+            ctx.cursor?,
+        )
+        .cloned()
     }
 
     /// Focused output for one report: the retained homing of the
@@ -1445,22 +1477,165 @@ impl WorldTransaction<'_> {
         ordered
     }
 
-    /// Fresh-placement target domain for a truly new lifetime: the policy
-    /// output (cursor or focused facts plus retained last-known focus and
-    /// primary/first fallback) paired with that output's current view.
-    /// `None` when no output resolves or
-    /// the resolved output owns no ring: the caller falls back to native
-    /// affinity instead of inventing focus.
-    /// Routing reads the captured staged observation.
+    pub(crate) fn fresh_physical_home(&self, window: &WindowId) -> Option<DomainKey> {
+        let output = self.world.staged.facts.get(window)?.output.as_ref()?;
+        Some(DomainKey {
+            output: output.clone(),
+            workspace: WorkspaceId(self.effective_view(output)?),
+        })
+    }
+
+    /// Commit a fresh cross-output placement before sweeping either home.
+    pub(crate) fn place_fresh_crossings(&mut self) {
+        use crate::world_settlement_state::RetainedTransfer;
+
+        if self.connection.host_owned_workspace_domains() {
+            return;
+        }
+
+        let stage = &self.world.staged;
+        let complete = stage.observation.inventory_complete;
+        let armed =
+            self.fresh_placement_armed_for(&crate::world_engine::RawRouting::from_staged(stage));
+        let mut marks = self.world.workspace.hidden_fresh_homes.clone();
+        let mut crossings: Vec<_> = std::mem::take(&mut self.scratch.fresh_crossings)
+            .into_iter()
+            .filter_map(|(window, source)| {
+                let target = self.staged_homing(&window)?;
+                (source.output != target.output).then_some((window, source, target))
+            })
+            .collect();
+        let mut reproject = false;
+        let mut revealed = Vec::new();
+        for (window, fact) in &self.world.staged.facts {
+            let marked = marks.contains(window);
+            if !marked && fact.host_hidden != Some(true) {
+                continue;
+            }
+            let derived = self.derived_for(window);
+            if self.world.staged.closes.contains(window)
+                || self.scratch.fresh_command_windows.contains(window)
+                || self.world.workspace.displaced_rehomed.contains(window)
+                || self
+                    .world
+                    .gesture
+                    .retained
+                    .as_ref()
+                    .is_some_and(|gesture| gesture.window == *window)
+                || derived.excluded
+                || derived.own_excluded
+                || derived.floating
+                || derived.sticky
+                || derived.fixed_auto
+                || derived.fixed_suppress
+                || fact.minimized == Some(true)
+                || fact.fullscreen == Some(true)
+                || fact.visibility.suppression_owned == Some(true)
+                || fact.home_seed.is_some()
+                || fact.detached_surface.is_some()
+                || self.effective_logical_receipt(fact).is_some()
+                || self.world.intent.prepared_homes.contains_key(window)
+                || self.world.intent.pending_homes.contains_key(window)
+                || self.world.intent.pending_seeds.contains_key(window)
+                || matches!(self.transient_root(window), crate::world_members::TransientRoot::Root(root) if root != *window)
+                || self
+                    .world
+                    .settlement
+                    .retained
+                    .iter()
+                    .any(|r| match &r.target.kind {
+                        TransferKind::Window(w) => w == window,
+                        TransferKind::Migration => r.members.contains(window),
+                        TransferKind::View => false,
+                    })
+            {
+                marks.remove(window);
+                continue;
+            }
+            if !armed || derived.hold || fact.rect.is_none() || fact.output.is_none() {
+                continue;
+            }
+            if marked && !derived.hidden && fact.host_hidden == Some(false) {
+                marks.remove(window);
+                if let Some(source) = self.core_homing(window)
+                    && fact.output.as_ref() == Some(&source.output)
+                {
+                    revealed.push((window.clone(), source));
+                }
+            } else if !marked
+                && fact.host_hidden == Some(true)
+                && self.world.staged.homing.contains_key(window)
+                && self.core_homing(window).is_none()
+                && !self.engine_knows_window(window)
+            {
+                marks.insert(window.clone());
+            }
+        }
+        let staged = &self.world.staged;
+        marks.retain(|window| {
+            !staged.closes.contains(window)
+                && !staged.excluded.contains(window)
+                && self
+                    .world
+                    .workspace
+                    .members
+                    .get(window)
+                    .is_none_or(|member| {
+                        staged
+                            .screens
+                            .iter()
+                            .any(|screen| screen.output == member.home.output)
+                            || staged
+                                .held_screens
+                                .iter()
+                                .any(|screen| screen.output == member.home.output)
+                    })
+                && (!complete || staged.facts.contains_key(window) || self.is_held_window(window))
+        });
+        self.scratch
+            .placed_births
+            .extend(crossings.iter().map(|(window, _, _)| window.clone()));
+        if !revealed.is_empty()
+            && let Some(target) = self.resolve_fresh_key_staged()
+        {
+            for (window, source) in revealed {
+                if source.output != target.output {
+                    self.world
+                        .staged
+                        .homing
+                        .insert(window.clone(), target.clone());
+                    crossings.push((window, source, target.clone()));
+                    reproject = true;
+                }
+            }
+        }
+        if reproject {
+            self.project_staged_domains();
+        }
+
+        self.world.workspace.hidden_fresh_homes = marks;
+
+        for (index, (window, source, target)) in crossings.into_iter().enumerate() {
+            self.commit_send_member(&window, &target);
+            self.retain_latest_window_transfer(RetainedTransfer::fresh(
+                format!("op-fresh-{}-{index}", self.world.staged.revision),
+                window,
+                source,
+                target,
+            ));
+        }
+    }
+
+    /// Fresh-placement policy output paired with its current view; no
+    /// resolved ring falls back to native affinity.
     pub(crate) fn resolve_fresh_key_staged(&mut self) -> Option<DomainKey> {
         let ctx = crate::world_engine::RawRouting::from_staged(&self.world.staged);
-        let cursor_output = self.fresh_cursor_output(&ctx);
         let (focused_output, trace) = self.fresh_focused_output(&ctx);
         let primary_first = self.primary_first_outputs(&ctx);
         self.world.focus.fresh_focus.trace = trace;
         let output = crate::cursor_targeting::resolve_fresh_output(
             self.connection.fresh_placement_setting(),
-            cursor_output.as_ref(),
+            self.active_output_for(&ctx).as_ref(),
             focused_output.as_ref(),
             &primary_first,
         )?;

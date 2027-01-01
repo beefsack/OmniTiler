@@ -444,6 +444,7 @@ fn authoritative_windowless_resolution_flips_each_guard_term() {
                         recorded_fallback: None,
                         recorded_fallback_via_other_output: false,
                         stale_minimized_foreground: None,
+                        active_destination: None,
                     });
                 });
             },

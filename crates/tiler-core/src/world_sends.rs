@@ -560,6 +560,15 @@ impl WorldTransaction<'_> {
                         .focus
                         .batch_command_focus
                         .retain(|window| !cancelled.contains(window));
+                    if self
+                        .world
+                        .focus
+                        .pending_active_candidate
+                        .as_ref()
+                        .is_some_and(|candidate| cancelled.contains(&candidate.window))
+                    {
+                        self.world.focus.pending_active_candidate = None;
+                    }
                     self.scratch.send_cancelled_focus.extend(cancelled);
                 }
                 // Follow focus names the commanded window (see above):
@@ -766,7 +775,7 @@ impl WorldTransaction<'_> {
                                 view_plan: BTreeMap::new(),
                             });
                         self.note_command(command_seq);
-                        self.world.settlement.retained.push(retained);
+                        self.retain_send_transfer(retained);
                         let mut effect =
                             OneShotEffect::explicit_focus(command_seq, focus_window, rev);
                         effect.await_shown = true;
@@ -779,7 +788,7 @@ impl WorldTransaction<'_> {
                 } else {
                     commanded_focus.or(focus)
                 };
-                self.world.settlement.retained.push(retained);
+                self.retain_send_transfer(retained);
                 match focus {
                     Some(target) => CommandApplied::Effect(OneShotEffect::explicit_focus(
                         command_seq,
@@ -790,6 +799,16 @@ impl WorldTransaction<'_> {
                 }
             }
             Err((kind, message)) => CommandApplied::Rejected { kind, message },
+        }
+    }
+
+    fn retain_send_transfer(&mut self, retained: RetainedTransfer) {
+        if matches!(&retained.target.kind, TransferKind::Window(window) if self.world.settlement.retained.iter().any(|old|
+            old.fresh_placement && matches!(&old.target.kind, TransferKind::Window(mover) if mover == window)))
+        {
+            self.retain_latest_window_transfer(retained);
+        } else {
+            self.world.settlement.retained.push(retained);
         }
     }
 
@@ -1031,7 +1050,7 @@ impl WorldTransaction<'_> {
             .retained
             .iter()
             .any(|r| match &r.target.kind {
-                TransferKind::Window(w) => w == window,
+                TransferKind::Window(w) => w == window && !r.fresh_placement,
                 TransferKind::View | TransferKind::Migration => false,
             })
         {
@@ -1179,6 +1198,7 @@ impl WorldTransaction<'_> {
                         held: false,
                     },
                     policy: false,
+                    fresh_placement: false,
                     // No command correlation here: `settle_send`
                     // stamps the originating sequence for the command
                     // path, and the direct gesture path stays None.
@@ -1296,6 +1316,7 @@ impl WorldTransaction<'_> {
                             held: false,
                         },
                         policy: false,
+                        fresh_placement: false,
                         // No command correlation here: `settle_send`
                         // stamps the originating sequence for the command
                         // path, and the direct gesture path stays None.
@@ -1488,7 +1509,7 @@ impl WorldTransaction<'_> {
             .retained
             .iter()
             .any(|r| match &r.target.kind {
-                TransferKind::Window(w) => w == window,
+                TransferKind::Window(w) => w == window && !r.fresh_placement,
                 TransferKind::View | TransferKind::Migration => false,
             })
         {

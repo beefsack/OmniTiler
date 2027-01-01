@@ -733,6 +733,41 @@ impl WorldTransaction<'_> {
         })
     }
 
+    /// Shown workspace for the implicit toggle: proven native current on
+    /// host-owned outputs, retained logical view otherwise. Never guess.
+    pub(crate) fn known_shown_workspace(
+        &self,
+        output: &OutputId,
+        held_scopes: &BTreeSet<crate::session::DomainKey>,
+    ) -> Option<String> {
+        let ring = self.world.workspace.mapping.get(&output.0)?;
+        if self.output_view_held(output) {
+            return None;
+        }
+        let candidate = if self.connection.host_owned_workspace_domains() {
+            match self.physical_current_ref(output) {
+                Some(crate::world_report::ViewRef::Native { workspace, .. }) => {
+                    self.native_logical(output, workspace.as_str())
+                }
+                // Detached surface or any read gap: no positive proof.
+                _ => None,
+            }
+        } else {
+            self.world.workspace.views.get(&output.0).cloned()
+        }?;
+        if !ring.iter().any(|id| id == &candidate) {
+            return None;
+        }
+        let key = crate::session::DomainKey {
+            output: output.clone(),
+            workspace: crate::directional::WorkspaceId(candidate.clone()),
+        };
+        if held_scopes.contains(&key) {
+            return None;
+        }
+        Some(candidate)
+    }
+
     /// Whether `output` already shows exactly the frozen detached
     /// destination: fresh coherent current reads that surface, no flight
     /// owns the output, the staged grounded fact for the intended member

@@ -135,6 +135,14 @@ pub enum WorldCommand {
         output: OutputId,
         workspace: WorkspaceId,
     },
+    /// Implicit neutral toggle: the wire carries neither `out` nor `ws`
+    /// (both legs together, or both absent - never mixed or null). At
+    /// execution time the core resolves the active output
+    /// (`active_output_for`) and that output's genuinely known shown
+    /// workspace, then flips it exactly like the explicit arm. Missing,
+    /// held, detached, or unreadable resolution refuses without
+    /// mutation; the ring head is never invented as shown.
+    ToggleActiveWorkspaceTiling,
     /// Whole-workspace migration (D2): move one live logical workspace id
     /// from the source scope to the target scope. Retained until member
     /// arrival plus both view proofs confirm it.

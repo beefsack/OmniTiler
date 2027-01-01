@@ -122,6 +122,7 @@ pub(crate) struct RetainedTransfer {
     pub(crate) command_seq: Option<u64>,
     /// True for hotplug policy member moves; false for command transfers.
     pub(crate) policy: bool,
+    pub(crate) fresh_placement: bool,
     pub(crate) source_output: OutputId,
     pub(crate) source_workspace: String,
     /// Outstanding whole-workspace migration members: the relocated member
@@ -173,6 +174,47 @@ pub(crate) struct RetainedTransfer {
     /// migration legs. The swap's parent `View` flight carries
     /// `None` here; only these legs name it.
     pub(crate) swap: Option<SwapFlight>,
+}
+
+impl RetainedTransfer {
+    pub(crate) fn fresh(
+        operation_id: String,
+        window: WindowId,
+        source: crate::session::DomainKey,
+        target: crate::session::DomainKey,
+    ) -> Self {
+        Self {
+            target: TransferTarget {
+                operation_id,
+                kind: TransferKind::Window(window),
+                target_output: target.output,
+                target_workspace: target.workspace.0,
+                follow: false,
+                held: false,
+            },
+            policy: false,
+            fresh_placement: true,
+            command_seq: None,
+            source_output: source.output,
+            source_workspace: source.workspace.0,
+            members: Vec::new(),
+            migration_refill: None,
+            migration_parent_op: None,
+            migration_initial_empty: false,
+            migration_source_index: None,
+            migration_source_view: None,
+            migration_target_view: None,
+            migration_terminal: None,
+            migration_selection_rev: None,
+            pending_member: None,
+            member_predecessors: Vec::new(),
+            predecessor_overflowed: false,
+            pending_members: BTreeMap::new(),
+            pending_view: None,
+            detached_destination: None,
+            swap: None,
+        }
+    }
 }
 
 /// Retained explicit float-placement target: one outstanding authorized

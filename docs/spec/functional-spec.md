@@ -52,9 +52,9 @@ TBDs remain after the 2026-12-02 closures (D8.3):
 - `REQ-FOC-07`: composed-maximized float cross-output focus is ratified as
   current core behavior (skip local floats and cross to adjacent output's
   remembered tiled target; ordinary float crossing remains disabled).
-- `REQ-OUT-05`: configurable cursor-first output targeting (`switchTarget` and
-  3-way `freshPlacement`) is implemented in `tiler-core` and active v4 adapters
-  (superseding stale "not implemented on any platform" notes below).
+- `REQ-OUT-05`: `switchTarget` and the two `active-output-*` values of
+  `freshPlacement` use the active output in shared core. The focused-output
+  alternatives are unchanged.
 - Section 19 (`Shortcuts`) reflects pre-2026-12-02 per-platform catalogs; see
   [unified Settings](../decisions/settings.md#unified-settings-app-and-save-model)
   and [`tiler-core::shortcuts`](../decisions/reference-and-shortcuts.md#shared-shortcut-defaults-and-conflict-model)
@@ -436,14 +436,14 @@ crossing after local exhaustion; V-WS-FOLLOW also covers explicit output send
 
 User 2026-10-20 accepted the [configurable output-targeting replacement](../decisions/layout-and-admission.md#output-targeting)
 on the [Tier 1 evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/cursor-first-output-evidence.md):
-workspace-switch target is cursor output (default, COSMIC) or focused output
-(i3/sway). New-window placement is COSMIC (default: cursor output, split its
+the original workspace-switch target was cursor output (default, COSMIC) or
+focused output (i3/sway). New-window placement was COSMIC (default: cursor output, split its
 last-focused window), Hyprland (cursor output, split cursor-closest window),
 or i3/sway (focused output, split its last-focused window). Workspace sends act
 on the focused window's output regardless of cursor; relative next/previous
 targets count on that output, with no setting (Decision 1c; Tier 1 3 to 1:
-COSMIC and i3/sway focused-output, Hyprland cursor-output). This supersedes the old
-focused-output default in R-OUT-05 / REQ-OUT-05; not implemented on any platform.
+COSMIC and i3/sway focused-output, Hyprland cursor-output). This superseded the old
+focused-output default in R-OUT-05 / REQ-OUT-05.
 User 2026-10-20 explicitly approves implementing the three-way placement logic
 in platform-neutral shared core where possible; platforms supply cursor position
 and settings. User-approved 2026-10-26: the three-way placement setting
@@ -451,8 +451,14 @@ subsumes the launch half of workspace-switch targeting. Decision 1d:
 focus-follows-cursor is an on/off setting, default off; cursor-warp (cursor
 follows focus) is a setting, default off (COSMIC). The i3/sway preset enables
 warp when focus crosses outputs; Hyprland's preset leaves warp off pending
-its own verb-dependent evidence row. These are selected requirements, not
-implemented settings.
+its own verb-dependent evidence row.
+
+OmniTiler now defaults to the [active output](../decisions/layout-and-admission.md#output-targeting)
+for workspace switches and new-window placement. A sampled pointer crossing
+or a confirmed keyboard move to another output makes it active, including a
+send with follow. Motion within one output and unrelated focus changes do
+not. A round trip between readings is not noticed. GNOME's Super+Y with no
+focused window toggles tiling on the workspace shown on the active output.
 [Discriminators](reference-outcomes.md#cursor-first-output-targeting-discriminators)
 cover workspace switches, sends and launch location; unsupported outcomes stay TBD.
 
@@ -470,7 +476,7 @@ per-clause summary in [consensus](../research/reference-wm-consensus.md#cursor-f
 | REQ-OUT-02 | [R-OUT-02](reference-outcomes/multi-output.md#r-out-02-perpendicular-move-at-an-output-edge) perpendicular move at edge | Wrap locally; no setting | current: default local wrap, verification-only; exact fixture/native delivery pending | current: same default; native delivery pending | same target; implementation gap (adapter absent) | NORMATIVE | [decisions](../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection) User 2026-10-12, D13 |
 | REQ-OUT-03 | [R-OUT-03](reference-outcomes/multi-output.md#r-out-03-focus-left-across-outputs) focus left across outputs | Exhausted horizontal focus transfers with no layout/membership writes | current: transfers | current: transfers (proposal) | same target; implementation gap (adapter absent) | NORMATIVE | [decisions](../decisions/engine.md#cosmicv1-lifecycle-semantics) R4 focus-transfer route |
 | REQ-OUT-04 | [R-OUT-04](reference-outcomes/multi-output.md#r-out-04-explicitly-send-a-window-to-the-other-output), R-OUT-07 explicit output send | Explicit follow/stay send independent of local exhaustion, same four-direction FULL-output adjacency and 2026-10-09 window-based selection as REQ-MOV-08. Follow Meta/Win+Ctrl+Alt+arrows and +H/J/K/L; stay bindable unbound. Destination current workspace; ordinary workspace-send remembered-leaf/focus-history/root admission, command follow/stay. Initially tiled-subject eligibility, sticky excluded; floating boundaries membership-only, reflow tiled sides only; ordinary float transfer OPEN | implemented offline: shared selector/KDE ranking, real-Engine non-left/top output send; distinct core/protocol output-send, pinned arrival/visibility fences, follow/source-MRU stay and floating boundaries retained ([selection](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/position-based-output-selection.md), [transfer](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/four-direction-output-transfer.md)); native journey pending | delivered offline `fda618f` 2026-10-14: catalog/settings/UI/exact Ctrl+Alt+Shift routing, both presets keep ownership-unknown defaults, distinct SendOutput ordinary admission, pinned commit-last transfer and follow/source-MRU/null stay; floating-boundary tiled-side reflow excludes mover writes, D16 exceptions retained; native gates 1,892 passed, 0 failed, 1 ignored; physical two-output/mixed-DPI/suppression pending ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/windows-explicit-output-send.md)) | same target; implementation gap (adapter absent) | NORMATIVE | [decisions](../decisions/layout-and-admission.md#directional-moveoutput-transfer-and-selection) item 5 USER 2026-10-07; selection User decision 2026-10-09 |
-| REQ-OUT-05 | [R-OUT-05](reference-outcomes/multi-output.md#r-out-05-open-a-window-with-two-occupied-outputs) open with two outputs | Cursor-output default with focused-output option; three-way placement as above, focus newcomer. Shared-core placement where possible explicitly approved; platforms supply cursor position/settings | `switchTarget` and 3-way `freshPlacement` implemented in `tiler-core` and KDE v4; native acceptance pending ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-cursor-first-adoption.md)) | `switchTarget` and 3-way `freshPlacement` implemented in `tiler-core` and Windows v4; physical acceptance pending | shares `tiler-core` placement; Settings exposure lands in Wave 2A (`omnitiler-settings`) | NORMATIVE | [decisions](../decisions/layout-and-admission.md#output-targeting) User 2026-10-20 on [Tier 1 evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/cursor-first-output-evidence.md); supersedes 2026-10-10 D06 default |
+| REQ-OUT-05 | [R-OUT-05](reference-outcomes/multi-output.md#r-out-05-open-a-window-with-two-occupied-outputs) open with two outputs | Active-output default with focused-output option; three-way placement as above, focus newcomer. Shared-core placement where possible explicitly approved; platforms supply cursor position/settings | `switchTarget` and 3-way `freshPlacement` implemented in `tiler-core` and KDE v4; native acceptance pending ([record](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-cursor-first-adoption.md)) | `switchTarget` and 3-way `freshPlacement` implemented in `tiler-core` and Windows v4; physical acceptance pending | shares `tiler-core` placement; Settings exposure lands in Wave 2A (`omnitiler-settings`) | NORMATIVE | [decisions](../decisions/layout-and-admission.md#output-targeting) User 2026-10-20 on [Tier 1 evidence](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/archive/cursor-first-output-evidence.md); supersedes 2026-10-10 D06 default |
 | REQ-OUT-06 | [R-OUT-06](reference-outcomes/multi-output.md#r-out-06-disconnect-and-reconnect-an-occupied-output) disconnect/reconnect output | Preserve displaced layouts separately, never merge; disconnected-monitor active window shows its relocated workspace with focus retained (2-2 Tier 1 split on an occupied survivor at i3 4.25.1 / sway 1.12 / Hyprland v0.57.2 / COSMIC epoch-1.11.0, source reading not live runs: focus continuity keeps the window in use visible). Surviving-monitor active preserves view/focus. Nearest surviving monitor from disconnect-time geometry, fallback primary then output order (deliberate COSMIC first-remaining deviation: spatial proximity, only discriminating with 3+ outputs). Displaced workspaces return to original monitor with current contents; explicit moves stay. When a workspace a remaining monitor was switched to at disconnect goes home, that display goes back to its own earlier workspace (limits in R-OUT-06), else its first workspace; a switch the user made while away stands | implemented offline (disconnect showing, focus and return); live native journey outstanding | current: TBD (parked PC) | same target; implementation gap (adapter absent) | NORMATIVE | [decisions](../decisions/workspaces.md#workspace-lifecycle-focus-and-history) displacement policy; G-02 User 2026-10-10 |
 
 <a id="drag"></a>

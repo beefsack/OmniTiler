@@ -58,6 +58,7 @@ pub(crate) struct PendingFocus {
     /// false forever, even if that window later moves cross-display.
     pub(crate) recorded_fallback_via_other_output: bool,
     pub(crate) stale_minimized_foreground: Option<WindowId>,
+    pub(crate) active_destination: Option<DomainKey>,
 }
 
 impl PendingFocus {
@@ -570,6 +571,7 @@ impl WorldTransaction<'_> {
                 recorded_fallback: None,
                 recorded_fallback_via_other_output: false,
                 stale_minimized_foreground: None,
+                active_destination: None,
             });
         }
     }
@@ -766,6 +768,7 @@ impl WorldTransaction<'_> {
                         recorded_fallback: None,
                         recorded_fallback_via_other_output: false,
                         stale_minimized_foreground: None,
+                        active_destination: None,
                     });
                     self.world.focus.logical_focus_cursor = None;
                 }
@@ -879,6 +882,7 @@ impl WorldTransaction<'_> {
             feedback: None,
             recorded_fallback,
             recorded_fallback_via_other_output: via_other_output,
+            active_destination: None,
             stale_minimized_foreground: (minimized && &fallback == focused_window)
                 .then(|| focused_window.clone()),
         });
@@ -1495,7 +1499,9 @@ impl WorldTransaction<'_> {
         // unproven focus, or a terminal refusal) leaves no resulting focus
         // that the frozen warp point describes: clear it. An equality
         // arrival keeps it because the point still awaits adapter spend.
-        if decision != "equality" {
+        if decision == "equality" {
+            self.retain_active_arrival(pending);
+        } else {
             self.world.focus.pending_warp = None;
         }
     }
@@ -1537,6 +1543,7 @@ impl WorldTransaction<'_> {
             recorded_fallback: None,
             recorded_fallback_via_other_output: false,
             stale_minimized_foreground: None,
+            active_destination: None,
         };
         matches!(
             self.adjudicate_focus_changes(report, &pending, predecessor, reborrow_sink(&mut sink)),
@@ -1579,6 +1586,22 @@ impl WorldTransaction<'_> {
                 "equality",
                 "already-target",
             );
+        }
+        self.retain_active_arrival(pending);
+    }
+
+    fn retain_active_arrival(&mut self, mut pending: PendingFocus) {
+        if let (Some(destination), Some(command_seq), FocusTarget::Window(window)) = (
+            pending.active_destination.take(),
+            pending.cmd_seq,
+            pending.target,
+        ) {
+            self.world.focus.pending_active_candidate =
+                Some(crate::world_focus_state::PendingActiveCandidate {
+                    window,
+                    destination,
+                    command_seq,
+                });
         }
     }
 
@@ -1637,6 +1660,12 @@ impl WorldTransaction<'_> {
             return;
         };
         self.world.focus.detached_cursor_guards.remove(&home.output);
+        let active_destination = self
+            .scratch
+            .active_focus_destination
+            .take()
+            .filter(|(seq, _, _)| cmd_seq == Some(*seq))
+            .map(|(_, _, home)| home);
         self.world.focus.pending_focus = Some(PendingFocus {
             id: format!("focus-{issuing_revision}"),
             target: FocusTarget::Window(target.clone()),
@@ -1650,6 +1679,7 @@ impl WorldTransaction<'_> {
             recorded_fallback: None,
             recorded_fallback_via_other_output: false,
             stale_minimized_foreground: None,
+            active_destination,
         });
     }
 

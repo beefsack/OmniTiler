@@ -247,6 +247,33 @@ impl WorldTransaction<'_> {
         self.set_workspace_tiling(command_seq, output, workspace, tiled)
     }
 
+    /// Implicit active toggle: resolve the active output and its
+    /// genuinely known shown workspace at execution time, then flip
+    /// exactly like the explicit arm. No resolvable active output, or
+    /// no known shown workspace (missing, held, detached, or
+    /// unreadable), refuses with the tiling-target vocabulary and
+    /// mutates nothing.
+    pub(crate) fn toggle_active_workspace_tiling(
+        &mut self,
+        command_seq: u64,
+        held_scopes: &BTreeSet<DomainKey>,
+    ) -> CommandApplied {
+        let ctx = crate::world_engine::RawRouting::from_staged(&self.world.staged);
+        let resolved = self.active_output_for(&ctx).and_then(|output| {
+            self.known_shown_workspace(&output, held_scopes)
+                .map(|workspace| (output, workspace))
+        });
+        match resolved {
+            Some((output, workspace)) => {
+                self.toggle_workspace_tiling(command_seq, &output, &workspace)
+            }
+            None => CommandApplied::Rejected {
+                kind: KIND_TILING_TARGET,
+                message: MSG_TILING_TARGET,
+            },
+        }
+    }
+
     /// Policy-retained view target (hotplug displacement/return):
     /// latest per output wins, exactly like command views, under a caller
     /// supplied stable operation identity (per-cycle `op-dpv-*` with a
@@ -391,6 +418,7 @@ impl WorldTransaction<'_> {
                 held: false,
             },
             policy: false,
+            fresh_placement: false,
             command_seq,
             source_output: output.clone(),
             source_workspace: String::new(),
@@ -1889,7 +1917,7 @@ impl WorldTransaction<'_> {
         });
         let resolved = crate::cursor_targeting::resolve_switch_output(
             self.connection.switch_target_setting(),
-            self.fresh_cursor_output(ctx).as_ref(),
+            self.active_output_for(ctx).as_ref(),
             focused.as_ref(),
             &self.primary_first_outputs(ctx),
         );

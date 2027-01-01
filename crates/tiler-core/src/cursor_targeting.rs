@@ -27,7 +27,7 @@ use crate::geometry::Rect;
 /// focused window's display (i3/sway option).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SwitchTarget {
-    /// Resolve selections on the output under the cursor (default).
+    /// Resolve selections on the active output (default).
     #[default]
     Active,
     /// Resolve selections on the focused window's display.
@@ -114,15 +114,21 @@ impl FreshPlacement {
 /// stay deterministic.
 #[must_use]
 pub fn output_at_cursor(screens: &[(OutputId, Rect)], cursor: (i32, i32)) -> Option<OutputId> {
+    cursor_output(screens.iter().map(|(output, rect)| (output, rect)), cursor).cloned()
+}
+
+pub(crate) fn cursor_output<'a>(
+    mut screens: impl Iterator<Item = (&'a OutputId, &'a Rect)>,
+    cursor: (i32, i32),
+) -> Option<&'a OutputId> {
     let (x, y) = (i64::from(cursor.0), i64::from(cursor.1));
     screens
-        .iter()
         .find(|(_, rect)| {
             let end_x = i64::from(rect.x) + i64::from(rect.w);
             let end_y = i64::from(rect.y) + i64::from(rect.h);
             x >= i64::from(rect.x) && x < end_x && y >= i64::from(rect.y) && y < end_y
         })
-        .map(|(output, _)| output.clone())
+        .map(|(output, _)| output)
 }
 
 /// Resolve one logical output from cursor/focused facts plus a primary-first

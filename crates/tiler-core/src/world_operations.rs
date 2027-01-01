@@ -207,7 +207,24 @@ impl WorldTransaction<'_> {
                 }
             }
         }
-        staged_focus.clone()
+        // A fresh transfer's layout carrier is already at its destination,
+        // even while native focus still names it on the source display.
+        self.world
+            .settlement
+            .retained
+            .iter()
+            .find_map(|flight| match &flight.target.kind {
+                TransferKind::Window(window)
+                    if flight.fresh_placement
+                        && flight.target.target_output == domain.output
+                        && flight.target.target_workspace == domain.workspace.0
+                        && self.world.staged.observation.focused_global == window.0 =>
+                {
+                    Some(window.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| staged_focus.clone())
     }
 
     /// Snapshot the current per-domain session focus as the batch
@@ -1469,10 +1486,19 @@ pub(crate) fn parse_direction_token(direction: &str) -> Option<Direction> {
     }
 }
 
-/// The window lifetime a world command names, if any. Used only to
-/// supersede a pending directional maximize-clear binding: any same-window
-/// new intent drops the old binding and re-evaluates fresh, never
-/// consuming it.
+pub(crate) fn fresh_state_command(command: &WorldCommand) -> bool {
+    matches!(
+        command,
+        WorldCommand::ToggleMaximize { .. }
+            | WorldCommand::SetSticky { .. }
+            | WorldCommand::ToggleSticky { .. }
+            | WorldCommand::SetFullscreen { .. }
+            | WorldCommand::ToggleFullscreen { .. }
+            | WorldCommand::Operation(CoreCommand::ToggleFloat { .. })
+    )
+}
+
+/// The window lifetime a world command names, if any.
 pub(crate) fn command_window(command: &WorldCommand) -> Option<WindowId> {
     match command {
         WorldCommand::Focus {
@@ -1599,6 +1625,7 @@ pub(crate) fn command_window(command: &WorldCommand) -> Option<WindowId> {
         | WorldCommand::MigrateWorkspace { .. }
         | WorldCommand::MigrateDirectional { .. }
         | WorldCommand::SetWorkspaceTiling { .. }
-        | WorldCommand::ToggleWorkspaceTiling { .. } => None,
+        | WorldCommand::ToggleWorkspaceTiling { .. }
+        | WorldCommand::ToggleActiveWorkspaceTiling => None,
     }
 }

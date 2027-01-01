@@ -70,10 +70,31 @@ pub(crate) struct FocusState {
     /// Cleared when a different window is observed focused instead.
     pub(crate) skipped_close_fallback: Option<WindowId>,
     pub(crate) logical_focus_cursor: Option<WindowId>,
+    /// Latched active output for implicit active switch/fresh resolution.
+    /// Seeded by the first usable pointer sample, advanced by sampled
+    /// pointer crossings and by confirmed pending candidates only.
+    pub(crate) active_output: Option<OutputId>,
+    /// Previous sampled pointer output, kept separate from `active_output`
+    /// so a confirmed directional crossing never moves the pointer baseline.
+    pub(crate) prev_pointer_output: Option<OutputId>,
+    /// Point of the last usable pointer sample, retained beside
+    /// `prev_pointer_output` across null samples. Independent of
+    /// `prev_cursor`, which re-seeds on reappearance after a gap and
+    /// would misclassify a genuine post-gap crossing as stationary.
+    pub(crate) prev_pointer_point: Option<(i32, i32)>,
+    pub(crate) pending_active_candidate: Option<PendingActiveCandidate>,
     pub(crate) detached_cursor_guards: BTreeMap<OutputId, DetachedCursorGuard>,
     pub(crate) batch_base_focus: BTreeMap<DomainKey, Option<WindowId>>,
     pub(crate) batch_command_focus: BTreeSet<WindowId>,
     pub(crate) implicit_event_focus: Option<WindowId>,
+}
+
+/// Keyboard focus whose observed destination membership still needs proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingActiveCandidate {
+    pub(crate) window: WindowId,
+    pub(crate) destination: DomainKey,
+    pub(crate) command_seq: u64,
 }
 
 impl Default for FocusState {
@@ -100,6 +121,10 @@ impl FocusState {
             focus_recency: Vec::new(),
             skipped_close_fallback: None,
             logical_focus_cursor: None,
+            active_output: None,
+            prev_pointer_output: None,
+            prev_pointer_point: None,
+            pending_active_candidate: None,
             detached_cursor_guards: BTreeMap::new(),
             batch_base_focus: BTreeMap::new(),
             batch_command_focus: BTreeSet::new(),

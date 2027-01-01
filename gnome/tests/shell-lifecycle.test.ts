@@ -271,6 +271,9 @@ describe("extension enable/disable sequencing", () => {
         const win = new FakeWindow(85, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
         const display = new FakeDisplay(manager, [win], win);
         const scope = installFakeGlobal(display, manager);
+        // Real Shell always reports a pointer; the implicit arm's
+        // active output resolves from it when no latch is retained.
+        scope.get_pointer = (): [number, number] => [100, 100];
         const ext = new OmnitilerExtension();
         const transport = BrokerEvalTransport.start();
         const replies: BrokerReplyRecord[] = [];
@@ -301,12 +304,13 @@ describe("extension enable/disable sequencing", () => {
             const inlineFocused = afterFocused["inlineResults"] as Array<Record<string, unknown>>;
             assert.equal(inlineFocused?.[0]?.["outcome"], "ready", JSON.stringify(inlineFocused));
             assert.equal(workspaceRows(afterFocused).find((row) => row.id === rowW1.id)?.mode, "floating");
-            // Empty path: no focused window, so the active workspace
-            // (w0, on the primary output) is the fallback identity -
-            // never the previously focused window's workspace.
+            // Empty path: no focused window, so the press rides the
+            // implicit arm - the adapter names neither leg and the
+            // real broker/core resolves the active output's shown
+            // workspace (w0, the native-active workspace) itself.
             display.focus = null;
             const empty = await pressToggleWorkspaceTiling();
-            assert.deepEqual(empty, { op: "toggle-workspace-tiling", out: rowW0.out, ws: rowW0.id });
+            assert.deepEqual(empty, { op: "toggle-workspace-tiling" });
             await drainPlannerToBroker(transport, replies);
             const afterEmpty = lastCaptureReply(replies);
             const inlineEmpty = afterEmpty["inlineResults"] as Array<Record<string, unknown>>;

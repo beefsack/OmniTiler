@@ -764,6 +764,40 @@ evidence is linked separately in the platform cells.
   captured destinations are not a promise to re-target after later cursor
   motion; the no-token leg instead resolves at map time.
 
+### R-OUT-05b: keyboard move then pointer round trip
+
+- Given: occupied L and R, keyboard focus and pointer on L. Use a
+  successful keyboard focus move to R. If the reference also moves the
+  pointer, use that arrival as the R leg; otherwise move the pointer onto R.
+- When: move the pointer back to L without clicking, then open an ordinary
+  window with no rules or startup context. In the OmniTiler leg, the two
+  crossings happen between readings.
+- Observe: the output where the new window opens. Reference results are
+  source-derived; no live runs.
+- Then COSMIC `epoch-1.11.0`: L. Keyboard output switch sets the seat's
+  active output and moves the pointer on success. Motion back onto L updates
+  the active output; no-token placement uses it (`src/input/actions.rs:535-602`,
+  `src/input/mod.rs:738-745,821-829`, `src/shell/mod.rs:3048-3064`).
+- Then Hyprland `v0.57.2`: L with monitor focus following pointer motion,
+  including `input:follow_mouse=0` with `misc:mouse_move_focuses_monitor` on.
+  Motion changes the focus monitor; ordinary map starts there
+  (`src/managers/input/InputManager.cpp:300-322`,
+  `src/pointer/PointerController.cpp:15-29`,
+  `src/desktop/view/window/Window.cpp:1168-1177`).
+- Then i3 `4.25.1`: L with focus-follows-mouse enabled; R with it disabled.
+  Pointer enter or root motion can transfer focus to L, and unassigned
+  windows use the currently focused position (`src/handlers.c:85-116,151-181,204-221`,
+  `src/manage.c:333-351`).
+- Then sway `1.12`: L with focus-follows-mouse enabled; R with it disabled.
+  Motion focuses the workspace or visible view under the pointer and
+  ordinary placement uses the seat's focused workspace
+  (`sway/input/seatop_default.c:538-596,611-613`,
+  `sway/tree/view.c:675-681`).
+- Then OmniTiler: R under either active-output placement when neither
+  crossing is read. If a reading catches the pointer on R and the next
+  reads it back on L before the open, placement is on L.
+- Variant hook: Other profiles and native timing are TBD.
+
 ### R-OUT-08: numbered switch versus send with opposite cursor
 
 - Given (tree profiles): L shows numbered ws 1 `H[A*]` focused (plus

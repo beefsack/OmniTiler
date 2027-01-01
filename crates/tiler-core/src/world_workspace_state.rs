@@ -48,6 +48,8 @@ pub(crate) struct WorkspaceState {
     /// Core-owned logical membership (D2): stable window-lifetime homing
     /// independent of layout sessions. The single homing owner.
     pub(crate) members: BTreeMap<WindowId, MemberState>,
+    /// Hidden births provisionally homed at the physical output until reveal.
+    pub(crate) hidden_fresh_homes: BTreeSet<WindowId>,
 }
 
 impl Default for WorkspaceState {
@@ -71,6 +73,7 @@ impl WorkspaceState {
             last_shared_carrier: None,
             tiling: BTreeMap::new(),
             members: BTreeMap::new(),
+            hidden_fresh_homes: BTreeSet::new(),
         }
     }
 

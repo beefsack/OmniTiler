@@ -6121,6 +6121,7 @@ fn mid_migration_slot_at_held_target_keeps_row_at_target() {
         },
         command_seq: Some(99),
         policy: false,
+        fresh_placement: false,
         source_output: OutputId("out-b".to_owned()),
         source_workspace: b2.clone(),
         members: vec![WindowId("w2b".to_owned())],

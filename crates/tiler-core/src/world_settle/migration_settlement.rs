@@ -282,6 +282,7 @@ impl WorldTransaction<'_> {
             terminal,
             Some(AttemptOutcome::RefusedProven | AttemptOutcome::SupersededExternal)
         ) {
+            self.cancel_active_arrival(retained.command_seq);
             // Reconcile to observed evidence instead of holding the target
             // desires forever: classify arrivals from staged homing. Gap
             // bars apply first: never fabricate wholly-unarrived rollback

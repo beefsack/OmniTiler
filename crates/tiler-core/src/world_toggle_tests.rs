@@ -266,6 +266,144 @@ fn explicit_set_keeps_genuine_set_semantics() {
 }
 
 #[test]
+fn implicit_toggle_flips_active_output_shown_workspace() {
+    let (mut engine, ws) = bootstrap_workspace();
+    let windows = vec![fact("win-a", "out-a", 0)];
+    // Cursor on out-a makes the active output resolvable with no latch;
+    // the shown workspace is the retained logical view for out-a.
+    let mut first = report(
+        2,
+        windows.clone(),
+        Some(11),
+        Some(WorldCommand::ToggleActiveWorkspaceTiling),
+    );
+    first.cursor = Some((10, 10));
+    accepted(&mut engine, &first);
+    assert_eq!(
+        engine.logical_tiling("out-a", &ws),
+        TilingMode::Floating,
+        "implicit toggle flips the active output's shown workspace"
+    );
+    // A second implicit toggle composes like the explicit arm.
+    let mut second = report(
+        3,
+        windows,
+        Some(12),
+        Some(WorldCommand::ToggleActiveWorkspaceTiling),
+    );
+    second.cursor = Some((10, 10));
+    accepted(&mut engine, &second);
+    assert_eq!(engine.logical_tiling("out-a", &ws), TilingMode::Tiled);
+}
+
+#[test]
+fn implicit_toggle_without_active_output_refuses() {
+    let (mut engine, ws) = bootstrap_workspace();
+    let windows = vec![fact("win-a", "out-a", 0)];
+    // No latch and no cursor: no active output resolves, so nothing is
+    // invented and the retained mode is untouched.
+    match engine.handle_report(
+        &report(
+            2,
+            windows,
+            Some(11),
+            Some(WorldCommand::ToggleActiveWorkspaceTiling),
+        ),
+        &[],
+    ) {
+        (WorldOutcome::Accepted(_), settlements) => assert_eq!(
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(CommandDisposition::Refused(
+                CommandRejectKind::TilingTargetUnknown
+            )),
+            "expected tiling-target refusal"
+        ),
+        (other, _) => panic!("expected tiling-target refusal, got {other:?}"),
+    }
+    assert_eq!(engine.logical_tiling("out-a", &ws), TilingMode::Tiled);
+}
+
+#[test]
+fn implicit_toggle_host_owned_gap_refuses_despite_retained_view() {
+    use crate::connection::HostCapabilities;
+    use crate::world_report::{NativeObservation, NativeOccupancy};
+    let mut engine = WorldEngine::new_test_bound_with_capabilities(
+        "gen-1",
+        "adapter-1",
+        HostCapabilities {
+            host_owned: true,
+            native_sticky: true,
+            maximize: true,
+            fullscreen: true,
+            ..HostCapabilities::default()
+        },
+    )
+    .expect("generation");
+    let native_row = |current_known: bool| NativeObservation {
+        output: OutputId("out-a".to_owned()),
+        native_order: vec!["n1".to_owned()],
+        current_native: current_known.then(|| "n1".to_owned()),
+        occupancy: vec![NativeOccupancy {
+            native: "n1".to_owned(),
+            count: None,
+        }],
+        current_known,
+        detached_current: None,
+    };
+    let windows = vec![fact("win-a", "out-a", 0)];
+    let mut boot = report(1, windows.clone(), None, None);
+    boot.native = vec![native_row(true)];
+    let first = accepted(&mut engine, &boot);
+    let ws = first
+        .workspaces
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .map(|row| row.id.clone())
+        .expect("out-a workspace");
+    assert_eq!(engine.logical_tiling("out-a", &ws), TilingMode::Tiled);
+    // Host-owned current-read gap: the retained logical view exists,
+    // but nothing positively proves it is shown now. Fail closed.
+    let mut gap = report(
+        2,
+        windows.clone(),
+        Some(11),
+        Some(WorldCommand::ToggleActiveWorkspaceTiling),
+    );
+    gap.native = vec![native_row(false)];
+    gap.cursor = Some((10, 10));
+    match engine.handle_report(&gap, &[]) {
+        (WorldOutcome::Accepted(_), settlements) => assert_eq!(
+            settlements.first().map(|s| s.disposition.clone()),
+            Some(CommandDisposition::Refused(
+                CommandRejectKind::TilingTargetUnknown
+            )),
+            "host-owned gap must refuse despite the retained view"
+        ),
+        (other, _) => panic!("expected tiling-target refusal, got {other:?}"),
+    }
+    assert_eq!(
+        engine.logical_tiling("out-a", &ws),
+        TilingMode::Tiled,
+        "refusal mutates nothing"
+    );
+    // A positively proven native current resolves again and flips.
+    let mut shown = report(
+        3,
+        windows,
+        Some(12),
+        Some(WorldCommand::ToggleActiveWorkspaceTiling),
+    );
+    shown.native = vec![native_row(true)];
+    shown.cursor = Some((10, 10));
+    accepted(&mut engine, &shown);
+    assert_eq!(
+        engine.logical_tiling("out-a", &ws),
+        TilingMode::Floating,
+        "proven native current flips the shown workspace"
+    );
+}
+
+#[test]
 fn toggle_unknown_workspace_refuses_like_set() {
     let (mut engine, _ws) = bootstrap_workspace();
     let windows = vec![fact("win-a", "out-a", 0)];

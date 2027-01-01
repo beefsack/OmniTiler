@@ -1461,6 +1461,7 @@ impl WorldTransaction<'_> {
                     held: false,
                 },
                 policy: true,
+                fresh_placement: false,
                 command_seq: None,
                 source_output: source.output,
                 source_workspace: source.workspace.0,
@@ -1979,7 +1980,10 @@ impl WorldTransaction<'_> {
                 if self.world.focus.admission_focus_spent.contains(id) {
                     continue;
                 }
-                if before.contains(id) || transferred.contains(id) {
+                if before.contains(id)
+                    || (transferred.contains(id)
+                        && !self.scratch.placed_births.contains(&window.window))
+                {
                     continue;
                 }
 

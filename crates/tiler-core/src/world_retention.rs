@@ -897,6 +897,7 @@ impl WorldEngine {
         let prepared = prepare(&grant)?;
         // Infallible in-place rebind: every check above already passed.
         self.replay = None;
+        self.world.workspace.hidden_fresh_homes.clear();
         self.connection.connection_number = next_number;
         self.connection.core_generation_str = generation;
         self.connection.adapter = Some(request.adapter.clone());
@@ -1002,6 +1003,10 @@ impl WorldEngine {
             focus.last_cursor_hit = None;
             focus.prev_cursor_hit = None;
             focus.fresh_focus = Default::default();
+            focus.active_output = None;
+            focus.prev_pointer_output = None;
+            focus.prev_pointer_point = None;
+            focus.pending_active_candidate = None;
             focus.logical_focus_cursor = None;
             focus.detached_cursor_guards.clear();
             focus.batch_base_focus.clear();

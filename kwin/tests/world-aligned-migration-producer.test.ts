@@ -963,7 +963,22 @@ describe("world migration producer", () => {
             assert.equal(h.activeRef?.internalId, winA.internalId, debugState(h, `first migration focus ${JSON.stringify(leg1.plan.focus)}`));
             await closeAfterAdoption(h, "win-m");
 
+            const cursorAt = (index: number): unknown =>
+                (payloadOf(h, index)["report"] as Record<string, unknown>)["cursor"];
+            for (const index of h.replies.keys()) {
+                if (index >= leg1.drain) {
+                    assert.deepEqual(cursorAt(index), [1002, 100], "pointer stayed on RIGHT through the migration");
+                }
+            }
+            // A sampled crossing, not the unchanged pointer, reactivates RIGHT.
+            h.activeScreen = { name: LEFT };
+            h.fire("desktopsChanged");
+            await h.settle();
+            assert.deepEqual(cursorAt(Math.max(...h.replies.keys())), [2, 100]);
             h.activeScreen = { name: RIGHT };
+            h.fire("desktopsChanged");
+            await h.settle();
+            assert.deepEqual(cursorAt(Math.max(...h.replies.keys())), [1002, 100]);
             h.handle.requestWorkspaceSelect(1);
             await h.settle();
             const oldTarget = h.currents.get(RIGHT);

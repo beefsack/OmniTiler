@@ -1856,27 +1856,26 @@ fn hotplug_policy_member_transfer_is_unique_and_ignores_outsiders() {
     let _ = &view_c;
     let mut sticky = fact("win-pin", "out-a", 60);
     sticky.sticky = Some(true);
-    let displaced = accepted(
-        &mut engine,
-        &report(
-            2,
-            2,
-            vec![
-                screen_full("out-a", rect(0, 0, 800, 600)),
-                screen_full("out-b", rect(800, 0, 800, 600)),
-            ],
-            vec![
-                fact("win-keep", "out-a", 0),
-                stray.clone(),
-                fact("win-home", "out-b", 800),
-                fact("win-new", "out-b", 900),
-                sticky.clone(),
-            ],
-            "",
-            None,
-            None,
-        ),
+    let mut disconnected = report(
+        2,
+        2,
+        vec![
+            screen_full("out-a", rect(0, 0, 800, 600)),
+            screen_full("out-b", rect(800, 0, 800, 600)),
+        ],
+        vec![
+            fact("win-keep", "out-a", 0),
+            stray.clone(),
+            fact("win-home", "out-b", 800),
+            fact("win-new", "out-b", 900),
+            sticky.clone(),
+        ],
+        "",
+        None,
+        None,
     );
+    disconnected.cursor = Some((900, 200));
+    let displaced = accepted(&mut engine, &disconnected);
     let unit_rows: Vec<_> = displaced
         .workspaces
         .iter()

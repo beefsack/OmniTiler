@@ -1679,6 +1679,7 @@ impl WorldTransaction<'_> {
                         held: false,
                     },
                     policy: false,
+                    fresh_placement: false,
                     command_seq: None,
                     source_output: retained.home.output.clone(),
                     source_workspace: retained.home.workspace.0.clone(),

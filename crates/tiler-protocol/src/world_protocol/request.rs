@@ -206,11 +206,24 @@ pub(crate) fn decode_command(value: &serde_json::Value) -> Result<WorldCommand> 
             })
         }
         "toggle-workspace-tiling" => {
-            check_keys(map, &["op", "out", "ws"])?;
-            Ok(WorldCommand::ToggleWorkspaceTiling {
-                output: OutputId(req_id(map, "out")?),
-                workspace: WorkspaceId(req_id(map, "ws")?),
-            })
+            // `out` and `ws` travel together or not at all: both absent
+            // is the implicit active-workspace arm, both present the
+            // explicit arm. Mixed presence and null legs refuse
+            // (nulls fail the id readers on the explicit arm).
+            match (map.contains_key("out"), map.contains_key("ws")) {
+                (true, true) => {
+                    check_keys(map, &["op", "out", "ws"])?;
+                    Ok(WorldCommand::ToggleWorkspaceTiling {
+                        output: OutputId(req_id(map, "out")?),
+                        workspace: WorkspaceId(req_id(map, "ws")?),
+                    })
+                }
+                (false, false) => {
+                    check_keys(map, &["op"])?;
+                    Ok(WorldCommand::ToggleActiveWorkspaceTiling)
+                }
+                _ => Err(malformed()),
+            }
         }
         "toggle-maximize" => {
             check_keys(map, &["op", "win"])?;

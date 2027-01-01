@@ -56,6 +56,13 @@ export function cmdSendNumbered(win: string, source: SendSource, index: number, 
 export function cmdToggleWorkspaceTiling(out: string, ws: string): WorldCommand {
     return { op: "toggle-workspace-tiling", out, ws };
 }
+// Implicit active-arm toggle: neither leg rides the wire; the core
+// resolves the active output and its genuinely shown workspace at
+// execution time. Only for adapters that positively know no window
+// is focused (see the GNOME shortcut lane).
+export function cmdToggleActiveWorkspaceTiling(): WorldCommand {
+    return { op: "toggle-workspace-tiling" };
+}
 export function cmdToggleMaximize(win: string): WorldCommand {
     return { op: "toggle-maximize", win };
 }

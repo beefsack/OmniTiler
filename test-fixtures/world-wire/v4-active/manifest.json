@@ -361,6 +361,18 @@
       }
     },
     {
+      "id": "report-command-toggle-active-workspace-tiling",
+      "file": "messages/report-command-toggle-active-workspace-tiling.json",
+      "family": "WorldReport",
+      "direction": "adapter-to-core",
+      "expectation": "valid-wire",
+      "json": true,
+      "canonical": true,
+      "context": {
+        "hostOwned": false
+      }
+    },
+    {
       "id": "report-command-migrate-workspace",
       "file": "messages/report-command-migrate-workspace.json",
       "family": "WorldReport",
@@ -7830,6 +7842,10 @@
         {
           "fixture": "report-command-toggle-workspace-tiling",
           "pointer": "/command"
+        },
+        {
+          "fixture": "report-command-toggle-active-workspace-tiling",
+          "pointer": "/command"
         }
       ],
       "migrate-workspace": [
@@ -9384,6 +9400,11 @@
         "toggle-workspace-tiling": [
           {
             "fixture": "report-command-toggle-workspace-tiling",
+            "pointer": "/command/op",
+            "value": "toggle-workspace-tiling"
+          },
+          {
+            "fixture": "report-command-toggle-active-workspace-tiling",
             "pointer": "/command/op",
             "value": "toggle-workspace-tiling"
           }

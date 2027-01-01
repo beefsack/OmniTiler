@@ -186,6 +186,23 @@ impl WorldTransaction<'_> {
             };
             match &retained.target.kind {
                 TransferKind::Window(window) => {
+                    let lost_fresh_target = retained.fresh_placement
+                        && !crate::world_engine::RawRouting::from_staged(&self.world.staged)
+                            .output_present(&retained.target.target_output);
+                    if lost_fresh_target
+                        || (retained.fresh_placement
+                            && self.scratch.fresh_state_windows.contains(window))
+                    {
+                        let home = if lost_fresh_target {
+                            self.fresh_physical_home(window)
+                        } else {
+                            self.staged_homing(window)
+                        };
+                        if let Some(home) = home {
+                            self.commit_send_member(window, &home);
+                        }
+                        continue;
+                    }
                     let homing = self.staged_homing(window);
                     let closed = self.world.staged.closes.contains(window);
                     let source_key = DomainKey {
@@ -386,11 +403,31 @@ impl WorldTransaction<'_> {
                                     workspace: crate::directional::WorkspaceId(ws.clone()),
                                 })
                             });
+                            let fresh_source =
+                                retained.fresh_placement
+                                    && raw_refused
+                                    && call_output == retained.source_output
+                                    && call_workspace == retained.source_workspace
+                                    && self.world.staged.facts.get(window).is_some_and(|fact| {
+                                        fact.output.as_ref() == Some(&call_output)
+                                    });
                             if fact_ok
-                                && ((pre_key.is_some() && pre_key.as_ref() == homing.as_ref())
+                                && (fresh_source
+                                    || (pre_key.is_some() && pre_key.as_ref() == homing.as_ref())
                                     || (no_call_home.is_some()
                                         && homing.as_ref() == Some(&source_key)))
                             {
+                                if fresh_source {
+                                    let home =
+                                        if self.known_workspace(&call_output, &call_workspace) {
+                                            Some(source_key)
+                                        } else {
+                                            homing
+                                        };
+                                    if let Some(home) = home {
+                                        self.commit_send_member(window, &home);
+                                    }
+                                }
                                 // Settle to observed: the refused preimage
                                 // survived unchanged on readable evidence.
                                 // Deferred until after the sweep: the

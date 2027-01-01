@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::boundary::CoreCommand;
 use crate::contract::{REVISION_EXHAUSTED_KIND, REVISION_EXHAUSTED_MESSAGE};
 use crate::directional::WindowSubject;
-use crate::directional::{Direction, OutputId, WindowId};
+use crate::directional::{Direction, OutputId, WindowId, WorkspaceId};
 use crate::seed::EngineWindow;
 use crate::session::{DomainKey, OutputDomain};
 use crate::workspace_scope::{
@@ -36,6 +36,132 @@ use crate::world_report::{
 };
 
 impl WorldTransaction<'_> {
+    pub(crate) fn retire_fresh_workspace_transfers(
+        &mut self,
+        command: &WorldCommand,
+        migration_source: Option<&(OutputId, String)>,
+        held_scopes: &mut BTreeSet<DomainKey>,
+    ) -> bool {
+        if !self
+            .world
+            .settlement
+            .retained
+            .iter()
+            .any(|flight| flight.fresh_placement)
+        {
+            return true;
+        }
+        let (first, second) = match command {
+            WorldCommand::MigrateWorkspace {
+                source_output,
+                workspace,
+                ..
+            } => ((source_output.clone(), workspace.0.clone()), None),
+            WorldCommand::MigrateDirectional { .. } => {
+                let Some(source) = migration_source else {
+                    return true;
+                };
+                (source.clone(), None)
+            }
+            WorldCommand::SelectWorkspace { output, workspace }
+                if self.connection.workspace_mode_setting()
+                    == crate::workspace_scope::WorkspaceMode::GlobalUnique =>
+            {
+                let current = self
+                    .world
+                    .staged
+                    .screens
+                    .iter()
+                    .filter_map(|screen| {
+                        self.logical_command_view(&screen.output)
+                            .map(|view| (screen.output.0.clone(), view))
+                    })
+                    .collect();
+                let Some(plan) =
+                    crate::workspace_scope::plan_global_swap(&current, &output.0, &workspace.0)
+                else {
+                    return true;
+                };
+                (
+                    (OutputId(plan.active_output), plan.active_current),
+                    Some((OutputId(plan.other_output), plan.target)),
+                )
+            }
+            _ => return true,
+        };
+        let overlaps = |output: &OutputId, workspace: &str| {
+            (&first.0 == output && first.1 == workspace)
+                || second
+                    .as_ref()
+                    .is_some_and(|(out, ws)| out == output && ws == workspace)
+        };
+        let mut retire = BTreeMap::new();
+        for flight in &self.world.settlement.retained {
+            let TransferKind::Window(window) = &flight.target.kind else {
+                continue;
+            };
+            if !flight.fresh_placement
+                || !(overlaps(&flight.source_output, &flight.source_workspace)
+                    || overlaps(
+                        &flight.target.target_output,
+                        &flight.target.target_workspace,
+                    ))
+            {
+                continue;
+            }
+            if !self.world.staged.observation.inventory_complete
+                || self.is_held_window(window)
+                || self.derived_for(window).hold
+            {
+                return false;
+            }
+            let Some(home) = self.fresh_physical_home(window) else {
+                return false;
+            };
+            if self.screen_complete(&home.output) != Some(true) {
+                return false;
+            }
+            let prior = DomainKey {
+                output: flight.target.target_output.clone(),
+                workspace: WorkspaceId(flight.target.target_workspace.clone()),
+            };
+            retire.insert(window.clone(), (prior, home));
+        }
+        if retire.is_empty() {
+            return true;
+        }
+        self.world.settlement.retained.retain(|flight| {
+            !flight.fresh_placement
+                || !matches!(&flight.target.kind, TransferKind::Window(window) if retire.contains_key(window))
+        });
+        let mut changed = BTreeMap::<DomainKey, Vec<WindowId>>::new();
+        for (window, (prior, home)) in retire {
+            self.commit_send_member(&window, &home);
+            if prior != home {
+                changed.entry(home).or_default();
+                changed.entry(prior).or_default().push(window);
+            }
+        }
+        self.build_staged_domains();
+        for mut domain in self
+            .world
+            .staged
+            .domains
+            .iter()
+            .filter(|domain| domain.readable && changed.contains_key(&domain.key))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            if !self.world.floating_scopes.contains(&domain.key) {
+                domain
+                    .closed
+                    .append(changed.get_mut(&domain.key).expect("affected domain"));
+                self.sweep_domain(&domain, held_scopes);
+            }
+        }
+        true
+    }
+
     /// Execute one fresh command after the sweep. Returns the emitted
     /// one-shot effect, if any. Every accepted command advances the
     /// monotonic command high-watermark; commandless reports never move it.
@@ -115,9 +241,17 @@ impl WorldTransaction<'_> {
             WorldCommand::MoveDirectional { .. }
                 | WorldCommand::Operation(CoreCommand::Move { .. })
         );
+        let fresh_mover = self.world.settlement.retained.iter()
+            .any(|flight| flight.fresh_placement)
+            && crate::world_operations::command_window(command).is_some_and(|window| {
+                self.world.settlement.retained.iter().any(|flight| {
+                    flight.fresh_placement
+                        && matches!(&flight.target.kind, TransferKind::Window(mover) if mover == &window)
+                })
+            });
         let mut owned: Vec<EngineWindow> = Vec::new();
         for domain in &self.world.staged.domains {
-            if directional_move {
+            if directional_move || fresh_mover {
                 owned.extend(self.shielded_windows(&domain.key, &domain.windows));
             } else {
                 owned.extend(domain.windows.iter().cloned());
@@ -134,6 +268,27 @@ impl WorldTransaction<'_> {
         // `effective_operation_focus` puts it into the operation event instead
         // of the lagging capture. Explicit seams never set this; restored
         // after dispatch (and by refusal rollback), so it never leaks.
+        let source_output = match command {
+            WorldCommand::FocusDirectional {
+                window: FocusDirectionalSubject::Window(window),
+                ..
+            } => self
+                .world
+                .staged
+                .homing
+                .get(window)
+                .map(|home| home.output.clone()),
+            WorldCommand::FocusDirectional {
+                window: FocusDirectionalSubject::NoFocus,
+                ..
+            } => self.resolve_action_output(&crate::world_engine::RawRouting::from_staged(
+                &self.world.staged,
+            )),
+            _ => self
+                .execution_subject()
+                .and_then(|window| self.core_homing(&window))
+                .map(|home| home.output),
+        };
         let previous =
             resolved_focus.map(|window| self.world.focus.implicit_event_focus.replace(window));
         let applied = self.dispatch_resolved_command(
@@ -148,6 +303,63 @@ impl WorldTransaction<'_> {
         );
         if let Some(prev) = previous {
             self.world.focus.implicit_event_focus = prev;
+        }
+        if let CommandApplied::Effect(effect) = &applied {
+            let scratch = self.scratch.active_focus_destination.take();
+            let focus = &self.world.focus;
+            let pending = focus.pending_focus.as_ref().and_then(|pending| {
+                Some((pending.window_id()?, pending.active_destination.as_ref()?))
+            });
+            let arrival = focus
+                .pending_active_candidate
+                .as_ref()
+                .map(|slot| (&slot.window, &slot.destination));
+            let previous = scratch
+                .as_ref()
+                .map(|(_, window, home)| (window, home))
+                .or(pending)
+                .or(arrival);
+            let transfer = self.world.settlement.retained.iter().find(|retained| {
+                retained.command_seq == Some(command_seq)
+                    && (retained.target.follow || retained.target.kind == TransferKind::Migration)
+            });
+            let destination = if let Some(retained) = transfer {
+                Some(DomainKey {
+                    output: retained.target.target_output.clone(),
+                    workspace: WorkspaceId(retained.target.target_workspace.clone()),
+                })
+            } else {
+                previous
+                    .filter(|(window, _)| **window == effect.target)
+                    .map(|(_, home)| home.clone())
+                    .or_else(|| self.core_homing(&effect.target))
+                    .or_else(|| self.world.staged.homing.get(&effect.target).cloned())
+            };
+            let source = transfer
+                .map(|retained| &retained.source_output)
+                .or(source_output.as_ref());
+            self.scratch.active_focus_destination = destination
+                .filter(|home| {
+                    self.world
+                        .focus
+                        .active_output
+                        .as_ref()
+                        .is_some_and(|active| *active != home.output)
+                        && (source.is_some_and(|source| *source != home.output)
+                            || previous.is_some_and(|(_, previous)| previous.output == home.output))
+                })
+                .map(|home| (command_seq, effect.target.clone(), home));
+            self.world.focus.pending_active_candidate = None;
+        } else if self
+            .scratch
+            .pending_selection
+            .as_ref()
+            .is_some_and(|pending| pending.command_seq == Some(command_seq))
+        {
+            self.world.focus.pending_active_candidate = None;
+            if let Some(pending) = &mut self.world.focus.pending_focus {
+                pending.active_destination = None;
+            }
         }
         applied
     }
@@ -620,6 +832,7 @@ impl WorldTransaction<'_> {
                                     held: false,
                                 },
                                 policy: false,
+                                fresh_placement: false,
                                 command_seq: Some(command_seq),
                                 source_output: src_a.output.clone(),
                                 source_workspace: src_a.workspace.0.clone(),
@@ -660,6 +873,7 @@ impl WorldTransaction<'_> {
                                     held: false,
                                 },
                                 policy: false,
+                                fresh_placement: false,
                                 command_seq: Some(command_seq),
                                 source_output: src_b.output.clone(),
                                 source_workspace: src_b.workspace.0.clone(),
@@ -1002,6 +1216,9 @@ impl WorldTransaction<'_> {
             } => self.set_workspace_tiling(command_seq, output, &workspace.0, *tiled),
             WorldCommand::ToggleWorkspaceTiling { output, workspace } => {
                 self.toggle_workspace_tiling(command_seq, output, &workspace.0)
+            }
+            WorldCommand::ToggleActiveWorkspaceTiling => {
+                self.toggle_active_workspace_tiling(command_seq, held_scopes)
             }
             WorldCommand::MigrateWorkspace {
                 source_output,
@@ -1902,6 +2119,7 @@ impl WorldTransaction<'_> {
                     held: false,
                 },
                 policy: false,
+                fresh_placement: false,
                 command_seq: Some(command_seq),
                 source_output: source_output.clone(),
                 source_workspace: workspace.to_owned(),
@@ -1946,6 +2164,7 @@ impl WorldTransaction<'_> {
                     held: false,
                 },
                 policy: false,
+                fresh_placement: false,
                 command_seq: Some(command_seq),
                 source_output: source_output.clone(),
                 source_workspace: workspace.to_owned(),
@@ -1966,6 +2185,36 @@ impl WorldTransaction<'_> {
                 detached_destination: None,
                 swap: None,
             });
+        }
+        if pending_selection.is_none()
+            && self
+                .world
+                .focus
+                .active_output
+                .as_ref()
+                .is_some_and(|active| active != target_output)
+            && let Some(flight) = self.world.settlement.retained.last()
+            && flight.command_seq == Some(command_seq)
+            && flight.target.kind == TransferKind::Migration
+            && self.world.staged.observation.foreground_known
+            && let Some(window) = flight
+                .members
+                .iter()
+                .find(|member| member.0 == self.world.staged.observation.focused_global)
+        {
+            self.scratch.active_focus_destination = None;
+            if let Some(pending) = &mut self.world.focus.pending_focus {
+                pending.active_destination = None;
+            }
+            self.world.focus.pending_active_candidate =
+                Some(crate::world_focus_state::PendingActiveCandidate {
+                    window: window.clone(),
+                    destination: DomainKey {
+                        output: target_output.clone(),
+                        workspace: WorkspaceId(workspace.to_owned()),
+                    },
+                    command_seq,
+                });
         }
         // Single-owner membership follows the logical id: every
         // member homed at the source rekeys to the target.

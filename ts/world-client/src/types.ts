@@ -32,6 +32,7 @@ export type WorldCommand =
     | { op: "send-numbered"; win: string | { currentFocus: true }; source: SendSource; index: number; follow: boolean }
     | { op: "set-workspace-tiling"; out: string; ws: string; tiled: boolean }
     | { op: "toggle-workspace-tiling"; out: string; ws: string }
+    | { op: "toggle-workspace-tiling" }
     | { op: "toggle-maximize"; win: string | { currentFocus: true } }
     | { op: "toggle-sticky"; win: string | { currentFocus: true } }
     | { op: "toggle-fullscreen"; win: string | { currentFocus: true } }

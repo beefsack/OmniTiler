@@ -29,7 +29,12 @@ use crate::world_selection::PendingSelection;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TransactionScratch {
     pub(crate) pending_forget: Vec<(DomainKey, WindowId)>,
+    pub(crate) fresh_crossings: BTreeMap<WindowId, DomainKey>,
+    pub(crate) fresh_command_windows: std::collections::BTreeSet<WindowId>,
+    pub(crate) fresh_state_windows: std::collections::BTreeSet<WindowId>,
+    pub(crate) placed_births: std::collections::BTreeSet<WindowId>,
     pub(crate) pending_selection: Option<PendingSelection>,
+    pub(crate) active_focus_destination: Option<(u64, WindowId, DomainKey)>,
     /// A workspace click latched its display active this run; the same
     /// run's genuine-focus latch (staged before the click) must not
     /// overwrite it. Per-run scratch: the next report latches genuine

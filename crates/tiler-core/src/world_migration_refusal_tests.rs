@@ -3520,3 +3520,365 @@ fn migrate_directional_ignores_same_report_view_creation() {
         reply.transfers
     );
 }
+
+// ---------------------------------------------------------------------------
+// Host-owned migration settlement and the active-output slot: a settled
+// migration whose known foreground is a member latches the target
+// output directly at settlement (no PendingFocus, no extra candidate
+// slot). Refusal, a non-member foreground, and a newer focus command
+// before settlement must not latch the target.
+// ---------------------------------------------------------------------------
+
+fn host_native_rows() -> Vec<crate::world_report::NativeObservation> {
+    [
+        ("out-a", ["native-a-0", "native-a-1"], "native-a-0"),
+        ("out-b", ["native-b-0", "native-b-1"], "native-b-0"),
+    ]
+    .into_iter()
+    .map(
+        |(output, order, current)| crate::world_report::NativeObservation {
+            output: OutputId(output.to_owned()),
+            native_order: order.into_iter().map(str::to_owned).collect(),
+            current_native: Some(current.to_owned()),
+            occupancy: order
+                .into_iter()
+                .map(|native| crate::world_report::NativeOccupancy {
+                    native: native.to_owned(),
+                    count: None,
+                })
+                .collect(),
+            current_known: true,
+            detached_current: None,
+        },
+    )
+    .collect()
+}
+
+fn host_fact(window: &str, output: &str, x: i32, native: &str) -> WindowFact {
+    WindowFact {
+        native_workspace: crate::world_report::NativeWorkspaceFact::Value(native.to_owned()),
+        ..fact(window, output, x)
+    }
+}
+
+fn host_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    attempts: Vec<MemberAttempt>,
+) -> WorldReportV4 {
+    let mut report = report(
+        seq,
+        seq,
+        windows,
+        focused,
+        command_seq,
+        command,
+        attempts,
+        vec![],
+    );
+    report.native = host_native_rows();
+    report
+}
+
+/// Seeds win-a on out-a's shown desktop (the migration member) and
+/// win-c on out-b, then commits migration of out-a's shown workspace
+/// to out-b (op-11). Returns the engine, the shown logical id, and the
+/// native creation operation the migration desires on out-b. No focus
+/// command has run, so no `PendingFocus` exists.
+fn host_owned_migration_committed() -> (WorldEngine, String, String) {
+    let mut engine = WorldEngine::new_test_host_owned("gen-1", "adapter-1").expect("generation");
+    let windows = || {
+        vec![
+            host_fact("win-a", "out-a", 0, "native-a-0"),
+            host_fact("win-c", "out-b", 800, "native-b-0"),
+        ]
+    };
+    let mut first = host_report(1, windows(), "win-a", None, None, vec![]);
+    first.cursor = Some((10, 10));
+    let first = accepted(&mut engine, &first);
+    let view_a = first
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("view a");
+    accepted(
+        &mut engine,
+        &host_report(2, windows(), "win-a", None, None, vec![]),
+    );
+    let migrated = accepted(
+        &mut engine,
+        &host_report(
+            3,
+            windows(),
+            "win-a",
+            Some(11),
+            Some(WorldCommand::MigrateWorkspace {
+                source_output: OutputId("out-a".to_owned()),
+                target_output: OutputId("out-b".to_owned()),
+                workspace: WorkspaceId(view_a.clone()),
+            }),
+            vec![],
+        ),
+    );
+    assert!(
+        migrated
+            .transfers
+            .iter()
+            .any(|t| t.operation_id == "op-11" && matches!(t.kind, TransferKind::Migration)),
+        "setup: migration flight committed: {:?}",
+        migrated.transfers
+    );
+    let creation_op = migrated
+        .native_creations
+        .iter()
+        .find(|d| d.logical_workspace == view_a && d.target_output.0 == "out-b")
+        .map(|d| d.operation_id.clone())
+        .expect("setup: migrated backing desired on out-b");
+    assert!(
+        engine.world.focus.pending_focus.is_none(),
+        "setup: no PendingFocus before settlement"
+    );
+    (engine, view_a, creation_op)
+}
+
+fn host_refused_attempt(op: &str, window: &str, target_ws: &str) -> MemberAttempt {
+    MemberAttempt {
+        operation_id: op.to_owned(),
+        window: WindowId(window.to_owned()),
+        target_output: OutputId("out-b".to_owned()),
+        target_workspace: target_ws.to_owned(),
+        disposition: FrameSetter::Refused.into(),
+        pre: Some(WorkspaceRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("native-a-0").expect("native id"),
+        }),
+        post: Some(WorkspaceRef::Native {
+            output: OutputId("out-a".to_owned()),
+            workspace: crate::ids::NativeWorkspaceId::parse("native-a-0").expect("native id"),
+        }),
+        attempt_ms: 3,
+    }
+}
+
+const LATE_NATIVE: &str = "late-native-1";
+
+fn host_migration_settled(
+    engine: &mut WorldEngine,
+    view_a: &str,
+    creation_op: &str,
+    arrived: bool,
+    focused: &str,
+) {
+    let settle = if arrived {
+        let mut report = host_report(
+            4,
+            vec![
+                host_fact("win-a", "out-b", 800, LATE_NATIVE),
+                host_fact("win-c", "out-b", 900, "native-b-0"),
+            ],
+            focused,
+            None,
+            None,
+            vec![],
+        );
+        report.native = vec![
+            crate::world_report::NativeObservation {
+                output: OutputId("out-a".to_owned()),
+                native_order: vec!["native-a-1".to_owned()],
+                current_native: Some("native-a-1".to_owned()),
+                occupancy: vec![crate::world_report::NativeOccupancy {
+                    native: "native-a-1".to_owned(),
+                    count: None,
+                }],
+                current_known: true,
+                detached_current: None,
+            },
+            crate::world_report::NativeObservation {
+                output: OutputId("out-b".to_owned()),
+                native_order: vec!["native-b-0".to_owned(), LATE_NATIVE.to_owned()],
+                current_native: Some(LATE_NATIVE.to_owned()),
+                occupancy: vec![
+                    crate::world_report::NativeOccupancy {
+                        native: "native-b-0".to_owned(),
+                        count: None,
+                    },
+                    crate::world_report::NativeOccupancy {
+                        native: LATE_NATIVE.to_owned(),
+                        count: None,
+                    },
+                ],
+                current_known: true,
+                detached_current: None,
+            },
+        ];
+        report.creation_attempts = vec![crate::world_report::NativeCreationAttempt {
+            operation_id: creation_op.to_owned(),
+            logical_workspace: view_a.to_owned(),
+            target_output: OutputId("out-b".to_owned()),
+            setter: FrameSetter::Accepted,
+            order_before: vec!["native-b-0".to_owned()],
+            order_after: vec!["native-b-0".to_owned(), LATE_NATIVE.to_owned()],
+            created_native: Some(LATE_NATIVE.to_owned()),
+            attempt_ms: 5,
+        }];
+        report
+    } else {
+        host_report(
+            4,
+            vec![
+                host_fact("win-a", "out-a", 0, "native-a-0"),
+                host_fact("win-c", "out-b", 800, "native-b-0"),
+            ],
+            focused,
+            None,
+            None,
+            vec![host_refused_attempt("op-11", "win-a", view_a)],
+        )
+    };
+    let reply = accepted(engine, &settle);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|flight| flight.target.operation_id != "op-11"),
+        "setup: migration flight settled: {:?}",
+        reply.transfers
+    );
+}
+
+#[test]
+fn host_owned_migration_confirmed_member_foreground_latches_target() {
+    let (mut engine, view_a, creation_op) = host_owned_migration_committed();
+    host_migration_settled(&mut engine, &view_a, &creation_op, true, "win-a");
+    assert_eq!(
+        engine.world.focus.active_output,
+        Some(OutputId("out-b".to_owned())),
+        "confirmed host-owned migration with member foreground must latch out-b at settlement"
+    );
+    assert!(
+        engine.world.focus.pending_active_candidate.is_none(),
+        "the settled slot latches directly, no additional candidate slot"
+    );
+}
+
+#[test]
+fn host_owned_migration_native_refusal_keeps_source_latch() {
+    let (mut engine, view_a, creation_op) = host_owned_migration_committed();
+    host_migration_settled(&mut engine, &view_a, &creation_op, false, "win-a");
+    assert_ne!(
+        engine.world.focus.active_output,
+        Some(OutputId("out-b".to_owned())),
+        "a refused migration must not latch the target output"
+    );
+}
+
+#[test]
+fn host_owned_migration_foreground_not_member_does_not_latch() {
+    let (mut engine, view_a, creation_op) = host_owned_migration_committed();
+    host_migration_settled(&mut engine, &view_a, &creation_op, true, "win-c");
+    assert_ne!(
+        engine.world.focus.active_output,
+        Some(OutputId("out-b".to_owned())),
+        "known foreground outside the migration members must not latch the target"
+    );
+}
+
+#[test]
+fn host_owned_migration_newer_focus_command_before_settlement_wins() {
+    let (mut engine, view_a, creation_op) = host_owned_migration_committed();
+    // A newer explicit focus command lands before the migration
+    // settles: settlement must not latch the target over it.
+    accepted(
+        &mut engine,
+        &host_report(
+            4,
+            vec![
+                host_fact("win-a", "out-a", 0, "native-a-0"),
+                host_fact("win-c", "out-b", 800, "native-b-0"),
+            ],
+            "win-a",
+            Some(12),
+            Some(WorldCommand::Focus {
+                window: crate::directional::WindowSubject::Window(WindowId("win-c".to_owned())),
+            }),
+            vec![],
+        ),
+    );
+    assert!(
+        engine.world.focus.pending_focus.is_some(),
+        "setup: the newer focus command left a pending focus before settlement"
+    );
+    let mut settle = host_report(
+        5,
+        vec![
+            host_fact("win-a", "out-b", 800, LATE_NATIVE),
+            host_fact("win-c", "out-b", 900, "native-b-0"),
+        ],
+        "win-a",
+        None,
+        None,
+        vec![],
+    );
+    settle.native = vec![
+        crate::world_report::NativeObservation {
+            output: OutputId("out-a".to_owned()),
+            native_order: vec!["native-a-1".to_owned()],
+            current_native: Some("native-a-1".to_owned()),
+            occupancy: vec![crate::world_report::NativeOccupancy {
+                native: "native-a-1".to_owned(),
+                count: None,
+            }],
+            current_known: true,
+            detached_current: None,
+        },
+        crate::world_report::NativeObservation {
+            output: OutputId("out-b".to_owned()),
+            native_order: vec!["native-b-0".to_owned(), LATE_NATIVE.to_owned()],
+            current_native: Some(LATE_NATIVE.to_owned()),
+            occupancy: vec![
+                crate::world_report::NativeOccupancy {
+                    native: "native-b-0".to_owned(),
+                    count: None,
+                },
+                crate::world_report::NativeOccupancy {
+                    native: LATE_NATIVE.to_owned(),
+                    count: None,
+                },
+            ],
+            current_known: true,
+            detached_current: None,
+        },
+    ];
+    settle.creation_attempts = vec![crate::world_report::NativeCreationAttempt {
+        operation_id: creation_op.clone(),
+        logical_workspace: view_a.clone(),
+        target_output: OutputId("out-b".to_owned()),
+        setter: FrameSetter::Accepted,
+        order_before: vec!["native-b-0".to_owned()],
+        order_after: vec!["native-b-0".to_owned(), LATE_NATIVE.to_owned()],
+        created_native: Some(LATE_NATIVE.to_owned()),
+        attempt_ms: 5,
+    }];
+    let reply = accepted(&mut engine, &settle);
+    assert!(
+        engine
+            .world
+            .settlement
+            .retained
+            .iter()
+            .all(|flight| flight.target.operation_id != "op-11"),
+        "setup: migration flight settled despite the newer focus command: {:?}",
+        reply.transfers
+    );
+    assert_ne!(
+        engine.world.focus.active_output,
+        Some(OutputId("out-b".to_owned())),
+        "a newer focus command before settlement must win over the migration latch"
+    );
+}

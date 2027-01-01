@@ -411,6 +411,7 @@ pub fn valid_command(command: &WorldCommand) -> bool {
         | WorldCommand::ToggleWorkspaceTiling { output, workspace } => {
             is_opaque_id(&output.0) && is_opaque_id(&workspace.0)
         }
+        WorldCommand::ToggleActiveWorkspaceTiling => true,
         WorldCommand::MigrateWorkspace {
             source_output,
             target_output,

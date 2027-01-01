@@ -4394,6 +4394,7 @@ fn perpendicular_descent_closed_mru_falls_through_to_next_candidate() {
         "win-c",
     );
     two_out.screens = vec![screen("out-a", 0), screen("out-b", -800)];
+    two_out.cursor = Some((-700, 200));
     let _ = run_batched(&mut eng, &two_out, &[]);
     seq += 1;
     let mut send_rep = observe(
@@ -4549,6 +4550,7 @@ fn perpendicular_descent_leaves_move_and_send_unchanged() {
         four.push(fact("win-d", "out-b", 800));
         let mut rep = observe(seq + 1, four.clone(), "win-c");
         rep.screens = vec![screen("out-a", 0), screen("out-b", 800)];
+        rep.cursor = Some((900, 200));
         let _ = run_batched(&mut eng, &rep, &[]);
         seq += 1;
         for fg in order {

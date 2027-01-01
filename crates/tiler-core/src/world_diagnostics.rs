@@ -238,7 +238,9 @@ fn diag_command_op(command: &WorldCommand) -> &'static str {
         WorldCommand::SendRelative { .. } => "send-relative",
         WorldCommand::SendNumbered { .. } => "send-numbered",
         WorldCommand::SetWorkspaceTiling { .. } => "set-workspace-tiling",
-        WorldCommand::ToggleWorkspaceTiling { .. } => "toggle-workspace-tiling",
+        WorldCommand::ToggleWorkspaceTiling { .. } | WorldCommand::ToggleActiveWorkspaceTiling => {
+            "toggle-workspace-tiling"
+        }
         WorldCommand::MigrateWorkspace { .. } => "migrate-workspace",
         WorldCommand::FocusDirectional { .. } => "focus-directional",
         WorldCommand::MoveDirectional { .. } => "move-directional",
@@ -255,7 +257,7 @@ fn diag_command_op(command: &WorldCommand) -> &'static str {
 
 /// Window subject of a per-command refusal diagnostic, when the command
 /// names one. Execution-time-focus and no-focus subjects return `None`.
-fn diag_command_subject(command: &WorldCommand) -> Option<&str> {
+pub(crate) fn diag_command_subject(command: &WorldCommand) -> Option<&str> {
     use crate::boundary::CoreCommand;
     use crate::directional::WindowSubject;
     use crate::world_report::FocusDirectionalSubject;

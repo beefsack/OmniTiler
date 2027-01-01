@@ -1433,7 +1433,7 @@ the outer v4 capture envelope:
 | `send-relative` | `win`: WindowId or current-focus object; `source`: SendSource; `delta`: -1 or 1; `follow`: bool | no | Core resolves retained source. |
 | `send-numbered` | `win`: WindowId or current-focus object; `source`: SendSource; `index`: integer 0..9; `follow`: bool | no | 0 retains trailing-send meaning. |
 | `set-workspace-tiling` | `out`: OutputId; `ws`: WorkspaceId; `tiled`: bool | no | Explicit requested state. |
-| `toggle-workspace-tiling` | `out`: OutputId; `ws`: WorkspaceId | no | Toggle retained core state. |
+| `toggle-workspace-tiling` | `out`: OutputId; `ws`: WorkspaceId | both or neither | Toggle retained core state. `out` and `ws` are given together or both left out. When both are left out, core uses the active output and the workspace it's showing. Giving only one is refused. |
 | `migrate-workspace` | `from,to`: OutputId; `ws`: WorkspaceId | no | Distinct outputs, stable logical id. |
 | `focus-directional` | `win`: WindowId or current-focus object; `direction`: Direction | win may be empty, never null/missing | Empty means genuinely no focused subject; object selects core focus. |
 | `move-directional` | `win`: WindowId or current-focus object; `direction`: Direction; `sameAxis`: SameAxisMove | no | Shared core route including macOS. |

@@ -7582,6 +7582,7 @@ fn live_view_ambiguity_guard_separates_published_from_unresolved() {
                 held: false,
             },
             policy: false,
+            fresh_placement: false,
             command_seq: Some(11),
             source_output: OutputId("out-a".to_owned()),
             source_workspace: String::new(),

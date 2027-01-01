@@ -367,6 +367,24 @@ impl WorldTransaction<'_> {
         self.ingest_staged_intent(&observation);
         self.stage_captured_v4(effective, observation);
         self.world.staged.revision = issuing_revision;
+        let observed_focus = &self.world.staged.observation.focused_global;
+        for command in report
+            .command
+            .iter()
+            .filter(|_| !consumed)
+            .chain(queued.iter().map(|entry| &entry.command))
+        {
+            if let Some(window) = crate::world_operations::command_window(command).or_else(|| {
+                command
+                    .is_current_focus()
+                    .then(|| WindowId(observed_focus.clone()))
+            }) {
+                if crate::world_operations::fresh_state_command(command) {
+                    self.scratch.fresh_state_windows.insert(window.clone());
+                }
+                self.scratch.fresh_command_windows.insert(window);
+            }
+        }
         self.settle_shared_roster(roster_feedback);
         self.world.focus.prev_cursor = self.world.focus.last_cursor;
         self.world.focus.last_cursor = self.world.staged.observation.cursor;
@@ -386,6 +404,7 @@ impl WorldTransaction<'_> {
         self.world
             .layout
             .set_fresh_cursor(self.world.staged.observation.cursor);
+        self.sample_active_output();
         // Freeze the MRU survivor of close or minimise before convergence
         // ingests the host fallback.
         self.freeze_departure_focus(report, issuing_revision, predecessor, prior_focus);
@@ -421,6 +440,8 @@ impl WorldTransaction<'_> {
                     .is_some_and(|mode| *mode == TilingMode::Floating)
             })
             .collect();
+        self.settle_active_output_candidate(prior_focused.as_ref());
+        self.place_fresh_crossings();
         self.converge_logical_post();
         self.retain_live_topology();
         let mut known_before: BTreeMap<DomainKey, BTreeSet<String>> = BTreeMap::new();
@@ -846,12 +867,6 @@ impl WorldTransaction<'_> {
                 first = false;
                 continue;
             }
-            // Observation-only pre-command image per command: a refusal
-            // restores exactly the post-previous-command image, so earlier
-            // batch effects stay published while this command's partial
-            // mutation never survives.
-            let precommand = self.world.clone();
-            let precommand_scratch = self.scratch.clone();
             // The first batch command reuses the contracted pre-observation
             // freeze above; every later subject re-freezes from staged
             // post-previous-command state.
@@ -862,11 +877,32 @@ impl WorldTransaction<'_> {
                 self.freeze_command_sources(Some(command), &routing)
             };
             first = false;
+            if !self.retire_fresh_workspace_transfers(
+                command,
+                migration_source.as_ref(),
+                &mut held_scopes,
+            ) {
+                self.note_command(command_seq);
+                dispositions.push(BatchDisposition {
+                    seq: command_seq,
+                    disposition: CommandDisposition::Refused(CommandRejectKind::MigrationRefused),
+                });
+                continue;
+            }
+            // A refusal restores the command's preimage, after any automatic
+            // placement it superseded has been retired.
+            let precommand = self.world.clone();
+            let precommand_scratch = self.scratch.clone();
             let was_floating = self.world.floating_scopes.clone();
             // Resolve the execution-time subject once per command before
             // execution: both bookkeeping and dispatch share the single
             // resolved command (explicit commands borrow without cloning).
             let (resolved_focus, mut dispatched) = self.resolve_command_subject(command);
+            if !self.world.workspace.hidden_fresh_homes.is_empty()
+                && let Some(window) = crate::world_operations::command_window(&dispatched)
+            {
+                self.world.workspace.hidden_fresh_homes.remove(&window);
+            }
             // Execution-time float placement: a rectangle-less toggle adopts
             // the subject's current observed frame (implicit subjects are
             // already resolved to their explicit window, so one lookup covers

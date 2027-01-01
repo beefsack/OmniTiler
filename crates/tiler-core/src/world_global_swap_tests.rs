@@ -179,6 +179,25 @@ fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) -> crate::world_re
     }
 }
 
+fn seed_swap_residents(
+    engine: &mut WorldEngine,
+    windows: &[WindowFact],
+) -> crate::world_report::WorldReplyV4 {
+    accepted(
+        engine,
+        &report(
+            1,
+            1,
+            two_screens(),
+            windows.to_vec(),
+            vec![],
+            "",
+            None,
+            None,
+        ),
+    )
+}
+
 fn global_unique_engine() -> WorldEngine {
     WorldEngine::new_test_bound_with_initial_settings(
         "gen-1",
@@ -220,14 +239,6 @@ fn window_row<'a>(
 #[test]
 fn global_unique_swap_preserves_nonempty_units() {
     let mut engine = global_unique_engine();
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
-    let view_a = view_of(&first, "out-a").expect("view a");
-    let view_b = view_of(&first, "out-b").expect("view b");
-    assert_ne!(view_a, view_b);
-
     // Three tiled per side (unequal shares via nesting) plus float,
     // fullscreen, and minimized members. Remembered focus per side via
     // sequential global focus.
@@ -245,6 +256,10 @@ fn global_unique_swap_preserves_nonempty_units() {
         fullscreen_fact("win-bs", "out-b", 1200),
         minimized_fact("win-bm", "out-b"),
     ];
+    let first = seed_swap_residents(&mut engine, &windows);
+    let view_a = view_of(&first, "out-a").expect("view a");
+    let view_b = view_of(&first, "out-b").expect("view b");
+    assert_ne!(view_a, view_b);
     accepted(
         &mut engine,
         &report(
@@ -521,13 +536,6 @@ fn sticky_float(window: &str, output: &str, x: i32) -> WindowFact {
 #[test]
 fn global_unique_swap_keeps_sticky_on_physical_source() {
     let mut engine = global_unique_engine();
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
-    let view_a = view_of(&first, "out-a").expect("view a");
-    let view_b = view_of(&first, "out-b").expect("view b");
-    assert_ne!(view_a, view_b);
     // Tiled pairs plus one sticky float per output.
     let windows = vec![
         fact("win-a1", "out-a", 0),
@@ -537,6 +545,10 @@ fn global_unique_swap_keeps_sticky_on_physical_source() {
         fact("win-b2", "out-b", 900),
         sticky_float("win-bs", "out-b", 1100),
     ];
+    let first = seed_swap_residents(&mut engine, &windows);
+    let view_a = view_of(&first, "out-a").expect("view a");
+    let view_b = view_of(&first, "out-b").expect("view b");
+    assert_ne!(view_a, view_b);
     accepted(
         &mut engine,
         &report(2, 2, two_screens(), windows.clone(), vec![], "", None, None),
@@ -1242,19 +1254,16 @@ fn global_unique_swap_occupied_current_emits_destination_remembered_focus() {
     // lands on the occupied target, so the reply carries one explicit
     // focus effect to that destination's remembered leaf.
     let mut engine = global_unique_engine();
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
-    let view_a = view_of(&first, "out-a").expect("view a");
-    let view_b = view_of(&first, "out-b").expect("view b");
-    assert_ne!(view_a, view_b);
     let windows = vec![
         fact("win-a1", "out-a", 0),
         fact("win-a2", "out-a", 100),
         fact("win-b1", "out-b", 800),
         fact("win-b2", "out-b", 900),
     ];
+    let first = seed_swap_residents(&mut engine, &windows);
+    let view_a = view_of(&first, "out-a").expect("view a");
+    let view_b = view_of(&first, "out-b").expect("view b");
+    assert_ne!(view_a, view_b);
     accepted(
         &mut engine,
         &report(2, 2, two_screens(), windows.clone(), vec![], "", None, None),
@@ -1331,14 +1340,11 @@ fn global_unique_swap_empty_current_emits_destination_remembered_focus() {
     // pre-command shape, absent echoes. The requested output lands on the
     // occupied target, so its remembered leaf focuses.
     let mut engine = global_unique_engine();
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let windows = vec![fact("win-b1", "out-b", 800), fact("win-b2", "out-b", 900)];
+    let first = seed_swap_residents(&mut engine, &windows);
     let view_a = view_of(&first, "out-a").expect("view a");
     let view_b = view_of(&first, "out-b").expect("view b");
     assert_ne!(view_a, view_b);
-    let windows = vec![fact("win-b1", "out-b", 800), fact("win-b2", "out-b", 900)];
     accepted(
         &mut engine,
         &report(2, 2, two_screens(), windows.clone(), vec![], "", None, None),
@@ -1453,20 +1459,16 @@ fn global_unique_swap_minimized_incoming_and_outgoing_rows_stay_unique() {
     // stays genuinely Minimized at A/ws-2, and A1/A2 move to controlled B/ws-1
     // with allocations, with exactly one row per window.
     let mut engine = global_unique_engine();
-    let base = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
-    let view_a = view_of(&base, "out-a").expect("out-a view");
-    let view_b = view_of(&base, "out-b").expect("out-b view");
-    assert_ne!(view_a, view_b);
-
     let windows = vec![
         fact("win-a1", "out-a", 0),
         fact("win-a2", "out-a", 400),
         minimized_fact("win-b1", "out-b"),
         fact("win-b2", "out-b", 800),
     ];
+    let base = seed_swap_residents(&mut engine, &windows);
+    let view_a = view_of(&base, "out-a").expect("out-a view");
+    let view_b = view_of(&base, "out-b").expect("out-b view");
+    assert_ne!(view_a, view_b);
     accepted(
         &mut engine,
         &report(
@@ -1569,18 +1571,15 @@ fn global_unique_swap_minimized_incoming_and_outgoing_rows_stay_unique() {
     // out-b (b1, b2 tiled): A1 stays genuinely Minimized at B/ws-1, A2
     // stays Controlled at B/ws-1 with allocation, B1/B2 move to A/ws-2.
     let mut out_engine = global_unique_engine();
-    let out_base = accepted(
-        &mut out_engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
-    let ov_a = view_of(&out_base, "out-a").expect("out-a view");
-    let ov_b = view_of(&out_base, "out-b").expect("out-b view");
     let out_windows = vec![
         minimized_fact("win-a1", "out-a"),
         fact("win-a2", "out-a", 0),
         fact("win-b1", "out-b", 800),
         fact("win-b2", "out-b", 1200),
     ];
+    let out_base = seed_swap_residents(&mut out_engine, &out_windows);
+    let ov_a = view_of(&out_base, "out-a").expect("out-a view");
+    let ov_b = view_of(&out_base, "out-b").expect("out-b view");
     accepted(
         &mut out_engine,
         &report(
@@ -1700,14 +1699,6 @@ fn composed_global_engine() -> WorldEngine {
 #[test]
 fn composed_sticky_global_unique_swap_keeps_only_intent_sticky_windows() {
     let mut engine = composed_global_engine();
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
-    let view_a = view_of(&first, "out-a").expect("view a");
-    let view_b = view_of(&first, "out-b").expect("view b");
-    assert_ne!(view_a, view_b);
-
     let sticky = WindowId("win-sticky".to_owned());
     let plain = WindowId("win-plain".to_owned());
     let windows = vec![
@@ -1722,6 +1713,10 @@ fn composed_sticky_global_unique_swap_keeps_only_intent_sticky_windows() {
         .intent
         .restored_sticky
         .insert(sticky.clone(), false);
+    let first = seed_swap_residents(&mut engine, &windows);
+    let view_a = view_of(&first, "out-a").expect("view a");
+    let view_b = view_of(&first, "out-b").expect("view b");
+    assert_ne!(view_a, view_b);
     accepted(
         &mut engine,
         &report(2, 2, two_screens(), windows.clone(), vec![], "", None, None),
@@ -1921,10 +1916,7 @@ fn ring_ids_of(reply: &crate::world_report::WorldReplyV4, output: &str) -> Vec<S
 fn swap_history_scene() -> (WorldEngine, Vec<String>, Vec<String>, Vec<WindowFact>) {
     let mut engine = global_unique_engine();
     let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let first = seed_swap_residents(&mut engine, &windows);
     let settled = accepted(
         &mut engine,
         &report(
@@ -3241,7 +3233,16 @@ fn global_unique_swap_overlap_three_way_then_first_refusal() {
     ];
     accepted(
         &mut engine,
-        &report(1, 1, three_screens(), vec![], vec![], "", None, None),
+        &report(
+            1,
+            1,
+            three_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            None,
+            None,
+        ),
     );
     let settled = accepted(
         &mut engine,
@@ -3410,7 +3411,16 @@ fn global_unique_swap_overlap_disjoint_four_way_first_refusal_restores() {
     ];
     accepted(
         &mut engine,
-        &report(1, 1, four_screens(), vec![], vec![], "", None, None),
+        &report(
+            1,
+            1,
+            four_screens(),
+            windows.clone(),
+            vec![],
+            "",
+            None,
+            None,
+        ),
     );
     let settled = accepted(
         &mut engine,
@@ -4157,10 +4167,7 @@ fn global_unique_swap_partial_refusal_focus_follows_only_when_peer_stays_shown()
     for refuse_a in [true, false] {
         let mut engine = global_unique_engine();
         let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-        let first = accepted(
-            &mut engine,
-            &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-        );
+        let first = seed_swap_residents(&mut engine, &windows);
         let home_a = view_of(&first, "out-a").expect("home a");
         let home_b = view_of(&first, "out-b").expect("home b");
         accepted(
@@ -4254,10 +4261,7 @@ fn global_unique_swap_partial_refusal_focus_follows_only_when_peer_stays_shown()
     // and republish; the arrival-equality lane cannot fire yet.
     let mut engine = global_unique_engine();
     let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let first = seed_swap_residents(&mut engine, &windows);
     let home_a = view_of(&first, "out-a").expect("home a");
     let home_b = view_of(&first, "out-b").expect("home b");
     accepted(
@@ -5803,10 +5807,7 @@ fn global_unique_swap_leg_refuses_first_peer_stays_shown_host_owned() {
 fn global_unique_swap_leg_refuses_first_peer_stays_shown() {
     let mut engine = global_unique_engine();
     let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let first = seed_swap_residents(&mut engine, &windows);
     let home_a = view_of(&first, "out-a").expect("home a");
     let home_b = view_of(&first, "out-b").expect("home b");
     accepted(
@@ -5893,10 +5894,7 @@ fn global_unique_swap_leg_refuses_first_peer_stays_shown() {
 fn global_unique_swap_newcomer_on_swapped_in_desktop_then_both_legs_refuse() {
     let mut engine = global_unique_engine();
     let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let first = seed_swap_residents(&mut engine, &windows);
     let home_a = view_of(&first, "out-a").expect("home a");
     let home_b = view_of(&first, "out-b").expect("home b");
     accepted(
@@ -6175,10 +6173,7 @@ fn swap_refusal_newcomer_on_bound_target_desk_host_owned_restores() {
 fn swap_refusal_after_disconnect_return_restores() {
     let mut engine = global_unique_engine();
     let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let first = seed_swap_residents(&mut engine, &windows);
     let home_a = view_of(&first, "out-a").expect("home a");
     let home_b = view_of(&first, "out-b").expect("home b");
     accepted(
@@ -6391,10 +6386,7 @@ fn global_unique_swap_separate_refusals_b_first_restores() {
 fn global_unique_swap_separate_refusals_genuine_newer_selection_survives() {
     let mut engine = global_unique_engine();
     let windows = vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)];
-    let first = accepted(
-        &mut engine,
-        &report(1, 1, two_screens(), vec![], vec![], "", None, None),
-    );
+    let first = seed_swap_residents(&mut engine, &windows);
     let (home_a, home_b) = (
         view_of(&first, "out-a").unwrap(),
         view_of(&first, "out-b").unwrap(),

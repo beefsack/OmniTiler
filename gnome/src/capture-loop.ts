@@ -12,7 +12,7 @@ import GLib from "gi://GLib";
 import { cancelOwnedFocusDeadline, finishOwnedFocusApply, noteOwnedFocusLateReadiness, ownedFocusDeadlineDisposition, ownedFocusMemberWaiting, retireOwnedFocusDeadline } from "./owned-focus-deadline";
 import type { BackendLike, DisplayLike, WindowLike, WorkspaceLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
-import { MAX_INLINE_COMMANDS, cmdToggleWorkspaceTiling, compareU64, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
+import { MAX_INLINE_COMMANDS, cmdToggleActiveWorkspaceTiling, cmdToggleWorkspaceTiling, compareU64, type WorldCommand, type WorldCreationAttempt, type WorldInlineCommandEntry, type WorldReply } from "../../ts/world-client/src/index";
 import { resolveSettingsAppInfo } from "../settings-launcher.js";
 import type { AppMenuHostState } from "./app-menu";
 import { buildReport, primaryOutputId, type BuildReportExtras, type RetainedAttempts } from "./report";
@@ -836,33 +836,26 @@ export function submitPagerWorkspaceSelection(state: RuntimeState, entry: PagerW
     }
 }
 
-// Press-time target for toggle-workspace-tiling: the focused
-// window's live membership when a window has focus, otherwise the
-// active-workspace view on the primary output (the empty-workspace
-// case). Both native reads are roster-proved by the apply host;
-// the returned scope is always the core logical id joined through
-// the accepted-reply binding snapshot, never a native id. In
-// owned mode the rows carry no native bind, so the output keeps
-// the same derivation (focused window's output, else proved
-// primary) but the scope is that output's accepted core logical
-// view, proved against the same publication's live row census -
-// the native workspace id never names the scope there. Any
-// unproved fact - dead generation, unaccepted settings,
-// unreadable focus, or an unbound native - fails closed. The
-// binder pause lane gates the shortcut caller only (its chords
-// are unbound while paused anyway); the app-menu caller passes
-// forMenu and rides on bound/accepted/bindings proof alone, so
-// a broker-only pause never deadens the mounted menu surface.
+// The app menu uses bound, accepted settings and bindings even during
+// a broker-only shortcut pause.
+function toggleWorkspaceTilingGatesOk(state: RuntimeState, forMenu: boolean): boolean {
+    return !(state.disposed
+        || state.workspaceBindingsGeneration !== state.settingsGeneration
+        || state.settingsAcceptedGeneration !== state.settingsGeneration
+        || state.client === null || !state.client.bound
+        || (!forMenu && state.shortcutBinder?.isPaused === true));
+}
+
+// Explicit target: the focused window's live membership, or the proved
+// primary view for the app menu when nothing is focused. Join the native
+// read to the accepted core binding, or use that output's accepted logical
+// view in owned mode. The unfocused shortcut instead lets core resolve it.
 export function resolveToggleWorkspaceTilingTarget(
     state: RuntimeState,
     opts?: { readonly forMenu?: boolean },
 ): { readonly out: string; readonly scope: string } | null {
     try {
-        if (state.disposed
-            || state.workspaceBindingsGeneration !== state.settingsGeneration
-            || state.settingsAcceptedGeneration !== state.settingsGeneration
-            || state.client === null || !state.client.bound
-            || (opts?.forMenu !== true && state.shortcutBinder?.isPaused === true)) {
+        if (!toggleWorkspaceTilingGatesOk(state, opts?.forMenu === true)) {
             return null;
         }
         const logicalOf = (out: string, native: string): string | null => {
@@ -910,6 +903,38 @@ export function resolveToggleWorkspaceTilingTarget(
         }
         const scope = logicalOf(view.out, view.ws);
         return scope === null ? null : { out: view.out, scope };
+    } catch (error) {
+        void error;
+        return null;
+    }
+}
+
+// Shortcut press-time command for toggle-workspace-tiling. A focused
+// press stays explicit through the target resolver above. Only a
+// positively readable no-window press (the focus read returned null
+// without throwing, and the live display view still reads) rides the
+// implicit arm: neither leg is named, and the core resolves the
+// active output and its genuinely shown workspace at execution. The
+// readiness/pause gates are the resolver's own, unchanged; a menu
+// press never uses this lane (submitMenuToggleWorkspaceTiling stays
+// explicit).
+export function resolveToggleWorkspaceTilingShortcutCommand(state: RuntimeState): WorldCommand | null {
+    try {
+        if (!toggleWorkspaceTilingGatesOk(state, false)) {
+            return null;
+        }
+        const focus = global.display.get_focus_window();
+        if (focus !== null && focus !== undefined) {
+            const target = resolveToggleWorkspaceTilingTarget(state);
+            return target === null ? null : cmdToggleWorkspaceTiling(target.out, target.scope);
+        }
+        if (focus !== null) {
+            return null;
+        }
+        if (applyHost(state).readLiveView() === null) {
+            return null;
+        }
+        return cmdToggleActiveWorkspaceTiling();
     } catch (error) {
         void error;
         return null;

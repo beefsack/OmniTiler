@@ -316,6 +316,7 @@ pub(crate) fn command_estimate_owned(command: &WorldCommand) -> usize {
         WorldCommand::ToggleWorkspaceTiling { output, workspace } => {
             44 + json_string_len(&output.0) + json_string_len(&workspace.0)
         }
+        WorldCommand::ToggleActiveWorkspaceTiling => 32,
         WorldCommand::MigrateWorkspace {
             source_output,
             target_output,

@@ -94,7 +94,6 @@ import {
     cmdToggleMaximize,
     cmdToggleOrientation,
     cmdToggleSticky,
-    cmdToggleWorkspaceTiling,
     implicitSource,
     type WorldCommand,
 } from "../../ts/world-client/src/index";
@@ -105,7 +104,7 @@ import {
 
 export interface ShortcutCommandContext {
     readonly sameAxisMove: () => "group-with-neighbor" | "swap-with-neighbor";
-    readonly toggleWorkspaceTilingTarget: () => { readonly out: string; readonly scope: string } | null;
+    readonly toggleWorkspaceTilingCommand: () => WorldCommand | null;
     readonly nextResizePress: (direction: string, mode: string) => number;
 }
 
@@ -125,10 +124,10 @@ export interface GnomeShortcutCommandEnv {
     // counter (KWin parity): the entry supplies its fresh observation
     // signature; absent means direction/mode-only counting.
     readonly readResizeSignature?: () => string | null;
-    // Current workspace-tiling toggle target. Null (or missing
-    // env) refuses the press truthfully: the wire command needs an
-    // explicit output + scope.
-    readonly toggleWorkspaceTilingTarget?: () => { readonly out: string; readonly scope: string } | null;
+    // Current workspace-tiling toggle command (explicit when a
+    // window is focused, implicit active arm when positively no
+    // window is). Null (or missing env) refuses the press.
+    readonly toggleWorkspaceTilingCommand?: () => WorldCommand | null;
 }
 
 // Protocol u32 bound for the resize key-repeat index (mirrors the
@@ -256,8 +255,7 @@ function buildCatalog(): readonly CatalogEntry[] {
     push("toggle-fullscreen", "Toggle fullscreen", ["Primary+F11"], () => currentFocus(cmdToggleFullscreen(CURRENT_FOCUS_PLACEHOLDER)));
     push("toggle-orientation", "Toggle split orientation", ["Primary+O"], () => currentFocus(cmdToggleOrientation(CURRENT_FOCUS_PLACEHOLDER)));
     push("toggle-workspace-tiling", "Toggle workspace tiling", ["Primary+Y"], (ctx) => {
-        const target = ctx.toggleWorkspaceTilingTarget();
-        return target === null ? null : cmdToggleWorkspaceTiling(target.out, target.scope);
+        return ctx.toggleWorkspaceTilingCommand();
     });
 
     for (let index = 1; index <= 9; index += 1) {
@@ -764,13 +762,23 @@ export class GnomeShortcutBinder {
                     return "group-with-neighbor";
                 }
             },
-            toggleWorkspaceTilingTarget: () => {
+            toggleWorkspaceTilingCommand: () => {
                 try {
-                    const target = this.env?.toggleWorkspaceTilingTarget?.();
-                    if (target === undefined || target === null || target.out === "" || target.scope === "") {
+                    const command = this.env?.toggleWorkspaceTilingCommand?.();
+                    if (command === undefined || command === null) {
                         return null;
                     }
-                    return { out: target.out, scope: target.scope };
+                    const rec = command as unknown as Record<string, unknown>;
+                    if (rec["op"] !== "toggle-workspace-tiling") {
+                        return null;
+                    }
+                    if ("out" in rec || "ws" in rec) {
+                        if (typeof rec["out"] !== "string" || rec["out"] === ""
+                            || typeof rec["ws"] !== "string" || rec["ws"] === "") {
+                            return null;
+                        }
+                    }
+                    return command;
                 } catch (error) {
                     void error;
                     return null;

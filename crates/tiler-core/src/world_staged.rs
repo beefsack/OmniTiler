@@ -274,6 +274,11 @@ pub(crate) struct RawRouting<'a> {
 }
 
 impl<'a> RawRouting<'a> {
+    pub(crate) fn output_present(&self, output: &OutputId) -> bool {
+        self.screens.iter().any(|screen| &screen.output == output)
+            || self.held_screens.iter().any(|held| &held.output == output)
+    }
+
     pub(crate) fn from_staged(staged: &'a StagedReport) -> Self {
         Self {
             inventory_complete: staged.observation.inventory_complete,

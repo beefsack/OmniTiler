@@ -261,6 +261,7 @@ fn retained_window(
         },
         command_seq: seq,
         policy: false,
+        fresh_placement: false,
         source_output: OutputId(source.to_owned()),
         source_workspace: "ws-src".to_owned(),
         members: Vec::new(),

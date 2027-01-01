@@ -81,6 +81,9 @@ impl WorldTransaction<'_> {
             return None;
         }
         let active = WindowId(ctx.focused_global.to_owned());
+        if self.world.workspace.hidden_fresh_homes.contains(&active) {
+            return None;
+        }
         self.core_homing(&active).map(|key| key.output)
     }
 

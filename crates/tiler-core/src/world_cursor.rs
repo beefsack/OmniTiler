@@ -303,6 +303,135 @@ impl WorldTransaction<'_> {
         })
     }
 
+    pub(crate) fn sample_active_output(&mut self) {
+        let ctx = crate::world_engine::RawRouting::from_staged(&self.world.staged);
+        let current = self.fresh_cursor_output(&ctx);
+        let point = ctx.cursor;
+        let removed = self
+            .world
+            .focus
+            .active_output
+            .as_ref()
+            .is_some_and(|active| !ctx.output_present(active));
+        let dropped_target = self
+            .world
+            .focus
+            .pending_focus
+            .as_ref()
+            .is_some_and(|pending| {
+                pending
+                    .active_destination
+                    .as_ref()
+                    .is_some_and(|home| !ctx.output_present(&home.output))
+                    || (self.world.staged.observation.inventory_complete
+                        && pending.window_id().is_some_and(|window| {
+                            !self.world.staged.facts.contains_key(window)
+                                && !self
+                                    .world
+                                    .staged
+                                    .held_windows
+                                    .iter()
+                                    .any(|held| &held.window == window)
+                        }))
+            });
+        let focus = &mut self.world.focus;
+        if dropped_target && let Some(pending) = &mut focus.pending_focus {
+            pending.active_destination = None;
+        }
+        if removed {
+            focus.active_output = current.clone();
+            focus.prev_pointer_output = None;
+            focus.prev_pointer_point = None;
+        }
+        if let Some(current) = current {
+            let crossed = focus
+                .prev_pointer_output
+                .as_ref()
+                .is_some_and(|previous| *previous != current && focus.prev_pointer_point != point);
+            if crossed || focus.prev_pointer_output.is_none() {
+                focus.active_output = Some(current.clone());
+            }
+            if crossed {
+                focus.pending_active_candidate = None;
+                if let Some(pending) = &mut focus.pending_focus {
+                    pending.active_destination = None;
+                }
+            }
+            focus.prev_pointer_output = Some(current);
+            focus.prev_pointer_point = point;
+        }
+    }
+
+    /// Check observed membership after transfer settlement, before fresh placement.
+    pub(crate) fn settle_active_output_candidate(&mut self, prior_focus: Option<&WindowId>) {
+        let Some(candidate) = self.world.focus.pending_active_candidate.take() else {
+            return;
+        };
+        let staged = &self.world.staged;
+        let observation = &staged.observation;
+        let window = &candidate.window;
+        let output = &candidate.destination.output;
+        let held = staged.held_windows.iter().any(|row| &row.window == window);
+        let fact = staged.facts.get(window);
+        let screen = self.screen_complete(output);
+        let foreground_is_target =
+            observation.foreground_known && observation.focused_global == window.0;
+        if staged.closes.contains(window)
+            || staged.excluded.contains(window)
+            || (observation.inventory_complete && !held && fact.is_none())
+            || !crate::world_engine::RawRouting::from_staged(staged).output_present(output)
+            || (observation.foreground_known
+                && !foreground_is_target
+                && prior_focus.map_or("", |prior| prior.0.as_str()) != observation.focused_global)
+        {
+            return;
+        }
+        if foreground_is_target
+            && observation.inventory_complete
+            && !held
+            && screen == Some(true)
+            && fact.is_some_and(|fact| {
+                fact.output.as_ref() == Some(output)
+                    && (!self.connection.host_owned_workspace_domains()
+                        || (self
+                            .connection
+                            .capabilities
+                            .as_ref()
+                            .is_some_and(|caps| caps.native_sticky)
+                            && fact.sticky == Some(true))
+                        || self.effective_logical_receipt(fact).as_deref()
+                            == Some(&candidate.destination.workspace.0))
+            })
+            && !self.world.settlement.retained.iter().any(|transfer| {
+                transfer.command_seq == Some(candidate.command_seq)
+                    && &transfer.target.target_output == output
+            })
+        {
+            if self.world.focus.active_output.is_some() {
+                self.world.focus.active_output = Some(candidate.destination.output);
+            }
+        } else {
+            self.world.focus.pending_active_candidate = Some(candidate);
+        }
+    }
+
+    pub(crate) fn cancel_active_arrival(&mut self, command_seq: Option<u64>) {
+        if self
+            .world
+            .focus
+            .pending_active_candidate
+            .as_ref()
+            .is_some_and(|candidate| Some(candidate.command_seq) == command_seq)
+        {
+            self.world.focus.pending_active_candidate = None;
+        }
+        if let Some(pending) = &mut self.world.focus.pending_focus
+            && pending.cmd_seq == command_seq
+        {
+            pending.active_destination = None;
+        }
+    }
+
     /// Retained cursor-warp request for this publish, if any (cross-output
     /// only). Independent of the focus row: a satisfied focus may clear
     /// while the warp still awaits adapter spend or a final retry.

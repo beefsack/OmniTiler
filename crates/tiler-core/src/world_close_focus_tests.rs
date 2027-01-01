@@ -5387,6 +5387,7 @@ fn after_shown_equality_holds_at_source_until_destination_arrival() {
         recorded_fallback: None,
         recorded_fallback_via_other_output: false,
         stale_minimized_foreground: None,
+        active_destination: None,
     });
     let mut row = fact("win-a", "out-a", 8);
     row.rect = Some(frame);

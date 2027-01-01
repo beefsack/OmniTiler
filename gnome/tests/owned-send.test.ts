@@ -957,7 +957,7 @@ describe("owned send settlement", () => {
         }
     });
 
-    it("owned toggle-workspace-tiling shortcut resolves the accepted primary view when unfocused", async () => {
+    it("owned toggle-workspace-tiling shortcut rides the implicit arm when unfocused", async () => {
         const rig = await setup(2);
         try {
             await answerBaseline(rig);
@@ -966,7 +966,7 @@ describe("owned send settlement", () => {
             assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             rig.display.focus = null;
             const empty = await pressToggleWorkspaceTiling();
-            assert.deepEqual(empty, { op: "toggle-workspace-tiling", out: rig.outA, ws: WS_A });
+            assert.deepEqual(empty, { op: "toggle-workspace-tiling" });
             await answerPending(rig, settleReply(rig));
         } finally {
             rig.ext.disable();

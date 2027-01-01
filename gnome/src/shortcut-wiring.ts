@@ -12,7 +12,7 @@ import type { BackendLike, DisplayLike, WorkspaceManagerLike } from "gi://Meta";
 import type { StageLike } from "gi://Clutter";
 import type { WorldCommand } from "../../ts/world-client/src/index";
 import { GnomeShortcutBinder, type GnomeShortcutBinderOptions, type GnomeShortcutConstants } from "./shortcuts";
-import { resolveToggleWorkspaceTilingTarget, submitInlineCommand } from "./capture-loop";
+import { resolveToggleWorkspaceTilingShortcutCommand, submitInlineCommand } from "./capture-loop";
 import { MUTTER_PREFS_IDLE_PRIORITY, constNumber, extensionStringTriIn, readLiveFocusStamp, readLiveResizeSignature, type RuntimeState } from "./runtime-state";
 
 const CONFLICT_RETRY_DELAY_MS = 250;
@@ -122,7 +122,7 @@ export function createShortcutBinder(state: RuntimeState): GnomeShortcutBinder |
                 extensionStringTriIn(state.extensionSettings, "move-same-axis") === "swap-with-neighbor"
                     ? "swap-with-neighbor"
                     : "group-with-neighbor",
-            toggleWorkspaceTilingTarget: () => resolveToggleWorkspaceTilingTarget(state),
+            toggleWorkspaceTilingCommand: () => resolveToggleWorkspaceTilingShortcutCommand(state),
             // Live single-window identity only: no roster
             // enumeration and no stale capture snapshot, so a
             // focus change since the last capture still resets.
