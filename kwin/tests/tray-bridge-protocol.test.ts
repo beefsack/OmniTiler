@@ -28,6 +28,7 @@ type Snapshot = {
   generation: string;
   revision: number;
   enabled: boolean;
+  currentOutput: string;
   currentScope: string;
   tiled: boolean;
   defaultTiled: boolean;
@@ -230,11 +231,11 @@ function decodeCall(route: Route, args: unknown[], contract: Fixture["contract"]
     object: contract.object,
     interface: contract.interface,
     method: contract.method,
-  }) || args.length !== 8) {
+  }) || args.length !== 9) {
     return null;
   }
 
-  const [schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuRaw] = args;
+  const [schema, generation, revision, enabled, currentOutput, currentScope, tiled, defaultTiled, menuRaw] = args;
   const menu = decodeMenu(menuRaw);
   if (schema !== contract.schema ||
       typeof generation !== "string" ||
@@ -244,6 +245,8 @@ function decodeCall(route: Route, args: unknown[], contract: Fixture["contract"]
       revision < -2147483648 ||
       revision > 2147483647 ||
       typeof enabled !== "boolean" ||
+      typeof currentOutput !== "string" ||
+      currentOutput.length > MAX_SCOPE_LEN ||
       typeof currentScope !== "string" ||
       currentScope.length > MAX_SCOPE_LEN ||
       typeof tiled !== "boolean" ||
@@ -252,13 +255,14 @@ function decodeCall(route: Route, args: unknown[], contract: Fixture["contract"]
     return null;
   }
 
-  return { generation, revision, enabled, currentScope, tiled, defaultTiled, menu };
+  return { generation, revision, enabled, currentOutput, currentScope, tiled, defaultTiled, menu };
 }
 
 function snapshotsEqual(left: Snapshot, right: Snapshot): boolean {
   return left.generation === right.generation &&
     left.revision === right.revision &&
     left.enabled === right.enabled &&
+    left.currentOutput === right.currentOutput &&
     left.currentScope === right.currentScope &&
     left.tiled === right.tiled &&
     left.defaultTiled === right.defaultTiled &&
@@ -345,13 +349,13 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
     object: "/com/omnitiler/Tray",
     interface: "com.omnitiler.Tray1",
     method: "PublishSnapshot",
-    signature: "isibsbbs",
-    schema: 3,
+    signature: "isibssbbs",
+    schema: 4,
      generationPattern: "^[a-z0-9-]{1,32}$(?![\\s\\S])",
   });
   assert.equal(fixture.routes.rejected.length, 4);
 
-  const validArgs: unknown[] = [3, "alpha", 1, true, "", true, true, "null"];
+  const validArgs: unknown[] = [4, "alpha", 1, true, "", "", true, true, "null"];
   for (const route of fixture.routes.rejected) {
     assert.equal(decodeCall(route, validArgs, fixture.contract), null);
   }
@@ -359,25 +363,28 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
     generation: "alpha",
     revision: 1,
     enabled: true,
+    currentOutput: "",
     currentScope: "",
     tiled: true,
     defaultTiled: true,
     menu: null,
   });
 
-  // Schema3 wire shape: 8 args (isibsbbs). Old schema1/schema2 payloads
-  // are refused with no compatibility path.
+  // Schema4 wire shape: 9 args (isibssbbs). Old schema1/schema2/schema3
+  // payloads are refused with no compatibility path.
   assert.equal(decodeCall(fixture.routes.accepted, [1, "alpha", 1, true], fixture.contract), null);
   assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "", true, true], fixture.contract), null);
   assert.equal(decodeCall(fixture.routes.accepted, [2, "alpha", 1, true, "", true, true, "null"], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 1], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "", true, true], fixture.contract), null);
 
   // Workspace payload: scope is a bounded string, tiled/default are booleans.
-  assert.deepEqual(decodeCall(fixture.routes.accepted, [3, "alpha", 0, true, "ws-1", false, true, MENU_JSON], fixture.contract), {
+  assert.deepEqual(decodeCall(fixture.routes.accepted, [4, "alpha", 0, true, "", "ws-1", false, true, MENU_JSON], fixture.contract), {
     generation: "alpha",
     revision: 0,
     enabled: true,
+    currentOutput: "",
     currentScope: "ws-1",
     tiled: false,
     defaultTiled: true,
@@ -392,10 +399,10 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
       }],
     },
   });
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "x".repeat(257), true, true, "null"], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", "true", true, "null"], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, "true", "null"], fixture.contract), null);
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 2147483648, true, "", true, true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "x".repeat(257), true, true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "", "true", true, "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "", true, "true", "null"], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 2147483648, true, "", "", true, true, "null"], fixture.contract), null);
 
   // Menu payload: one strict JSON string, exact keys, typed fields.
   for (const menuRaw of [
@@ -419,7 +426,7 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
     "{\"generation\":\"gen-1\",\"revision\":\"7\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]},{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]}]}",
   ]) {
     assert.equal(
-      decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, menuRaw], fixture.contract),
+      decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "", true, true, menuRaw], fixture.contract),
       null,
       `malformed menu refused: ${String(menuRaw).slice(0, 60)}`,
     );
@@ -438,39 +445,40 @@ test("tray bridge fixture defines one method and rejects other routes", () => {
       })),
     }],
   });
-  assert.equal(decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, overCap], fixture.contract), null);
+  assert.equal(decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "", true, true, overCap], fixture.contract), null);
   // Unknown origin and empty workspaces are valid menu facts.
   assert.deepEqual(
-    decodeCall(fixture.routes.accepted, [3, "alpha", 1, true, "", true, true, "{\"generation\":\"gen-1\",\"revision\":\"0\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]}]}"], fixture.contract)?.menu,
+    decodeCall(fixture.routes.accepted, [4, "alpha", 1, true, "", "", true, true, "{\"generation\":\"gen-1\",\"revision\":\"0\",\"outputs\":[{\"key\":\"out-a\",\"origin\":null,\"primary\":false,\"workspaces\":[]}]}"], fixture.contract)?.menu,
     { generation: "gen-1", revision: "0", outputs: [{ key: "out-a", origin: null, primary: false, workspaces: [] }] },
   );
 });
 
-test("same revision requires equality over all schema3 fields", () => {
+test("same revision requires equality over all schema4 fields", () => {
   const state = emptyState();
   state.owner = true;
   const now = 0;
 
-  applyPublish(state, fixture.routes.accepted, [3, "alpha", 1, true, "ws-1", true, true, MENU_JSON], now, fixture.contract);
+  applyPublish(state, fixture.routes.accepted, [4, "alpha", 1, true, "", "ws-1", true, true, MENU_JSON], now, fixture.contract);
   assert.equal(state.snapshot?.menu?.revision, "7");
 
   // Identical repeat refreshes; a flip in any one field contradicts.
-  applyPublish(state, fixture.routes.accepted, [3, "alpha", 1, true, "ws-1", true, true, MENU_JSON], 1, fixture.contract);
+  applyPublish(state, fixture.routes.accepted, [4, "alpha", 1, true, "", "ws-1", true, true, MENU_JSON], 1, fixture.contract);
   assert.equal(state.snapshot?.menu?.revision, "7");
   assert.equal(state.refreshedAt, 1);
 
   const menuRevisionFlip = MENU_JSON.replace("\"revision\":\"7\"", "\"revision\":\"8\"");
   for (const args of [
-    [3, "alpha", 1, false, "ws-1", true, true, MENU_JSON],
-    [3, "alpha", 1, true, "ws-2", true, true, MENU_JSON],
-    [3, "alpha", 1, true, "ws-1", false, true, MENU_JSON],
-    [3, "alpha", 1, true, "ws-1", true, false, MENU_JSON],
-    [3, "alpha", 1, true, "ws-1", true, true, "null"],
-    [3, "alpha", 1, true, "ws-1", true, true, menuRevisionFlip],
+    [4, "alpha", 1, false, "", "ws-1", true, true, MENU_JSON],
+    [4, "alpha", 1, true, "", "ws-2", true, true, MENU_JSON],
+    [4, "alpha", 1, true, "out-b", "ws-1", true, true, MENU_JSON],
+    [4, "alpha", 1, true, "", "ws-1", false, true, MENU_JSON],
+    [4, "alpha", 1, true, "", "ws-1", true, false, MENU_JSON],
+    [4, "alpha", 1, true, "", "ws-1", true, true, "null"],
+    [4, "alpha", 1, true, "", "ws-1", true, true, menuRevisionFlip],
   ]) {
     const contradicting = emptyState();
     contradicting.owner = true;
-    applyPublish(contradicting, fixture.routes.accepted, [3, "alpha", 1, true, "ws-1", true, true, MENU_JSON], now, fixture.contract);
+    applyPublish(contradicting, fixture.routes.accepted, [4, "alpha", 1, true, "", "ws-1", true, true, MENU_JSON], now, fixture.contract);
     applyPublish(contradicting, fixture.routes.accepted, args, 1, fixture.contract);
     assert.equal(contradicting.snapshot, null);
     assert.equal(contradicting.refreshedAt, null);

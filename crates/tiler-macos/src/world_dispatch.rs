@@ -17595,8 +17595,6 @@ mod tests {
         crate::world_command_map::operation_command(
             &crate::runtime_types::InputSemanticAction::ToggleFloat,
             &mut retained,
-            None,
-            &[],
         )
         .expect("ToggleFloat maps to a world command")
     }

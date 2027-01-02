@@ -1914,6 +1914,7 @@ dependencies = [
  "tiler-broker",
  "tiler-core",
  "tiler-log",
+ "tiler-protocol",
  "tiler-settings",
  "time",
  "zbus",

@@ -27,8 +27,9 @@ use crate::runtime_lifecycle::EngineExit;
 use crate::runtime_log::sanitize_backend_reason;
 use crate::runtime_types::{ScopedBackendSnapshot, SelectPhysical};
 use crate::world_command_map::{
-    OP_CURSOR, OP_DRAG_GESTURE, OP_RECONCILE, OP_SELECT, OP_SEND, OP_TERMINATE, operation_command,
-    select_command, select_output,
+    OP_CURSOR, OP_DRAG_GESTURE, OP_RECONCILE, OP_SELECT, OP_SEND, OP_TERMINATE,
+    OP_TOGGLE_WORKSPACE_TILING, operation_command, select_command, select_output,
+    toggle_workspace_tiling_command,
 };
 use crate::world_dispatch::{DispatchVerdict, dispatch_gesture_report, dispatch_report};
 use crate::world_runtime::{
@@ -3050,6 +3051,7 @@ pub(crate) fn process_job(
                 return;
             }
             // Until a report carries the gap, send it instead of a resumed sample.
+            session.arm_startup_separator_if_due(point.is_some());
             let enable_gap = session.cursor_enable_gap_armed();
             if let Some(point) = point.filter(|_| !session.cursor_gap_pending()) {
                 let hit = crate::world_runtime::attribute_cursor_hit(retained, owner);
@@ -3406,59 +3408,69 @@ pub(crate) fn process_job(
             // subject surfaces as core's own `focus-unknown`, and an
             // off-current resolved target never reaches native actuation
             // because reply frames only apply in current scopes.
-            // The neutral current-workspace tiling toggle is the only
-            // action that names a workspace explicitly, so it — and only
-            // it — clones the native topology plus the published
-            // native→logical binding rows under one acquisition. Every
-            // other action keeps the zero-clone path. The adapter never
-            // caches a tiling mode: the approved core command flips it at
+            // The keyboard current-workspace tiling toggle names neither
+            // output nor workspace: the approved core command resolves
+            // the active display's shown workspace at execution, so the
+            // shortcut path clones nothing. The menu/tray toggle is the
+            // only action that names a workspace explicitly, so it - and
+            // only it - clones the native topology plus the published
+            // native→logical binding rows under one acquisition to
+            // resolve its exact target. The adapter never caches a
+            // tiling mode: the approved core command flips it at
             // execution.
             let resolving_workspace_tiling =
-                matches!(&action, InputSemanticAction::ToggleWorkspaceTiling);
-            let (native_ctx, pager_bindings) = if resolving_workspace_tiling {
-                let guard = lock_shared(shared);
-                (
-                    guard.native_context.clone(),
-                    guard.last_pager_bindings.clone(),
-                )
-            } else {
-                (None, Vec::new())
-            };
-            let Some((command, op)) =
-                operation_command(&action, retained, native_ctx.as_deref(), &pager_bindings)
-            else {
-                if resolving_workspace_tiling {
-                    // No focused home, no unique current readable domain,
-                    // or no applied native→logical binding yet: refuse
-                    // honestly with no core contact, no mutation, and no
-                    // retry (a later press after the next observation may
-                    // resolve).
-                    {
-                        let mut guard = lock_shared(shared);
-                        guard.diagnostics.input_refused_no_focus += 1;
-                        guard.notify_test_waiters();
+                matches!(&action, InputSemanticAction::IndicatorToggleWorkspaceTiling);
+            let (command, op) = if resolving_workspace_tiling {
+                let (native_ctx, pager_bindings) = {
+                    let guard = lock_shared(shared);
+                    (
+                        guard.native_context.clone(),
+                        guard.last_pager_bindings.clone(),
+                    )
+                };
+                match toggle_workspace_tiling_command(
+                    retained,
+                    native_ctx.as_deref(),
+                    &pager_bindings,
+                ) {
+                    Some(command) => (command, OP_TOGGLE_WORKSPACE_TILING),
+                    None => {
+                        // No focused home, no unique current readable
+                        // domain, or no applied native→logical binding
+                        // yet: refuse honestly with no core contact, no
+                        // mutation, and no retry (a later click after
+                        // the next observation may resolve).
+                        {
+                            let mut guard = lock_shared(shared);
+                            guard.diagnostics.input_refused_no_focus += 1;
+                            guard.notify_test_waiters();
+                        }
+                        emit(
+                            shared,
+                            0,
+                            0,
+                            0,
+                            "input",
+                            "toggle-workspace-tiling-unresolved",
+                            0,
+                        );
+                        crate::stage_timing::finish(
+                            shared,
+                            span,
+                            crate::stage_timing::outcome::REFUSED,
+                        );
+                        return;
                     }
-                    emit(
-                        shared,
-                        0,
-                        0,
-                        0,
-                        "input",
-                        "toggle-workspace-tiling-unresolved",
-                        0,
-                    );
-                    crate::stage_timing::finish(
-                        shared,
-                        span,
-                        crate::stage_timing::outcome::REFUSED,
-                    );
-                    return;
                 }
-                // Unarmed workspace actions refuse in the guard above and
-                // armed selects enqueue in their lane too (sends refuse in
-                // the guard as well), so this is unreachable (adding an
-                // action variant fails the guard's exhaustive match first).
-                unreachable!("workspace actions refuse before dispatch");
+            } else {
+                let Some(pair) = operation_command(&action, retained) else {
+                    // Unarmed workspace actions refuse in the guard above and
+                    // armed selects enqueue in their lane too (sends refuse in
+                    // the guard as well), so this is unreachable (adding an
+                    // action variant fails the guard's exhaustive match first).
+                    unreachable!("workspace actions refuse before dispatch");
+                };
+                pair
             };
             {
                 let mut guard = lock_shared(shared);
@@ -6213,13 +6225,17 @@ mod trailing_join_tests {
     #[test]
     fn workspace_tiling_toggle_real_core_flips_and_restores() {
         // Real-core regression: two Ctrl+Y presses through the genuine
-        // `process_job` InputAction route flip the retained mode of the
-        // focused window's homed workspace (Floating, then Tiled). The
+        // `process_job` InputAction route send the implicit active
+        // toggle, flipping the retained mode of the workspace shown on
+        // the core-active display (Floating, then Tiled). The
         // first (floating) leg authorizes no frame writes at all; the
         // re-enable leg republishes plan geometry.
         let ctx = ctx();
-        let (mut session, mut retained, shared, inbox, focus_queue) =
-            harness(Arc::clone(&ctx), retained_send_subject());
+        let (mut session, mut retained, shared, inbox, focus_queue) = harness_with_session(
+            focus_follows_session(),
+            Arc::clone(&ctx),
+            retained_send_subject(),
+        );
         lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
         lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
             frontmost_pid: Some(4242),
@@ -6248,6 +6264,22 @@ mod trailing_join_tests {
                 .clone()
         };
         assert_ne!(logical, "space-1", "core names logical workspaces");
+        // Seed the core-active display the way production reports do:
+        // a cursor sample on display 1 settles core's active output
+        // there before the implicit toggle resolves at execution.
+        process_job(
+            EngineJob::CursorSample {
+                seq: 1,
+                point: Some((10, 20)),
+                owner: Some((4242, 7)),
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
 
         let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
         process_job(
@@ -6323,18 +6355,33 @@ mod trailing_join_tests {
     }
 
     #[test]
-    fn workspace_tiling_toggle_withholds_stale_observed_focus_before_mapping() {
-        // Main-thread foreground can move before the next AX observation.
-        // The retained observed window still homes to a current readable
-        // bound domain, so an unguarded mapping would flip the previous
-        // app's workspace. With two current readable domains there is no
-        // unique fallback: the stale subject must be withheld before
-        // mapping so Ctrl+Y refuses instead of forwarding.
-        let ctx = ctx();
-        let (mut session, mut retained, shared, inbox, focus_queue) =
-            harness(Arc::clone(&ctx), retained_send_subject());
+    fn workspace_tiling_shortcut_flips_active_display2_while_focus_on_display1() {
+        // Actual fixture evidence for the settled shortcut semantics:
+        // focus (frontmost evidence + retained subject) stays on
+        // display 1's window, but a cursor sample on display 2 settles
+        // core's active output there, so the implicit toggle flips
+        // display 2's shown workspace and leaves display 1's untouched.
+        let mut two = (*ctx()).clone();
+        let mut second = domain(2, true);
+        second.cg_id = 2;
+        second.output = OutputId(crate::topology::output_key(2));
+        second.uuid = Some(UUID_2.to_owned());
+        second.bounds.x += second.bounds.w;
+        second.visible.x += second.visible.w;
+        let output2 = second.output.clone();
+        two.domains.push(second);
+        let ctx = Arc::new(two);
+        let (mut session, mut retained, shared, inbox, focus_queue) = harness_with_session(
+            focus_follows_session(),
+            Arc::clone(&ctx),
+            retained_send_subject(),
+        );
         lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
-        // Bootstrap first so the stale home has a genuine core binding.
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
+        });
         bootstrap_observation(
             &mut session,
             &mut retained,
@@ -6344,45 +6391,40 @@ mod trailing_join_tests {
             &ctx,
         );
         assert_fixture_admitted(&session, &retained);
-        assert_eq!(
-            retained
-                .observed_focus
-                .as_ref()
-                .map(|window| window.0.as_str()),
-            Some("4242_7"),
-            "the stale subject is still retained when the press arrives"
-        );
-        let logical = {
-            let guard = lock_shared(&shared);
-            guard
+        let logical = |shared: &Arc<Mutex<Shared>>, out: &OutputId, native: &str| {
+            lock_shared(shared)
                 .last_pager_bindings
                 .iter()
-                .find(|row| row.output == output().0 && row.native.as_deref() == Some("space-1"))
-                .expect("bootstrap binds the stale home")
+                .find(|row| row.output == out.0 && row.native.as_deref() == Some(native))
+                .unwrap_or_else(|| panic!("bootstrap binds {native}"))
                 .workspace
                 .clone()
         };
-        let mut second = domain(2, true);
-        second.cg_id = 2;
-        second.output = OutputId(crate::topology::output_key(2));
-        second.uuid = None;
-        second.bounds.x += second.bounds.w;
-        second.visible.x += second.visible.w;
-        let mut two_outputs = (*ctx).clone();
-        two_outputs.domains.push(second);
-        {
-            let mut guard = lock_shared(&shared);
-            guard.native_context = Some(Arc::new(two_outputs));
-            // Fresh main-thread evidence contradicts that retained subject;
-            // installed after bootstrap so admission keeps its own truth.
-            guard.focus_evidence = Some(crate::runtime_types::FocusEvidence {
-                frontmost_pid: Some(4243),
-                frontmost_bundle: None,
-                ax_focus: None,
-            });
-        }
-        let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
-        let refused = lock_shared(&shared).diagnostics.input_refused_no_focus;
+        let logical1 = logical(&shared, &output(), "space-1");
+        let logical2 = logical(&shared, &output2, "space-2");
+        assert_eq!(
+            retained.observed_focus.as_ref().map(|w| w.0.as_str()),
+            Some("4242_7"),
+            "focus starts on the display-1 window"
+        );
+        process_job(
+            EngineJob::CursorSample {
+                seq: 1,
+                point: Some((1450, 20)),
+                owner: None,
+            },
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            retained.observed_focus.as_ref().map(|w| w.0.as_str()),
+            Some("4242_7"),
+            "focus stays on display 1 while the cursor settles display 2 active"
+        );
         process_job(
             EngineJob::InputAction {
                 action: InputSemanticAction::ToggleWorkspaceTiling,
@@ -6397,17 +6439,7 @@ mod trailing_join_tests {
             &focus_queue,
             8,
         );
-        assert_eq!(
-            lock_shared(&shared).diagnostics.input_forwarded,
-            forwarded,
-            "the stale subject never forwards a command"
-        );
-        assert_eq!(
-            lock_shared(&shared).diagnostics.input_refused_no_focus,
-            refused + 1,
-            "two current readable domains refuse with no unique subject"
-        );
-        assert_eq!(
+        let mode = |session: &WorldSession, out: &OutputId, id: &str| {
             session
                 .sequencer()
                 .last_reply()
@@ -6415,88 +6447,90 @@ mod trailing_join_tests {
                     reply
                         .workspaces
                         .iter()
-                        .find(|row| row.output == output() && row.id == logical)
+                        .find(|row| row.output == *out && row.id == id)
                         .map(|row| row.tiling_mode)
                 })
-                .expect("bootstrap reply carries the bound workspace"),
-            tiler_core::world_report::TilingMode::Tiled,
-            "the stale home stays tiled"
+                .unwrap_or_else(|| panic!("reply carries {id}"))
+        };
+        assert_eq!(
+            mode(&session, &output2, &logical2),
+            tiler_core::world_report::TilingMode::Floating,
+            "active display 2's shown workspace flips"
         );
-        assert!(
-            retained.observed_focus.is_none(),
-            "the contradicted observed focus is withheld before mapping"
+        assert_eq!(
+            mode(&session, &output(), &logical1),
+            tiler_core::world_report::TilingMode::Tiled,
+            "focused display 1's workspace is untouched"
         );
     }
 
     #[test]
-    fn workspace_tiling_toggle_unresolved_refuses_without_core_contact() {
-        // Honest refusal: no focused home and no unique current readable
-        // domain means no core contact, no mutation, no retry. The ring
-        // carries the static unresolved token and the refusal counter
-        // advances. Zero and two readable current domains both refuse.
-        let zero = Arc::new(NativeContext {
-            revision: 9,
-            domains: Vec::new(),
-            skipped: Vec::new(),
-            detached_spaces: std::collections::BTreeMap::new(),
+    fn workspace_tiling_menu_toggle_real_core_flips_explicit_workspace() {
+        // Menu route through the genuine engine lane: the indicator
+        // action resolves adapter-side to the focused window's exact
+        // homed workspace and core flips it - no cursor/active seeding
+        // needed, unlike the shortcut's implicit active command.
+        let ctx = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            harness(Arc::clone(&ctx), retained_send_subject());
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
         });
-        let ambiguous = Arc::new(NativeContext {
-            revision: 9,
-            domains: vec![domain(1, true), domain(2, true)],
-            skipped: Vec::new(),
-            detached_spaces: std::collections::BTreeMap::new(),
-        });
-        let ambiguous_bindings = vec![
-            crate::pager::PagerWorkspaceBinding {
-                output: output().0.clone(),
-                workspace: "ws-1".to_owned(),
-                native: Some("space-1".to_owned()),
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        let logical = {
+            let guard = lock_shared(&shared);
+            guard
+                .last_pager_bindings
+                .iter()
+                .find(|row| row.output == output().0 && row.native.as_deref() == Some("space-1"))
+                .expect("bootstrap binds the seeded native domain")
+                .workspace
+                .clone()
+        };
+        let forwarded = lock_shared(&shared).diagnostics.input_forwarded;
+        process_job(
+            EngineJob::InputAction {
+                action: InputSemanticAction::IndicatorToggleWorkspaceTiling,
+                trace_id: 0,
+                intake_us: 0,
+                enqueue_us: 0,
             },
-            crate::pager::PagerWorkspaceBinding {
-                output: output().0.clone(),
-                workspace: "ws-2".to_owned(),
-                native: Some("space-2".to_owned()),
-            },
-        ];
-        for (ctx, bindings) in [(zero, Vec::new()), (ambiguous, ambiguous_bindings)] {
-            let (mut session, mut retained, shared, inbox, focus_queue) =
-                harness(ctx, RetainedCore::default());
-            lock_shared(&shared).last_pager_bindings = bindings;
-            let refused = lock_shared(&shared).diagnostics.input_refused_no_focus;
-            process_job(
-                EngineJob::InputAction {
-                    action: InputSemanticAction::ToggleWorkspaceTiling,
-                    trace_id: 0,
-                    intake_us: 0,
-                    enqueue_us: 0,
-                },
-                &mut session,
-                &mut retained,
-                &shared,
-                &inbox,
-                &focus_queue,
-                8,
-            );
-            assert_eq!(
-                lock_shared(&shared).diagnostics.input_refused_no_focus,
-                refused + 1,
-                "unresolved toggle counts as a focus-free refusal"
-            );
-            assert!(
-                lock_shared(&shared).diagnostics.core_replies.is_empty(),
-                "no core command is dispatched"
-            );
-            assert!(
-                session.sequencer().last_reply().is_none(),
-                "no core reply exists"
-            );
-            assert!(
-                lock_shared(&shared).log.iter().any(|entry| {
-                    entry.kind == "input" && entry.outcome == "toggle-workspace-tiling-unresolved"
-                }),
-                "the ring carries the honest refusal token"
-            );
-        }
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert_eq!(
+            lock_shared(&shared).diagnostics.input_forwarded,
+            forwarded + 1,
+            "the explicit menu toggle dispatches through the core"
+        );
+        let reply = session
+            .sequencer()
+            .last_reply()
+            .expect("applied reply retained");
+        assert_eq!(
+            reply
+                .workspaces
+                .iter()
+                .find(|row| row.output == output() && row.id == logical)
+                .map(|row| row.tiling_mode),
+            Some(tiler_core::world_report::TilingMode::Floating),
+            "explicit toggle floats the focused workspace"
+        );
     }
 
     #[test]
@@ -7150,6 +7184,14 @@ mod trailing_join_tests {
         Some((100, 150))
     }
 
+    static STARTUP_FALLBACK_READS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn startup_fallback_point() -> Option<(i32, i32)> {
+        STARTUP_FALLBACK_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some((100, 150))
+    }
+
     #[test]
     fn focus_follows_enable_after_off_point_seeds_without_same_window_focus() {
         let (mut session, mut retained, shared, inbox, focus_queue) = enable_ffc_after_off_point();
@@ -7187,11 +7229,76 @@ mod trailing_join_tests {
         );
     }
 
-    /// Harness armed for the enable transition: an accepted off-mode
-    /// point report, then FFC enabled through settings and the gate
-    /// edge published, leaving the null gap armed.
+    #[test]
+    fn ctrl_y_startup_ffc_seeds_before_first_crossing() {
+        let mut native = (*ctx()).clone();
+        let mut second = native.domains[0].clone();
+        second.cg_id = 2;
+        second.output = tiler_core::directional::OutputId("macos-display-2".to_owned());
+        second.workspace = WorkspaceId(crate::topology::workspace_key(12));
+        second.space = 12;
+        second.bounds.x += second.bounds.w;
+        second.visible.x += second.bounds.w;
+        native.domains.push(second);
+        let native = Arc::new(native);
+        let (mut session, mut retained, shared, inbox, focus_queue) =
+            cursor_focus_harness(focus_follows_session(), Arc::clone(&native));
+        session.set_off_point_reader(|| Some((1540, 150)));
+        // Float display 2's empty workspace, leaving both hover targets tiled
+        // on display 1.
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &native,
+        );
+        let mut job = |job| {
+            process_job(
+                job,
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+        };
+        job(EngineJob::InputAction {
+            action: InputSemanticAction::ToggleWorkspaceTiling,
+            trace_id: 0,
+            intake_us: 0,
+            enqueue_us: 0,
+        });
+        job(EngineJob::CursorSample {
+            seq: 1,
+            point: Some((110, 150)),
+            owner: Some((4242, 8)),
+        });
+        assert!(
+            lock_shared(&shared).close_focus_current.is_none(),
+            "same-window motion must only seed"
+        );
+        job(EngineJob::CursorSample {
+            seq: 2,
+            point: Some((120, 150)),
+            owner: Some((4243, 9)),
+        });
+        let request = session
+            .peek_close_feedback()
+            .expect("first crossing requested focus");
+        assert_eq!(
+            request.target,
+            Some(tiler_core::directional::WindowId("4243_9".to_owned()))
+        );
+    }
+
     #[allow(clippy::type_complexity)]
-    fn enable_ffc_after_off_point() -> (
+    fn cursor_focus_harness(
+        session: WorldSession,
+        native: Arc<NativeContext>,
+    ) -> (
         WorldSession,
         RetainedCore,
         Arc<Mutex<Shared>>,
@@ -7227,12 +7334,22 @@ mod trailing_join_tests {
         }
         retained.observed_focus = Some(tiler_core::directional::WindowId("4241_7".to_owned()));
         retained.observed_focus_known = true;
-        // One clock for session and shared, as engine_main wires it.
+        harness_with_session(session, native, retained)
+    }
+
+    /// An accepted off-mode report followed by enabling focus-follows.
+    #[allow(clippy::type_complexity)]
+    fn enable_ffc_after_off_point() -> (
+        WorldSession,
+        RetainedCore,
+        Arc<Mutex<Shared>>,
+        Arc<Inbox>,
+        Arc<Mutex<Vec<FocusRequest>>>,
+    ) {
         let clock = Arc::new(ObservationClock::new());
-        let (mut session, mut retained, shared, inbox, focus_queue) = harness_with_session(
+        let (mut session, mut retained, shared, inbox, focus_queue) = cursor_focus_harness(
             WorldSession::new(true, FocusRoute::Slps, Arc::clone(&clock), &[]),
             ctx(),
-            retained,
         );
         lock_shared(&shared).clock = clock;
         session.set_off_point_reader(fake_off_point);
@@ -14805,6 +14922,13 @@ mod trailing_join_tests {
         let ctx = ctx();
         let (mut session, mut retained, shared, inbox, focus_queue) =
             harness(Arc::clone(&ctx), retained_send_subject());
+        // Fresh launch, no pointer movement, no focus-follows: the
+        // pointer is already readable, so each report build carries
+        // the current point read directly (the off-mode point read in
+        // `build_report`); core resolves the active output from that
+        // same-report point. Off-macOS that live read is absent, so
+        // install the test reader seam for the already-readable point.
+        session.set_off_point_reader(fake_off_point);
         lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
         lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
             frontmost_pid: Some(4242),
@@ -14888,6 +15012,172 @@ mod trailing_join_tests {
             lock_shared(&shared).last_desired.is_empty(),
             "floating authorizes no frame writes"
         );
+    }
+
+    #[test]
+    fn ctrl_y_startup_ffc_first_point_flips_known_focus_stays_put() {
+        // Persisted focus-follows on at startup, before the observer's
+        // first sample lands: no stored sample, no gap. Known focus
+        // stays on 4242_7 while the point lies inside the other
+        // retained window's frame (4243_9). The implicit toggle's own
+        // report carries the already-readable point (hit `None`); core
+        // resolves the active output from it and only seeds its
+        // preceding cursor pair. Hitless, it must mint no focus, raise,
+        // or warp effect, leave focus put, and flip only space-1's
+        // mode. A second press flips back from the latched active
+        // output without a repeat point read (no display crossing).
+        // (The no-focus default shape stays covered separately by
+        // `ctrl_y_empty_space_flips_mode_through_production_ingress_and_core`.)
+        let ctx = ctx();
+        let (mut session, mut retained, shared, inbox, focus_queue) = harness_with_session(
+            focus_follows_session(),
+            Arc::clone(&ctx),
+            retained_send_subject(),
+        );
+        assert!(session.engine_mut().focus_follows_cursor());
+        session.set_off_point_reader(startup_fallback_point);
+        lock_shared(&shared).config.topology_mode = crate::runtime_types::TopologyMode::Native;
+        lock_shared(&shared).focus_evidence = Some(crate::runtime_types::FocusEvidence {
+            frontmost_pid: Some(4242),
+            frontmost_bundle: None,
+            ax_focus: None,
+        });
+        bootstrap_observation(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            &ctx,
+        );
+        assert_fixture_admitted(&session, &retained);
+        assert_eq!(
+            STARTUP_FALLBACK_READS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "bootstrap consumed no startup point read"
+        );
+        assert_eq!(
+            retained.observed_focus.as_ref().map(|w| w.0.as_str()),
+            Some("4242_7"),
+            "known focus starts on 4242_7, not the window under the point"
+        );
+        let logical = |native: &str| {
+            lock_shared(&shared)
+                .last_pager_bindings
+                .iter()
+                .find(|row| row.output == output().0 && row.native.as_deref() == Some(native))
+                .unwrap_or_else(|| panic!("bootstrap binds {native}"))
+                .workspace
+                .clone()
+        };
+        let logical1 = logical("space-1");
+        let logical277 = logical("space-277");
+        let press = |session: &mut WorldSession,
+                     retained: &mut RetainedCore,
+                     shared: &Arc<Mutex<Shared>>,
+                     inbox: &Arc<Inbox>,
+                     focus_queue: &Arc<Mutex<Vec<FocusRequest>>>| {
+            process_job(
+                EngineJob::InputAction {
+                    action: InputSemanticAction::ToggleWorkspaceTiling,
+                    trace_id: 0,
+                    intake_us: 0,
+                    enqueue_us: 0,
+                },
+                session,
+                retained,
+                shared,
+                inbox,
+                focus_queue,
+                8,
+            );
+        };
+        let mode = |session: &WorldSession, id: &str| {
+            session
+                .sequencer()
+                .last_reply()
+                .and_then(|reply| {
+                    reply
+                        .workspaces
+                        .iter()
+                        .find(|row| row.output == output() && row.id == id)
+                        .map(|row| row.tiling_mode)
+                })
+                .unwrap_or_else(|| panic!("reply carries {id}"))
+        };
+        press(&mut session, &mut retained, &shared, &inbox, &focus_queue);
+        assert_eq!(
+            STARTUP_FALLBACK_READS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first startup toggle reads the point exactly once"
+        );
+        assert_eq!(
+            mode(&session, &logical1),
+            tiler_core::world_report::TilingMode::Floating,
+            "first-point toggle flips the active workspace"
+        );
+        assert_eq!(
+            mode(&session, &logical277),
+            tiler_core::world_report::TilingMode::Tiled,
+            "the other workspace is untouched"
+        );
+        assert!(
+            session.cursor_sample().is_none(),
+            "the fallback stores no observer sample"
+        );
+        assert_eq!(
+            retained.observed_focus.as_ref().map(|w| w.0.as_str()),
+            Some("4242_7"),
+            "retained focus stays put on 4242_7"
+        );
+        {
+            let reply = session.sequencer().last_reply().expect("the toggle reply");
+            assert!(
+                reply.focus_request.is_none(),
+                "the reply carries no new focus request"
+            );
+            assert!(
+                reply.warp_request.is_none(),
+                "the reply carries no warp request"
+            );
+        }
+        {
+            let guard = lock_shared(&shared);
+            assert_eq!(guard.diagnostics.focus_dispatched, 0, "no focus effect");
+            assert!(
+                guard.last_desired.is_empty(),
+                "floating authorizes no frame writes or raise"
+            );
+        }
+        assert!(
+            crate::runtime_shared::lock_focus(&focus_queue).is_empty(),
+            "no focus request is queued"
+        );
+        press(&mut session, &mut retained, &shared, &inbox, &focus_queue);
+        assert_eq!(
+            STARTUP_FALLBACK_READS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a repeat toggle reads no second point (no display crossing)"
+        );
+        assert_eq!(
+            mode(&session, &logical1),
+            tiler_core::world_report::TilingMode::Tiled,
+            "the repeat toggle flips back from the latched active output"
+        );
+        assert_eq!(
+            retained.observed_focus.as_ref().map(|w| w.0.as_str()),
+            Some("4242_7"),
+            "retained focus still stays put after the repeat"
+        );
+        {
+            let reply = session
+                .sequencer()
+                .last_reply()
+                .expect("the repeat toggle reply");
+            assert!(reply.focus_request.is_none() && reply.warp_request.is_none());
+        }
+        assert_eq!(lock_shared(&shared).diagnostics.focus_dispatched, 0);
+        assert!(crate::runtime_shared::lock_focus(&focus_queue).is_empty());
     }
 
     #[test]

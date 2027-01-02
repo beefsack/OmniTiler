@@ -71,10 +71,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             submitOutputSend: () => false,
             submitMigration: () => false,
             submitFloat: () => false,
-            activeOutputName: () => "out-a",
             activeWindowId: () => null,
             activeWindowRef: () => null,
-            currentScopeId: () => "out-a/ws-a",
             registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
         };
         registerWorldShortcuts(env);
@@ -97,10 +95,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             submitOutputSend: () => false,
             submitMigration: () => false,
             submitFloat: () => false,
-            activeOutputName: () => "out-a",
             activeWindowId: () => null,
             activeWindowRef: () => null,
-            currentScopeId: () => "out-a/ws-a",
             registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
         };
         registerWorldShortcuts(env);
@@ -123,10 +119,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             submitOutputSend: () => false,
             submitMigration: () => false,
             submitFloat: () => false,
-            activeOutputName: () => "out-a",
             activeWindowId: () => null,
             activeWindowRef: () => ({ internalId: "win-foreign" }),
-            currentScopeId: () => "out-a/ws-a",
             registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
         };
         registerWorldShortcuts(env);
@@ -150,10 +144,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             submitOutputSend: () => false,
             submitMigration: () => false,
             submitFloat: () => false,
-            activeOutputName: () => "out-a",
             activeWindowId: () => null,
             activeWindowRef: () => desktopRef,
-            currentScopeId: () => "out-a/ws-a",
             registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
         };
         registerWorldShortcuts(env);
@@ -177,10 +169,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             submitOutputSend: () => false,
             submitMigration: () => false,
             submitFloat: () => false,
-            activeOutputName: () => "out-a",
             activeWindowId: () => "desktop-1",
             activeWindowRef: () => desktopRef,
-            currentScopeId: () => "out-a/ws-a",
             registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
         };
         registerWorldShortcuts(env);
@@ -215,10 +205,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
                 submitOutputSend: () => false,
                 submitMigration: () => false,
                 submitFloat: () => false,
-                activeOutputName: () => "out-a",
                 activeWindowId: () => null,
                 activeWindowRef: () => ref,
-                currentScopeId: () => "out-a/ws-a",
                 registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
             };
             registerWorldShortcuts(env);
@@ -242,10 +230,8 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             submitOutputSend: () => false,
             submitMigration: () => false,
             submitFloat: () => false,
-            activeOutputName: () => "out-a",
             activeWindowId: () => "win-a",
             activeWindowRef: () => ({ internalId: "win-a", desktopWindow: false }),
-            currentScopeId: () => "out-a/ws-a",
             registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
         };
         registerWorldShortcuts(env);
@@ -256,5 +242,84 @@ describe("direction-only world intents (no adapter endpoint)", () => {
             { op: "move-directional", win: "win-a", direction: "left", sameAxis: "group-with-neighbor" },
         ]);
         assert.deepEqual(failures, []);
+    });
+
+    it("Meta+Y submits the short toggle form regardless of focus/display", () => {
+        // Focus on display 1, focus on display 2, no focus at all, an
+        // unmanaged foreign foreground, and the conflict case (focus on
+        // display 1 while the core active display is display 2) must all
+        // file the identical short form: neither out nor ws rides the
+        // wire, so the core resolves its active display's shown
+        // workspace at execution time, regardless of adapter focus.
+        // The old preselection failed closed with no focus and pinned
+        // to the preselected pair otherwise.
+        const cases: Array<{
+            label: string;
+            win: string | null;
+            ref: object | null;
+        }> = [
+            { label: "focus on display 1", win: "win-a", ref: { internalId: "win-a" } },
+            { label: "focus on display 2", win: "win-b", ref: { internalId: "win-b" } },
+            { label: "conflict: focus display 1, core active display 2", win: "win-a", ref: { internalId: "win-a" } },
+            { label: "no focus", win: null, ref: null },
+            { label: "unmanaged foreign focus", win: null, ref: { internalId: "win-foreign" } },
+        ];
+        for (const c of cases) {
+            const commands: WorldCommand[] = [];
+            const failures: string[] = [];
+            const registered = new Map<string, () => void>();
+            const env: WorldShortcutsEnv = {
+                readProp: (value, property) => Reflect.get(value as object, property),
+                isDirection: (value): value is "left" | "right" | "up" | "down" =>
+                    value === "left" || value === "right" || value === "up" || value === "down",
+                shortcutFailed: (action) => { failures.push(action); },
+                submitCommand: (command, _label) => { commands.push(command); return true; },
+                submitCatalogMove: () => {},
+                submitOutputSend: () => false,
+                submitMigration: () => false,
+                submitFloat: () => false,
+                activeWindowId: () => c.win,
+                activeWindowRef: () => c.ref,
+                registerShortcutFn: (name, _text, _seq, callback) => { registered.set(name, callback); return true; },
+            };
+            registerWorldShortcuts(env);
+            // The Meta+Y registration itself: this lane is shortcut-only;
+            // the tray queues its explicit toggle over the planner path.
+            assert.ok(registered.has("omnitiler-toggle-workspace-tiling"), `${c.label}: Meta+Y action registered`);
+            registered.get("omnitiler-toggle-workspace-tiling")?.();
+            assert.deepEqual(commands, [{ op: "toggle-workspace-tiling" }], c.label);
+            const filed = commands[0] as unknown as Record<string, unknown>;
+            assert.ok(!("out" in filed) && !("ws" in filed), `${c.label}: no adapter-preselected target legs`);
+            assert.deepEqual(failures, [], c.label);
+        }
+    });
+
+    it("no tray KGlobalAccel toggle action is registered", () => {
+        // The KDE tray queues the explicit toggle itself over the
+        // planner QueueWorldCommand path; the KWin script must not
+        // register a tray-only action (registration leaks a rebindable
+        // KGlobalAccel row into KDE Shortcuts).
+        const commands: WorldCommand[] = [];
+        const registered = new Map<string, () => void>();
+        const env: WorldShortcutsEnv = {
+            readProp: (value, property) => Reflect.get(value as object, property),
+            isDirection: (value): value is "left" | "right" | "up" | "down" =>
+                value === "left" || value === "right" || value === "up" || value === "down",
+            shortcutFailed: () => {},
+            submitCommand: (command, _label) => { commands.push(command); return true; },
+            submitCatalogMove: () => {},
+            submitOutputSend: () => false,
+            submitMigration: () => false,
+            submitFloat: () => false,
+            activeWindowId: () => null,
+            activeWindowRef: () => null,
+            registerShortcutFn: (name, _text, _sequence, callback) => { registered.set(name, callback); return true; },
+        };
+        registerWorldShortcuts(env);
+        assert.ok(
+            !registered.has("omnitiler-tray-toggle-workspace-tiling"),
+            "tray toggle must not register a KGlobalAccel action",
+        );
+        assert.deepEqual(commands, []);
     });
 });

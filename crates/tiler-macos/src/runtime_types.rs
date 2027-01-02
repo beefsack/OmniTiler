@@ -1002,12 +1002,22 @@ pub enum InputSemanticAction {
     /// composed route; there is no adapter maximize policy.
     ToggleMaximize,
     /// Neutral current-workspace tiling toggle (Windows `Win+Y` / KDE
-    /// `Meta+Y` parity): resolved adapter-side to exactly one
-    /// `(output, workspace)` and dispatched as the neutral
-    /// [`tiler_core::world_report::WorldCommand::ToggleWorkspaceTiling`]
-    /// so core flips its retained mode at execution. The adapter never
-    /// carries a cached mode and never decides tiling policy.
+    /// `Meta+Y` parity): dispatched as the implicit
+    /// [`tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling`]
+    /// naming neither `out` nor `ws`, so core flips the workspace shown
+    /// on its active display at execution, regardless of focus. The
+    /// adapter never carries a cached mode and never decides policy.
     ToggleWorkspaceTiling,
+    /// Menu/tray current-workspace tiling toggle (macOS-local,
+    /// indicator-only): resolved adapter-side to exactly one
+    /// `(output, workspace)` through the focused window's retained home
+    /// (or the unique current readable domain with no focus) and
+    /// dispatched as the explicit
+    /// [`tiler_core::world_report::WorldCommand::ToggleWorkspaceTiling`].
+    /// Never bound to a keyboard chord and never produced by taps: only
+    /// the indicator drain constructs it. The adapter never carries a
+    /// cached mode and never decides tiling policy.
+    IndicatorToggleWorkspaceTiling,
     /// Keyboard resize step for the observed-focus window, resolved
     /// engine-side to the existing
     /// [`tiler_core::boundary::CoreCommand::Resize`] with the shared

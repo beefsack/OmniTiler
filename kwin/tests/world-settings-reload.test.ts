@@ -696,10 +696,8 @@ describe("world shortcut settings", () => {
             submitOutputSend: (_d: string, _f: boolean): boolean => false,
             submitMigration: (_d: string): boolean => false,
             submitFloat: (_label: string): boolean => false,
-            activeOutputName: (): string | null => "out",
             activeWindowId: (): string | null => "win-a",
             activeWindowRef: (): object | null => null,
-            currentScopeId: (): string => "ws1",
             registerShortcutFn: (name: string, _text: string, _seq: string, cb: () => void): boolean => {
                 registered.set(name, cb);
                 return true;

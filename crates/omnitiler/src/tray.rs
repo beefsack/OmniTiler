@@ -118,26 +118,6 @@ fn settings_command_for(executable: Option<&str>) -> Option<Command> {
     Some(command)
 }
 
-/// Project-owned KWin action for the current-workspace tiling toggle.
-/// Registered by the KWin script with the `Meta+Y` default key sequence
-/// (user decision 2026-10-10); invoked by the tray over KGlobalAccel by
-/// action name, never by a physical key.
-pub const WORKSPACE_TOGGLE_ACTION: &str = "omnitiler-toggle-workspace-tiling";
-/// KGlobalAccel service/path/interface for shortcut invocation. The tray
-/// resolves the `kwin` component via `getComponent` on `/kglobalaccel`, then
-/// calls `Component.invokeShortcut(action, "default")`. That method returns
-/// void even for a missing action, so dispatch is fire-and-forget: no receipt
-/// proves the toggle applied, and the menu waits for the next KWin-published
-/// snapshot rather than assuming it did.
-pub const KGLOBALACCEL_SERVICE: &str = "org.kde.kglobalaccel";
-pub const KGLOBALACCEL_PATH: &str = "/kglobalaccel";
-pub const KGLOBALACCEL_IFACE: &str = "org.kde.KGlobalAccel";
-pub const KGLOBALACCEL_GET_COMPONENT: &str = "getComponent";
-pub const KGLOBALACCEL_COMPONENT_IFACE: &str = "org.kde.kglobalaccel.Component";
-pub const KGLOBALACCEL_INVOKE: &str = "invokeShortcut";
-pub const KGLOBALACCEL_COMPONENT: &str = "kwin";
-pub const KGLOBALACCEL_CONTEXT: &str = "default";
-
 /// Persisted new-workspace default: `kwinrc [Script-omnitiler-kwin]
 /// defaultTiled`, default true. Written through KConfig-compatible
 /// `kwriteconfig6` (host Plasma runtime tool, no new dependency) and applied
@@ -193,6 +173,17 @@ pub(crate) struct WorkspaceSelectRequest {
     pub ws: String,
 }
 
+/// One captured explicit tiling toggle for the menu-current workspace:
+/// broker generation plus the exact output/workspace pair. Resolved
+/// from the same fresh snapshot the menu rendered, never from adapter
+/// live state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceToggleRequest {
+    pub generation: String,
+    pub out: String,
+    pub ws: String,
+}
+
 const WORKSPACE_SELECT_CLIENT: &str = "omnitiler-kde-tray";
 
 #[derive(Serialize)]
@@ -213,6 +204,20 @@ struct WorkspaceSelectCommand<'a> {
     op: &'static str,
     out: &'a str,
     ws: &'a str,
+}
+
+/// Proofless queue envelope for the explicit toggle: the planner
+/// decodes `toggle-workspace-tiling` with explicit `out`/`ws` and
+/// needs no renderer-input proof for it.
+#[derive(Serialize)]
+struct WorkspaceToggleEnvelope<'a> {
+    v: u32,
+    #[serde(rename = "gen")]
+    generation: &'a str,
+    client: &'a str,
+    #[serde(rename = "clientCmd")]
+    client_cmd: &'a str,
+    command: WorkspaceSelectCommand<'a>,
 }
 
 #[derive(Serialize)]
@@ -264,10 +269,7 @@ fn workspace_select_reply_outcome(reply: &str) -> &'static str {
     }
 }
 
-async fn send_workspace_select(
-    connection: &zbus::Connection,
-    envelope: &str,
-) -> zbus::Result<String> {
+async fn send_queue_command(connection: &zbus::Connection, envelope: &str) -> zbus::Result<String> {
     let reply = connection
         .call_method(
             Some(PLANNER_SERVICE),
@@ -326,36 +328,6 @@ fn kwriteconfig_argv_for(executable: &str, default_tiled: bool) -> Vec<String> {
         DEFAULT_TILED_KEY.to_owned(),
         if default_tiled { "true" } else { "false" }.to_owned(),
     ]
-}
-
-/// Real KGlobalAccel toggle dispatch: resolve the `kwin` component, then
-/// invoke the workspace-tiling toggle action by name (default-bound to
-/// `Meta+Y`; the tray itself sends no key). Fire-and-forget; any transport
-/// failure is a fixed redacted label, never raw D-Bus detail.
-fn invoke_kglobalaccel_toggle() -> Result<(), &'static str> {
-    let connection = zbus::blocking::Connection::session().map_err(|_| "invoke-failed")?;
-    let component: zbus::zvariant::OwnedObjectPath = connection
-        .call_method(
-            Some(KGLOBALACCEL_SERVICE),
-            KGLOBALACCEL_PATH,
-            Some(KGLOBALACCEL_IFACE),
-            KGLOBALACCEL_GET_COMPONENT,
-            &(KGLOBALACCEL_COMPONENT,),
-        )
-        .map_err(|_| "resolve-failed")?
-        .body()
-        .deserialize()
-        .map_err(|_| "resolve-failed")?;
-    connection
-        .call_method(
-            Some(KGLOBALACCEL_SERVICE),
-            component.as_str(),
-            Some(KGLOBALACCEL_COMPONENT_IFACE),
-            KGLOBALACCEL_INVOKE,
-            &(WORKSPACE_TOGGLE_ACTION, KGLOBALACCEL_CONTEXT),
-        )
-        .map_err(|_| "invoke-failed")?;
-    Ok(())
 }
 
 /// Build the no-reply KWin reconfigure message: `Q_NOREPLY void reconfigure`
@@ -505,10 +477,11 @@ fn lock_poisoned_option<T>(mutex: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_
 /// roster generation/revision (`""` when no roster is published).
 type SnapshotMenuKey = (String, String, String, String);
 
-/// Menu fingerprint: scope, tiled, default, and the full roster. Any
-/// roster-only change (active workspace, occupancy, output order)
-/// changes the fingerprint and drives `LayoutUpdated`.
-type MenuFingerprint = (String, bool, bool, Option<Roster>);
+/// Menu fingerprint: scope, current output, tiled, default, and the
+/// full roster. Any roster-only change (active workspace, occupancy,
+/// output order) or output-only change changes the fingerprint and
+/// drives `LayoutUpdated`.
+type MenuFingerprint = (String, String, bool, bool, Option<Roster>);
 
 /// Retained render identity of one dynamic menu row. The allocator
 /// prunes entries when the snapshot key changes and never recycles an
@@ -577,7 +550,7 @@ pub struct TrayProjection {
     settings_process: Arc<Mutex<Option<Child>>>,
     menu_path: String,
     dyn_rows: Arc<Mutex<DynRowIds>>,
-    workspace_select_counter: Arc<AtomicU64>,
+    queue_counter: Arc<AtomicU64>,
 }
 
 impl TrayProjection {
@@ -619,7 +592,7 @@ impl TrayProjection {
                 next: FIRST_DYNAMIC_MENU_ID as i64,
                 by_key: HashMap::new(),
             })),
-            workspace_select_counter: Arc::new(AtomicU64::new(0)),
+            queue_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -696,47 +669,105 @@ impl TrayProjection {
         }
     }
 
-    /// Fresh non-empty scope gate for the toggle only.
-    fn has_fresh_workspace_scope(&self) -> bool {
-        Self::scope_is_fresh(&self.view())
-    }
-
     fn scope_is_fresh(view: &crate::tray_endpoint::StateView) -> bool {
         view.current
-            && view
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| !snapshot.current_scope.is_empty())
+            && view.snapshot.as_ref().is_some_and(|snapshot| {
+                !snapshot.current_scope.is_empty() && !snapshot.current_output.is_empty()
+            })
     }
 
-    pub(crate) fn request_toggle(&self) -> zbus::fdo::Result<()> {
-        self.request_toggle_with(invoke_kglobalaccel_toggle, emit_tray_diag)
-    }
-
-    fn request_toggle_with(
-        &self,
-        invoke: impl FnOnce() -> Result<(), &'static str>,
-        mut diag: impl FnMut(&str),
-    ) -> zbus::fdo::Result<()> {
-        // One fire-and-forget dispatch per click; the menu waits for the next
-        // fresh snapshot. Stale or empty scope refuses.
-        if !self.has_fresh_workspace_scope() {
-            diag(&toggle_outcome_line("stale-refused"));
-            return Err(zbus::fdo::Error::Failed(
-                "workspace state is stale; toggle refused".to_owned(),
-            ));
+    /// The exact menu-current pair for one view: fresh non-empty
+    /// output/scope whose pair exists on the carried roster. The
+    /// roster validates output keys and per-output workspace ids
+    /// unique, so the pair matches at most one row; in Shared mode the
+    /// same logical ws may exist on several outputs, and the carried
+    /// output (resolved by the producer from the same read as the
+    /// scope) selects exactly one. The producer snapshot owns what is
+    /// current - an existing row queues even when the accepted roster
+    /// still marks another row active (it may lag a screen switch).
+    /// Stale state, a missing roster, or a missing pair refuses
+    /// (`None`); no other output or workspace is ever substituted.
+    fn current_pair(view: &crate::tray_endpoint::StateView) -> Option<(&str, &str, &str)> {
+        if !Self::scope_is_fresh(view) {
+            return None;
         }
-        diag(&toggle_outcome_line("intent"));
-        match invoke() {
-            Ok(()) => {
-                // Sent, not applied: void reply even for a missing action.
-                diag(&toggle_outcome_line("sent-unconfirmed"));
+        let snapshot = view.snapshot.as_ref()?;
+        let roster = snapshot.roster.as_ref()?;
+        let output = roster
+            .outputs
+            .iter()
+            .find(|output| output.key == snapshot.current_output)?;
+        let workspace = output
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == snapshot.current_scope)?;
+        Some((
+            roster.generation.as_str(),
+            output.key.as_str(),
+            workspace.id.as_str(),
+        ))
+    }
+
+    pub(crate) fn current_toggle_request(&self) -> Option<WorkspaceToggleRequest> {
+        let view = self.view();
+        Self::current_pair(&view).map(|(generation, out, ws)| WorkspaceToggleRequest {
+            generation: generation.to_owned(),
+            out: out.to_owned(),
+            ws: ws.to_owned(),
+        })
+    }
+
+    /// Build the proofless v4 queue envelope for one captured toggle.
+    /// Allocates the client command only when a send is about to happen.
+    fn workspace_toggle_envelope(&self, request: &WorkspaceToggleRequest) -> String {
+        let client_cmd = self
+            .queue_counter
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+            .to_string();
+        let envelope = WorkspaceToggleEnvelope {
+            v: BROKER_VERSION,
+            generation: &request.generation,
+            client: WORKSPACE_SELECT_CLIENT,
+            client_cmd: &client_cmd,
+            command: WorkspaceSelectCommand {
+                op: "toggle-workspace-tiling",
+                out: &request.out,
+                ws: &request.ws,
+            },
+        };
+        serde_json::to_string(&envelope).expect("toggle envelope serializes")
+    }
+
+    /// Queue one captured toggle through `send` and admit only a bound
+    /// `queued`/`duplicate` reply for the captured generation. The
+    /// rendered checkmark never flips optimistically; it follows the
+    /// next published snapshot.
+    async fn request_toggle_with<F, Fut>(
+        &self,
+        request: WorkspaceToggleRequest,
+        send: F,
+    ) -> zbus::fdo::Result<()>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = zbus::Result<String>>,
+    {
+        let envelope = self.workspace_toggle_envelope(&request);
+        match send(envelope).await {
+            Ok(reply) if workspace_select_reply_accepted(&reply, &request.generation) => {
+                emit_tray_diag(&toggle_outcome_line(workspace_select_reply_outcome(&reply)));
                 Ok(())
             }
-            Err(reason) => {
-                diag(&toggle_outcome_line(reason));
+            Ok(_) => {
+                emit_tray_diag(&toggle_outcome_line("rejected"));
                 Err(zbus::fdo::Error::Failed(
-                    "workspace toggle dispatch failed".to_owned(),
+                    "workspace toggle was not queued".to_owned(),
+                ))
+            }
+            Err(_) => {
+                emit_tray_diag(&toggle_outcome_line("transport-failed"));
+                Err(zbus::fdo::Error::Failed(
+                    "workspace toggle transport failed".to_owned(),
                 ))
             }
         }
@@ -896,6 +927,7 @@ impl TrayProjection {
         let snapshot = view.snapshot?;
         Some((
             snapshot.current_scope,
+            snapshot.current_output,
             snapshot.tiled,
             snapshot.default_tiled,
             snapshot.roster.clone(),
@@ -960,7 +992,7 @@ impl TrayProjection {
         // Best-effort projection lines for the emitted signals only.
         let status_line = status_changed.then(|| status_projected_line(&status));
         let menu_line = menu_changed.then(|| match &menu {
-            Some((_, tiled, default_tiled, _)) => {
+            Some((_, _, tiled, default_tiled, _)) => {
                 menu_projected_line(*tiled, *default_tiled)
             }
             None => "omnitiler:route-diag component=tray-endpoint stage=projection event=projected outcome=menu-updated stale=true"
@@ -1085,7 +1117,7 @@ impl TrayProjection {
     /// Allocates the client command only when a send is about to happen.
     fn workspace_select_envelope(&self, request: &WorkspaceSelectRequest) -> String {
         let client_cmd = self
-            .workspace_select_counter
+            .queue_counter
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
             .to_string();
@@ -1335,8 +1367,8 @@ impl DbusMenu {
     /// a numbered row and fullscreen contributes no row). Missing,
     /// invalidated, or roster-less state stays empty/`None` so core
     /// disables the stateful rows and no workspace rows render. The
-    /// current row additionally needs a fresh non-empty scope,
-    /// matching the `request_toggle` refusal. Known status labels
+    /// current row is enabled exactly when the toggle resolver pair
+    /// resolves, matching toggle invocability. Known status labels
     /// stay host-supplied; unknown renders core's `Status
     /// unavailable` fallback (SNI title/tooltip keep `Unavailable`
     /// via `status_label`).
@@ -1382,7 +1414,7 @@ impl DbusMenu {
             } else {
                 Some(TrayProjection::status_label_for(status).to_owned())
             },
-            current_tiled: if TrayProjection::scope_is_fresh(view) {
+            current_tiled: if TrayProjection::current_pair(view).is_some() {
                 fresh.map(|snapshot| snapshot.tiled)
             } else {
                 None
@@ -1716,7 +1748,27 @@ impl DbusMenu {
                 }
                 return self.projection.launch_settings();
             }
-            MENU_ID_TILE_TOGGLE => return self.projection.request_toggle(),
+            MENU_ID_TILE_TOGGLE => {
+                let Some(request) = self.projection.current_toggle_request() else {
+                    emit_tray_diag(&toggle_outcome_line("stale-refused"));
+                    return Err(zbus::fdo::Error::Failed(
+                        "workspace state is stale; toggle refused".to_owned(),
+                    ));
+                };
+                let Some(connection) = connection else {
+                    emit_tray_diag(&toggle_outcome_line("transport-failed"));
+                    return Err(zbus::fdo::Error::Failed(
+                        "workspace toggle transport unavailable".to_owned(),
+                    ));
+                };
+                return self
+                    .projection
+                    .request_toggle_with(request, |envelope| {
+                        let connection = connection.clone();
+                        async move { send_queue_command(&connection, &envelope).await }
+                    })
+                    .await;
+            }
             MENU_ID_DEFAULT_TILED => return self.projection.request_default(true),
             MENU_ID_DEFAULT_FLOATING => return self.projection.request_default(false),
             _ => {}
@@ -1742,7 +1794,7 @@ impl DbusMenu {
         self.projection
             .request_workspace_select_with(request, |envelope| {
                 let connection = connection.clone();
-                async move { send_workspace_select(&connection, &envelope).await }
+                async move { send_queue_command(&connection, &envelope).await }
             })
             .await
     }
@@ -1930,6 +1982,36 @@ mod tests {
         projection_full(enabled, Some(true), Some(true), started)
     }
 
+    /// Roster-backed paired snapshot: current output/scope resolve to
+    /// the sample roster's active row, so the toggle row is enabled
+    /// and carries the published tiled checkmark.
+    fn projection_paired(
+        enabled: bool,
+        tiled: bool,
+        default_tiled: bool,
+        started: Instant,
+    ) -> TrayProjection {
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        state.lock().unwrap().owner_changed(Some(":kwin"));
+        state
+            .lock()
+            .unwrap()
+            .publish_snapshot(
+                crate::tray_endpoint::TRAY_SCHEMA,
+                "generation".to_owned(),
+                0,
+                enabled,
+                "out-a".to_owned(),
+                "wl-1".to_owned(),
+                tiled,
+                default_tiled,
+                roster_wire_json(&sample_roster("1")),
+                0,
+            )
+            .unwrap();
+        TrayProjection::new(state, started)
+    }
+
     fn projection_full(
         enabled: Option<bool>,
         tiled: Option<bool>,
@@ -1942,10 +2024,11 @@ mod tests {
         if let (Some(enabled), Some(tiled), Some(default_tiled)) = (enabled, tiled, default_tiled) {
             guard
                 .publish_snapshot(
-                    3,
+                    crate::tray_endpoint::TRAY_SCHEMA,
                     "generation".to_owned(),
                     0,
                     enabled,
+                    "out-a".to_owned(),
                     "ws-1".to_owned(),
                     tiled,
                     default_tiled,
@@ -1980,10 +2063,11 @@ mod tests {
             guard.owner_changed(Some(":kwin"));
             guard
                 .publish_snapshot(
-                    3,
+                    crate::tray_endpoint::TRAY_SCHEMA,
                     "generation".to_owned(),
                     0,
                     true,
+                    "out-a".to_owned(),
                     "ws-1".to_owned(),
                     true,
                     true,
@@ -2006,10 +2090,11 @@ mod tests {
             guard.owner_changed(Some(":kwin"));
             guard
                 .publish_snapshot(
-                    3,
+                    crate::tray_endpoint::TRAY_SCHEMA,
                     "generation".to_owned(),
                     0,
                     true,
+                    "out-a".to_owned(),
                     "ws-1".to_owned(),
                     true,
                     true,
@@ -2084,10 +2169,11 @@ mod tests {
             .lock()
             .unwrap()
             .publish_snapshot(
-                3,
+                crate::tray_endpoint::TRAY_SCHEMA,
                 "generation".to_owned(),
                 1,
                 true,
+                "out-a".to_owned(),
                 "ws-1".to_owned(),
                 true,
                 true,
@@ -2188,7 +2274,7 @@ mod tests {
 
     #[test]
     fn menu_layout_has_status_toggle_default_submenu_and_settings() {
-        let menu = projection_full(Some(true), Some(true), Some(true), Instant::now()).menu();
+        let menu = projection_paired(true, true, true, Instant::now()).menu();
         // No conflict: the optional row is absent. The retired heading
         // (id 4) and Quit do not exist; retained ids keep their order.
         // The new-workspaces default is one submenu parent row whose
@@ -2218,6 +2304,30 @@ mod tests {
                     true,
                     None,
                     None,
+                    Some(true),
+                ),
+                (
+                    101,
+                    "Workspace 1".to_owned(),
+                    true,
+                    Some(1),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    103,
+                    "Workspace 2 (spare)".to_owned(),
+                    false,
+                    Some(0),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    104,
+                    "Workspace 3 (occupancy unknown)".to_owned(),
+                    true,
+                    Some(0),
+                    Some("checkmark".to_owned()),
                     Some(true),
                 ),
                 (
@@ -2269,7 +2379,7 @@ mod tests {
         // enabled=false is known state, not missing: status reads
         // Disabled while current/default rows stay enabled from the
         // fresh snapshot (unlike the missing-snapshot case below).
-        let menu = projection_full(Some(false), Some(false), Some(false), Instant::now()).menu();
+        let menu = projection_paired(false, false, false, Instant::now()).menu();
         assert_eq!(
             layout_rows(&menu),
             vec![
@@ -2298,6 +2408,30 @@ mod tests {
                     Some(true),
                 ),
                 (
+                    101,
+                    "Workspace 1".to_owned(),
+                    true,
+                    Some(1),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    103,
+                    "Workspace 2 (spare)".to_owned(),
+                    false,
+                    Some(0),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
+                    104,
+                    "Workspace 3 (occupancy unknown)".to_owned(),
+                    true,
+                    Some(0),
+                    Some("checkmark".to_owned()),
+                    Some(true),
+                ),
+                (
                     MENU_ID_SETTINGS,
                     "Settings...".to_owned(),
                     TrayProjection::settings_available_for(SETTINGS_EXECUTABLE),
@@ -2314,7 +2448,7 @@ mod tests {
 
     #[test]
     fn menu_state_reflects_fresh_snapshot_tiled_and_default() {
-        let tiled = projection_full(Some(true), Some(true), Some(false), Instant::now());
+        let tiled = projection_paired(true, true, false, Instant::now());
         let rows = layout_rows(&tiled.menu());
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(1));
         assert_eq!(
@@ -2325,7 +2459,7 @@ mod tests {
         assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_TILED).3, Some(0));
         assert_eq!(row_by_id(&children, MENU_ID_DEFAULT_FLOATING).3, Some(1));
 
-        let floating = projection_full(Some(true), Some(false), Some(true), Instant::now());
+        let floating = projection_paired(true, false, true, Instant::now());
         let rows = layout_rows(&floating.menu());
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
         assert_eq!(row_by_id(&rows, MENU_ID_DEFAULT).1, "New workspaces: Tiled");
@@ -2400,10 +2534,11 @@ mod tests {
             guard.owner_changed(Some(":kwin"));
             guard
                 .publish_snapshot(
-                    3,
+                    crate::tray_endpoint::TRAY_SCHEMA,
                     "generation".to_owned(),
                     0,
                     true,
+                    "out-a".to_owned(),
                     "ws-1".to_owned(),
                     true,
                     true,
@@ -2734,94 +2869,592 @@ mod tests {
     }
 
     #[test]
-    fn toggle_click_invokes_kglobalaccel_without_optimistic_flip() {
-        let made = projection_full(Some(true), Some(true), Some(true), Instant::now());
-        let mut invoked = 0;
-        let mut lines = Vec::new();
-        let result = made.request_toggle_with(
-            || {
-                invoked += 1;
-                Ok(())
-            },
-            |line| lines.push(line.to_owned()),
+    fn toggle_click_queues_explicit_toggle_without_optimistic_flip() {
+        let (state, made) = roster_projection(0, &sample_roster("7"));
+        let request = made
+            .current_toggle_request()
+            .expect("fresh menu-current workspace resolves");
+        assert_eq!(
+            request,
+            WorkspaceToggleRequest {
+                generation: "gen-1".to_owned(),
+                out: "out-a".to_owned(),
+                ws: "wl-1".to_owned(),
+            }
         );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&made.workspace_toggle_envelope(&request)).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "v": 4,
+                "gen": "gen-1",
+                "client": "omnitiler-kde-tray",
+                "clientCmd": "1",
+                "command": {"op": "toggle-workspace-tiling", "out": "out-a", "ws": "wl-1"}
+            })
+        );
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&sent);
+        let result = zbus::block_on(made.request_toggle_with(request.clone(), move |envelope| {
+            let record = Arc::clone(&record);
+            async move {
+                record.lock().unwrap().push(envelope);
+                Ok(
+                    r#"{"v":4,"gen":"gen-1","outcome":"queued","kind":"command","message":""}"#
+                        .to_owned(),
+                )
+            }
+        }));
         assert!(result.is_ok());
-        assert_eq!(invoked, 1);
-        assert!(lines.iter().any(|line| line.contains("outcome=intent")));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("outcome=sent-unconfirmed"))
-        );
-        for line in &lines {
-            assert!(!line.contains('\n'));
-            assert!(!line.contains("ws-1"));
-        }
+        assert_eq!(sent.lock().unwrap().len(), 1);
         // No optimistic toggling: the fresh snapshot still projects tiled.
         assert_eq!(
             row_by_id(&layout_rows(&made.menu()), MENU_ID_TILE_TOGGLE).3,
             Some(1)
         );
+        let view = state.lock().unwrap().view(0);
+        assert!(view.current);
     }
 
     #[test]
-    fn toggle_click_refuses_when_stale_without_invoking() {
-        let stale = TrayProjection::new(
-            {
-                let state = Arc::new(Mutex::new(TrayState::default()));
-                state.lock().unwrap().owner_changed(Some(":kwin"));
-                state
-            },
-            Instant::now(),
-        );
-        let mut invoked = 0;
-        let mut lines = Vec::new();
-        let result = stale.request_toggle_with(
-            || {
-                invoked += 1;
-                Ok(())
-            },
-            |line| lines.push(line.to_owned()),
-        );
-        assert!(result.is_err());
-        assert_eq!(invoked, 0);
-        assert!(lines.iter().any(|line| line.contains("stale-refused")));
-    }
+    fn toggle_click_refuses_stale_and_missing_pair_without_sending() {
+        // No snapshot at all.
+        let empty_state = Arc::new(Mutex::new(TrayState::default()));
+        empty_state.lock().unwrap().owner_changed(Some(":kwin"));
+        let empty = TrayProjection::new(Arc::clone(&empty_state), Instant::now());
+        assert_eq!(empty.current_toggle_request(), None);
 
-    #[test]
-    fn toggle_dispatch_failure_logs_and_returns_err() {
-        let made = projection_full(Some(true), Some(false), Some(true), Instant::now());
-        let mut lines = Vec::new();
-        let result =
-            made.request_toggle_with(|| Err("invoke-failed"), |line| lines.push(line.to_owned()));
-        assert!(result.is_err());
+        // Fresh scope but no roster (no output can be resolved).
+        let plain = projection_full(Some(true), Some(true), Some(true), Instant::now());
+        assert_eq!(plain.current_toggle_request(), None);
+
+        // Roster present: an existing but non-active row still queues -
+        // the producer snapshot owns what is current, and the accepted
+        // roster may lag the screen switch. A missing pair refuses.
+        let (state, made) = roster_projection(0, &sample_roster("1"));
+        assert!(made.current_toggle_request().is_some());
+        for (revision, scope) in [(1, "wl-2"), (2, "wl-unknown")] {
+            state
+                .lock()
+                .unwrap()
+                .publish_snapshot(
+                    crate::tray_endpoint::TRAY_SCHEMA,
+                    "generation".to_owned(),
+                    revision,
+                    true,
+                    "out-a".to_owned(),
+                    scope.to_owned(),
+                    true,
+                    true,
+                    roster_wire_json(&sample_roster("1")),
+                    0,
+                )
+                .unwrap();
+            if scope == "wl-2" {
+                assert_eq!(
+                    made.current_toggle_request(),
+                    Some(WorkspaceToggleRequest {
+                        generation: "gen-1".to_owned(),
+                        out: "out-a".to_owned(),
+                        ws: "wl-2".to_owned(),
+                    }),
+                    "existing non-active pair queues"
+                );
+            } else {
+                assert_eq!(made.current_toggle_request(), None, "scope {scope}");
+            }
+        }
+        // Missing output refuses even when the workspace id exists on
+        // another output.
+        state
+            .lock()
+            .unwrap()
+            .publish_snapshot(
+                crate::tray_endpoint::TRAY_SCHEMA,
+                "generation".to_owned(),
+                3,
+                true,
+                "out-unknown".to_owned(),
+                "wl-1".to_owned(),
+                true,
+                true,
+                roster_wire_json(&sample_roster("1")),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            made.current_toggle_request(),
+            None,
+            "missing output refuses"
+        );
+
+        // A fresh resolvable click without a serving connection refuses
+        // on transport rather than guessing a connection.
+        let (_, made) = roster_projection(0, &sample_roster("1"));
+        let menu = made.menu();
+        assert!(menu.get_layout(0, -1, Vec::new()).is_ok());
+        let error =
+            zbus::block_on(menu.dispatch_event(MENU_ID_TILE_TOGGLE, "clicked", None)).unwrap_err();
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("outcome=invoke-failed"))
-        );
-        // Failed dispatch never flips the menu either.
-        assert_eq!(
-            row_by_id(&layout_rows(&made.menu()), MENU_ID_TILE_TOGGLE).3,
-            Some(0)
+            format!("{error:?}").contains("transport"),
+            "no serving connection refuses without sending, got: {error:?}"
         );
     }
 
     #[test]
-    fn kglobalaccel_and_persistence_call_shapes_use_fixed_contracts() {
-        assert_eq!(KGLOBALACCEL_SERVICE, "org.kde.kglobalaccel");
-        assert_eq!(KGLOBALACCEL_PATH, "/kglobalaccel");
-        assert_eq!(KGLOBALACCEL_IFACE, "org.kde.KGlobalAccel");
-        assert_eq!(KGLOBALACCEL_GET_COMPONENT, "getComponent");
-        assert_eq!(
-            KGLOBALACCEL_COMPONENT_IFACE,
-            "org.kde.kglobalaccel.Component"
-        );
-        assert_eq!(KGLOBALACCEL_INVOKE, "invokeShortcut");
-        assert_eq!(WORKSPACE_TOGGLE_ACTION, "omnitiler-toggle-workspace-tiling");
-        assert_eq!(KGLOBALACCEL_COMPONENT, "kwin");
-        assert_eq!(KGLOBALACCEL_CONTEXT, "default");
+    fn toggle_rejected_foreign_and_transport_replies_refuse() {
+        let (_, made) = roster_projection(0, &sample_roster("7"));
+        let request = made.current_toggle_request().unwrap();
+        let rejected = zbus::block_on(made.request_toggle_with(request.clone(), |_| async {
+            Ok(
+                r#"{"v":4,"gen":"gen-1","outcome":"rejected","kind":"command","message":"no"}"#
+                    .to_owned(),
+            )
+        }));
+        assert!(rejected.is_err());
+        let foreign = zbus::block_on(made.request_toggle_with(request.clone(), |_| async {
+            Ok(
+                r#"{"v":4,"gen":"gen-2","outcome":"queued","kind":"command","message":""}"#
+                    .to_owned(),
+            )
+        }));
+        assert!(foreign.is_err(), "foreign-generation reply refuses");
+        let transport = zbus::block_on(made.request_toggle_with(request, |_| async {
+            Err::<String, zbus::Error>(zbus::fdo::Error::Failed("unavailable".to_owned()).into())
+        }));
+        assert!(transport.is_err());
+    }
 
+    #[test]
+    fn shared_toggle_carries_exact_current_output_and_decodes() {
+        // Shared mode: the same logical ws is shown on both displays
+        // under one common id. The snapshot carries the exact current
+        // output (out-b, shown floating); the toggle must address
+        // out-b, never the first matching roster row (out-a), and the
+        // real core converges both entries tiled.
+        use tiler_core::directional::{OutputId, WindowId, WorkspaceId};
+        use tiler_core::geometry::Rect;
+        use tiler_core::size_hints::WindowSizeHints;
+        use tiler_core::world_engine::{WorldEngine, WorldOutcome};
+        use tiler_core::world_report::{
+            PresentationIngressV4, PresentationRowV4, ScreenReport, TilingMode,
+            WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+        };
+
+        fn rect(x: i32) -> Rect {
+            Rect {
+                x,
+                y: 0,
+                w: 800,
+                h: 600,
+            }
+        }
+        fn screen(output: &str, x: i32) -> ScreenReport {
+            ScreenReport {
+                output: OutputId(output.to_owned()),
+                full_rect: Some(rect(x)),
+                work_area: Some(Rect {
+                    x,
+                    y: 0,
+                    w: 800,
+                    h: 560,
+                }),
+                complete: true,
+                scale: 1.0,
+                identity: tiler_core::world_report::OutputIdentity::unknown(),
+            }
+        }
+        fn fact(window: &str, output: &str, x: i32) -> WindowFact {
+            WindowFact {
+                window: WindowId(window.to_owned()),
+                output: Some(OutputId(output.to_owned())),
+                rect: Some(Rect {
+                    x,
+                    y: 0,
+                    w: 40,
+                    h: 90,
+                }),
+                fullscreen: Some(false),
+                maximized: Some(false),
+                sticky: Some(false),
+                hints: Some(WindowSizeHints::none()),
+                minimized: Some(false),
+                native_workspace: tiler_core::world_report::NativeWorkspaceFact::Omitted,
+                host_hidden: Some(false),
+                privileged: Some(false),
+                managed: Some(true),
+                accepts_input: Some(true),
+                activation_inhibited: Some(false),
+                tool_window: Some(false),
+                owned: Some(false),
+                transient: Some(false),
+                modal: Some(false),
+                resizable: Some(true),
+                above: Some(false),
+                below: Some(false),
+                owner: None,
+                parent: None,
+                role: None,
+                app_id: None,
+                executable: Some("synthetic.exe".to_owned()),
+                process_id: Some("foreign-pid".to_owned()),
+                class: Some("Synthetic".to_owned()),
+                title: None,
+                window_type: Some(tiler_core::world_report::WindowType::Normal),
+                activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
+                layer: Some(0),
+                shell_surface: Some(false),
+                fullscreen_owner: None,
+                fullscreen_exitable: None,
+                suppression_available: None,
+                visibility: tiler_core::world_report::VisibilityFact {
+                    visible: Some(true),
+                    suppression_owned: None,
+                },
+                detached_surface: None,
+                home_seed: None,
+            }
+        }
+        fn report(
+            seq: u64,
+            command_seq: Option<u64>,
+            command: Option<WorldCommand>,
+            screens: Vec<ScreenReport>,
+            windows: Vec<WindowFact>,
+        ) -> WorldReportV4 {
+            WorldReportV4 {
+                contract_version: WORLD_CONTRACT_VERSION,
+                adapter_incarnation: "adapter-1".to_owned(),
+                core_generation: "gen-1".to_owned(),
+                observation_seq: seq,
+                request_seq: seq,
+                request_id: format!("req-{seq}"),
+                command_seq,
+                command,
+                screens,
+                held_screens: Vec::new(),
+                windows,
+                held_windows: Vec::new(),
+                closed: Vec::new(),
+                native: vec![],
+                held_native: Vec::new(),
+                cursor: None,
+                cursor_hit: None,
+                focused_global: String::new(),
+                foreground_known: false,
+                action_foreground: None,
+                action_cached: None,
+                action_outputs: Vec::new(),
+                primary_output: None,
+                inventory_complete: true,
+                gesture_barrier: false,
+                gesture: None,
+                monotonic_ms: 0,
+                frames: Vec::new(),
+                member_attempts: Vec::new(),
+                view_attempts: Vec::new(),
+                held_attempts: Vec::new(),
+                state_attempts: Vec::new(),
+                creation_attempts: Vec::new(),
+                visibility_attempts: Vec::new(),
+                focus_changes: None,
+                focus_feedback: Vec::new(),
+                presentation: PresentationRowV4::Valid(PresentationIngressV4 {
+                    foreground: String::new(),
+                    foreground_minimized: Some(false),
+                    foreground_maximized: Some(false),
+                    foreground_fullscreen: Some(false),
+                    foreground_host_hidden: Some(false),
+                    foreground_hidden_workspace: Some(false),
+                    foreground_frame: None,
+                    chord_held: false,
+                    move_window: String::new(),
+                    pager_order: Vec::new(),
+                    pager_frames: Vec::new(),
+                    witness: None,
+                    foreground_out: None,
+                }),
+                intent_records: Vec::new(),
+                renderer_input: None,
+                pointer_activity: None,
+                warp_spent: None,
+            }
+        }
+        fn accepted(
+            engine: &mut WorldEngine,
+            report: &WorldReportV4,
+        ) -> tiler_core::world_report::WorldReplyV4 {
+            let gate = tiler_protocol::world_admission::ProtocolAdmissionGate::new();
+            match engine
+                .handle_report_with_gate_and_prepare(report, &[], &gate, |_| {
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .unwrap_or_else(|e| match e {})
+                .outcome
+            {
+                WorldOutcome::Accepted(reply) => reply,
+                other => panic!("expected accepted, got {other:?}"),
+            }
+        }
+
+        // Real core bootstrap in Shared mode (seeded through the same
+        // initial-settings lane the core's own mode tests use): one
+        // logical id rings on both outputs (PerOutput mints distinct
+        // ids). Divergent per-output modes under that id are not
+        // seedable through production ingress: Shared set/toggle fans
+        // out to every (output, id) key, and a joining display's entry
+        // inherits the sibling mode at creation, so the entries cannot
+        // diverge. The preimage here is therefore unified floating
+        // (stored via out-b alone, inherited by out-a on hotplug); the
+        // exact-pair value is that the tray snapshot carries out-b's
+        // shown floating mode and addresses out-b, after which core
+        // converges both entries tiled.
+        let both_screens = || vec![screen("out-a", 0), screen("out-b", 1920)];
+        let both_windows = || vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 1920)];
+        let mut engine = WorldEngine::new_test_bound_with_initial_settings(
+            "gen-1",
+            "adapter-1",
+            tiler_core::connection::HostCapabilities {
+                native_sticky: true,
+                maximize: true,
+                ..Default::default()
+            },
+            vec![(
+                "mode".to_owned(),
+                tiler_core::connection::RawSettingValue::String("shared".to_owned()),
+            )],
+        )
+        .expect("generation");
+        let first = accepted(
+            &mut engine,
+            &report(
+                1,
+                None,
+                None,
+                vec![screen("out-b", 1920)],
+                vec![fact("win-b", "out-b", 1920)],
+            ),
+        );
+        let ws_b = first
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-b")
+            .map(|row| row.id.clone())
+            .expect("out-b workspace");
+        accepted(
+            &mut engine,
+            &report(
+                2,
+                Some(11),
+                Some(WorldCommand::SetWorkspaceTiling {
+                    output: OutputId("out-b".to_owned()),
+                    workspace: WorkspaceId(ws_b.clone()),
+                    tiled: false,
+                }),
+                vec![screen("out-b", 1920)],
+                vec![fact("win-b", "out-b", 1920)],
+            ),
+        );
+        assert_eq!(engine.logical_tiling("out-b", &ws_b), TilingMode::Floating);
+        let joined = accepted(
+            &mut engine,
+            &report(3, None, None, both_screens(), both_windows()),
+        );
+        let ws_a = joined
+            .workspaces
+            .iter()
+            .find(|row| row.output.0 == "out-a")
+            .map(|row| row.id.clone())
+            .expect("output workspace");
+        assert_eq!(ws_a, ws_b, "shared mode mints one common logical id");
+        assert_eq!(
+            engine.logical_tiling("out-a", &ws_a),
+            TilingMode::Floating,
+            "preimage: out-a inherited floating on hotplug"
+        );
+        assert_eq!(
+            engine.logical_tiling("out-b", &ws_b),
+            TilingMode::Floating,
+            "preimage: out-b stored floating"
+        );
+
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        state.lock().unwrap().owner_changed(Some(":kwin"));
+        let row = |id: &str| RosterWorkspace {
+            id: id.to_owned(),
+            ordinal: 1,
+            active: true,
+            spare: false,
+            selectable: true,
+            occupancy_unknown: false,
+        };
+        let roster = crate::tray_endpoint::Roster {
+            generation: "gen-1".to_owned(),
+            revision: "7".to_owned(),
+            outputs: vec![
+                RosterOutput {
+                    key: "out-a".to_owned(),
+                    origin: Some((0, 0)),
+                    primary: true,
+                    workspaces: vec![row(&ws_a)],
+                },
+                RosterOutput {
+                    key: "out-b".to_owned(),
+                    origin: Some((1920, 0)),
+                    primary: false,
+                    workspaces: vec![row(&ws_b)],
+                },
+            ],
+        };
+        state
+            .lock()
+            .unwrap()
+            .publish_snapshot(
+                crate::tray_endpoint::TRAY_SCHEMA,
+                "generation".to_owned(),
+                0,
+                true,
+                "out-b".to_owned(),
+                ws_b.clone(),
+                false,
+                true,
+                roster_wire_json(&roster),
+                0,
+            )
+            .unwrap();
+        let made = TrayProjection::new(Arc::clone(&state), Instant::now());
+        let request = made
+            .current_toggle_request()
+            .expect("current output pair resolves in shared mode");
+        assert_eq!(
+            request,
+            WorkspaceToggleRequest {
+                generation: "gen-1".to_owned(),
+                out: "out-b".to_owned(),
+                ws: ws_b.clone(),
+            }
+        );
+        // The exact menu row is invocable: enabled, unchecked (floating).
+        let rows = layout_rows(&made.menu());
+        assert!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).2, "toggle enabled");
+        assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
+        // Real protocol decode of the queued command: explicit pair.
+        let envelope: serde_json::Value =
+            serde_json::from_str(&made.workspace_toggle_envelope(&request)).unwrap();
+        let decoded = tiler_protocol::world_protocol::decode_command_value_v4(&envelope["command"])
+            .expect("toggle command decodes");
+        assert!(matches!(
+            decoded,
+            WorldCommand::ToggleWorkspaceTiling { .. }
+        ));
+        match &decoded {
+            WorldCommand::ToggleWorkspaceTiling { output, workspace } => {
+                assert_eq!(output.0, "out-b");
+                assert_eq!(workspace.0, ws_b);
+            }
+            _ => unreachable!(),
+        }
+        // Real core execution of the decoded command: the addressed
+        // out-b toggle flips floating -> tiled and shared fan-out
+        // converges both entries tiled.
+        accepted(
+            &mut engine,
+            &report(4, Some(12), Some(decoded), both_screens(), both_windows()),
+        );
+        assert_eq!(
+            engine.logical_tiling("out-b", &ws_b),
+            TilingMode::Tiled,
+            "exact out-b toggle flips floating to tiled in the core"
+        );
+        assert_eq!(
+            engine.logical_tiling("out-a", &ws_a),
+            TilingMode::Tiled,
+            "shared fan-out converges out-a tiled"
+        );
+    }
+
+    #[test]
+    fn toggle_refuses_empty_current_output_without_sending() {
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        state.lock().unwrap().owner_changed(Some(":kwin"));
+        state
+            .lock()
+            .unwrap()
+            .publish_snapshot(
+                crate::tray_endpoint::TRAY_SCHEMA,
+                "generation".to_owned(),
+                0,
+                true,
+                "".to_owned(),
+                "wl-1".to_owned(),
+                true,
+                true,
+                roster_wire_json(&sample_roster("1")),
+                0,
+            )
+            .unwrap();
+        let made = TrayProjection::new(Arc::clone(&state), Instant::now());
+        assert_eq!(made.current_toggle_request(), None);
+        let rows = layout_rows(&made.menu());
+        assert!(!row_by_id(&rows, MENU_ID_TILE_TOGGLE).2, "row disabled");
+        let menu = made.menu();
+        let error =
+            zbus::block_on(menu.dispatch_event(MENU_ID_TILE_TOGGLE, "clicked", None)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("stale"),
+            "empty out refuses stale before any send, got: {error:?}"
+        );
+    }
+
+    #[test]
+    fn old_snapshot_schema_is_refused() {
+        let state = Arc::new(Mutex::new(TrayState::default()));
+        state.lock().unwrap().owner_changed(Some(":kwin"));
+        let result = state.lock().unwrap().publish_snapshot(
+            3,
+            "generation".to_owned(),
+            0,
+            true,
+            "out-a".to_owned(),
+            "wl-1".to_owned(),
+            true,
+            true,
+            "null".to_owned(),
+            0,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::tray_endpoint::TrayError::InvalidSnapshot(_))
+        ));
+    }
+
+    #[test]
+    fn output_only_change_changes_menu_fingerprint() {
+        let (state, made) = roster_projection(0, &sample_roster("1"));
+        let before = made.menu_fingerprint().expect("fresh fingerprint");
+        state
+            .lock()
+            .unwrap()
+            .publish_snapshot(
+                crate::tray_endpoint::TRAY_SCHEMA,
+                "generation".to_owned(),
+                1,
+                true,
+                "out-b".to_owned(),
+                "wl-1".to_owned(),
+                true,
+                true,
+                roster_wire_json(&sample_roster("1")),
+                0,
+            )
+            .unwrap();
+        let after = made.menu_fingerprint().expect("fresh fingerprint");
+        assert_ne!(before, after, "output-only change must drive a menu signal");
+    }
+
+    #[test]
+    fn persistence_call_shapes_use_fixed_contracts() {
         assert_eq!(
             kwriteconfig_argv_for("kwriteconfig6", true),
             vec![
@@ -3169,10 +3802,11 @@ mod tests {
             .lock()
             .unwrap()
             .publish_snapshot(
-                3,
+                crate::tray_endpoint::TRAY_SCHEMA,
                 "generation".to_owned(),
                 revision,
                 true,
+                "out-a".to_owned(),
                 scope.to_owned(),
                 tiled,
                 default_tiled,
@@ -3191,7 +3825,7 @@ mod tests {
         publish_fresh(&state, 0, "ws-1", true, true);
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-1".to_owned(), true, true, None))
+            Some(("ws-1".to_owned(), "out-a".to_owned(), true, true, None))
         );
         // Same Active status, different tiled: fingerprint must differ so the
         // menu emits even though SNI stays Active.
@@ -3199,17 +3833,17 @@ mod tests {
         assert_eq!(made.status(), "Active");
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-1".to_owned(), false, true, None))
+            Some(("ws-1".to_owned(), "out-a".to_owned(), false, true, None))
         );
         publish_fresh(&state, 2, "ws-2", false, true);
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-2".to_owned(), false, true, None))
+            Some(("ws-2".to_owned(), "out-a".to_owned(), false, true, None))
         );
         publish_fresh(&state, 3, "ws-2", false, false);
         assert_eq!(
             made.menu_fingerprint(),
-            Some(("ws-2".to_owned(), false, false, None))
+            Some(("ws-2".to_owned(), "out-a".to_owned(), false, false, None))
         );
     }
 
@@ -3224,7 +3858,10 @@ mod tests {
             made.emit_guarded(Duration::from_secs(2), |status, menu, _, _, _, _| {
                 sends += 1;
                 assert_eq!(status, "Active");
-                assert_eq!(menu, Some(("ws-1".to_owned(), true, true, None)));
+                assert_eq!(
+                    menu,
+                    Some(("ws-1".to_owned(), "out-a".to_owned(), true, true, None))
+                );
                 async { Ok(()) }
             }),
         )
@@ -3248,7 +3885,10 @@ mod tests {
             made.emit_guarded(Duration::from_secs(2), |status, menu, _, _, _, _| {
                 menu_sends += 1;
                 assert_eq!(status, "Active");
-                assert_eq!(menu, Some(("ws-1".to_owned(), false, true, None)));
+                assert_eq!(
+                    menu,
+                    Some(("ws-1".to_owned(), "out-a".to_owned(), false, true, None))
+                );
                 async { Ok(()) }
             }),
         )
@@ -3269,7 +3909,10 @@ mod tests {
         zbus::block_on(
             made.emit_guarded(Duration::from_secs(2), |_, menu, _, _, _, _| {
                 scope_sends += 1;
-                assert_eq!(menu, Some(("ws-2".to_owned(), false, true, None)));
+                assert_eq!(
+                    menu,
+                    Some(("ws-2".to_owned(), "out-a".to_owned(), false, true, None))
+                );
                 async { Ok(()) }
             }),
         )
@@ -3323,7 +3966,8 @@ mod tests {
         state.lock().unwrap().owner_changed(Some(":kwin"));
         publish_fresh(&state, 0, "", true, true);
         let made = TrayProjection::new(Arc::clone(&state), Instant::now());
-        assert!(!made.has_fresh_workspace_scope());
+        assert!(!TrayProjection::scope_is_fresh(&made.view()));
+        assert_eq!(made.current_toggle_request(), None);
         let rows = layout_rows(&made.menu());
         assert!(!row_by_id(&rows, MENU_ID_TILE_TOGGLE).2);
         assert_eq!(row_by_id(&rows, MENU_ID_TILE_TOGGLE).3, Some(0));
@@ -3339,18 +3983,13 @@ mod tests {
         state.lock().unwrap().owner_changed(Some(":kwin"));
         publish_fresh(&state, 0, "", true, false);
         let made = TrayProjection::new(Arc::clone(&state), Instant::now());
-        let mut invoked = 0;
-        let mut lines = Vec::new();
-        let result = made.request_toggle_with(
-            || {
-                invoked += 1;
-                Ok(())
-            },
-            |line| lines.push(line.to_owned()),
-        );
-        assert!(result.is_err());
-        assert_eq!(invoked, 0);
-        assert!(lines.iter().any(|line| line.contains("stale-refused")));
+        // Empty scope never resolves a toggle request, so dispatch
+        // refuses stale before any send can happen.
+        assert_eq!(made.current_toggle_request(), None);
+        let menu = made.menu();
+        let error =
+            zbus::block_on(menu.dispatch_event(MENU_ID_TILE_TOGGLE, "clicked", None)).unwrap_err();
+        assert!(format!("{error:?}").contains("stale"));
         // Default radios stay usable on empty scope: persist path still runs.
         let result = made.request_default_with(
             true,
@@ -3393,7 +4032,10 @@ mod tests {
         .unwrap();
         let (status, menu, status_changed, menu_changed) = second.expect("menu-only emits");
         assert_eq!(status, "Active");
-        assert_eq!(menu, Some(("ws-1".to_owned(), false, true, None)));
+        assert_eq!(
+            menu,
+            Some(("ws-1".to_owned(), "out-a".to_owned(), false, true, None))
+        );
         assert!(!status_changed, "Active unchanged must not re-emit status");
         assert!(menu_changed);
     }
@@ -3720,11 +4362,12 @@ mod tests {
             .lock()
             .unwrap()
             .publish_snapshot(
-                3,
+                crate::tray_endpoint::TRAY_SCHEMA,
                 "generation".to_owned(),
                 revision,
                 true,
-                "ws-1".to_owned(),
+                "out-a".to_owned(),
+                "wl-1".to_owned(),
                 true,
                 true,
                 roster_wire_json(roster),

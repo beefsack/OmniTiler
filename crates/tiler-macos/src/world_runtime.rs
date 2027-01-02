@@ -411,6 +411,20 @@ pub(crate) struct WorldSession {
     /// (build-time, not send-acked): an unbuilt enable owes no null, and
     /// an over-armed null only costs one seed round.
     cursor_off_point_sent: bool,
+    /// State revision when a startup fallback point last rode a
+    /// build, while core adoption is unproven. The next FFC-on
+    /// build consumes it: a moved revision proves adoption (accepted
+    /// reports advance it; rejected ones never do), an unmoved one
+    /// proves the point never reached core.
+    cursor_startup_fallback_revision: Option<u64>,
+    /// An adopted startup point seeded core's preceding pair
+    /// hitless, so a null separator is still owed before the next
+    /// real sample may ride. Set when adoption happened without a
+    /// settled active output and no real sample was waiting (a
+    /// later explicit toggle with no sample re-reads its point
+    /// instead of spending a separator-only report); cleared when
+    /// the separator arms.
+    cursor_startup_separator_owed: bool,
     /// Last published focus-follows edge state (`None` before the first
     /// publish, so startup-on arms nothing).
     cursor_ffc_enabled: Option<bool>,
@@ -609,6 +623,8 @@ impl WorldSession {
                 cursor_sample: None,
                 cursor_clear_revision: None,
                 cursor_off_point_sent: false,
+                cursor_startup_fallback_revision: None,
+                cursor_startup_separator_owed: false,
                 cursor_ffc_enabled: None,
                 cursor_enable_gap_armed: false,
                 off_point_reader: read_off_cursor_point,
@@ -689,6 +705,8 @@ impl WorldSession {
             cursor_sample: None,
             cursor_clear_revision: None,
             cursor_off_point_sent: false,
+            cursor_startup_fallback_revision: None,
+            cursor_startup_separator_owed: false,
             cursor_ffc_enabled: None,
             cursor_enable_gap_armed: false,
             off_point_reader: read_off_cursor_point,
@@ -1818,6 +1836,29 @@ impl WorldSession {
         }
     }
 
+    /// Merge accepted startup fallback points into the separator debt.
+    /// Arm before storing an incoming sample so its job sends the null
+    /// then seeds that same sample. With neither a sample nor an active
+    /// output, leave the debt outstanding so an explicit toggle can still
+    /// read the pointer.
+    pub(crate) fn arm_startup_separator_if_due(&mut self, incoming_sample: bool) {
+        let revision = self.engine.state_revision();
+        if let Some(built_revision) = self.cursor_startup_fallback_revision.take()
+            && revision > built_revision
+        {
+            self.cursor_startup_separator_owed = true;
+        }
+        if self.cursor_startup_separator_owed
+            && (incoming_sample
+                || self.cursor_sample().is_some()
+                || self.engine.settled_active_output().is_some())
+        {
+            self.cursor_startup_separator_owed = false;
+            self.cursor_clear_revision = Some(revision);
+            self.cursor_enable_gap_armed = true;
+        }
+    }
+
     /// Whether the pending cursor gap is the enable-transition null
     /// still awaiting its accepted report.
     pub(crate) fn cursor_enable_gap_armed(&self) -> bool {
@@ -1834,6 +1875,38 @@ impl WorldSession {
     /// The stored pointer sample, if any.
     pub(crate) fn cursor_sample(&self) -> Option<&CursorSample> {
         self.cursor_sample.as_ref()
+    }
+
+    /// Startup first point for the implicit tiling toggle's own
+    /// report: focus-follows on (caller), no stored sample (caller),
+    /// no deliberate gap (caller), no prior observer-clear history,
+    /// no prior off-mode point, and no settled active output yet.
+    /// The settled check replaces a sent latch, so a rejected report
+    /// or a point on no reported screen leaves the next toggle
+    /// eligible to re-read. No fullscreen/game-pause gate: the
+    /// explicit toggle behaves identically with focus-follows on or
+    /// off, and the hitless point cannot mint a focus effect (core
+    /// hover needs a hit). A read point records the build revision;
+    /// the next build tells adoption from rejection by its movement
+    /// and arms the null separator before any real hit may ride.
+    fn startup_fallback_point(
+        &mut self,
+        ticket_command: &Option<WorldCommand>,
+    ) -> Option<(i32, i32)> {
+        let eligible = matches!(
+            ticket_command,
+            Some(WorldCommand::ToggleActiveWorkspaceTiling)
+        ) && self.cursor_clear_revision.is_none()
+            && !self.cursor_off_point_sent
+            && self.engine.settled_active_output().is_none();
+        if !eligible {
+            return None;
+        }
+        let point = (self.off_point_reader)();
+        if point.is_some() {
+            self.cursor_startup_fallback_revision = Some(self.engine.state_revision());
+        }
+        point
     }
 
     /// View rows for one report build: the legacy pending lane drained
@@ -2585,22 +2658,26 @@ pub(crate) fn build_dispatch_report(
     // With FFC off, report the point without a hit. Hover suppression
     // doesn't prevent a read-only position sample, and gesture handling
     // still uses the cursor from its own ingress.
-    // On: unchanged - the stored sample rides, withheld while a
-    // cursor gap (including the enable-transition null) awaits its
-    // accepted report. The builder still withholds a sample whose
-    // hit no longer resolves.
+    // On: the stored sample rides, withheld while a cursor gap
+    // (including the enable-transition null) awaits its accepted
+    // report; the fallthrough arm adds the one gated startup first
+    // point for the implicit toggle report. The builder still
+    // withholds a sample whose hit no longer resolves.
     let (cursor, cursor_hit) = if !ffc_enabled {
         let point = (session.off_point_reader)();
         if point.is_some() {
             session.cursor_off_point_sent = true;
         }
         (point, None)
-    } else if session.cursor_gap_pending() {
-        (None, None)
     } else {
-        match session.cursor_sample() {
-            Some(sample) => (Some(sample.point), sample.hit.clone()),
-            None => (None, None),
+        session.arm_startup_separator_if_due(false);
+        if session.cursor_gap_pending() {
+            (None, None)
+        } else {
+            match session.cursor_sample() {
+                Some(sample) => (Some(sample.point), sample.hit.clone()),
+                None => (session.startup_fallback_point(&ticket_command), None),
+            }
         }
     };
     match dispatch {

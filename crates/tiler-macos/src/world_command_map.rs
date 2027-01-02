@@ -11,9 +11,8 @@
 //! for the core-owned implicit source, directional focus/move, keyboard
 //! resize, and the window toggles map to execution-time implicit subjects
 //! (core-owned subject at execution), the neutral current-workspace tiling
-//! toggle names its one `(output, workspace)` resolved from retained
-//! native homing plus the published native→logical binding rows, and
-//! anything
+//! toggle rides the implicit active command naming neither `out` nor
+//! `ws`, and anything
 //! else has no route (capability-refused by the caller). Pure over
 //! retained input state except the keyboard-resize repeat cursor it
 //! advances. The core resolves all targeting from these commands; the
@@ -267,20 +266,23 @@ fn logical_workspace_for(
         .map(|row| WorkspaceId(row.workspace.clone()))
 }
 
-/// Resolve the neutral current-workspace tiling toggle to exactly one
-/// planner-owned [`WorldCommand::ToggleWorkspaceTiling`]. The adapter owns
-/// no mode cache and never decides policy: core flips its retained mode at
-/// execution. Target resolution is adapter-local because the command names
-/// the workspace explicitly, and it requires a live native context: with no
-/// topology there is no current workspace to toggle. The focused window's
-/// exact retained home must appear in that live topology as `current &&
-/// readable` (a stale or hidden home refuses instead of flipping another
-/// workspace); only with no observed focus does the UNIQUE `current &&
-/// readable` native domain apply. A focused window NEVER falls through to
-/// that fallback: an unretained, stale, hidden, or unbound home is an honest
-/// refusal. The native domain then translates through the published binding
-/// rows; no row means no logical workspace to toggle yet (`None`). Pure: no
-/// logging, no mutation, allocation only for the command's own clones.
+/// Resolve the menu/tray current-workspace tiling toggle to exactly one
+/// explicit [`WorldCommand::ToggleWorkspaceTiling`]. The adapter owns no
+/// mode cache and never decides policy: core flips its retained mode at
+/// execution. Target resolution is adapter-local because the command
+/// names the workspace explicitly, and it requires a live native
+/// context: with no topology there is no current workspace to toggle.
+/// The focused window's exact retained home must appear in that live
+/// topology as `current && readable` (a stale or hidden home refuses
+/// instead of flipping another workspace); only with no observed focus
+/// does the UNIQUE `current && readable` native domain apply. A focused
+/// window NEVER falls through to that fallback: an unretained, stale,
+/// hidden, or unbound home is an honest refusal. The native domain then
+/// translates through the published binding rows; no row means no
+/// logical workspace to toggle yet (`None`). The keyboard shortcut
+/// never takes this route: it rides the implicit active command in
+/// [`operation_command`]. Pure: no logging, no mutation, allocation only
+/// for the command's own clones.
 pub(crate) fn toggle_workspace_tiling_command(
     retained: &RetainedCore,
     ctx: Option<&NativeContext>,
@@ -325,17 +327,19 @@ pub(crate) fn toggle_workspace_tiling_command(
 /// subjects: `CurrentFocus` resolves from retained canonical focus at
 /// execution after preceding actions, so no placeholder window id is
 /// carried and observed foreground is never substituted. The neutral
-/// current-workspace tiling toggle instead names its `(output, workspace)`
-/// explicitly (see [`toggle_workspace_tiling_command`]). The resize repeat
-/// cursor is keyed on the observed foreground when one is reported (the
-/// native continuation proof available adapter-side) and on the implicit
+/// current-workspace tiling toggle (the keyboard shortcut) rides the
+/// implicit active command: neither `out` nor `ws` is named, so core
+/// flips the workspace shown on its active display at execution
+/// regardless of observed focus. The menu/tray toggle is not routed
+/// here; it resolves explicitly through
+/// [`toggle_workspace_tiling_command`]. The resize repeat cursor is
+/// keyed on the observed foreground when one is reported (the native
+/// continuation proof available adapter-side) and on the implicit
 /// selector otherwise. Selects and unsupported actions have no operation
 /// route here (`None`).
 pub(crate) fn operation_command(
     action: &InputSemanticAction,
     retained: &mut RetainedCore,
-    native_ctx: Option<&NativeContext>,
-    bindings: &[crate::pager::PagerWorkspaceBinding],
 ) -> Option<(WorldCommand, &'static str)> {
     use crate::runtime::InputDirection;
     use tiler_core::boundary::CoreCommand;
@@ -420,10 +424,10 @@ pub(crate) fn operation_command(
             },
             OP_TOGGLE_MAXIMIZE,
         )),
-        InputSemanticAction::ToggleWorkspaceTiling => {
-            toggle_workspace_tiling_command(retained, native_ctx, bindings)
-                .map(|command| (command, OP_TOGGLE_WORKSPACE_TILING))
-        }
+        InputSemanticAction::ToggleWorkspaceTiling => Some((
+            WorldCommand::ToggleActiveWorkspaceTiling,
+            OP_TOGGLE_WORKSPACE_TILING,
+        )),
         _ => None,
     }
 }
@@ -565,7 +569,7 @@ mod directional_codec_tests {
                 expected_move,
             ),
         ] {
-            let (command, token) = operation_command(&action, &mut retained, None, &[])
+            let (command, token) = operation_command(&action, &mut retained)
                 .unwrap_or_else(|| panic!("{action:?} has an operation route"));
             assert_eq!(token, op);
             assert_eq!(
@@ -786,8 +790,7 @@ mod directional_codec_tests {
         // Control 1: win1 -> win2 plans with one correlated retained
         // explicit focus request and no command result (tiled success
         // carries no result: the request IS the outcome).
-        let (command, op) =
-            operation_command(&right, &mut retained, None, &[]).expect("focus route");
+        let (command, op) = operation_command(&right, &mut retained).expect("focus route");
         assert_eq!(op, OP_FOCUS);
         let second = command_report(
             &ctx,
@@ -833,8 +836,7 @@ mod directional_codec_tests {
         );
 
         // Control 2: arrival on win2, then win2 -> win3.
-        let (command, _) =
-            operation_command(&right, &mut retained, None, &[]).expect("focus route");
+        let (command, _) = operation_command(&right, &mut retained).expect("focus route");
         let third = command_report(
             &ctx,
             &members,
@@ -881,8 +883,7 @@ mod directional_codec_tests {
         // Exhausted edge: arrival on win3, then win3 + right retains.
         // Accepted envelope, typed Rejected(OperationRefused), no focus
         // effect, sequence consumed.
-        let (command, _) =
-            operation_command(&right, &mut retained, None, &[]).expect("focus route");
+        let (command, _) = operation_command(&right, &mut retained).expect("focus route");
         let edge_command = command.clone();
         let fourth = command_report(
             &ctx,

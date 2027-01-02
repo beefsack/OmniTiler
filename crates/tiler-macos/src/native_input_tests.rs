@@ -144,7 +144,8 @@ fn catalogue_is_exactly_focus_move_resize_float_orientation_maximize_and_workspa
                 InputSemanticAction::ToggleFloat
                 | InputSemanticAction::ToggleOrientation
                 | InputSemanticAction::ToggleMaximize
-                | InputSemanticAction::ToggleWorkspaceTiling => InputDirection::Left,
+                | InputSemanticAction::ToggleWorkspaceTiling
+                | InputSemanticAction::IndicatorToggleWorkspaceTiling => InputDirection::Left,
                 // The basic catalogue holds no workspace or drag actions.
                 InputSemanticAction::WorkspaceSelect { .. }
                 | InputSemanticAction::IndicatorSelectWorkspace { .. }

@@ -17,8 +17,9 @@ import { TrayPublisher } from "./tray-publisher";
 // removed; only the world route exists on this path.
 
 // The world adapter owns no tiling state locally; the tray snapshot projects
-// the live scope from the latest accepted Planner mapping. The tray invokes
-// the toggle over KGlobalAccel; the menu waits for the next published state.
+// the live scope from the latest accepted Planner mapping. The tray queues
+// its explicit toggle itself over the planner command path (not the Meta+Y
+// shortcut); the menu waits for the next published state.
 const trayHolder: { current: TrayPublisher | null } = { current: null };
 // Runtime debug-logging gate for tray diagnostics: same R1 route as the
 // world entry (readConfig("debugLogging"), startup cache, re-read only on
@@ -74,9 +75,14 @@ const planHandle = startWorldAdapterEntry({
     // discovery, and float membership rides the full observation.
     generation: "world-1",
     floatIntent: true,
-    onWorkspaceTilingChanged: () => {
+    onWorkspaceTilingChanged: (snapshot) => {
         try {
-            trayHolder.current?.notifyWorkspaceChanged();
+            trayHolder.current?.notifyWorkspaceChanged({
+                currentOutput: snapshot.out,
+                currentScope: snapshot.scope,
+                tiled: snapshot.tiled,
+                defaultTiled: snapshot.defaultTiled,
+            });
         } catch (error) {
             void error;
         }
@@ -98,11 +104,17 @@ const trayPublisher = new TrayPublisher({
     isEnabled: () => true,
     log: (message) => console.log(message),
     isDebugEnabled: () => trayDebugLogging,
-    getScope: () => planHandle?.getWorkspaceTilingSnapshot().scope ?? "",
-    isTiled: () => planHandle?.getWorkspaceTilingSnapshot().tiled ?? true,
-    getDefaultTiled: () => planHandle?.getWorkspaceTilingSnapshot().defaultTiled ?? true,
+    getWorkspaceState: () => {
+        const snapshot = planHandle?.getWorkspaceTilingSnapshot();
+        return {
+            currentOutput: snapshot?.out ?? "",
+            currentScope: snapshot?.scope ?? "",
+            tiled: snapshot?.tiled ?? true,
+            defaultTiled: snapshot?.defaultTiled ?? true,
+        };
+    },
     getMenuSnapshot: () => planHandle?.getTrayMenuSnapshot() ?? null,
-    publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuJson) => {
+    publishSnapshot: (schema, generation, revision, enabled, currentOutput, currentScope, tiled, defaultTiled, menuJson) => {
         callDBus(
             "com.omnitiler.Tray",
             "/com/omnitiler/Tray",
@@ -112,6 +124,7 @@ const trayPublisher = new TrayPublisher({
             generation,
             revision,
             enabled,
+            currentOutput,
             currentScope,
             tiled,
             defaultTiled,

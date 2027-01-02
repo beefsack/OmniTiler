@@ -4,8 +4,8 @@
     "object": "/com/omnitiler/Tray",
     "interface": "com.omnitiler.Tray1",
     "method": "PublishSnapshot",
-    "signature": "isibsbbs",
-    "schema": 3,
+    "signature": "isibssbbs",
+    "schema": 4,
     "generationPattern": "^[a-z0-9-]{1,32}$(?![\\s\\S])"
   },
   "routes": {
@@ -49,10 +49,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             1,
             true,
+            "",
             "",
             true,
             true,
@@ -77,10 +78,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             1,
             true,
+            "",
             "",
             true,
             true,
@@ -95,7 +97,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -104,10 +107,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha\n",
             2,
             false,
+            "",
             "",
             true,
             true,
@@ -122,7 +126,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -140,7 +145,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -158,7 +164,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -167,10 +174,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             1,
             true,
+            "",
             "",
             true,
             true,
@@ -185,7 +193,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30000,
             "current": true
@@ -203,7 +212,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30000,
             "current": true
@@ -212,10 +222,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             2,
             false,
+            "",
             "",
             true,
             true,
@@ -230,7 +241,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -239,10 +251,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             0,
             true,
+            "",
             "",
             true,
             true,
@@ -257,7 +270,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -266,10 +280,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             0,
             false,
+            "",
             "",
             true,
             true,
@@ -285,10 +300,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             1,
             true,
+            "",
             "",
             true,
             true,
@@ -303,7 +319,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -312,10 +329,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             1,
             false,
+            "",
             "",
             true,
             true,
@@ -331,10 +349,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             2,
             true,
+            "",
             "",
             true,
             true,
@@ -349,7 +368,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -358,37 +378,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "gamma",
             0,
             false,
             "",
-            true,
-            true,
-            "null"
-          ],
-          "expected": {
-            "owner": true,
-            "snapshot": {
-              "generation": "gamma",
-              "revision": 0,
-              "enabled": false,
-              "currentScope": "",
-              "tiled": true,
-              "defaultTiled": true,
-              "menu": null
-            },
-            "refreshedAt": 30001,
-            "current": true
-          }
-        },
-        {
-          "op": "publish",
-          "args": [
-            3,
-            "alpha",
-            0,
-            false,
             "",
             true,
             true,
@@ -403,7 +397,37 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
+            },
+            "refreshedAt": 30001,
+            "current": true
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            4,
+            "alpha",
+            0,
+            false,
+            "",
+            "",
+            true,
+            true,
+            "null"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "gamma",
+              "revision": 0,
+              "enabled": false,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -420,7 +444,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -429,10 +454,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             2,
             false,
+            "",
             "",
             true,
             true,
@@ -447,7 +473,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -456,11 +483,12 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "BAD",
             2,
             false,
             "",
+            "",
             true,
             true,
             "null"
@@ -474,7 +502,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -483,37 +512,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "beta",
             2147483648,
             false,
             "",
-            true,
-            true,
-            "null"
-          ],
-          "expected": {
-            "owner": true,
-            "snapshot": {
-              "generation": "gamma",
-              "revision": 0,
-              "enabled": false,
-              "currentScope": "",
-              "tiled": true,
-              "defaultTiled": true,
-              "menu": null
-            },
-            "refreshedAt": 30001,
-            "current": true
-          }
-        },
-        {
-          "op": "publish",
-          "args": [
-            3,
-            "beta",
-            2,
-            "false",
             "",
             true,
             true,
@@ -528,7 +531,37 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
+            },
+            "refreshedAt": 30001,
+            "current": true
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            4,
+            "beta",
+            2,
+            "false",
+            "",
+            "",
+            true,
+            true,
+            "null"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "gamma",
+              "revision": 0,
+              "enabled": false,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -555,10 +588,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "gamma",
             1,
             false,
+            "",
             "",
             true,
             true,
@@ -573,7 +607,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -600,10 +635,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "gamma",
             1,
             false,
+            "",
             "",
             true,
             true,
@@ -618,7 +654,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 30001,
             "current": true
@@ -641,10 +678,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "limits",
             -2147483648,
             true,
+            "",
             "",
             true,
             true,
@@ -659,7 +697,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -668,37 +707,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "limits",
             2147483647,
             false,
             "",
-            true,
-            true,
-            "null"
-          ],
-          "expected": {
-            "owner": true,
-            "snapshot": {
-              "generation": "limits",
-              "revision": 2147483647,
-              "enabled": false,
-              "currentScope": "",
-              "tiled": true,
-              "defaultTiled": true,
-              "menu": null
-            },
-            "refreshedAt": 0,
-            "current": true
-          }
-        },
-        {
-          "op": "publish",
-          "args": [
-            3,
-            "limits",
-            2147483646,
-            true,
             "",
             true,
             true,
@@ -713,7 +726,37 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
+            },
+            "refreshedAt": 0,
+            "current": true
+          }
+        },
+        {
+          "op": "publish",
+          "args": [
+            4,
+            "limits",
+            2147483646,
+            true,
+            "",
+            "",
+            true,
+            true,
+            "null"
+          ],
+          "expected": {
+            "owner": true,
+            "snapshot": {
+              "generation": "limits",
+              "revision": 2147483647,
+              "enabled": false,
+              "currentScope": "",
+              "tiled": true,
+              "defaultTiled": true,
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -736,10 +779,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             0,
             true,
+            "",
             "",
             true,
             true,
@@ -785,7 +829,8 @@
                     ]
                   }
                 ]
-              }
+              },
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -794,10 +839,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             0,
             true,
+            "",
             "",
             true,
             true,
@@ -843,7 +889,8 @@
                     ]
                   }
                 ]
-              }
+              },
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -852,10 +899,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             0,
             true,
+            "",
             "",
             true,
             true,
@@ -880,10 +928,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             0,
             true,
+            "",
             "",
             true,
             true,
@@ -898,7 +947,8 @@
               "currentScope": "",
               "tiled": true,
               "defaultTiled": true,
-              "menu": null
+              "menu": null,
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true
@@ -907,10 +957,11 @@
         {
           "op": "publish",
           "args": [
-            3,
+            4,
             "alpha",
             1,
             true,
+            "",
             "",
             true,
             true,
@@ -956,7 +1007,8 @@
                     ]
                   }
                 ]
-              }
+              },
+              "currentOutput": ""
             },
             "refreshedAt": 0,
             "current": true

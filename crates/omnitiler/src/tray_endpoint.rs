@@ -24,7 +24,7 @@ pub const KWIN_SERVICE: &str = "org.kde.KWin";
 const NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
 const MAX_GENERATION_HISTORY: usize = 256;
 
-pub const TRAY_SCHEMA: i32 = 3;
+pub const TRAY_SCHEMA: i32 = 4;
 /// Maximum accepted workspace scope length. The scope is a live KWin
 /// backing-desktop id, never logged; the bound keeps retained state bounded.
 pub const MAX_SCOPE_LEN: usize = 256;
@@ -44,7 +44,7 @@ fn invalid_roster_error() -> TrayError {
     TrayError::InvalidSnapshot(INVALID_ROSTER.to_owned())
 }
 
-/// Rendered-world roster carried by the eighth `PublishSnapshot`
+/// Rendered-world roster carried by the ninth `PublishSnapshot`
 /// argument: the bound broker generation and the presentation revision
 /// of the facts first drawn, plus the pager outputs in source order.
 /// `generation`/`revision` here are rendered *world* values, distinct
@@ -239,6 +239,7 @@ pub struct Snapshot {
     pub generation: String,
     pub revision: i32,
     pub enabled: bool,
+    pub current_output: String,
     pub current_scope: String,
     pub tiled: bool,
     pub default_tiled: bool,
@@ -299,7 +300,11 @@ impl TrayState {
         self.owner = owner.map(str::to_owned);
     }
 
-    // Schema-3 snapshot carries 8 wire args; the arity is the D-Bus contract.
+    // Schema-4 snapshot carries 9 wire args; the arity is the D-Bus contract.
+    // `current_output` is the exact output the producer resolved its
+    // current scope on (one read), so shared-mode toggles address the
+    // shown pair instead of guessing among outputs carrying the same
+    // logical workspace. No compatibility path: other schemas refuse.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_snapshot(
         &mut self,
@@ -307,6 +312,7 @@ impl TrayState {
         generation: String,
         revision: i32,
         enabled: bool,
+        current_output: String,
         current_scope: String,
         tiled: bool,
         default_tiled: bool,
@@ -320,6 +326,7 @@ impl TrayState {
                 generation,
                 revision,
                 enabled,
+                current_output,
                 current_scope,
                 tiled,
                 default_tiled,
@@ -338,6 +345,7 @@ impl TrayState {
         if schema != TRAY_SCHEMA
             || !valid_generation(&incoming.generation)
             || incoming.current_scope.len() > MAX_SCOPE_LEN
+            || incoming.current_output.len() > MAX_SCOPE_LEN
         {
             return Err(TrayError::InvalidSnapshot(
                 INVALID_SCHEMA_OR_GENERATION.to_owned(),
@@ -983,7 +991,7 @@ struct ServingTrayEndpoint {
 
 #[zbus::interface(name = "com.omnitiler.Tray1")]
 impl TrayEndpoint {
-    // Schema-3 D-Bus arity is the wire contract (8 args + header/emitter).
+    // Schema-4 D-Bus arity is the wire contract (9 args + header/emitter).
     #[allow(clippy::too_many_arguments)]
     async fn publish_snapshot(
         &self,
@@ -991,6 +999,7 @@ impl TrayEndpoint {
         generation: String,
         revision: i32,
         enabled: bool,
+        current_output: String,
         current_scope: String,
         tiled: bool,
         default_tiled: bool,
@@ -1066,6 +1075,7 @@ impl TrayEndpoint {
                     generation,
                     revision,
                     enabled,
+                    current_output,
                     current_scope,
                     tiled,
                     default_tiled,
@@ -1259,6 +1269,7 @@ mod tests {
             generation: "gen-1".to_owned(),
             revision,
             enabled: true,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
@@ -1266,7 +1277,7 @@ mod tests {
         };
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.7"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot(0),
             0,
         );
@@ -1291,7 +1302,7 @@ mod tests {
         );
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.7"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot(1),
             1,
         );
@@ -1313,13 +1324,19 @@ mod tests {
             generation: generation.to_owned(),
             revision,
             enabled,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
             roster: None,
         };
         super::lock_tray_state(&endpoint.state)
-            .publish_snapshot_from(Some(":1.7"), 3, snapshot("gen-1", 5, true), 0)
+            .publish_snapshot_from(
+                Some(":1.7"),
+                super::TRAY_SCHEMA,
+                snapshot("gen-1", 5, true),
+                0,
+            )
             .0
             .unwrap();
         let state = Arc::clone(&endpoint.state);
@@ -1334,7 +1351,7 @@ mod tests {
         // Mismatched owner still refuses and does not consume the one-shot.
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.8"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot("gen-1", 5, true),
             1,
         );
@@ -1342,7 +1359,7 @@ mod tests {
         // Stale same-generation revision still refuses.
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.7"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot("gen-1", 4, true),
             2,
         );
@@ -1350,7 +1367,7 @@ mod tests {
         // Fresh same-generation same-revision heartbeat recovers.
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.7"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot("gen-1", 5, true),
             3,
         );
@@ -1359,7 +1376,7 @@ mod tests {
         // One-shot is consumed: stale and mismatched-owner replays refuse again.
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.7"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot("gen-1", 4, true),
             4,
         );
@@ -1369,7 +1386,7 @@ mod tests {
         );
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.8"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot("gen-1", 5, true),
             5,
         );
@@ -1377,7 +1394,7 @@ mod tests {
         // A new generation still needs revision 0.
         let (result, _) = super::lock_tray_state(&endpoint.state).publish_snapshot_from(
             Some(":1.7"),
-            3,
+            super::TRAY_SCHEMA,
             snapshot("gen-2", 1, true),
             6,
         );
@@ -1394,11 +1411,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     None,
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "alpha".to_owned(),
                         revision: 1,
                         enabled: true,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1416,11 +1434,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     Some(":org.kwin"),
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "alpha".to_owned(),
                         revision: 1,
                         enabled: true,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1437,11 +1456,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     Some(":other"),
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "alpha".to_owned(),
                         revision: 1,
                         enabled: true,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1459,11 +1479,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     Some(":org.kwin"),
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "alpha".to_owned(),
                         revision: 1,
                         enabled: true,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1482,11 +1503,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     Some(":org.kwin"),
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "beta".to_owned(),
                         revision: 1,
                         enabled: false,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1503,11 +1525,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     Some(":org.new-kwin"),
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "beta".to_owned(),
                         revision: 0,
                         enabled: false,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1529,11 +1552,12 @@ mod tests {
             state
                 .publish_snapshot_from(
                     Some("not-a-unique-name"),
-                    3,
+                    super::TRAY_SCHEMA,
                     super::Snapshot {
                         generation: "alpha".to_owned(),
                         revision: 1,
                         enabled: true,
+                        current_output: String::new(),
                         current_scope: String::new(),
                         tiled: true,
                         default_tiled: true,
@@ -1560,13 +1584,14 @@ mod tests {
             generation: "alpha".to_owned(),
             revision: 0,
             enabled: true,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
             roster: None,
         };
         state
-            .publish_snapshot_from(Some(":org.kwin"), 3, snapshot(), 0)
+            .publish_snapshot_from(Some(":org.kwin"), super::TRAY_SCHEMA, snapshot(), 0)
             .0
             .unwrap();
         assert!(state.view(0).current);
@@ -1582,13 +1607,13 @@ mod tests {
         );
         assert_eq!(
             state
-                .publish_snapshot_from(Some(":org.kwin"), 3, snapshot(), 1)
+                .publish_snapshot_from(Some(":org.kwin"), super::TRAY_SCHEMA, snapshot(), 1)
                 .0
                 .unwrap_err(),
             super::TrayError::UnauthorizedPublisher
         );
         state
-            .publish_snapshot_from(Some(":org.new-kwin"), 3, snapshot(), 1)
+            .publish_snapshot_from(Some(":org.new-kwin"), super::TRAY_SCHEMA, snapshot(), 1)
             .0
             .expect("new owner republishes under the new epoch");
         assert!(state.view(1).current);
@@ -1629,11 +1654,12 @@ mod tests {
         // exact line collected for this publication.
         let (result, pending) = endpoint.publish_authenticated_snapshot(
             ":new.kwin",
-            3,
+            super::TRAY_SCHEMA,
             super::Snapshot {
                 generation: "alpha".to_owned(),
                 revision: 1,
                 enabled: true,
+                current_output: String::new(),
                 current_scope: String::new(),
                 tiled: true,
                 default_tiled: true,
@@ -1669,11 +1695,12 @@ mod tests {
         state
             .publish_snapshot_from(
                 Some(":org.kwin"),
-                3,
+                super::TRAY_SCHEMA,
                 super::Snapshot {
                     generation: "alpha".to_owned(),
                     revision: 1,
                     enabled: true,
+                    current_output: String::new(),
                     current_scope: String::new(),
                     tiled: true,
                     default_tiled: true,
@@ -1691,11 +1718,12 @@ mod tests {
         state
             .publish_snapshot_from(
                 Some(":org.kwin"),
-                3,
+                super::TRAY_SCHEMA,
                 super::Snapshot {
                     generation: "alpha".to_owned(),
                     revision: 1,
                     enabled: true,
+                    current_output: String::new(),
                     current_scope: String::new(),
                     tiled: true,
                     default_tiled: true,
@@ -1720,11 +1748,12 @@ mod tests {
         state
             .publish_snapshot_from(
                 Some(":org.kwin"),
-                3,
+                super::TRAY_SCHEMA,
                 super::Snapshot {
                     generation: "alpha".to_owned(),
                     revision: 2,
                     enabled: true,
+                    current_output: String::new(),
                     current_scope: String::new(),
                     tiled: true,
                     default_tiled: true,
@@ -1767,22 +1796,26 @@ mod tests {
             generation: "alpha".to_owned(),
             revision,
             enabled: true,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
             roster: None,
         };
         // Any sender while unknown: refused, no resync from publication.
-        let (result, _) = state.publish_snapshot_from(Some(":1.9"), 3, snapshot(0), 0);
+        let (result, _) =
+            state.publish_snapshot_from(Some(":1.9"), super::TRAY_SCHEMA, snapshot(0), 0);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(state.owner, None);
-        let (result, _) = state.publish_snapshot_from(Some(":1.7"), 3, snapshot(0), 1);
+        let (result, _) =
+            state.publish_snapshot_from(Some(":1.7"), super::TRAY_SCHEMA, snapshot(0), 1);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(state.owner, None);
         // Owner signal resyncs the epoch; the same publisher now accepts,
         // with the accepted record as recovery evidence.
         state.owner_changed(Some(":1.7"));
-        let (result, line) = state.publish_snapshot_from(Some(":1.7"), 3, snapshot(0), 2);
+        let (result, line) =
+            state.publish_snapshot_from(Some(":1.7"), super::TRAY_SCHEMA, snapshot(0), 2);
         assert!(result.is_ok());
         assert_eq!(state.owner.as_deref(), Some(":1.7"));
         assert!(
@@ -1794,7 +1827,8 @@ mod tests {
         assert!(state.view(2).current);
         // Stale epoch never auto-moves: cached Some(old) with publisher new
         // stays fail-closed until an owner-changed signal resyncs.
-        let (result, _) = state.publish_snapshot_from(Some(":1.8"), 3, snapshot(0), 3);
+        let (result, _) =
+            state.publish_snapshot_from(Some(":1.8"), super::TRAY_SCHEMA, snapshot(0), 3);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(state.owner.as_deref(), Some(":1.7"));
     }
@@ -1932,6 +1966,7 @@ mod tests {
             generation: generation.to_owned(),
             revision,
             enabled,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
@@ -1945,7 +1980,12 @@ mod tests {
             )
         };
         state
-            .publish_snapshot_from(Some(":org.kwin"), 3, snapshot("alpha", 0, true), 0)
+            .publish_snapshot_from(
+                Some(":org.kwin"),
+                super::TRAY_SCHEMA,
+                snapshot("alpha", 0, true),
+                0,
+            )
             .0
             .unwrap();
         assert_eq!(
@@ -1955,7 +1995,12 @@ mod tests {
 
         let before = triple(&state);
         state
-            .publish_snapshot_from(Some(":org.kwin"), 3, snapshot("alpha", 0, true), 1)
+            .publish_snapshot_from(
+                Some(":org.kwin"),
+                super::TRAY_SCHEMA,
+                snapshot("alpha", 0, true),
+                1,
+            )
             .0
             .unwrap();
         assert_eq!(triple(&state), before);
@@ -1965,7 +2010,12 @@ mod tests {
         );
 
         state
-            .publish_snapshot_from(Some(":org.kwin"), 3, snapshot("alpha", 1, false), 2)
+            .publish_snapshot_from(
+                Some(":org.kwin"),
+                super::TRAY_SCHEMA,
+                snapshot("alpha", 1, false),
+                2,
+            )
             .0
             .unwrap();
         assert_ne!(triple(&state), before);
@@ -1974,8 +2024,12 @@ mod tests {
             "omnitiler:route-diag component=tray-endpoint stage=publish event=publish outcome=accepted generation=alpha revision=1 enabled=false tiled=true defaultTiled=true"
         );
 
-        let (refusal, refusal_line) =
-            state.publish_snapshot_from(Some(":org.kwin"), 3, snapshot("alpha", 0, true), 3);
+        let (refusal, refusal_line) = state.publish_snapshot_from(
+            Some(":org.kwin"),
+            super::TRAY_SCHEMA,
+            snapshot("alpha", 0, true),
+            3,
+        );
         assert!(refusal.is_err());
         // The collected refusal line matches the pure line builder: the
         // endpoint collects (never emits) the record for the caller.
@@ -1990,8 +2044,12 @@ mod tests {
                 .contains("reason=invalid-transition")
         );
 
-        let (unauthorized, _) =
-            state.publish_snapshot_from(Some(":other"), 3, snapshot("alpha", 2, true), 4);
+        let (unauthorized, _) = state.publish_snapshot_from(
+            Some(":other"),
+            super::TRAY_SCHEMA,
+            snapshot("alpha", 2, true),
+            4,
+        );
         assert_eq!(
             unauthorized.unwrap_err(),
             super::TrayError::UnauthorizedPublisher
@@ -2014,6 +2072,7 @@ mod tests {
             generation: generation.to_owned(),
             revision,
             enabled,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
@@ -2023,7 +2082,7 @@ mod tests {
             |state: &mut super::TrayState, generation: &str, revision: i32, enabled: bool| {
                 state.publish_snapshot_from(
                     Some(":org.kwin"),
-                    3,
+                    super::TRAY_SCHEMA,
                     snapshot(generation, revision, enabled),
                     0,
                 )
@@ -2068,7 +2127,7 @@ mod tests {
         );
 
         // A different failure category logs again (schema 1 is now invalid;
-        // schema 3 is the current contract).
+        // schema 4 is the current contract).
         let (result, line) =
             state.publish_snapshot_from(Some(":org.kwin"), 1, snapshot("alpha", 5, true), 0);
         assert!(result.is_err());
@@ -2108,13 +2167,15 @@ mod tests {
             generation: "alpha".to_owned(),
             revision,
             enabled: true,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
             roster: None,
         };
 
-        let (result, line) = state.publish_snapshot_from(Some(":org.other"), 3, snapshot(1), 0);
+        let (result, line) =
+            state.publish_snapshot_from(Some(":org.other"), super::TRAY_SCHEMA, snapshot(1), 0);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(
             line,
@@ -2124,11 +2185,13 @@ mod tests {
             )
         );
 
-        let (result, line) = state.publish_snapshot_from(Some(":org.other"), 3, snapshot(1), 1);
+        let (result, line) =
+            state.publish_snapshot_from(Some(":org.other"), super::TRAY_SCHEMA, snapshot(1), 1);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(line, None);
 
-        let (result, line) = state.publish_snapshot_from(Some(":org.other"), 3, snapshot(2), 2);
+        let (result, line) =
+            state.publish_snapshot_from(Some(":org.other"), super::TRAY_SCHEMA, snapshot(2), 2);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert!(
             line.as_deref()
@@ -2139,7 +2202,8 @@ mod tests {
         // A real owner transition re-arms: the same refusal identity under
         // the new epoch logs again. The raw owner never appears in records.
         state.owner_changed(Some(":org.other"));
-        let (result, line) = state.publish_snapshot_from(Some(":org.kwin"), 3, snapshot(1), 3);
+        let (result, line) =
+            state.publish_snapshot_from(Some(":org.kwin"), super::TRAY_SCHEMA, snapshot(1), 3);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         let line = line.expect("owner change re-arms the refusal record");
         assert!(line.contains("revision=1"));
@@ -2148,7 +2212,8 @@ mod tests {
 
         // An idempotent owner signal does not re-arm: the repeat stays silent.
         state.owner_changed(Some(":org.other"));
-        let (result, line) = state.publish_snapshot_from(Some(":org.kwin"), 3, snapshot(1), 4);
+        let (result, line) =
+            state.publish_snapshot_from(Some(":org.kwin"), super::TRAY_SCHEMA, snapshot(1), 4);
         assert_eq!(result.unwrap_err(), super::TrayError::UnauthorizedPublisher);
         assert_eq!(line, None);
     }
@@ -2187,11 +2252,12 @@ mod tests {
         state.owner_changed(Some(":org.kwin"));
         let (result, _) = state.publish_snapshot_from(
             Some(":org.kwin"),
-            3,
+            super::TRAY_SCHEMA,
             super::Snapshot {
                 generation: "alpha".to_owned(),
                 revision: 0,
                 enabled: true,
+                current_output: String::new(),
                 current_scope: String::new(),
                 tiled: true,
                 default_tiled: true,
@@ -2259,17 +2325,24 @@ mod tests {
             generation: "alpha".to_owned(),
             revision,
             enabled,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
             roster: None,
         };
-        let (result, _) =
-            endpoint.publish_authenticated_snapshot(":org.kwin", 3, snapshot(0, true));
+        let (result, _) = endpoint.publish_authenticated_snapshot(
+            ":org.kwin",
+            super::TRAY_SCHEMA,
+            snapshot(0, true),
+        );
         result.unwrap();
 
-        let (result, line) =
-            endpoint.publish_authenticated_snapshot(":org.kwin", 3, snapshot(0, false));
+        let (result, line) = endpoint.publish_authenticated_snapshot(
+            ":org.kwin",
+            super::TRAY_SCHEMA,
+            snapshot(0, false),
+        );
         assert!(result.is_err());
         let first = line.expect("first refusal collects a record");
         assert!(
@@ -2277,8 +2350,11 @@ mod tests {
         );
         assert!(!first.contains(":org.kwin"));
 
-        let (result, line) =
-            endpoint.publish_authenticated_snapshot(":org.kwin", 3, snapshot(0, false));
+        let (result, line) = endpoint.publish_authenticated_snapshot(
+            ":org.kwin",
+            super::TRAY_SCHEMA,
+            snapshot(0, false),
+        );
         assert!(result.is_err());
         assert_eq!(line, None);
     }

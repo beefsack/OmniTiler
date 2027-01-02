@@ -24,6 +24,8 @@ rustix = { version = "1", features = ["system", "fs", "event", "pipe"] }
 
 [dev-dependencies]
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
+tiler-protocol = { path = "../tiler-protocol" }
+tiler-core = { path = "../tiler-core", features = ["test-support"] }
 
 [lints]
 workspace = true

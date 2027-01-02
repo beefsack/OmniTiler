@@ -855,12 +855,18 @@ describe("world entry discovery and observation", () => {
         let trayGen = 0;
         const publisher = new TrayPublisher({
             isEnabled: () => true,
-            getScope: () => h.handle?.getWorkspaceTilingSnapshot().scope ?? "",
-            isTiled: () => h.handle?.getWorkspaceTilingSnapshot().tiled ?? true,
-            getDefaultTiled: () => h.handle?.getWorkspaceTilingSnapshot().defaultTiled ?? true,
+            getWorkspaceState: () => {
+                const snapshot = h.handle?.getWorkspaceTilingSnapshot();
+                return {
+                    currentOutput: snapshot?.out ?? "",
+                    currentScope: snapshot?.scope ?? "",
+                    tiled: snapshot?.tiled ?? true,
+                    defaultTiled: snapshot?.defaultTiled ?? true,
+                };
+            },
             getMenuSnapshot: () => h.handle?.getTrayMenuSnapshot() ?? null,
-            publishSnapshot: (schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menuJson) => {
-                snapshots.push({ schema, generation, revision, enabled, currentScope, tiled, defaultTiled, menu: menuJson });
+            publishSnapshot: (schema, generation, revision, enabled, currentOutput, currentScope, tiled, defaultTiled, menuJson) => {
+                snapshots.push({ schema, generation, revision, enabled, currentOutput, currentScope, tiled, defaultTiled, menu: menuJson });
             },
             createGeneration: () => {
                 trayGen += 1;
@@ -3455,6 +3461,9 @@ describe("world entry script-restart sequence handover", () => {
         const currents = new Map([["out-a", "ws1"], ["out-b", "ws2"]]);
         // Switchable active fixture/output: both scopes tile explicitly.
         const focus: { screen: string; window: FakeWindow } = { screen: "out-a", window: w1 };
+        // Cursor override for the conflict leg: samples display 2 while
+        // focus/active screen stay on display 1.
+        let cursorOverride: { x: number; y: number } | null = null;
         const geometryWrites: string[] = [];
         const membershipWrites: string[] = [];
         for (const w of [w1, w2, w3]) {
@@ -3513,6 +3522,7 @@ describe("world entry script-restart sequence handover", () => {
             timers: Array<{ delay: number; cb: () => void }>;
             writes: string[];
             signals: Record<string, FakeSignal>;
+            shortcuts: Map<string, () => void>;
             flushed: { count: number };
             runTimers: (maxDelay?: number) => void;
         }
@@ -3529,6 +3539,7 @@ describe("world entry script-restart sequence handover", () => {
             const calls: CapturedCall[] = [];
             const timers: Array<{ delay: number; cb: () => void }> = [];
             const writes: string[] = [];
+            const shortcuts = new Map<string, () => void>();
             const surface = {
                 windowList: () => [w1, w3, w2],
                 screens,
@@ -3536,7 +3547,13 @@ describe("world entry script-restart sequence handover", () => {
                 get activeScreen() {
                     return { name: focus.screen };
                 },
-                cursorPos: { x: 2, y: 100 },
+                // The core settles its active display from the reported
+                // cursor; keep it on the focused display so the short
+                // toggle form resolves the display under test, unless a
+                // leg overrides it to decouple cursor from focus.
+                get cursorPos() {
+                    return cursorOverride ?? (focus.screen === "out-b" ? { x: 802, y: 100 } : { x: 2, y: 100 });
+                },
                 windowAdded: signals.windowAdded.signal,
                 windowRemoved: signals.windowRemoved.signal,
                 windowActivated: signals.windowActivated.signal,
@@ -3612,14 +3629,17 @@ describe("world entry script-restart sequence handover", () => {
                 },
                 log: () => undefined,
                 gestureActive: () => false,
-                registerShortcutFn: () => true,
+                registerShortcutFn: (name, _text, _seq, cb) => {
+                    shortcuts.set(name, cb);
+                    return true;
+                },
                 readWorkspaceModeFn: () => "per-output-local",
                 readDefaultTiledFn: () => false,
             });
             assert.ok(handle !== null);
             return {
                 handle: handle as NonNullable<typeof handle>,
-                broker, calls, timers, writes, signals,
+                broker, calls, timers, writes, signals, shortcuts,
                 flushed: { count: 0 },
                 runTimers: (maxDelay = 120): void => {
                     for (let i = 0; i < timers.length; i += 1) {
@@ -3816,6 +3836,41 @@ describe("world entry script-restart sequence handover", () => {
             assert.equal(rowB?.["member_auth"], "controlled", "fixed tile under controlled membership authority");
             assert.ok(rowB?.["alloc"] !== null && rowB?.["alloc"] !== undefined, `fixed tile carries desired geometry: ${JSON.stringify(rowB)}`);
             assert.ok(Number(lastReqSeq) >= 5, `request watermark advanced: ${lastReqSeq}`);
+            // Conflict leg through the actual registered Meta+Y
+            // callback: focus and KWin active screen stay on display 1
+            // (out-a) while the reported cursor samples display 2
+            // (out-b). The short toggle must flip only display 2's
+            // shown workspace in the real core; display 1 stays tiled.
+            // A second identical press flips display 2 back on so the
+            // restart assertions below run from the both-tiled state.
+            const metaY = p1.shortcuts.get("omnitiler-toggle-workspace-tiling");
+            assert.ok(metaY !== undefined, "Meta+Y callback registered by the production entry");
+            cursorOverride = { x: 802, y: 100 };
+            focus.screen = "out-a";
+            focus.window = w1;
+            metaY();
+            p1.runTimers();
+            const conflictOff = await flushNext(p1);
+            assert.equal(conflictOff.reply["ready"], true, "conflict toggle accepted");
+            assert.deepEqual(
+                conflictOff.req["inlineCommands"],
+                [{ op: "toggle-workspace-tiling" }],
+                "conflict toggle rides the short form with no preselected legs",
+            );
+            assert.equal(p1.handle.getWorkspaceTilingSnapshot().tiled, true, "display 1 scope stays tiled under cursor-on-display-2 toggle");
+            focus.screen = "out-b";
+            focus.window = w2;
+            assert.equal(p1.handle.getWorkspaceTilingSnapshot().tiled, false, "only display 2 shown workspace flips off");
+            focus.screen = "out-a";
+            focus.window = w1;
+            metaY();
+            p1.runTimers();
+            const conflictOn = await flushNext(p1);
+            assert.equal(conflictOn.reply["ready"], true, "conflict retoggle accepted");
+            cursorOverride = null;
+            focus.screen = "out-b";
+            focus.window = w2;
+            assert.equal(p1.handle.getWorkspaceTilingSnapshot().tiled, true, "display 2 scope retiled by second conflict press");
             focus.screen = "out-a";
             focus.window = w1;
             assert.equal(p1.handle.getWorkspaceTilingSnapshot().tiled, true, "out-a override tiled before restart");

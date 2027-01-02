@@ -18,7 +18,7 @@ import {
     cmdToggleSticky,
     cmdToggleFullscreen,
     cmdToggleOrientation,
-    cmdToggleWorkspaceTiling,
+    cmdToggleActiveWorkspaceTiling,
     implicitSource,
     type WorldCommand,
 } from "../../ts/world-client/src/index";
@@ -93,11 +93,9 @@ export interface WorldShortcutsEnv {
     submitOutputSend: (direction: string, follow: boolean) => boolean;
     submitMigration: (direction: string) => boolean;
     submitFloat: (label: string) => boolean;
-    activeOutputName: () => string | null;
     activeWindowId: () => string | null;
     // Raw foreground distinguishes genuine absence from scope-filtered focus.
     activeWindowRef: () => object | null;
-    currentScopeId: () => string;
     registerShortcutFn?: WorldShortcutRegisterFn;
     runRegisteredPress?: (callback: () => void) => void;
     readSameAxisMove?: () => string;
@@ -111,8 +109,7 @@ export function registerWorldShortcuts(env: WorldShortcutsEnv): void {
     const {
         isDirection, shortcutFailed, submitCommand,
         submitCatalogMove, submitOutputSend, submitMigration, submitFloat,
-        activeOutputName, activeWindowId, activeWindowRef,
-        currentScopeId,
+        activeWindowId, activeWindowRef,
     } = env;
     const register = env.registerShortcutFn ?? ((() => {
         try {
@@ -132,7 +129,6 @@ export function registerWorldShortcuts(env: WorldShortcutsEnv): void {
                 void error;
             }
         };
-        const outName = (): string | null => activeOutputName();
         const focusedWin = (): string | null => activeWindowId();
         const sameAxis = (): string => {
             try {
@@ -338,17 +334,13 @@ export function registerWorldShortcuts(env: WorldShortcutsEnv): void {
             }
         }
         tryRegister(WORKSPACE_TILING_TOGGLE_ACTION, "Toggle tiling for current workspace", WORKSPACE_TILING_TOGGLE_SEQUENCE, () => {
-            // Planner-owned tiling toggle (D2): the neutral toggle intent
-            // carries no adapter-preselected mode. Core flips the retained
-            // mode at execution time, so racing toggles compose identically.
+            // Planner-owned tiling toggle (D2): the short toggle intent
+            // carries neither out nor ws. Core resolves its active
+            // display's genuinely shown workspace at execution time and
+            // flips the retained mode there, so racing toggles compose
+            // identically regardless of (or without) adapter focus.
             // Failures fail closed with one bounded line and no native writes.
-            const out = outName();
-            const scope = currentScopeId();
-            if (out === null || out === "" || scope === "") {
-                shortcutFailed("toggle-workspace-tiling");
-                return;
-            }
-            if (!submitCommand(cmdToggleWorkspaceTiling(out, scope), "toggle-workspace-tiling")) {
+            if (!submitCommand(cmdToggleActiveWorkspaceTiling(), "toggle-workspace-tiling")) {
                 shortcutFailed("toggle-workspace-tiling");
             }
         });

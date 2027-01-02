@@ -124,9 +124,7 @@ export interface GnomeShortcutCommandEnv {
     // counter (KWin parity): the entry supplies its fresh observation
     // signature; absent means direction/mode-only counting.
     readonly readResizeSignature?: () => string | null;
-    // Current workspace-tiling toggle command (explicit when a
-    // window is focused, implicit active arm when positively no
-    // window is). Null (or missing env) refuses the press.
+    // Active-workspace tiling toggle. Null (or missing env) refuses the press.
     readonly toggleWorkspaceTilingCommand?: () => WorldCommand | null;
 }
 
@@ -771,12 +769,6 @@ export class GnomeShortcutBinder {
                     const rec = command as unknown as Record<string, unknown>;
                     if (rec["op"] !== "toggle-workspace-tiling") {
                         return null;
-                    }
-                    if ("out" in rec || "ws" in rec) {
-                        if (typeof rec["out"] !== "string" || rec["out"] === ""
-                            || typeof rec["ws"] !== "string" || rec["ws"] === "") {
-                            return null;
-                        }
                     }
                     return command;
                 } catch (error) {

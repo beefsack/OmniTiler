@@ -58,8 +58,7 @@ export function cmdToggleWorkspaceTiling(out: string, ws: string): WorldCommand 
 }
 // Implicit active-arm toggle: neither leg rides the wire; the core
 // resolves the active output and its genuinely shown workspace at
-// execution time. Only for adapters that positively know no window
-// is focused (see the GNOME shortcut lane).
+// execution time, whatever has focus. Used by the toggle shortcut.
 export function cmdToggleActiveWorkspaceTiling(): WorldCommand {
     return { op: "toggle-workspace-tiling" };
 }

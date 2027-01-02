@@ -1,4 +1,4 @@
-export const TRAY_SCHEMA = 3;
+export const TRAY_SCHEMA = 4;
 export const MAX_SIGNED_REVISION = 2147483647;
 // Join-identity gate: mirrors the tray-bridge contract generation pattern
 // ([a-z0-9-]{1,32}). Only locally owned generations matching this pattern
@@ -14,7 +14,9 @@ const GENERATION_PATTERN = /^[a-z0-9-]{1,32}$/;
 // heartbeat. Resync republishes the identical snapshot at the same
 // revision, which the endpoint accepts as an identical replay.
 //
-// Schema 3 appends one string argument: strict JSON `null` before a
+// Schema 4 inserts the current output id before the current scope; both
+// come from the one active-output read so the endpoint resolves the
+// exact pair. Schema 3 appends one string argument: strict JSON `null` before a
 // current rendered world exists for the bound broker generation, else the
 // menu facts below. The menu revision is the presentation revision of the
 // reply those facts came from, retained from the first publication of
@@ -193,6 +195,16 @@ export function trayMenuFromReply(
     return { generation: boundGeneration, revision: reply.presentation.rev, outputs };
 }
 
+// One-read workspace state: the entry reads the active output once and
+// derives the current scope, tiled, and default flags from that same
+// read, so the published output/scope pair can never straddle a switch.
+export interface TrayWorkspaceState {
+    readonly currentOutput: string;
+    readonly currentScope: string;
+    readonly tiled: boolean;
+    readonly defaultTiled: boolean;
+}
+
 export interface TrayPublisherEnvironment {
     readonly isEnabled: () => boolean;
     readonly publishSnapshot: (
@@ -200,15 +212,14 @@ export interface TrayPublisherEnvironment {
         generation: string,
         revision: number,
         enabled: boolean,
+        currentOutput: string,
         currentScope: string,
         tiled: boolean,
         defaultTiled: boolean,
         menuJson: string,
     ) => void;
     readonly createGeneration?: () => string;
-    readonly getScope?: () => string;
-    readonly isTiled?: () => boolean;
-    readonly getDefaultTiled?: () => boolean;
+    readonly getWorkspaceState?: () => TrayWorkspaceState;
     readonly getMenuSnapshot?: () => TrayMenuSnapshot | null;
     readonly log?: (message: string) => void;
     // Runtime debug-logging gate: routine ok diagnostics (change,
@@ -224,33 +235,31 @@ export function processGeneration(): string {
     return `${Date.now().toString(36)}-${Math.floor(Math.random() * 0x100000000).toString(36)}`;
 }
 
-function readScope(env: TrayPublisherEnvironment): string {
-    try {
-        const scope = env.getScope?.();
-        return typeof scope === "string" ? scope : "";
-    } catch (error) {
-        void error;
-        return "";
+const WORKSPACE_STATE_FALLBACK: TrayWorkspaceState = {
+    currentOutput: "",
+    currentScope: "",
+    tiled: true,
+    defaultTiled: true,
+};
+
+function coerceWorkspaceState(state: TrayWorkspaceState | null | undefined): TrayWorkspaceState {
+    if (state === null || state === undefined) {
+        return WORKSPACE_STATE_FALLBACK;
     }
+    return {
+        currentOutput: typeof state.currentOutput === "string" ? state.currentOutput : "",
+        currentScope: typeof state.currentScope === "string" ? state.currentScope : "",
+        tiled: state.tiled === false ? false : true,
+        defaultTiled: state.defaultTiled === false ? false : true,
+    };
 }
 
-function readTiled(env: TrayPublisherEnvironment): boolean {
+function readWorkspaceState(env: TrayPublisherEnvironment): TrayWorkspaceState {
     try {
-        const tiled = env.isTiled?.();
-        return tiled === false ? false : true;
+        return coerceWorkspaceState(env.getWorkspaceState?.());
     } catch (error) {
         void error;
-        return true;
-    }
-}
-
-function readDefaultTiled(env: TrayPublisherEnvironment): boolean {
-    try {
-        const value = env.getDefaultTiled?.();
-        return value === false ? false : true;
-    } catch (error) {
-        void error;
-        return true;
+        return WORKSPACE_STATE_FALLBACK;
     }
 }
 
@@ -280,6 +289,7 @@ export class TrayPublisher {
     private generation: string | undefined;
     private revision = 0;
     private enabled = false;
+    private currentOutput = "";
     private currentScope = "";
     private tiled = true;
     private defaultTiled = true;
@@ -317,9 +327,11 @@ export class TrayPublisher {
         this.started = true;
         this.generation = this.environment.createGeneration?.() ?? processGeneration();
         this.enabled = this.environment.isEnabled();
-        this.currentScope = readScope(this.environment);
-        this.tiled = readTiled(this.environment);
-        this.defaultTiled = readDefaultTiled(this.environment);
+        const workspace = readWorkspaceState(this.environment);
+        this.currentOutput = workspace.currentOutput;
+        this.currentScope = workspace.currentScope;
+        this.tiled = workspace.tiled;
+        this.defaultTiled = workspace.defaultTiled;
         this.refreshMenu();
         this.diag("tray", "started", "ok");
         this.publish(true);
@@ -342,11 +354,15 @@ export class TrayPublisher {
     // notification: change-filtered, so steady-state replies - cursor,
     // drag, frame, and fullscreen-game activity included - publish
     // nothing, even when their presentation revision advanced.
-    notifyWorkspaceChanged(): void {
+    // `fed` is the tuple the caller already built for this applied reply
+    // (world-entry's tiling snapshot): using it keeps the production
+    // event to the one active-screen read that built it. The getter
+    // remains for start/resync, which have no fed tuple.
+    notifyWorkspaceChanged(fed?: TrayWorkspaceState): void {
         if (!this.started || this.disposed) {
             return;
         }
-        const workspaceChanged = this.refreshWorkspace();
+        const workspaceChanged = this.refreshWorkspace(fed);
         const menuChanged = this.refreshMenu();
         if (!workspaceChanged && !menuChanged) {
             return;
@@ -383,16 +399,20 @@ export class TrayPublisher {
         this.publish(false);
     }
 
-    private refreshWorkspace(): boolean {
-        const scope = readScope(this.environment);
-        const tiled = readTiled(this.environment);
-        const defaultTiled = readDefaultTiled(this.environment);
-        if (scope === this.currentScope && tiled === this.tiled && defaultTiled === this.defaultTiled) {
+    private refreshWorkspace(fed?: TrayWorkspaceState): boolean {
+        const workspace = fed !== undefined ? coerceWorkspaceState(fed) : readWorkspaceState(this.environment);
+        if (
+            workspace.currentOutput === this.currentOutput &&
+            workspace.currentScope === this.currentScope &&
+            workspace.tiled === this.tiled &&
+            workspace.defaultTiled === this.defaultTiled
+        ) {
             return false;
         }
-        this.currentScope = scope;
-        this.tiled = tiled;
-        this.defaultTiled = defaultTiled;
+        this.currentOutput = workspace.currentOutput;
+        this.currentScope = workspace.currentScope;
+        this.tiled = workspace.tiled;
+        this.defaultTiled = workspace.defaultTiled;
         return true;
     }
 
@@ -480,7 +500,7 @@ export class TrayPublisher {
     // (never the log) so a failure for one menu payload does not silence a
     // different payload's first failure.
     private failureKey(): string {
-        return `${this.generation ?? ""}|${this.revision}|${this.enabled}|${this.currentScope}|${this.tiled}|${this.defaultTiled}|${this.menuJson}`;
+        return `${this.generation ?? ""}|${this.revision}|${this.enabled}|${this.currentOutput}|${this.currentScope}|${this.tiled}|${this.defaultTiled}|${this.menuJson}`;
     }
 
     private publish(announce: boolean): void {
@@ -496,6 +516,7 @@ export class TrayPublisher {
                 this.generation,
                 this.revision,
                 this.enabled,
+                this.currentOutput,
                 this.currentScope,
                 this.tiled,
                 this.defaultTiled,

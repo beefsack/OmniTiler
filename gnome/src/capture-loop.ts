@@ -849,7 +849,7 @@ function toggleWorkspaceTilingGatesOk(state: RuntimeState, forMenu: boolean): bo
 // Explicit target: the focused window's live membership, or the proved
 // primary view for the app menu when nothing is focused. Join the native
 // read to the accepted core binding, or use that output's accepted logical
-// view in owned mode. The unfocused shortcut instead lets core resolve it.
+// view in owned mode. The shortcut instead lets core resolve it.
 export function resolveToggleWorkspaceTilingTarget(
     state: RuntimeState,
     opts?: { readonly forMenu?: boolean },
@@ -909,26 +909,18 @@ export function resolveToggleWorkspaceTilingTarget(
     }
 }
 
-// Shortcut press-time command for toggle-workspace-tiling. A focused
-// press stays explicit through the target resolver above. Only a
-// positively readable no-window press (the focus read returned null
-// without throwing, and the live display view still reads) rides the
-// implicit arm: neither leg is named, and the core resolves the
-// active output and its genuinely shown workspace at execution. The
-// readiness/pause gates are the resolver's own, unchanged; a menu
-// press never uses this lane (submitMenuToggleWorkspaceTiling stays
-// explicit).
+// Shortcut press-time command for toggle-workspace-tiling. Every
+// press rides the implicit arm regardless of focus: neither leg is
+// named, and the core resolves the active output and its genuinely
+// shown workspace at execution. Focus, scope and ownership no
+// longer select a target here (they still select the explicit
+// menu target in resolveToggleWorkspaceTilingTarget); the
+// readiness/pause gates and the positively-readable live view
+// gate are unchanged, and a menu press never uses this lane
+// (submitMenuToggleWorkspaceTiling stays explicit).
 export function resolveToggleWorkspaceTilingShortcutCommand(state: RuntimeState): WorldCommand | null {
     try {
         if (!toggleWorkspaceTilingGatesOk(state, false)) {
-            return null;
-        }
-        const focus = global.display.get_focus_window();
-        if (focus !== null && focus !== undefined) {
-            const target = resolveToggleWorkspaceTilingTarget(state);
-            return target === null ? null : cmdToggleWorkspaceTiling(target.out, target.scope);
-        }
-        if (focus !== null) {
             return null;
         }
         if (applyHost(state).readLiveView() === null) {
@@ -941,7 +933,7 @@ export function resolveToggleWorkspaceTilingShortcutCommand(state: RuntimeState)
     }
 }
 
-// Like the shortcut, this uses the workspace proven current at press time.
+// Unlike the shortcut, this names the workspace proven current at press time.
 export function submitMenuToggleWorkspaceTiling(state: RuntimeState): boolean {
     try {
         const target = resolveToggleWorkspaceTilingTarget(state, { forMenu: true });

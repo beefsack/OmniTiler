@@ -2115,11 +2115,12 @@ pub fn is_workspace_row_tag(tag: isize) -> bool {
     tag > 0
 }
 
-/// Resolve one queued tiling-toggle click to its neutral intent. Equal
-/// generations forward [`InputSemanticAction::ToggleWorkspaceTiling`];
+/// Resolve one queued tiling-toggle click to its explicit intent. Equal
+/// generations forward [`InputSemanticAction::IndicatorToggleWorkspaceTiling`];
 /// any drift refuses instead of toggling under a render the user did not
-/// see. No ordinal is consulted: core resolves the mode at execution, so
-/// a stale ordinal can never select the wrong workspace's mode.
+/// see. No ordinal is consulted: the target resolves adapter-side from
+/// retained homing at execution, so a stale ordinal can never select
+/// the wrong workspace's mode.
 pub fn toggle_click_action(
     ui_generation: u64,
     current_generation: u64,
@@ -2129,7 +2130,7 @@ pub fn toggle_click_action(
             "stale tiling toggle discarded: status view rebuilt after render (g{ui_generation} != current {current_generation}); no toggle dispatched"
         ));
     }
-    Ok(InputSemanticAction::ToggleWorkspaceTiling)
+    Ok(InputSemanticAction::IndicatorToggleWorkspaceTiling)
 }
 
 /// Single-slot sticky in-process stop latch for the mirror menu's Quit
@@ -5040,7 +5041,7 @@ mod tests {
     fn toggle_click_forwards_neutral_intent_or_discards_stale() {
         assert_eq!(
             toggle_click_action(7, 7),
-            Ok(InputSemanticAction::ToggleWorkspaceTiling)
+            Ok(InputSemanticAction::IndicatorToggleWorkspaceTiling)
         );
         let reason = toggle_click_action(7, 8).expect_err("generation drift discards");
         assert!(reason.contains("stale tiling toggle discarded"));

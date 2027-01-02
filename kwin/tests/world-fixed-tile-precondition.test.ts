@@ -443,6 +443,9 @@ async function makeHarness(): Promise<Harness> {
             return qmlLike(nativeDesktops.map((d) => ({ ...d })));
         },
         activeScreen: { name: OUT },
+        // Live KDE always reports a cursor; the core settles its active
+        // display from it, which the short toggle form relies on.
+        cursorPos: { x: 10, y: 10 },
         get activeWindow() {
             return activeBraced === null ? null : { internalId: activeBraced };
         },
@@ -713,7 +716,7 @@ async function enableWorkspace(h: Harness, t: TestContext): Promise<{ round: Flu
     const enableHead = filed[filed.length - 1] as { body: Record<string, unknown> };
     const cmd = enableHead.body;
     assert.equal(cmd["op"], "toggle-workspace-tiling", "enable carries the tiling op inline");
-    assert.equal(cmd["out"], OUT, "enable names the single output");
+    assert.ok(!("out" in cmd) && !("ws" in cmd), "enable carries neither target leg: the core resolves its active display");
     // Exactly ONE enable report dispatched: the press queues a single
     // DescribeWorld and the single flush converges tiling. A scheduled
     // automatic observe may remain pending (timers are not run here); the

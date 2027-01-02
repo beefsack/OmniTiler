@@ -2477,10 +2477,11 @@ mod native {
         /// toggle is discarded when no render is cached or the cached render
         /// is hidden (same rule as clicks: never toggle under a game or
         /// pause). Otherwise the render-time generation is compared against
-        /// the current one and an accepted binding submits the neutral
-        /// [`crate::runtime_types::InputSemanticAction::ToggleWorkspaceTiling`]
+        /// the current one and an accepted binding submits the explicit
+        /// [`crate::runtime_types::InputSemanticAction::IndicatorToggleWorkspaceTiling`]
         /// through the guarded input lane — no position, SID, or ordinal is
-        /// consulted, so core resolves the mode at execution. Refusals and
+        /// consulted, so the engine resolves the exact target at execution.
+        /// Refusals and
         /// dedup drops log bounded static tokens only.
         fn drain_toggles(&mut self, runtime: &crate::runtime::RuntimeHandle) {
             let Some(rx) = self.toggle_rx.as_ref() else {
@@ -7450,7 +7451,7 @@ mod tests {
             calls += 1;
             assert_eq!(
                 action,
-                crate::runtime_types::InputSemanticAction::ToggleWorkspaceTiling
+                crate::runtime_types::InputSemanticAction::IndicatorToggleWorkspaceTiling
             );
             true
         };

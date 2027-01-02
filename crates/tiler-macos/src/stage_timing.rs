@@ -361,6 +361,7 @@ pub fn action_token(action: &InputSemanticAction) -> &'static str {
         InputSemanticAction::ToggleOrientation => "toggle-orientation",
         InputSemanticAction::ToggleMaximize => "toggle-maximize",
         InputSemanticAction::ToggleWorkspaceTiling => "toggle-workspace-tiling",
+        InputSemanticAction::IndicatorToggleWorkspaceTiling => "toggle-workspace-tiling",
         InputSemanticAction::WorkspaceSelect { .. } => "select",
         InputSemanticAction::IndicatorSelectWorkspace { .. } => "indicator-select",
         InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => "indicator-select-fullscreen",

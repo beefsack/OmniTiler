@@ -706,7 +706,8 @@ pub fn workspace_unsupported_reason_with(
         | InputSemanticAction::ToggleFloat
         | InputSemanticAction::ToggleOrientation
         | InputSemanticAction::ToggleMaximize
-        | InputSemanticAction::ToggleWorkspaceTiling => None,
+        | InputSemanticAction::ToggleWorkspaceTiling
+        | InputSemanticAction::IndicatorToggleWorkspaceTiling => None,
         InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => None,
         InputSemanticAction::WorkspaceSelect { .. }
         | InputSemanticAction::IndicatorSelectWorkspace { .. }
@@ -760,7 +761,8 @@ pub fn workspace_unsupported_outcome_with(
         | InputSemanticAction::ToggleFloat
         | InputSemanticAction::ToggleOrientation
         | InputSemanticAction::ToggleMaximize
-        | InputSemanticAction::ToggleWorkspaceTiling => None,
+        | InputSemanticAction::ToggleWorkspaceTiling
+        | InputSemanticAction::IndicatorToggleWorkspaceTiling => None,
         InputSemanticAction::IndicatorSelectFullscreenSlot { .. } => None,
         InputSemanticAction::WorkspaceSelect { .. }
         | InputSemanticAction::IndicatorSelectWorkspace { .. }

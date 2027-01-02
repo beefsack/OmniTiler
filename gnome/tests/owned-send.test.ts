@@ -936,24 +936,71 @@ describe("owned send settlement", () => {
         }
     });
 
-    it("owned toggle-workspace-tiling shortcut resolves the accepted core view for the focused output", async () => {
-        const rig = await setup(2);
-        try {
-            await answerBaseline(rig);
-            bindShortcutLane();
-            await flushMicrotasks();
-            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
-            // Focused winSolo(73) lives on monitor 1 while every
-            // accepted workspace row is unbound (bind:""), so the
-            // scope must come from the accepted reply's output
-            // view for the focused window's output, never a native
-            // binding join.
-            const focused = await pressToggleWorkspaceTiling();
-            assert.deepEqual(focused, { op: "toggle-workspace-tiling", out: rig.outB, ws: WS_B });
-            await answerPending(rig, settleReply(rig));
-        } finally {
-            rig.ext.disable();
-            cleanGlobal(rig.scope);
+    it("owned toggle-workspace-tiling shortcut rides the implicit arm regardless of focus, scope or managed state", async () => {
+        // One press per rig: the fake planner never acks the
+        // inline batch, so a second identical implicit command
+        // on the same rig would trip the exact-replay guard.
+        const cases: ReadonlyArray<{
+            readonly arrange: (rig: Rig) => void;
+            readonly scopedCapture: boolean;
+        }> = [
+            // Focused winSolo(73) lives on monitor 1 (display 2)
+            // while the pointer rests on display 1: the press
+            // names neither leg, so the core resolves the active
+            // display's shown workspace at execution instead of
+            // the focused window's output view.
+            { arrange: () => undefined, scopedCapture: false },
+            // Focused winP(71) lives on monitor 0 (display 1):
+            // still neither leg.
+            { arrange: (rig) => { rig.display.focus = rig.winP; }, scopedCapture: false },
+            // Unmanaged focus (no live workspace membership):
+            // the press still rides the implicit arm.
+            {
+                arrange: (rig) => {
+                    rig.display.focus = new FakeWindow(99, "App", { x: 0, y: 0, width: 100, height: 100 }, null);
+                },
+                scopedCapture: false,
+            },
+            // Scoped session: the shortcut ignores the focus
+            // scope for target selection, but capture scoping
+            // itself stays effective - the fixture windows are
+            // foreign to the scope and stay out of the capture
+            // the press rides.
+            {
+                arrange: (rig) => {
+                    rig.state.scope = ["OtherApp"];
+                    rig.display.focus = rig.winP;
+                },
+                scopedCapture: true,
+            },
+        ];
+        for (const testCase of cases) {
+            const rig = await setup(2);
+            try {
+                await answerBaseline(rig);
+                bindShortcutLane();
+                await flushMicrotasks();
+                assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
+                testCase.arrange(rig);
+                const pressed = await pressToggleWorkspaceTiling();
+                assert.deepEqual(pressed, { op: "toggle-workspace-tiling" });
+                if (testCase.scopedCapture) {
+                    const scopedBody = pendingPlannerBody("DescribeWorld");
+                    const scopedWins = (scopedBody["windows"] as Array<Record<string, unknown>> | undefined) ?? [];
+                    assert.equal(scopedWins.some((row) => ["71", "72", "73"].includes(String(row["win"]))), false,
+                        "scoped capture leaked fixture windows");
+                    // The rig's answer helper derives output
+                    // scope from win71 in the pending report,
+                    // which a scoped capture rightly omits; the
+                    // press and its capture are already proven,
+                    // so this rig simply disables.
+                } else {
+                    await answerPending(rig, settleReply(rig));
+                }
+            } finally {
+                rig.ext.disable();
+                cleanGlobal(rig.scope);
+            }
         }
     });
 

@@ -998,6 +998,7 @@ mod tests {
             generation: "alpha".to_owned(),
             revision: 0,
             enabled: true,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
@@ -1025,7 +1026,7 @@ mod tests {
             &holder_unique,
             target,
             proven_latest,
-            3,
+            super::super::TRAY_SCHEMA,
             snapshot(),
             &emitter,
         ));
@@ -1054,7 +1055,11 @@ mod tests {
                 "later transition must refuse stale adoption"
             );
         }
-        let (result, _) = endpoint2.publish_authenticated_snapshot(&holder_unique, 3, snapshot());
+        let (result, _) = endpoint2.publish_authenticated_snapshot(
+            &holder_unique,
+            super::super::TRAY_SCHEMA,
+            snapshot(),
+        );
         assert_eq!(
             result.unwrap_err(),
             super::super::TrayError::UnauthorizedPublisher
@@ -1123,6 +1128,7 @@ mod tests {
             generation: "alpha".to_owned(),
             revision: 0,
             enabled: true,
+            current_output: String::new(),
             current_scope: String::new(),
             tiled: true,
             default_tiled: true,
@@ -1193,7 +1199,7 @@ mod tests {
             &holder_unique,
             target,
             proven_latest,
-            3,
+            super::super::TRAY_SCHEMA,
             snapshot(),
             &emitter,
         ));
@@ -1218,7 +1224,7 @@ mod tests {
             &holder_unique,
             target,
             proven_latest,
-            3,
+            super::super::TRAY_SCHEMA,
             snapshot(),
             &emitter,
         ));

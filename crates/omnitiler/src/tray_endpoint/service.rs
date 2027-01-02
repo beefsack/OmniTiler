@@ -1399,7 +1399,17 @@ mod tests {
                 super::super::OBJECT,
                 Some(super::super::INTERFACE),
                 super::super::METHOD,
-                &(3, "alpha", 0, true, "ws-1", true, true, roster_json),
+                &(
+                    super::super::TRAY_SCHEMA,
+                    "alpha",
+                    0,
+                    true,
+                    "out-a",
+                    "ws-1",
+                    true,
+                    true,
+                    roster_json,
+                ),
             )
             .expect("roster publish accepted");
 
@@ -1579,11 +1589,12 @@ mod tests {
         // and snapshot stand (no elapsed expiry, no heartbeat needed).
         let (result, _) = endpoint.publish_authenticated_snapshot(
             &h2_unique,
-            3,
+            super::super::TRAY_SCHEMA,
             super::super::Snapshot {
                 generation: "alpha".to_owned(),
                 revision: 0,
                 enabled: true,
+                current_output: String::new(),
                 current_scope: String::new(),
                 tiled: true,
                 default_tiled: true,
@@ -1708,6 +1719,7 @@ mod tests {
                             "alpha",
                             0,
                             true,
+                            "",
                             "",
                             true,
                             true,

@@ -82,7 +82,7 @@ function settingsReply(req: string, rev: string): string {
     });
 }
 
-function makeHarness() {
+function makeHarness(initialActiveNull = false) {
     const ws1 = { id: "ws1", name: "ws1" };
     const out = { name: "out", geometry: { x: 0, y: 0, width: 1920, height: 1080 } };
     const w1 = {
@@ -95,6 +95,8 @@ function makeHarness() {
         minSize: null, maxSize: null,
     };
     const wins = [w1];
+    let activeWin: typeof w1 | null = initialActiveNull ? null : w1;
+    const shortcuts = new Map<string, () => void>();
     const cursor = { pos: { x: 2, y: 100 }, at: null as null | ((pos: { x: number; y: number }) => unknown) };
     const signals: Record<string, FakeSignal> = {
         windowAdded: fakeSignal(),
@@ -119,7 +121,7 @@ function makeHarness() {
             return cursor.pos;
         },
         get activeWindow() {
-            return w1;
+            return activeWin;
         },
         clientArea: () => ({ x: 0, y: 0, width: 1920, height: 1040 }),
         currentDesktop: ws1,
@@ -162,7 +164,10 @@ function makeHarness() {
         log: (message) => {
             logs.push(message);
         },
-        registerShortcutFn: () => true,
+        registerShortcutFn: (name, _text, _sequence, callback) => {
+            shortcuts.set(name, callback);
+            return true;
+        },
         readWorkspaceModeFn: () => "per-output-local",
     });
     assert.ok(handle !== null);
@@ -237,7 +242,14 @@ function makeHarness() {
     answerDescribes();
     runTimers();
     assert.ok(timers.every((t) => t.delay >= 2000), "idle timers are held-call fences only");
-    return { handle, calls, writes, timers, logs, reads, signals, cursor, wins, runTimers, pendingDescribes, answerDescribes, fire, revOf: () => rev };
+    return {
+        handle, calls, writes, timers, logs, reads, signals, cursor, wins, runTimers, pendingDescribes, answerDescribes, fire,
+        shortcuts,
+        setActiveWindow: (value: typeof w1 | null) => {
+            activeWin = value;
+        },
+        revOf: () => rev,
+    };
 }
 
 function reportOf(call: Call): Record<string, unknown> {
@@ -290,6 +302,31 @@ describe("world entry cursor sampling and warp defense", () => {
         const report = reportOf(describes[describes.length - 1] as Call);
         assert.deepEqual(report["cursor"], [55, 66]);
         assert.equal(report["cursorWindow"], "win-a");
+        h.answerDescribes();
+        h.runTimers();
+    });
+
+    it("reports the never-moved startup cursor on a never-focused Meta+Y toggle capture", () => {
+        // Null active window from harness creation, before the bootstrap
+        // capture settles: never focused at any point in this lifetime.
+        const h = makeHarness(true);
+        // Fresh startup settled in the harness with the cursor untouched
+        // at its initial readable position ({ x: 2, y: 100 }): no pointer
+        // motion since launch and no focused window ever. The registered
+        // Meta+Y callback must still file the short toggle inline on a
+        // fresh capture whose report carries that same never-moved
+        // pointer position (sampled live from cursorPos, never
+        // motion-seeded).
+        const metaY = h.shortcuts.get("omnitiler-toggle-workspace-tiling");
+        assert.ok(metaY !== undefined, "Meta+Y toggle callback registered by the production entry");
+        metaY();
+        h.runTimers();
+        const describes = h.pendingDescribes();
+        assert.equal(describes.length, 1, "toggle triggers exactly one capture");
+        const body = JSON.parse((describes[0] as Call).payload) as { inlineCommands?: unknown };
+        assert.deepEqual(body.inlineCommands, [{ op: "toggle-workspace-tiling" }], "short toggle form rides the capture");
+        const report = reportOf(describes[0] as Call);
+        assert.deepEqual(report["cursor"], [2, 100], "never-moved startup pointer reported fresh");
         h.answerDescribes();
         h.runTimers();
     });

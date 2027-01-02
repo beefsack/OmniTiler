@@ -965,6 +965,16 @@ impl WorldEngine {
         self.world.focus.last_cursor
     }
 
+    /// Active output settled from accepted reports so far, `None` until
+    /// core sampling first settles one. Read-only adapter-facing form;
+    /// adapters gate one-shot startup cursor reads on its absence rather
+    /// than latching their own sent flag, so a rejected report or a
+    /// point on no reported screen leaves the next attempt eligible.
+    #[must_use]
+    pub fn settled_active_output(&self) -> Option<&crate::directional::OutputId> {
+        self.world.focus.active_output.as_ref()
+    }
+
     /// Trace-only snapshot of the last fresh focused-leg routing decision:
     /// the current managed output, the retained last-known output, the
     /// chosen leg output, and the winning basis. This is the cached

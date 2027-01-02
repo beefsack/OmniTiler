@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use omnitiler::tray_endpoint::{
-    Roster, RosterOutput, RosterWorkspace, Snapshot, StateView, TrayError, TrayState,
+    Roster, RosterOutput, RosterWorkspace, Snapshot, StateView, TRAY_SCHEMA, TrayError, TrayState,
 };
 use serde::Deserialize;
 
@@ -64,6 +64,8 @@ struct SnapshotExpectation {
     generation: String,
     revision: i32,
     enabled: bool,
+    #[serde(rename = "currentOutput")]
+    current_output: String,
     #[serde(rename = "currentScope")]
     current_scope: String,
     tiled: bool,
@@ -105,8 +107,8 @@ fn fixture_defines_the_fixed_route_and_signature() {
     assert_eq!(fixture.contract.object, "/com/omnitiler/Tray");
     assert_eq!(fixture.contract.interface, "com.omnitiler.Tray1");
     assert_eq!(fixture.contract.method, "PublishSnapshot");
-    assert_eq!(fixture.contract.signature, concat!("isibsbb", "s"));
-    assert_eq!(fixture.contract.schema, 3);
+    assert_eq!(fixture.contract.signature, concat!("isibssbb", "s"));
+    assert_eq!(fixture.contract.schema, 4);
     assert_eq!(
         fixture.contract.generation_pattern,
         "^[a-z0-9-]{1,32}$(?![\\s\\S])"
@@ -158,10 +160,11 @@ fn semantic_invalid_input_surfaces_invalid_snapshot_and_preserves_trusted_state(
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             1,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -172,10 +175,11 @@ fn semantic_invalid_input_surfaces_invalid_snapshot_and_preserves_trusted_state(
 
     let error = state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha\n".to_owned(),
             2,
             false,
+            String::new(),
             String::new(),
             true,
             true,
@@ -191,10 +195,11 @@ fn semantic_invalid_input_surfaces_invalid_snapshot_and_preserves_trusted_state(
 
     let error = state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             0,
             false,
+            String::new(),
             String::new(),
             true,
             true,
@@ -209,13 +214,14 @@ fn semantic_invalid_input_surfaces_invalid_snapshot_and_preserves_trusted_state(
     );
     assert_eq!(state.view(2).refreshed_at, Some(0));
 
-    // Schema 1 is now invalid (current contract is schema 3).
+    // Schema 1 is now invalid (current contract is schema 4).
     let error = state
         .publish_snapshot(
             1,
             "alpha".to_owned(),
             1,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -227,17 +233,18 @@ fn semantic_invalid_input_surfaces_invalid_snapshot_and_preserves_trusted_state(
 }
 
 #[test]
-fn schema3_workspace_fields_drive_menu_state_without_identity_logging() {
+fn workspace_fields_drive_menu_state_without_identity_logging() {
     // Fresh snapshot projects tiled/default for the menu; scope is retained
     // but never logged. Stale scope changes still bump revision.
     let mut state = TrayState::default();
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             0,
             true,
+            String::new(),
             "ws-1".to_owned(),
             true,
             true,
@@ -254,10 +261,11 @@ fn schema3_workspace_fields_drive_menu_state_without_identity_logging() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "alpha".to_owned(),
                 0,
                 true,
+                String::new(),
                 "ws-1".to_owned(),
                 false,
                 true,
@@ -271,10 +279,11 @@ fn schema3_workspace_fields_drive_menu_state_without_identity_logging() {
     let long_scope = "x".repeat(257);
     let error = state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             1,
             true,
+            String::new(),
             long_scope,
             true,
             true,
@@ -291,10 +300,11 @@ fn stale_lower_revision_is_refused_without_state_change_and_identical_replay_ref
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             4,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -306,10 +316,11 @@ fn stale_lower_revision_is_refused_without_state_change_and_identical_replay_ref
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "alpha".to_owned(),
                 3,
                 true,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -327,10 +338,11 @@ fn stale_lower_revision_is_refused_without_state_change_and_identical_replay_ref
 
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             4,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -352,10 +364,11 @@ fn equal_revision_contradiction_still_revokes_state() {
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             4,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -367,10 +380,11 @@ fn equal_revision_contradiction_still_revokes_state() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "alpha".to_owned(),
                 4,
                 false,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -383,10 +397,11 @@ fn equal_revision_contradiction_still_revokes_state() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "alpha".to_owned(),
                 4,
                 true,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -399,10 +414,11 @@ fn equal_revision_contradiction_still_revokes_state() {
 
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             5,
             false,
+            String::new(),
             String::new(),
             true,
             true,
@@ -422,10 +438,11 @@ fn rejected_generation_transition_quarantines_the_incoming_generation() {
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             4,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -437,10 +454,11 @@ fn rejected_generation_transition_quarantines_the_incoming_generation() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "beta".to_owned(),
                 1,
                 false,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -453,10 +471,11 @@ fn rejected_generation_transition_quarantines_the_incoming_generation() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "beta".to_owned(),
                 0,
                 false,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -474,10 +493,11 @@ fn changing_the_kwin_owner_clears_the_accepted_state_before_reacquisition() {
     state.owner_changed(Some(":old"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             1,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -491,10 +511,11 @@ fn changing_the_kwin_owner_clears_the_accepted_state_before_reacquisition() {
 
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "beta".to_owned(),
             7,
             false,
+            String::new(),
             String::new(),
             true,
             true,
@@ -514,10 +535,11 @@ fn retired_publisher_generation_cannot_overwrite_new_generation() {
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "old".to_owned(),
             1,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -527,10 +549,11 @@ fn retired_publisher_generation_cannot_overwrite_new_generation() {
         .unwrap();
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "new".to_owned(),
             0,
             false,
+            String::new(),
             String::new(),
             true,
             true,
@@ -542,10 +565,11 @@ fn retired_publisher_generation_cannot_overwrite_new_generation() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "old".to_owned(),
                 0,
                 true,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -566,11 +590,12 @@ fn every_retired_generation_stays_rejected_across_three_generations() {
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             1,
             true,
             String::new(),
+            String::new(),
             true,
             true,
             "null".to_owned(),
@@ -579,10 +604,11 @@ fn every_retired_generation_stays_rejected_across_three_generations() {
         .unwrap();
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "beta".to_owned(),
             0,
             false,
+            String::new(),
             String::new(),
             true,
             true,
@@ -592,10 +618,11 @@ fn every_retired_generation_stays_rejected_across_three_generations() {
         .unwrap();
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "gamma".to_owned(),
             0,
             true,
+            String::new(),
             String::new(),
             true,
             true,
@@ -607,10 +634,11 @@ fn every_retired_generation_stays_rejected_across_three_generations() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "alpha".to_owned(),
                 0,
                 false,
+                String::new(),
                 String::new(),
                 true,
                 true,
@@ -641,10 +669,11 @@ fn malformed_or_old_roster_wire_is_rejected_without_state_change() {
     state.owner_changed(Some(":kwin"));
     state
         .publish_snapshot(
-            3,
+            TRAY_SCHEMA,
             "alpha".to_owned(),
             1,
             true,
+            String::new(),
             "ws-1".to_owned(),
             true,
             true,
@@ -723,10 +752,11 @@ fn malformed_or_old_roster_wire_is_rejected_without_state_change() {
         assert!(
             state
                 .publish_snapshot(
-                    3,
+                    TRAY_SCHEMA,
                     "alpha".to_owned(),
                     2,
                     true,
+                    String::new(),
                     "ws-1".to_owned(),
                     true,
                     true,
@@ -745,6 +775,7 @@ fn malformed_or_old_roster_wire_is_rejected_without_state_change() {
             "alpha".to_owned(),
             2,
             true,
+            String::new(),
             "ws-1".to_owned(),
             true,
             true,
@@ -761,10 +792,11 @@ fn malformed_or_old_roster_wire_is_rejected_without_state_change() {
     assert!(
         state
             .publish_snapshot(
-                3,
+                TRAY_SCHEMA,
                 "alpha".to_owned(),
                 1,
                 true,
+                String::new(),
                 "ws-1".to_owned(),
                 true,
                 true,
@@ -777,25 +809,27 @@ fn malformed_or_old_roster_wire_is_rejected_without_state_change() {
 }
 
 fn fixture() -> Fixture {
-    serde_json::from_str(include_str!("../../../test-fixtures/tray-bridge-v3.json")).unwrap()
+    serde_json::from_str(include_str!("../../../test-fixtures/tray-bridge-v4.json")).unwrap()
 }
 
 fn apply_publish(state: &mut TrayState, args: Vec<serde_json::Value>, now_ms: u64) {
-    assert_eq!(args.len(), 8);
+    assert_eq!(args.len(), 9);
     let schema = args[0].as_i64().and_then(|value| value.try_into().ok());
     let generation = args[1].as_str().map(str::to_owned);
     let revision = args[2].as_i64().and_then(|value| value.try_into().ok());
     let enabled = args[3].as_bool();
-    let current_scope = args[4].as_str().map(str::to_owned);
-    let tiled = args[5].as_bool();
-    let default_tiled = args[6].as_bool();
-    let roster_json = args[7].as_str().map(str::to_owned);
+    let current_output = args[4].as_str().map(str::to_owned);
+    let current_scope = args[5].as_str().map(str::to_owned);
+    let tiled = args[6].as_bool();
+    let default_tiled = args[7].as_bool();
+    let roster_json = args[8].as_str().map(str::to_owned);
 
     if let (
         Some(schema),
         Some(generation),
         Some(revision),
         Some(enabled),
+        Some(current_output),
         Some(current_scope),
         Some(tiled),
         Some(default_tiled),
@@ -805,6 +839,7 @@ fn apply_publish(state: &mut TrayState, args: Vec<serde_json::Value>, now_ms: u6
         generation,
         revision,
         enabled,
+        current_output,
         current_scope,
         tiled,
         default_tiled,
@@ -815,6 +850,7 @@ fn apply_publish(state: &mut TrayState, args: Vec<serde_json::Value>, now_ms: u6
             generation,
             revision,
             enabled,
+            current_output,
             current_scope,
             tiled,
             default_tiled,
@@ -831,6 +867,7 @@ fn expected_view(expected: ExpectedState) -> StateView {
             generation: snapshot.generation,
             revision: snapshot.revision,
             enabled: snapshot.enabled,
+            current_output: snapshot.current_output,
             current_scope: snapshot.current_scope,
             tiled: snapshot.tiled,
             default_tiled: snapshot.default_tiled,
@@ -877,6 +914,7 @@ fn snapshot(
         generation: generation.to_owned(),
         revision,
         enabled,
+        current_output: String::new(),
         current_scope: current_scope.to_owned(),
         tiled,
         default_tiled,

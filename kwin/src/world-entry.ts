@@ -108,7 +108,7 @@ import {
     cmdToggleSticky,
     cmdToggleFullscreen,
     cmdToggleOrientation,
-    cmdToggleWorkspaceTiling,
+    cmdToggleActiveWorkspaceTiling,
     implicitSource,
     isCoreWorldReply,
     isWorldRejection,
@@ -274,7 +274,7 @@ export interface WorldEntryOverrides {
     // reply with the live snapshot.
     readonly generation?: unknown;
     readonly floatIntent?: boolean;
-    readonly onWorkspaceTilingChanged?: (snapshot: { scope: string; tiled: boolean; defaultTiled: boolean }) => void;
+    readonly onWorkspaceTilingChanged?: (snapshot: { out: string; scope: string; tiled: boolean; defaultTiled: boolean }) => void;
     // Tray-only seeding seam: invoked once on a changed planner generation
     // (authenticated discovery bind) and on KWin configChanged, never per
     // applied reply. Production entry republishes the tray snapshot there.
@@ -298,8 +298,8 @@ export interface WorldEntryHandle {
     readonly requestWorkspaceRelativeMove: (delta: unknown, follow?: unknown) => void;
     readonly requestSendToOutput: (direction: unknown, follow?: unknown) => void;
     readonly requestWorkspaceMigrate: (direction: unknown) => void;
-    readonly getWorkspaceTilingSnapshot: () => { scope: string; tiled: boolean; defaultTiled: boolean };
-    // Tray menu facts (schema v3 payload) derived from the last accepted
+    readonly getWorkspaceTilingSnapshot: () => { out: string; scope: string; tiled: boolean; defaultTiled: boolean };
+    // Tray menu facts (schema v4 payload) derived from the last accepted
     // reply for the bound broker generation: null before a current
     // rendered world exists (no accepted reply, or a rebind cleared it).
     readonly getTrayMenuSnapshot: () => TrayMenuSnapshot | null;
@@ -4584,8 +4584,7 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
             resumeIntentApply();
         });
     };
-    const currentScopeId = (): string => {
-        const out = activeOutputName();
+    const currentScopeId = (out: string | null): string => {
         if (out === null) {
             return "";
         }
@@ -4615,13 +4614,13 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
     // for the current scope plus the live saved default. No TS policy:
     // without an accepted reply the scope reports the saved default as the
     // tiled seed.
-    const getWorkspaceTilingSnapshot = (): { scope: string; tiled: boolean; defaultTiled: boolean } => {
-        const scope = currentScopeId();
+    const getWorkspaceTilingSnapshot = (): { out: string; scope: string; tiled: boolean; defaultTiled: boolean } => {
+        const out = activeOutputName();
+        const scope = currentScopeId(out);
         const saved = settings.readDefaultTiled();
         if (scope === "") {
-            return { scope: "", tiled: saved, defaultTiled: saved };
+            return { out: out ?? "", scope: "", tiled: saved, defaultTiled: saved };
         }
-        const out = activeOutputName();
         const last = state.lastReply;
         if (last !== null) {
             for (const ws of last.workspaces) {
@@ -4630,21 +4629,21 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
                 // from another output. Rows are keyed by stable core
                 // logical id, never the native binding.
                 if (ws.id === scope && (out === null || ws.out === out)) {
-                    return { scope, tiled: ws.mode !== "floating", defaultTiled: saved };
+                    return { out: out ?? "", scope, tiled: ws.mode !== "floating", defaultTiled: saved };
                 }
             }
             if (out !== null) {
                 for (const o of last.outputs) {
                     if (o.out === out && (o.view === scope || o.view === "")) {
-                        return { scope, tiled: o.mode !== "floating", defaultTiled: saved };
+                        return { out: out ?? "", scope, tiled: o.mode !== "floating", defaultTiled: saved };
                     }
                 }
             }
         }
-        return { scope, tiled: saved, defaultTiled: saved };
+        return { out: out ?? "", scope, tiled: saved, defaultTiled: saved };
     };
 
-    // Tray menu snapshot (schema v3): roster facts from the last accepted
+    // Tray menu snapshot (schema v4): roster facts from the last accepted
     // reply - cleared on every discovery bind, so a rebind reads null
     // until its first accepted reply fences old rows - plus screen
     // origins from the topology the apply lane already captured for
@@ -7636,13 +7635,11 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         submitOutputSend,
         submitMigration,
         submitFloat: (label) => native.submitFloat(label),
-        activeOutputName,
         activeWindowId,
         activeWindowRef: () => {
             const raw = readProp(surface, "activeWindow");
             return typeof raw === "object" && raw !== null ? raw : null;
         },
-        currentScopeId,
         registerShortcutFn: overrides.registerShortcutFn,
         readSameAxisMove: () => settings.readSameAxisLive(),
         readResizeSignature: () => route.resizeSignature(),
@@ -8043,13 +8040,12 @@ export function startWorldAdapterEntry(overrides: WorldEntryOverrides = {}): Wor
         getWorkspaceTilingSnapshot: () => getWorkspaceTilingSnapshot(),
         getTrayMenuSnapshot: () => getTrayMenuSnapshot(),
         requestWorkspaceTilingToggle: () => {
-            const out = activeOutputName();
-            const scope = currentScopeId();
-            if (out === null || out === "" || scope === "") {
-                shortcutFailed("toggle-workspace-tiling");
-                return;
-            }
-            if (!submitCommand(cmdToggleWorkspaceTiling(out, scope), "toggle-workspace-tiling")) {
+            // Short form: neither out nor ws rides the wire; the core
+            // resolves its active display's genuinely shown workspace at
+            // execution time, regardless of (or without) adapter focus.
+            // Readiness/scope/ownership gates stay inside submitCommand;
+            // the tray/menu snapshot read above remains explicit.
+            if (!submitCommand(cmdToggleActiveWorkspaceTiling(), "toggle-workspace-tiling")) {
                 shortcutFailed("toggle-workspace-tiling");
             }
         },

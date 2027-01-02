@@ -199,7 +199,7 @@ fn operation_commands_cover_every_supported_tiling_action() {
         ),
         (InputSemanticAction::ToggleMaximize, OP_TOGGLE_MAXIMIZE),
     ] {
-        let (command, token) = operation_command(&action, &mut retained, None, &[])
+        let (command, token) = operation_command(&action, &mut retained)
             .unwrap_or_else(|| panic!("{action:?} has an operation route"));
         assert_eq!(token, op);
         assert!(
@@ -236,54 +236,26 @@ fn operation_commands_cover_every_supported_tiling_action() {
             other => panic!("{action:?} must carry the current-focus subject, got {other:?}"),
         }
     }
-    // Neutral current-workspace tiling toggle: the adapter resolves the
-    // focused window's retained NATIVE home and translates it through the
-    // published native→logical binding rows; the command names exactly
-    // that one domain and the core flips the retained mode at execution.
+    // Neutral current-workspace tiling toggle: the implicit active
+    // command names neither output nor workspace; core resolves the
+    // shown workspace on its active display and flips it at execution.
+    // Full focus-state coverage lives in
+    // `workspace_tiling_shortcut_sends_active_tiling_regardless_of_focus`.
     let mut toggle_retained = retained_with_window(4242, 7, &domain_key());
     toggle_retained.observed_focus = Some(WindowId(window_id(4242, 7)));
-    let toggle_ctx = NativeContext {
-        revision: 9,
-        domains: vec![toggle_native_domain(11, true, true)],
-        skipped: Vec::new(),
-        detached_spaces: std::collections::BTreeMap::new(),
-    };
-    let native_key = domain_key();
-    let bindings = [crate::pager::PagerWorkspaceBinding {
-        output: native_key.output.0.clone(),
-        workspace: "ws-11".to_owned(),
-        native: Some(native_key.workspace.0.clone()),
-    }];
     let (command, token) = operation_command(
         &InputSemanticAction::ToggleWorkspaceTiling,
         &mut toggle_retained,
-        Some(&toggle_ctx),
-        &bindings,
     )
     .expect("workspace toggle has an operation route");
     assert_eq!(token, OP_TOGGLE_WORKSPACE_TILING);
     assert_eq!(
         command,
-        tiler_core::world_report::WorldCommand::ToggleWorkspaceTiling {
-            output: native_key.output,
-            workspace: WorkspaceId("ws-11".to_owned()),
-        }
+        tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling
     );
     assert!(
         tiler_core::world_report::valid_command(&command),
         "toggle carries a valid world command"
-    );
-    // No binding row: honest refusal, never a native id or a substituted
-    // domain (the live topology still corroborates the home).
-    assert!(
-        operation_command(
-            &InputSemanticAction::ToggleWorkspaceTiling,
-            &mut toggle_retained,
-            Some(&toggle_ctx),
-            &[],
-        )
-        .is_none(),
-        "unbound native home never rides the operation route"
     );
     // Workspace actions never ride the operation route (planner-owned
     // selects or refusals only).
@@ -296,41 +268,89 @@ fn operation_commands_cover_every_supported_tiling_action() {
         InputSemanticAction::WorkspacePrevious,
     ] {
         assert!(
-            operation_command(&action, &mut retained, None, &[]).is_none(),
+            operation_command(&action, &mut retained).is_none(),
             "{action:?} is never an operation"
         );
     }
 }
 
 #[test]
-fn workspace_tiling_toggle_resolver_prefers_the_focused_homed_domain() {
-    // Focused native home wins over the topology fallback and translates
-    // through the published binding rows (native `space-N` -> core logical
-    // `ws-N`). The live topology must corroborate that home as current and
-    // readable; the first binding row names a different domain to prove it
-    // never leaks into the resolution.
+fn workspace_tiling_shortcut_sends_active_tiling_regardless_of_focus() {
+    // Settled semantics: the shortcut toggles the workspace shown on
+    // the core-active display. The adapter sends the implicit active
+    // command (neither `out` nor `ws`) and never selects a target from
+    // observed focus, so every focus state maps identically.
+    let display1_key = domain_key();
+    let display2_key = DomainKey {
+        output: OutputId("macos-display-2".to_owned()),
+        workspace: WorkspaceId("space-12".to_owned()),
+    };
+    let mut focus_display1 = retained_with_window(4242, 7, &display1_key);
+    focus_display1.observed_focus = Some(WindowId(window_id(4242, 7)));
+    let mut focus_display2 = retained_with_window(4242, 7, &display2_key);
+    focus_display2.observed_focus = Some(WindowId(window_id(4242, 7)));
+    let unmanaged_focus = RetainedCore {
+        observed_focus: Some(WindowId(window_id(4242, 7))),
+        ..RetainedCore::default()
+    };
+    for (label, mut retained) in [
+        ("focus on display 1", focus_display1),
+        ("focus on display 2", focus_display2),
+        ("no focus", RetainedCore::default()),
+        ("unmanaged focus", unmanaged_focus),
+    ] {
+        let (command, token) =
+            operation_command(&InputSemanticAction::ToggleWorkspaceTiling, &mut retained)
+                .unwrap_or_else(|| panic!("{label}: active toggle has an operation route"));
+        assert_eq!(token, OP_TOGGLE_WORKSPACE_TILING, "{label}");
+        assert_eq!(
+            command,
+            tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling,
+            "{label}: neither out nor ws is named"
+        );
+        assert!(tiler_core::world_report::valid_command(&command), "{label}");
+    }
+    // Target selection is not the adapter's job on this route, so the
+    // implicit command routes unconditionally and core refuses at
+    // execution when nothing resolvable is shown.
+    let mut retained = retained_with_window(4242, 7, &domain_key());
+    retained.observed_focus = Some(WindowId(window_id(4242, 7)));
+    let (command, _) =
+        operation_command(&InputSemanticAction::ToggleWorkspaceTiling, &mut retained)
+            .expect("active toggle routes without adapter-side target selection");
+    assert_eq!(
+        command,
+        tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling
+    );
+}
+
+#[test]
+fn workspace_tiling_menu_toggle_sends_the_explicit_command() {
+    // Menu/tray keeps its original explicit behaviour, split from the
+    // shortcut: an equal-generation click forwards the indicator-only
+    // action (never the shortcut action), generation drift still
+    // refuses, and that action resolves through the explicit adapter
+    // target selection to a command naming exactly one workspace.
+    assert_eq!(
+        crate::workspace_indicator::toggle_click_action(7, 7),
+        Ok(InputSemanticAction::IndicatorToggleWorkspaceTiling)
+    );
+    assert!(crate::workspace_indicator::toggle_click_action(7, 8).is_err());
     let ctx = NativeContext {
         revision: 9,
         domains: vec![toggle_native_domain(11, true, true)],
         skipped: Vec::new(),
         detached_spaces: std::collections::BTreeMap::new(),
     };
+    let bindings = [crate::pager::PagerWorkspaceBinding {
+        output: "macos-display-1".to_owned(),
+        workspace: "ws-11".to_owned(),
+        native: Some("space-11".to_owned()),
+    }];
     let mut retained = retained_with_window(4242, 7, &domain_key());
     retained.observed_focus = Some(WindowId(window_id(4242, 7)));
-    let bindings = [
-        crate::pager::PagerWorkspaceBinding {
-            output: "macos-display-1".to_owned(),
-            workspace: "ws-other".to_owned(),
-            native: Some("space-99".to_owned()),
-        },
-        crate::pager::PagerWorkspaceBinding {
-            output: "macos-display-1".to_owned(),
-            workspace: "ws-11".to_owned(),
-            native: Some("space-11".to_owned()),
-        },
-    ];
     let command = toggle_workspace_tiling_command(&retained, Some(&ctx), &bindings)
-        .expect("focused current readable home resolves");
+        .expect("focused current readable home resolves explicitly");
     assert_eq!(
         command,
         tiler_core::world_report::WorldCommand::ToggleWorkspaceTiling {
@@ -339,49 +359,39 @@ fn workspace_tiling_toggle_resolver_prefers_the_focused_homed_domain() {
         }
     );
     assert!(tiler_core::world_report::valid_command(&command));
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_refuses_an_unbound_focused_home() {
-    // A focused window whose home is current and readable but has no
-    // binding row is an honest translation refusal: the resolver never
-    // falls through to another domain and never sends the native id.
-    let ctx = NativeContext {
-        revision: 9,
-        domains: vec![toggle_native_domain(11, true, true)],
-        skipped: Vec::new(),
-        detached_spaces: std::collections::BTreeMap::new(),
-    };
-    let mut retained = retained_with_window(4242, 7, &domain_key());
-    retained.observed_focus = Some(WindowId(window_id(4242, 7)));
-    let command = toggle_workspace_tiling_command(&retained, Some(&ctx), &[]);
-    assert_eq!(command, None);
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_refuses_a_focused_home_without_context() {
-    // No live native topology: there is no current workspace to prove, so
-    // even a retained focused home and a matching binding row refuse.
-    let mut retained = retained_with_window(4242, 7, &domain_key());
-    retained.observed_focus = Some(WindowId(window_id(4242, 7)));
-    let bindings = [crate::pager::PagerWorkspaceBinding {
-        output: "macos-display-1".to_owned(),
-        workspace: "ws-11".to_owned(),
-        native: Some("space-11".to_owned()),
-    }];
-    assert_eq!(
-        toggle_workspace_tiling_command(&retained, None, &bindings),
-        None
+    // The shortcut action never takes the explicit route and the menu
+    // action never takes the active route.
+    assert!(
+        operation_command(
+            &InputSemanticAction::IndicatorToggleWorkspaceTiling,
+            &mut retained
+        )
+        .is_none(),
+        "menu toggle is not an operation-route action"
     );
 }
 
 #[test]
-fn workspace_tiling_toggle_resolver_refuses_a_hidden_focused_home() {
-    // The focused window's retained home survives a Space switch in
-    // `window_domains`, but the live topology reports it hidden: a
-    // stale/hidden home never toggles (and never borrows another current
-    // domain).
-    let ctx = NativeContext {
+fn workspace_tiling_menu_resolver_refuses_stale_hidden_and_unhomed_focus() {
+    // Explicit menu resolution keeps its original honest refusals: a
+    // focused home that is hidden, unhomed, or unbound never falls
+    // through to another domain, and an ambiguous no-focus topology
+    // (two current readable domains) never guesses.
+    let bindings = [
+        crate::pager::PagerWorkspaceBinding {
+            output: "macos-display-1".to_owned(),
+            workspace: "ws-11".to_owned(),
+            native: Some("space-11".to_owned()),
+        },
+        crate::pager::PagerWorkspaceBinding {
+            output: "macos-display-1".to_owned(),
+            workspace: "ws-12".to_owned(),
+            native: Some("space-12".to_owned()),
+        },
+    ];
+    let mut retained = retained_with_window(4242, 7, &domain_key());
+    retained.observed_focus = Some(WindowId(window_id(4242, 7)));
+    let hidden_ctx = NativeContext {
         revision: 10,
         domains: vec![
             toggle_native_domain(11, false, true),
@@ -390,111 +400,32 @@ fn workspace_tiling_toggle_resolver_refuses_a_hidden_focused_home() {
         skipped: Vec::new(),
         detached_spaces: std::collections::BTreeMap::new(),
     };
-    let mut retained = retained_with_window(4242, 7, &domain_key());
-    retained.observed_focus = Some(WindowId(window_id(4242, 7)));
-    let bindings = [
-        crate::pager::PagerWorkspaceBinding {
-            output: "macos-display-1".to_owned(),
-            workspace: "ws-11".to_owned(),
-            native: Some("space-11".to_owned()),
-        },
-        crate::pager::PagerWorkspaceBinding {
-            output: "macos-display-1".to_owned(),
-            workspace: "ws-12".to_owned(),
-            native: Some("space-12".to_owned()),
-        },
-    ];
     assert_eq!(
-        toggle_workspace_tiling_command(&retained, Some(&ctx), &bindings),
+        toggle_workspace_tiling_command(&retained, Some(&hidden_ctx), &bindings),
         None,
-        "a stale/hidden focused home never toggles other workspace"
+        "a hidden focused home never toggles another workspace"
     );
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_refuses_an_unhomed_focused_window() {
-    // A focused window with no retained homing is an honest refusal even
-    // when the topology offers exactly one current readable domain: the
-    // fallback applies only when NO window is focused.
-    let ctx = NativeContext {
+    let unhomed = RetainedCore {
+        observed_focus: Some(WindowId(window_id(4242, 7))),
+        ..RetainedCore::default()
+    };
+    let unique_ctx = NativeContext {
         revision: 9,
         domains: vec![toggle_native_domain(11, true, true)],
         skipped: Vec::new(),
         detached_spaces: std::collections::BTreeMap::new(),
     };
-    let bindings = [crate::pager::PagerWorkspaceBinding {
-        output: "macos-display-1".to_owned(),
-        workspace: "ws-11".to_owned(),
-        native: Some("space-11".to_owned()),
-    }];
-    let retained = RetainedCore {
-        observed_focus: Some(WindowId(window_id(4242, 7))),
-        ..RetainedCore::default()
-    };
     assert_eq!(
-        toggle_workspace_tiling_command(&retained, Some(&ctx), &bindings),
+        toggle_workspace_tiling_command(&unhomed, Some(&unique_ctx), &bindings),
         None,
-        "an unhomed focused window never borrows the current-domain fallback"
+        "an unhomed focused window never borrows the fallback"
     );
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_falls_back_to_the_unique_current_readable_domain() {
-    // No observed focus: exactly one current AND readable native domain
-    // resolves (hidden and unreadable rows never qualify), translated
-    // through the binding rows.
-    let ctx = NativeContext {
-        revision: 9,
-        domains: vec![
-            toggle_native_domain(11, true, true),
-            toggle_native_domain(12, false, true),
-            toggle_native_domain(13, true, false),
-        ],
-        skipped: Vec::new(),
-        detached_spaces: std::collections::BTreeMap::new(),
-    };
-    let bindings = [crate::pager::PagerWorkspaceBinding {
-        output: "macos-display-1".to_owned(),
-        workspace: "ws-11".to_owned(),
-        native: Some("space-11".to_owned()),
-    }];
-    let command = toggle_workspace_tiling_command(&RetainedCore::default(), Some(&ctx), &bindings)
-        .expect("unique current readable domain resolves");
     assert_eq!(
-        command,
-        tiler_core::world_report::WorldCommand::ToggleWorkspaceTiling {
-            output: OutputId("macos-display-1".to_owned()),
-            workspace: WorkspaceId("ws-11".to_owned()),
-        }
+        toggle_workspace_tiling_command(&retained, Some(&unique_ctx), &[]),
+        None,
+        "an unbound focused home refuses"
     );
-    assert!(tiler_core::world_report::valid_command(&command));
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_refuses_zero_current_readable_domains() {
-    let ctx = NativeContext {
-        revision: 9,
-        domains: vec![
-            toggle_native_domain(12, false, true),
-            toggle_native_domain(13, true, false),
-        ],
-        skipped: Vec::new(),
-        detached_spaces: std::collections::BTreeMap::new(),
-    };
-    let bindings = [crate::pager::PagerWorkspaceBinding {
-        output: "macos-display-1".to_owned(),
-        workspace: "ws-12".to_owned(),
-        native: Some("space-12".to_owned()),
-    }];
-    assert_eq!(
-        toggle_workspace_tiling_command(&RetainedCore::default(), Some(&ctx), &bindings),
-        None
-    );
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_refuses_ambiguous_current_domains() {
-    let ctx = NativeContext {
+    let ambiguous_ctx = NativeContext {
         revision: 9,
         domains: vec![
             toggle_native_domain(11, true, true),
@@ -503,35 +434,21 @@ fn workspace_tiling_toggle_resolver_refuses_ambiguous_current_domains() {
         skipped: Vec::new(),
         detached_spaces: std::collections::BTreeMap::new(),
     };
-    let bindings = [
-        crate::pager::PagerWorkspaceBinding {
-            output: "macos-display-1".to_owned(),
-            workspace: "ws-11".to_owned(),
-            native: Some("space-11".to_owned()),
-        },
-        crate::pager::PagerWorkspaceBinding {
-            output: "macos-display-1".to_owned(),
-            workspace: "ws-12".to_owned(),
-            native: Some("space-12".to_owned()),
-        },
-    ];
     assert_eq!(
-        toggle_workspace_tiling_command(&RetainedCore::default(), Some(&ctx), &bindings),
+        toggle_workspace_tiling_command(&RetainedCore::default(), Some(&ambiguous_ctx), &bindings),
         None,
         "two current readable domains never guess"
     );
-}
-
-#[test]
-fn workspace_tiling_toggle_resolver_refuses_without_context_or_focus() {
-    let bindings = [crate::pager::PagerWorkspaceBinding {
-        output: "macos-display-1".to_owned(),
-        workspace: "ws-11".to_owned(),
-        native: Some("space-11".to_owned()),
-    }];
+    // No focus with exactly one current readable domain still resolves.
+    let command =
+        toggle_workspace_tiling_command(&RetainedCore::default(), Some(&unique_ctx), &bindings)
+            .expect("unique current readable domain resolves");
     assert_eq!(
-        toggle_workspace_tiling_command(&RetainedCore::default(), None, &bindings),
-        None
+        command,
+        tiler_core::world_report::WorldCommand::ToggleWorkspaceTiling {
+            output: OutputId("macos-display-1".to_owned()),
+            workspace: WorkspaceId("ws-11".to_owned()),
+        }
     );
 }
 
@@ -3211,6 +3128,491 @@ fn focus_follows_enable_without_off_point_and_startup_on_arm_no_gap() {
     let report = next_report(&mut session, &retained, 1);
     assert_eq!(report.cursor, Some((40, 50)));
     assert_eq!(report.cursor_hit, Some(WindowId("1001_1".to_owned())));
+}
+
+fn startup_point() -> Option<(i32, i32)> {
+    Some((10, 20))
+}
+
+/// The startup point rests on display 2 while the tiled windows live
+/// on display 1: the implicit toggle flips display 2's empty shown
+/// workspace, so display 1's windows stay tiled (and hover-eligible)
+/// for the motion that follows.
+fn display2_point() -> Option<(i32, i32)> {
+    Some((1450, 20))
+}
+
+fn two_display_ctx() -> NativeContext {
+    let mut ctx = cursor_ctx();
+    ctx.domains.push(NativeDomain {
+        cg_id: 2,
+        uuid: None,
+        output: OutputId("macos-display-2".to_owned()),
+        workspace: WorkspaceId("space-12".to_owned()),
+        space: 12,
+        current: true,
+        readable: true,
+        bounds: Rect {
+            x: 1440,
+            y: 0,
+            w: 1440,
+            h: 900,
+        },
+        visible: Rect {
+            x: 1440,
+            y: 25,
+            w: 1440,
+            h: 875,
+        },
+    });
+    ctx
+}
+
+fn next_report_in(
+    session: &mut WorldSession,
+    retained: &RetainedCore,
+    ctx: &std::sync::Arc<NativeContext>,
+    seq: u64,
+    command: Option<tiler_core::world_report::WorldCommand>,
+) -> tiler_core::world_report::WorldReportV4 {
+    build_dispatch_report(
+        session,
+        retained,
+        &DispatchContext::native(std::sync::Arc::clone(ctx)),
+        &[],
+        seq,
+        seq,
+        command.as_ref().map(|_| seq),
+        command,
+        None,
+        &format!("req-ctx-{seq}"),
+    )
+    .expect("native context reports")
+}
+
+fn next_toggle_report(
+    session: &mut WorldSession,
+    retained: &RetainedCore,
+    seq: u64,
+) -> tiler_core::world_report::WorldReportV4 {
+    build_dispatch_report(
+        session,
+        retained,
+        &DispatchContext::native(std::sync::Arc::new(cursor_ctx())),
+        &[],
+        seq,
+        seq,
+        Some(seq),
+        Some(tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling),
+        None,
+        &format!("req-toggle-{seq}"),
+    )
+    .expect("native context reports")
+}
+
+fn two_window_retained() -> RetainedCore {
+    let frame = Rect {
+        x: 0,
+        y: 0,
+        w: 100,
+        h: 100,
+    };
+    let mut retained = retained_with_tiled(1001, 1, frame);
+    let other = retained_with_tiled(1002, 1, frame);
+    retained.apps.extend(other.apps);
+    retained.window_domains.extend(other.window_domains);
+    retained.observed_focus = Some(WindowId("1001_1".to_owned()));
+    retained
+}
+
+#[test]
+fn startup_fallback_point_does_not_focus_on_same_window_motion_but_crossing_does() {
+    use tiler_core::world_report::FocusRequestCause;
+
+    let mut retained = two_window_retained();
+    let third = retained_with_tiled(
+        1003,
+        1,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    retained.apps.extend(third.apps);
+    retained.window_domains.extend(third.window_domains);
+    let ctx = std::sync::Arc::new(two_display_ctx());
+    let w1 = WindowId("1003_1".to_owned());
+    let w2 = WindowId("1002_1".to_owned());
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    session.set_off_point_reader(display2_point);
+    let toggle = Some(tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling);
+
+    // The startup toggle carries the hitless point on display 2: it
+    // settles the active output but must mint no focus effect, and
+    // display 1's tiled windows stay hover-eligible.
+    let report = next_report_in(&mut session, &retained, &ctx, 1, toggle.clone());
+    assert_eq!(report.cursor, Some((1450, 20)));
+    assert_eq!(report.cursor_hit, None);
+    let reply = accepted_reply(&mut session, &report);
+    assert!(reply.focus_request.is_none(), "toggle seeds, never focuses");
+
+    // One pixel of motion inside the already-hovered window on
+    // display 1: the hitless point must not poison core's preceding
+    // pair into a bogus transition, so no focus steal.
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (11, 20),
+        hit: Some(w2.clone()),
+    }));
+    let motion = next_report_in(&mut session, &retained, &ctx, 2, None);
+    let reply = accepted_reply(&mut session, &motion);
+    assert!(
+        !reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|request| request.cause == FocusRequestCause::FocusFollowsCursor),
+        "same-window motion after the startup point must not focus: {:?}",
+        reply.focus_request
+    );
+
+    // The stored sample now rides its seed report after the
+    // separator: seeding only, still no focus.
+    let seed = next_report_in(&mut session, &retained, &ctx, 3, None);
+    assert_eq!(seed.cursor_hit.as_ref(), Some(&w2));
+    let reply = accepted_reply(&mut session, &seed);
+    assert!(
+        !reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|request| request.cause == FocusRequestCause::FocusFollowsCursor),
+        "seed report after the separator must not focus: {:?}",
+        reply.focus_request
+    );
+
+    // A real crossing into another window still focuses.
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 2,
+        point: (50, 50),
+        hit: Some(w1.clone()),
+    }));
+    let crossing = next_report_in(&mut session, &retained, &ctx, 4, None);
+    assert_eq!(crossing.cursor_hit.as_ref(), Some(&w1));
+    let reply = accepted_reply(&mut session, &crossing);
+    assert!(
+        reply.focus_request.as_ref().is_some_and(|request| {
+            request.cause == FocusRequestCause::FocusFollowsCursor
+                && request.target.window_id() == Some(&w1)
+        }),
+        "real crossing must focus the entered window: {:?}",
+        reply.focus_request
+    );
+}
+
+#[test]
+fn startup_fallback_point_is_retried_after_core_rejects_the_toggle_report() {
+    let retained = two_window_retained();
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    session.set_off_point_reader(startup_point);
+
+    // Prime with an accepted report at a newer sequence, then offer
+    // the toggle at a stale sequence so core rejects it without
+    // adopting the point or settling an active output.
+    let prime = next_report(&mut session, &retained, 5);
+    accepted_reply(&mut session, &prime);
+    let stale_toggle = next_toggle_report(&mut session, &retained, 1);
+    assert_eq!(stale_toggle.cursor, Some((10, 20)));
+    match tiler_protocol::world_admission::handle_report_checked(
+        session.engine_mut(),
+        &stale_toggle,
+        &[],
+    )
+    .outcome
+    {
+        tiler_core::world_engine::WorldOutcome::Rejected { .. } => {}
+        other => panic!("stale toggle must be rejected, got {other:?}"),
+    }
+
+    // The rejection must not burn the one startup read: the next
+    // toggle reads the point again.
+    let retry = next_toggle_report(&mut session, &retained, 6);
+    assert_eq!(
+        retry.cursor,
+        Some((10, 20)),
+        "rejected fallback point must be re-read on the next toggle"
+    );
+}
+
+static SKIPPED_POINT_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(5000);
+
+fn skipped_startup_point() -> Option<(i32, i32)> {
+    Some((
+        SKIPPED_POINT_X.load(std::sync::atomic::Ordering::SeqCst),
+        20,
+    ))
+}
+
+#[test]
+fn startup_fallback_point_is_retried_when_it_lands_on_no_reported_screen() {
+    let retained = two_window_retained();
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    SKIPPED_POINT_X.store(5000, std::sync::atomic::Ordering::SeqCst);
+    session.set_off_point_reader(skipped_startup_point);
+
+    // Accepted, but the point sits outside every reported screen
+    // (e.g. a reconfiguring display): core settles no active output.
+    let toggle = next_toggle_report(&mut session, &retained, 1);
+    assert_eq!(toggle.cursor, Some((5000, 20)));
+    accepted_reply(&mut session, &toggle);
+
+    // Once the point lands on a reported screen, the next toggle
+    // must re-read it rather than fail tiling-target-unknown forever.
+    SKIPPED_POINT_X.store(10, std::sync::atomic::Ordering::SeqCst);
+    let retry = next_toggle_report(&mut session, &retained, 2);
+    assert_eq!(
+        retry.cursor,
+        Some((10, 20)),
+        "unsettled fallback point must be re-read on the next toggle"
+    );
+    let reply = accepted_reply(&mut session, &retry);
+    assert!(
+        reply
+            .workspaces
+            .iter()
+            .any(|row| row.tiling_mode == tiler_core::world_report::TilingMode::Floating),
+        "retry toggle flips the workspace: {:?}",
+        reply.workspaces
+    );
+}
+
+fn orphan_startup_point() -> Option<(i32, i32)> {
+    // Outside every reported screen in `two_display_ctx`.
+    Some((5000, 20))
+}
+
+#[test]
+fn adopted_unsettled_startup_point_still_needs_separator_before_first_real_hit() {
+    use tiler_core::world_report::FocusRequestCause;
+
+    // The fallback point lands on no reported screen (a skipped /
+    // reconfiguring display): core adopts the report and seeds
+    // `(Some(P0), None)` but settles no active output. When the
+    // screen returns and the first real sample arrives inside an
+    // unfocused tiled window, that seed must not mint a bogus
+    // transition: a null separator rides before the real hit.
+    let mut retained = two_window_retained();
+    let third = retained_with_tiled(
+        1003,
+        1,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    retained.apps.extend(third.apps);
+    retained.window_domains.extend(third.window_domains);
+    let ctx = std::sync::Arc::new(two_display_ctx());
+    let w2 = WindowId("1002_1".to_owned());
+    let w3 = WindowId("1003_1".to_owned());
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    session.set_off_point_reader(orphan_startup_point);
+    let toggle = Some(tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling);
+
+    let report = next_report_in(&mut session, &retained, &ctx, 1, toggle);
+    assert_eq!(report.cursor, Some((5000, 20)));
+    assert_eq!(report.cursor_hit, None);
+    let reply = accepted_reply(&mut session, &report);
+    assert!(reply.focus_request.is_none(), "toggle seeds, never focuses");
+
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (11, 20),
+        hit: Some(w2.clone()),
+    }));
+    let motion = next_report_in(&mut session, &retained, &ctx, 2, None);
+    assert_eq!(
+        motion.cursor, None,
+        "separator null rides before the first real hit"
+    );
+    assert_eq!(motion.cursor_hit, None);
+    let reply = accepted_reply(&mut session, &motion);
+    assert!(
+        !reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|request| request.cause == FocusRequestCause::FocusFollowsCursor),
+        "same-window first hit after the orphan point must not focus: {:?}",
+        reply.focus_request
+    );
+
+    // The stored sample seeds next, still without focusing.
+    let seed = next_report_in(&mut session, &retained, &ctx, 3, None);
+    assert_eq!(seed.cursor_hit.as_ref(), Some(&w2));
+    let reply = accepted_reply(&mut session, &seed);
+    assert!(
+        !reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|request| request.cause == FocusRequestCause::FocusFollowsCursor),
+        "seed report must not focus: {:?}",
+        reply.focus_request
+    );
+
+    // A real crossing still focuses.
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 2,
+        point: (50, 50),
+        hit: Some(w3.clone()),
+    }));
+    let crossing = next_report_in(&mut session, &retained, &ctx, 4, None);
+    assert_eq!(crossing.cursor_hit.as_ref(), Some(&w3));
+    let reply = accepted_reply(&mut session, &crossing);
+    assert!(
+        reply.focus_request.as_ref().is_some_and(|request| {
+            request.cause == FocusRequestCause::FocusFollowsCursor
+                && request.target.window_id() == Some(&w3)
+        }),
+        "real crossing must focus the entered window: {:?}",
+        reply.focus_request
+    );
+}
+
+#[test]
+fn rejected_second_fallback_does_not_clear_owed_separator_from_first() {
+    use tiler_core::world_report::FocusRequestCause;
+
+    // Chained edge, distinct from rejected-alone and skipped-alone:
+    // the first fallback is adopted but settles nothing (point on
+    // no reported screen), so a separator is owed; a second
+    // explicit fallback is then built and rejected by core; the
+    // first real sample arrives before any further build settles
+    // the second fallback. The rejected second fallback must not
+    // clear the first one's debt: the separator still rides before
+    // the real hit.
+    let mut retained = two_window_retained();
+    let third = retained_with_tiled(
+        1003,
+        1,
+        Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        },
+    );
+    retained.apps.extend(third.apps);
+    retained.window_domains.extend(third.window_domains);
+    let ctx = std::sync::Arc::new(two_display_ctx());
+    let w2 = WindowId("1002_1".to_owned());
+    let w3 = WindowId("1003_1".to_owned());
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    session.set_off_point_reader(orphan_startup_point);
+    let toggle = Some(tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling);
+
+    // First fallback: adopted, unsettled.
+    let first = next_report_in(&mut session, &retained, &ctx, 1, toggle.clone());
+    assert_eq!(first.cursor, Some((5000, 20)));
+    accepted_reply(&mut session, &first);
+
+    // An accepted prime at a newer sequence: this build records the
+    // first fallback's adoption into the owed separator (no sample
+    // waiting, nothing settled), and arms the stale trick below.
+    let prime = next_report_in(&mut session, &retained, &ctx, 10, None);
+    assert_eq!(prime.cursor, None);
+    accepted_reply(&mut session, &prime);
+
+    // Second explicit fallback: re-read (debt outstanding, no
+    // sample), then rejected as stale.
+    let second = next_report_in(&mut session, &retained, &ctx, 1, toggle);
+    assert_eq!(
+        second.cursor,
+        Some((5000, 20)),
+        "second toggle re-reads while the separator is merely owed"
+    );
+    match tiler_protocol::world_admission::handle_report_checked(session.engine_mut(), &second, &[])
+        .outcome
+    {
+        tiler_core::world_engine::WorldOutcome::Rejected { .. } => {}
+        other => panic!("stale second toggle must be rejected, got {other:?}"),
+    }
+
+    // First real sample arrives before any build settles the second
+    // fallback: the separator owed by the first adopted point must
+    // still ride before this hit.
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 1,
+        point: (11, 20),
+        hit: Some(w2.clone()),
+    }));
+    let motion = next_report_in(&mut session, &retained, &ctx, 11, None);
+    assert_eq!(
+        motion.cursor, None,
+        "separator null owed by the first adopted point rides before the real hit"
+    );
+    assert_eq!(motion.cursor_hit, None);
+    accepted_reply(&mut session, &motion);
+
+    // The stored sample seeds next, still without focusing.
+    let seed = next_report_in(&mut session, &retained, &ctx, 12, None);
+    assert_eq!(seed.cursor_hit.as_ref(), Some(&w2));
+    let reply = accepted_reply(&mut session, &seed);
+    assert!(
+        !reply
+            .focus_request
+            .as_ref()
+            .is_some_and(|request| request.cause == FocusRequestCause::FocusFollowsCursor),
+        "seed report must not focus: {:?}",
+        reply.focus_request
+    );
+
+    // A real crossing still focuses.
+    assert!(session.note_cursor_sample(CursorSample {
+        seq: 2,
+        point: (50, 50),
+        hit: Some(w3.clone()),
+    }));
+    let crossing = next_report_in(&mut session, &retained, &ctx, 13, None);
+    assert_eq!(crossing.cursor_hit.as_ref(), Some(&w3));
+    let reply = accepted_reply(&mut session, &crossing);
+    assert!(
+        reply.focus_request.as_ref().is_some_and(|request| {
+            request.cause == FocusRequestCause::FocusFollowsCursor
+                && request.target.window_id() == Some(&w3)
+        }),
+        "real crossing must focus the entered window: {:?}",
+        reply.focus_request
+    );
+}
+
+#[test]
+fn startup_fallback_point_rides_with_fullscreen_focus() {
+    let mut retained = two_window_retained();
+    retained
+        .apps
+        .get_mut(&1001)
+        .unwrap()
+        .roster
+        .get_mut(&1)
+        .unwrap()
+        .fullscreen_meta = true;
+    let mut session = cursor_session();
+    set_focus_follows(&mut session, 2, true);
+    session.set_off_point_reader(startup_point);
+
+    let toggle = next_toggle_report(&mut session, &retained, 1);
+    assert_eq!(
+        toggle.cursor,
+        Some((10, 20)),
+        "explicit toggle reads the startup point even under fullscreen focus"
+    );
 }
 
 fn set_focus_follows(session: &mut WorldSession, revision: u64, enabled: bool) {

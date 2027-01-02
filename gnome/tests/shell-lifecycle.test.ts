@@ -291,23 +291,24 @@ describe("extension enable/disable sequencing", () => {
             assert.notEqual(rowW1.id, "w1");
             assert.notEqual(rowW0.id, "w0");
             assert.equal(rowW1.mode, "tiled");
-            // Focused path: the press must name the core logical id
-            // bound to the focused window's native workspace, and
-            // the real broker must accept it (mode flips).
+            // Focused path: the focused window lives on w1, but
+            // the press names neither leg regardless of focus -
+            // the real broker/core resolves the active output's
+            // shown workspace (w0, the native-active workspace,
+            // pointer on the primary) and flips that one.
             bindShortcutLane();
             await flushMicrotasks();
             assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             const focused = await pressToggleWorkspaceTiling();
-            assert.deepEqual(focused, { op: "toggle-workspace-tiling", out: rowW1.out, ws: rowW1.id });
+            assert.deepEqual(focused, { op: "toggle-workspace-tiling" });
             await drainPlannerToBroker(transport, replies);
             const afterFocused = lastCaptureReply(replies);
             const inlineFocused = afterFocused["inlineResults"] as Array<Record<string, unknown>>;
             assert.equal(inlineFocused?.[0]?.["outcome"], "ready", JSON.stringify(inlineFocused));
-            assert.equal(workspaceRows(afterFocused).find((row) => row.id === rowW1.id)?.mode, "floating");
-            // Empty path: no focused window, so the press rides the
-            // implicit arm - the adapter names neither leg and the
-            // real broker/core resolves the active output's shown
-            // workspace (w0, the native-active workspace) itself.
+            assert.equal(workspaceRows(afterFocused).find((row) => row.id === rowW0.id)?.mode, "floating");
+            assert.equal(workspaceRows(afterFocused).find((row) => row.id === rowW1.id)?.mode, "tiled");
+            // Empty path: no focused window, the same implicit
+            // arm flips the active workspace back.
             display.focus = null;
             const empty = await pressToggleWorkspaceTiling();
             assert.deepEqual(empty, { op: "toggle-workspace-tiling" });
@@ -315,7 +316,56 @@ describe("extension enable/disable sequencing", () => {
             const afterEmpty = lastCaptureReply(replies);
             const inlineEmpty = afterEmpty["inlineResults"] as Array<Record<string, unknown>>;
             assert.equal(inlineEmpty?.[0]?.["outcome"], "ready", JSON.stringify(inlineEmpty));
-            assert.equal(workspaceRows(afterEmpty).find((row) => row.id === rowW0.id)?.mode, "floating");
+            assert.equal(workspaceRows(afterEmpty).find((row) => row.id === rowW0.id)?.mode, "tiled");
+        } finally {
+            ext.disable();
+            cleanGlobal(scope);
+            await transport.close();
+        }
+    });
+
+    it("toggle-workspace-tiling on a fresh launch with no focus and no pointer movement flips the active workspace", async () => {
+        gjsFake.reset();
+        __resetMain();
+        layoutManager.monitors = [{}];
+        gjsFake.settings = shortcutSettings();
+        const manager = new FakeManager(2);
+        const win = new FakeWindow(85, "App", { x: 0, y: 0, width: 200, height: 200 }, manager.workspaces[1] as WorkspaceLike);
+        // No focused window from the first capture: no focus latch
+        // can seed the core's active output.
+        const display = new FakeDisplay(manager, [win], null);
+        const scope = installFakeGlobal(display, manager);
+        // Static pointer, never moved and never invalidated: the
+        // only seed is the production capture-time sample of
+        // global.get_pointer().
+        scope.get_pointer = (): [number, number] => [100, 100];
+        const ext = new OmnitilerExtension();
+        const transport = BrokerEvalTransport.start();
+        const replies: BrokerReplyRecord[] = [];
+        try {
+            __appearPlanner(":1.42");
+            ext.enable();
+            completeDisplayConfig();
+            await drainPlannerToBroker(transport, replies);
+            const firstReply = lastCaptureReply(replies);
+            assert.equal(firstReply["ready"], true, `first capture not ready: ${JSON.stringify(firstReply).slice(0, 400)}`);
+            const rows = workspaceRows(firstReply);
+            const rowW1 = rows.find((row) => row.bind === "w1");
+            const rowW0 = rows.find((row) => row.bind === "w0");
+            assert.ok(rowW1 !== undefined && rowW0 !== undefined, `native binds missing: ${JSON.stringify(rows)}`);
+            assert.equal(rowW1.mode, "tiled");
+            assert.equal(rowW0.mode, "tiled");
+            bindShortcutLane();
+            await flushMicrotasks();
+            assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
+            const pressed = await pressToggleWorkspaceTiling();
+            assert.deepEqual(pressed, { op: "toggle-workspace-tiling" });
+            await drainPlannerToBroker(transport, replies);
+            const afterPress = lastCaptureReply(replies);
+            const inline = afterPress["inlineResults"] as Array<Record<string, unknown>>;
+            assert.equal(inline?.[0]?.["outcome"], "ready", JSON.stringify(inline));
+            assert.equal(workspaceRows(afterPress).find((row) => row.id === rowW0.id)?.mode, "floating");
+            assert.equal(workspaceRows(afterPress).find((row) => row.id === rowW1.id)?.mode, "tiled");
         } finally {
             ext.disable();
             cleanGlobal(scope);
@@ -439,36 +489,38 @@ describe("extension enable/disable sequencing", () => {
             const rowW0 = workspaceRows(readyReply).find((row) => row.bind === "w0");
             assert.ok(rowW0 !== undefined);
             const afterReady = await pressToggleWorkspaceTiling();
-            assert.deepEqual(afterReady, { op: "toggle-workspace-tiling", out: rowW0.out, ws: rowW0.id });
+            assert.deepEqual(afterReady, { op: "toggle-workspace-tiling" });
             await drainPlannerToBroker(transport, replies);
-            // Unbound native: a workspace the broker has not bound
-            // yet resolves to nothing (fail closed, no guessing).
+            // Unbound native focus: the focused window's new
+            // workspace is not broker-bound yet, but the press
+            // names neither leg, so it still rides the implicit
+            // arm instead of failing on target selection.
             const ws2 = new FakeWorkspace(2);
             ws2.manager = manager;
             manager.workspaces.push(ws2);
             win.workspace = ws2;
-            assert.equal(await pressToggleWorkspaceTiling(), undefined);
+            assert.deepEqual(await pressToggleWorkspaceTiling(), { op: "toggle-workspace-tiling" });
             display.fire("notify::focus-window");
             await flushMicrotasks();
             await drainPlannerToBroker(transport, replies);
             const withW2 = workspaceRows(lastCaptureReply(replies)).find((row) => row.bind === "w2");
             assert.ok(withW2 !== undefined, "new native workspace never bound by broker");
             const bound = await pressToggleWorkspaceTiling();
-            assert.deepEqual(bound, { op: "toggle-workspace-tiling", out: withW2.out, ws: withW2.id });
+            assert.deepEqual(bound, { op: "toggle-workspace-tiling" });
             await drainPlannerToBroker(transport, replies);
             // Broker-only pause: the lease gates shortcut capture,
             // not world authority. Losing it unbinds, but the last
-            // accepted mapping is retained, and unpause schedules
+            // accepted readiness is retained, and unpause schedules
             // no capture - so the very next press, with no focus or
-            // other desktop event in between, must resolve through
-            // the retained mapping and be accepted by the broker.
+            // other desktop event in between, must ride the
+            // implicit arm and be accepted by the broker.
             __fireCapturePause(true);
             assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), false);
             bindShortcutLane();
             await flushMicrotasks();
             assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             const afterUnpause = await pressToggleWorkspaceTiling();
-            assert.deepEqual(afterUnpause, { op: "toggle-workspace-tiling", out: withW2.out, ws: withW2.id });
+            assert.deepEqual(afterUnpause, { op: "toggle-workspace-tiling" });
             await drainPlannerToBroker(transport, replies);
             const afterUnpauseReply = lastCaptureReply(replies);
             const inlineAfterUnpause = afterUnpauseReply["inlineResults"] as Array<Record<string, unknown>>;
@@ -3060,7 +3112,7 @@ describe("extension enable/disable sequencing", () => {
             const rowW0 = workspaceRows(firstReply).find((row) => row.bind === "w0");
             assert.ok(rowW0 !== undefined, `native bind w0 missing: ${JSON.stringify(firstReply).slice(0, 400)}`);
             const floated = await pressToggleWorkspaceTiling();
-            assert.deepEqual(floated, { op: "toggle-workspace-tiling", out: rowW0.out, ws: rowW0.id });
+            assert.deepEqual(floated, { op: "toggle-workspace-tiling" });
             await drainPlannerToBroker(transport, replies);
             assert.equal(
                 workspaceRows(lastCaptureReply(replies)).find((row) => row.id === rowW0.id)?.mode,

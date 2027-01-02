@@ -1001,6 +1001,10 @@ describe("monitor hotplug quieting", () => {
             // toggle: the broker must accept the inline command and
             // flip the focused workspace's mode.
             display.focus = winA;
+            // Real Shell always reports a pointer; the implicit
+            // toggle's active output resolves from it when no
+            // latch is retained (DP is the surviving output).
+            boot.scope.get_pointer = (): [number, number] => [100, 100];
             const modeBefore = workspaceModeOf(ready, "o-DP-1");
             assert.notEqual(modeBefore, "floating", "focused workspace already floating before the shortcut press");
             const pressed = await pressAndPark(boot, "toggle-workspace-tiling");
@@ -1048,6 +1052,10 @@ describe("monitor hotplug quieting", () => {
             // toggle's broker-accepted mode flip, which needs no
             // adjacent tiled neighbour.
             display.focus = winA;
+            // Real Shell always reports a pointer; the implicit
+            // toggle's active output resolves from it when no
+            // latch is retained (DP is the surviving output).
+            boot.scope.get_pointer = (): [number, number] => [100, 100];
             const modeBefore = workspaceModeOf(ready, "o-DP-1");
             assert.notEqual(modeBefore, "floating", "focused workspace already floating before the shortcut press");
             const pressed = await pressAndPark(boot, "toggle-workspace-tiling");
@@ -1289,6 +1297,9 @@ describe("monitor hotplug quieting", () => {
             await flushMicrotasks();
             assert.equal(gjsFake.wmBindings.has("omnitiler-toggle-workspace-tiling"), true);
             // Real registered press (focused winA on the HDMI primary).
+            // Real Shell always reports a pointer; the implicit
+            // toggle's active output resolves from it.
+            boot.scope.get_pointer = (): [number, number] => [1400, 100];
             const inline = await pressToggleWorkspaceTiling();
             assert.equal(inline?.["op"], "toggle-workspace-tiling");
             const call = pendingDescribe();
@@ -1349,6 +1360,9 @@ describe("monitor hotplug quieting", () => {
             __flushGlue();
             await flushMicrotasks();
             display.focus = winA;
+            // The pointer follows the user onto the surviving DP
+            // output before the later press.
+            boot.scope.get_pointer = (): [number, number] => [100, 100];
             const later = await pressAndPark(boot, "toggle-workspace-tiling");
             assert.equal(later["ready"], true, `later capture not ready: ${JSON.stringify(later).slice(0, 400)}`);
             const laterResults = later["inlineResults"] as Array<Record<string, unknown>> | undefined;

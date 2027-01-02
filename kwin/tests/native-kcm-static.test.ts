@@ -240,10 +240,8 @@ describe("native KCM static contract", () => {
             submitOutputSend: () => true,
             submitMigration: () => true,
             submitFloat: () => true,
-            activeOutputName: () => "out-1",
             activeWindowId: () => "win-1",
             activeWindowRef: () => ({}),
-            currentScopeId: () => "out-1/ws-1",
             registerShortcutFn: (name, text, sequence) => {
                 registered.push({ action: name, text, sequence });
                 return true;
@@ -266,8 +264,14 @@ describe("native KCM static contract", () => {
         // core rows (focus/move/resize letter+arrow plus 5 state toggles),
         // 75 workspace rows, 8 unbound output follow/stay rows (no arrow
         // aliases), 4 unbound migrate rows, and the bound Meta+Y tiling
-        // toggle.
+        // toggle. No tray-only action registers: the KDE tray queues
+        // its explicit toggle itself over the planner path.
         assert.equal(runtimeByAction.size, 125);
+        assert.ok(
+            !runtimeByAction.has("omnitiler-tray-toggle-workspace-tiling"),
+            "no tray KGlobalAccel action registers",
+        );
+        const publicRuntimeByAction = runtimeByAction;
         for (const row of workspace) {
             assert.equal(runtimeByAction.get(row.action), row.sequence);
         }
@@ -335,16 +339,17 @@ describe("native KCM static contract", () => {
         // Native catalog size: the 125 runtime actions plus the 4
         // native-only arrow actions.
         assert.equal(nativeByAction.size, 129);
-        for (const action of runtimeByAction.keys()) {
+        for (const action of publicRuntimeByAction.keys()) {
             assert.ok(nativeByAction.has(action), `native catalog missing runtime action ${action}`);
         }
         const nativeExtras = [...nativeByAction.keys()].filter((action) => !runtimeByAction.has(action));
         assert.deepEqual([...nativeExtras].sort(), [...NATIVE_ONLY_ARROW_ACTIONS].sort());
-        assert.deepEqual(new Set(nativeOrder), new Set([...runtimeOrder, ...NATIVE_ONLY_ARROW_ACTIONS]));
-        assert.equal(nativeOrder.length, runtimeOrder.length + NATIVE_ONLY_ARROW_ACTIONS.length);
+        const publicRuntimeOrder = runtimeOrder;
+        assert.deepEqual(new Set(nativeOrder), new Set([...publicRuntimeOrder, ...NATIVE_ONLY_ARROW_ACTIONS]));
+        assert.equal(nativeOrder.length, publicRuntimeOrder.length + NATIVE_ONLY_ARROW_ACTIONS.length);
         // Sequences agree everywhere except the four documented
         // output-follow mismatches (native bound, runtime unbound).
-        for (const [action, sequence] of runtimeByAction) {
+        for (const [action, sequence] of publicRuntimeByAction) {
             const nativeSequence = nativeByAction.get(action);
             const documentedChord = OUTPUT_FOLLOW_NATIVE_CHORDS.get(action);
             if (documentedChord !== undefined) {

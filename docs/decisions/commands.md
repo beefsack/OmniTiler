@@ -4,10 +4,10 @@
 - R18 scripting surface lives only in [contract.md](contract.md#scripting-command-surface-r18).
 
 ### Workspace tiling intent
-- Decision: `ToggleWorkspaceTiling { output, workspace }` flips retained core mode at execution; `SetWorkspaceTiling` is for genuine explicit choices. KDE shortcut/tray and Windows toggle callers use neutral intent; repeated queued toggles compose. Wire is `toggle-workspace-tiling`, never `tiled`. User 2027-01-01: `out` and `ws` are given together or both left out. When both are left out, core uses the active output and the workspace it's showing. Giving only one is refused.
+- Decision: `ToggleWorkspaceTiling { output, workspace }` flips retained core mode at execution; `SetWorkspaceTiling` is for genuine explicit choices. KDE shortcut/tray and Windows toggle callers use neutral intent; repeated queued toggles compose. Wire is `toggle-workspace-tiling`, never `tiled`. User 2027-01-01: `out` and `ws` are given together or both left out. When both are left out, core uses the active output and the workspace it's showing. Giving only one is refused. User 2027-01-02: the shortcut leaves both out on every platform. Tray and menu toggles still name their workspace.
 - Why: not recorded.
 - Assumes / revisit if: explicit set remains distinct from toggle.
-- Status: active, 2026-10-26
+- Status: active, 2026-10-26; shortcut target, User 2027-01-02.
 - Evidence: [KDE N6 outcome](https://github.com/beefsack/OmniTiler/blob/aae24f855d3bb0aea2bd6c56064c6d2fdcb66215/docs/changes/kde-world-v2-port.md#n6-core-intents-outcome-and-blocker-2026-10-26).
 
 ### Directional focus without a focused window

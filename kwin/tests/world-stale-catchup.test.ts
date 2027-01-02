@@ -521,14 +521,40 @@ describe("world stale-reply catchup liveness", () => {
         assert.equal(lastDescribe(h).payload["inlineCommands"], undefined, "the fresh observation carries no inline batch");
     });
 
-    it("pins the Meta+Y toggle to a toggle-workspace-tiling submission", () => {
+    it("pins the Meta+Y toggle (entry path) to the short toggle-workspace-tiling form", () => {
         const h = makeHarness();
         discover(h);
+        const snapshotBefore = h.handle?.getWorkspaceTilingSnapshot();
         h.handle?.requestWorkspaceTilingToggle();
         h.runDueTimers();
         const filed = inlineBatch(lastDescribe(h).payload);
-        assert.deepEqual(filed, [{
-            op: "toggle-workspace-tiling", out: "out", ws: "ws1",
-        }]);
+        // Short form: neither out nor ws rides the wire; the core resolves
+        // its active display's shown workspace at execution time.
+        assert.deepEqual(filed, [{ op: "toggle-workspace-tiling" }]);
+        assert.ok(!("out" in filed[0]!) && !("ws" in filed[0]!), "no adapter-preselected target legs");
+        // The tray/menu snapshot read stays explicit and untouched by the
+        // toggle request itself (it changes only on an accepted reply).
+        assert.deepEqual(h.handle?.getWorkspaceTilingSnapshot(), snapshotBefore);
+    });
+
+    it("entry toggle files the short form with no focused window", () => {
+        const h = makeHarness();
+        discover(h);
+        h.world.activeWindow = null;
+        h.handle?.requestWorkspaceTilingToggle();
+        h.runDueTimers();
+        assert.deepEqual(inlineBatch(lastDescribe(h).payload), [{ op: "toggle-workspace-tiling" }]);
+    });
+
+    it("entry toggle files the short form with an unmanaged foreign focus", () => {
+        const h = makeHarness();
+        discover(h);
+        h.world.activeWindow = {
+            ...h.world.wins[0]!,
+            internalId: "win-foreign",
+        } as unknown as (typeof h.world.wins)[number];
+        h.handle?.requestWorkspaceTilingToggle();
+        h.runDueTimers();
+        assert.deepEqual(inlineBatch(lastDescribe(h).payload), [{ op: "toggle-workspace-tiling" }]);
     });
 });
