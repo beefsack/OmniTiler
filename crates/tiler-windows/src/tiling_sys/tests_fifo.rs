@@ -1281,9 +1281,26 @@ fn fifo_select_then_tiling_toggle_affects_ws2_only() {
     // ws1's.
     let mut fx = fifo_seeded("select-tiling");
     seed_ws2_window(&mut fx);
-    if fx.state.active_output.is_empty() {
-        fx.state.active_output = "DEV1".to_owned();
-    }
+    // The neutral toggle resolves core's retained active output,
+    // never the adapter cache, and the seed ticks ran cursorless.
+    // Latch core's active output to DEV1 with one in-bounds cursor
+    // observation so the outcome cannot depend on where the host
+    // pointer happens to sit when the cut samples it live.
+    fifo_inject(&fx.observed, 101);
+    let latched = super::world_tick::run_observation_tick(
+        &mut fx.state,
+        &fx.me,
+        &fx.store,
+        &fx.dir,
+        &fx.observed,
+        &[],
+        &fx.areas,
+        0,
+        &fx.fulls,
+        Some((100, 100)),
+    )
+    .expect("cursor latch converges");
+    assert!(latched.ready, "cursor latch converges received");
     let s = stamp(101, 0);
     fifo_dispatch(&mut fx, 101, vec![select_intent(2, s), tiling_intent(s)]);
     let (homing, _, _) = fx.state.world.core_projections();

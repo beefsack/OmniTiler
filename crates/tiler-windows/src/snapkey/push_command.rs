@@ -894,3 +894,359 @@ impl SnapClassify {
         }
     }
 }
+
+/// World command for one consumed Super+Y down (`push_workspace_tiling`
+/// announce arm): the neutral active toggle. Neither output nor
+/// workspace is named, per the recorded omitted-out+ws decision: core
+/// resolves its retained active output at execution time - the
+/// cursor-crossing latch, or a confirmed keyboard-focus-move candidate,
+/// falling back to the report's fresh cursor output - and flips the
+/// workspace that output is showing. Raw foreground alone never
+/// selects the active output, so an unmanaged or absent foreground
+/// does not retarget the toggle; with no resolvable active output or
+/// shown workspace core refuses it. The adapter cache is never
+/// consulted here.
+pub fn workspace_tiling_command() -> tiler_core::world_report::WorldCommand {
+    tiler_core::world_report::WorldCommand::ToggleActiveWorkspaceTiling
+}
+
+#[cfg(test)]
+mod workspace_tiling_routing_tests {
+    use super::workspace_tiling_command;
+    use tiler_core::directional::{OutputId, WindowId};
+    use tiler_core::geometry::Rect;
+    use tiler_core::size_hints::WindowSizeHints;
+    use tiler_core::world_engine::{WorldEngine, WorldOutcome};
+    use tiler_core::world_report::{
+        BatchDisposition, CommandDisposition, CommandRejectKind, PresentationIngressV4,
+        PresentationRowV4, ScreenReport, TilingMode, WORLD_CONTRACT_VERSION, WindowFact,
+        WorldCommand, WorldReportV4,
+    };
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    fn screen(output: &str, x: i32) -> ScreenReport {
+        ScreenReport {
+            output: OutputId(output.to_owned()),
+            full_rect: Some(rect(x, 0, 800, 600)),
+            work_area: Some(rect(x, 0, 800, 560)),
+            complete: true,
+            scale: 1.0,
+            identity: tiler_core::world_report::OutputIdentity::unknown(),
+        }
+    }
+
+    fn fact(window: &str, output: &str, x: i32, managed: bool) -> WindowFact {
+        WindowFact {
+            window: WindowId(window.to_owned()),
+            output: Some(OutputId(output.to_owned())),
+            rect: Some(rect(x, 0, 40, 90)),
+            fullscreen: Some(false),
+            maximized: Some(false),
+            sticky: Some(false),
+            hints: Some(WindowSizeHints::none()),
+            minimized: Some(false),
+            native_workspace: tiler_core::world_report::NativeWorkspaceFact::Omitted,
+            host_hidden: Some(false),
+            privileged: Some(false),
+            managed: Some(managed),
+            accepts_input: Some(true),
+            activation_inhibited: Some(false),
+            tool_window: Some(false),
+            owned: Some(false),
+            transient: Some(false),
+            modal: Some(false),
+            resizable: Some(true),
+            above: Some(false),
+            below: Some(false),
+            owner: None,
+            parent: None,
+            role: None,
+            app_id: None,
+            executable: Some("synthetic.exe".to_owned()),
+            process_id: Some("foreign-pid".to_owned()),
+            class: Some("Synthetic".to_owned()),
+            title: None,
+            window_type: Some(tiler_core::world_report::WindowType::Normal),
+            activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
+            layer: Some(0),
+            shell_surface: Some(false),
+            fullscreen_owner: None,
+            fullscreen_exitable: None,
+            suppression_available: None,
+            visibility: tiler_core::world_report::VisibilityFact {
+                visible: Some(true),
+                suppression_owned: None,
+            },
+            detached_surface: None,
+            home_seed: None,
+        }
+    }
+
+    fn report(
+        seq: u64,
+        windows: Vec<WindowFact>,
+        cursor: Option<(i32, i32)>,
+        focused: &str,
+        foreground_known: bool,
+        command: Option<WorldCommand>,
+    ) -> WorldReportV4 {
+        WorldReportV4 {
+            contract_version: WORLD_CONTRACT_VERSION,
+            adapter_incarnation: "adapter-1".to_owned(),
+            core_generation: "gen-1".to_owned(),
+            observation_seq: seq,
+            request_seq: seq,
+            request_id: format!("req-{seq}"),
+            command_seq: command.as_ref().map(|_| 11),
+            command,
+            screens: vec![screen("out-a", 0), screen("out-b", 800)],
+            held_screens: Vec::new(),
+            windows,
+            held_windows: Vec::new(),
+            closed: Vec::new(),
+            native: vec![],
+            held_native: Vec::new(),
+            cursor,
+            cursor_hit: None,
+            focused_global: focused.to_owned(),
+            foreground_known,
+            action_foreground: None,
+            action_cached: None,
+            action_outputs: Vec::new(),
+            primary_output: None,
+            inventory_complete: true,
+            gesture_barrier: false,
+            gesture: None,
+            monotonic_ms: 0,
+            frames: Vec::new(),
+            member_attempts: Vec::new(),
+            view_attempts: Vec::new(),
+            creation_attempts: Vec::new(),
+            held_attempts: Vec::new(),
+            state_attempts: Vec::new(),
+            visibility_attempts: Vec::new(),
+            focus_changes: None,
+            focus_feedback: Vec::new(),
+            presentation: PresentationRowV4::Valid(PresentationIngressV4 {
+                foreground: focused.to_owned(),
+                foreground_minimized: Some(false),
+                foreground_maximized: Some(false),
+                foreground_fullscreen: Some(false),
+                foreground_host_hidden: Some(false),
+                foreground_hidden_workspace: Some(false),
+                foreground_frame: None,
+                chord_held: false,
+                move_window: String::new(),
+                pager_order: Vec::new(),
+                pager_frames: Vec::new(),
+                witness: None,
+                foreground_out: None,
+            }),
+            intent_records: Vec::new(),
+            renderer_input: None,
+            pointer_activity: None,
+            warp_spent: None,
+        }
+    }
+
+    fn accepted(engine: &mut WorldEngine, report: &WorldReportV4) {
+        match tiler_protocol::world_admission::handle_report_checked(engine, report, &[]).outcome {
+            WorldOutcome::Accepted(_) => {}
+            other => panic!("expected accepted, got {other:?}"),
+        }
+    }
+
+    fn accepted_dispositions(
+        engine: &mut WorldEngine,
+        report: &WorldReportV4,
+    ) -> Vec<BatchDisposition> {
+        let transition =
+            tiler_protocol::world_admission::handle_report_checked(engine, report, &[]);
+        match transition.outcome {
+            WorldOutcome::Accepted(_) => transition.dispositions,
+            other => panic!("expected accepted, got {other:?}"),
+        }
+    }
+
+    fn assert_tiling_toggle_refused(dispositions: &[BatchDisposition]) {
+        assert!(
+            dispositions.iter().any(|row| {
+                row.disposition
+                    == CommandDisposition::Refused(CommandRejectKind::TilingTargetUnknown)
+            }),
+            "expected Refused(TilingTargetUnknown), got {dispositions:?}"
+        );
+    }
+
+    /// Two outputs, one managed window each; returns the engine and
+    /// each output's shown workspace id.
+    fn seeded() -> (WorldEngine, String, String) {
+        seeded_with(vec![
+            fact("win-a", "out-a", 0, true),
+            fact("win-b", "out-b", 800, true),
+        ])
+    }
+
+    fn seeded_with(windows: Vec<WindowFact>) -> (WorldEngine, String, String) {
+        let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+        let boot = report(1, windows, None, "", false, None);
+        let reply =
+            match tiler_protocol::world_admission::handle_report_checked(&mut engine, &boot, &[])
+                .outcome
+            {
+                WorldOutcome::Accepted(reply) => reply,
+                other => panic!("expected accepted, got {other:?}"),
+            };
+        let ws = |output: &str| {
+            reply
+                .workspaces
+                .iter()
+                .find(|row| row.output.0 == output)
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| panic!("workspace for {output}"))
+        };
+        let (ws_a, ws_b) = (ws("out-a"), ws("out-b"));
+        assert_eq!(engine.logical_tiling("out-a", &ws_a), TilingMode::Tiled);
+        assert_eq!(engine.logical_tiling("out-b", &ws_b), TilingMode::Tiled);
+        (engine, ws_a, ws_b)
+    }
+
+    fn windows() -> Vec<WindowFact> {
+        vec![
+            fact("win-a", "out-a", 0, true),
+            fact("win-b", "out-b", 800, true),
+        ]
+    }
+
+    #[test]
+    fn super_y_toggles_cursor_active_second_output_not_first() {
+        // No focus at all: the fresh cursor on out-b is core's active
+        // fallback for this report, so the neutral command flips
+        // out-b's shown workspace and leaves out-a tiled. The old
+        // adapter-resolved constructor named the cached first output
+        // explicitly and flipped out-a instead.
+        let (mut engine, ws_a, ws_b) = seeded();
+        let toggle = report(
+            2,
+            windows(),
+            Some((810, 10)),
+            "",
+            false,
+            Some(workspace_tiling_command()),
+        );
+        accepted(&mut engine, &toggle);
+        assert_eq!(
+            engine.logical_tiling("out-b", &ws_b),
+            TilingMode::Floating,
+            "out-b ({ws_b}) must flip; out-a ({ws_a}) = {:?}",
+            engine.logical_tiling("out-a", &ws_a)
+        );
+        assert_eq!(
+            engine.logical_tiling("out-a", &ws_a),
+            TilingMode::Tiled,
+            "first output stays tiled"
+        );
+    }
+
+    #[test]
+    fn settled_active_output_and_view_name_the_toggled_scope() {
+        // The adapter reads the applied toggle's exact scope back
+        // from the engine after delivery: the settled active output
+        // is the cursor output the toggle resolved, and its shown
+        // workspace is the one that flipped.
+        let (mut engine, _ws_a, ws_b) = seeded();
+        let toggle = report(
+            2,
+            windows(),
+            Some((810, 10)),
+            "",
+            false,
+            Some(workspace_tiling_command()),
+        );
+        accepted(&mut engine, &toggle);
+        let active = engine
+            .settled_active_output()
+            .expect("cursor toggle settles an active output");
+        assert_eq!(active.0, "out-b");
+        assert_eq!(engine.logical_view("out-b").as_deref(), Some(ws_b.as_str()));
+        assert_eq!(engine.logical_tiling("out-b", &ws_b), TilingMode::Floating);
+    }
+
+    #[test]
+    fn super_y_unmanaged_foreground_alone_does_not_select() {
+        // An unmanaged foreground window on out-b, with no cursor and
+        // no latched active output: raw foreground never selects the
+        // core active output, so the toggle refuses and flips nothing.
+        let (mut engine, ws_a, ws_b) = seeded_with(vec![
+            fact("win-a", "out-a", 0, true),
+            fact("win-b", "out-b", 800, false),
+        ]);
+        let toggle = report(
+            2,
+            vec![
+                fact("win-a", "out-a", 0, true),
+                fact("win-b", "out-b", 800, false),
+            ],
+            None,
+            "win-b",
+            true,
+            Some(workspace_tiling_command()),
+        );
+        let dispositions = accepted_dispositions(&mut engine, &toggle);
+        assert_tiling_toggle_refused(&dispositions);
+        assert_eq!(engine.logical_tiling("out-a", &ws_a), TilingMode::Tiled);
+        assert_eq!(engine.logical_tiling("out-b", &ws_b), TilingMode::Tiled);
+    }
+
+    #[test]
+    fn super_y_no_focus_no_cursor_refuses() {
+        let (mut engine, ws_a, ws_b) = seeded();
+        let toggle = report(
+            2,
+            windows(),
+            None,
+            "",
+            false,
+            Some(workspace_tiling_command()),
+        );
+        let dispositions = accepted_dispositions(&mut engine, &toggle);
+        assert_tiling_toggle_refused(&dispositions);
+        assert_eq!(engine.logical_tiling("out-a", &ws_a), TilingMode::Tiled);
+        assert_eq!(engine.logical_tiling("out-b", &ws_b), TilingMode::Tiled);
+    }
+
+    #[test]
+    fn super_y_empty_secondary_flips_despite_managed_foreground_on_first() {
+        // out-b is present but empty (no windows); the cursor sits on
+        // out-b while a managed window on out-a holds foreground.
+        // Core's active fallback is the fresh cursor output, so the
+        // empty secondary's shown workspace flips and out-a stays
+        // tiled - the raw managed foreground on out-a does not
+        // retarget the toggle, and the old adapter-resolved explicit
+        // constructor (cached first output) flipped out-a instead.
+        let (mut engine, ws_a, ws_b) = seeded_with(vec![fact("win-a", "out-a", 0, true)]);
+        let toggle = report(
+            2,
+            vec![fact("win-a", "out-a", 0, true)],
+            Some((810, 10)),
+            "win-a",
+            true,
+            Some(workspace_tiling_command()),
+        );
+        accepted(&mut engine, &toggle);
+        assert_eq!(
+            engine.logical_tiling("out-b", &ws_b),
+            TilingMode::Floating,
+            "empty secondary shown workspace ({ws_b}) must flip; out-a ({ws_a}) = {:?}",
+            engine.logical_tiling("out-a", &ws_a)
+        );
+        assert_eq!(
+            engine.logical_tiling("out-a", &ws_a),
+            TilingMode::Tiled,
+            "managed foreground on the first output stays tiled"
+        );
+    }
+}

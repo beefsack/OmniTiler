@@ -300,15 +300,20 @@ pub(super) fn dispatch_float_intent(
 }
 
 /// Current-workspace tiling toggle dispatch (Win+Y, KDE Meta+Y parity, item
-/// 21): the shortcut arm of the existing tray checkbox path. The toggle acts
-/// on the active workspace of the active output through the shared
-/// [`toggle_workspace_tiling`] (same per-workspace state, same release
-/// domain, same pending-release coverage); the chord-time origin rides only
-/// for mask/queue parity and is ignored, so no focus or window policy is
-/// added. Only the down dispatches; key-ups and repeats are trace-only. No
-/// suspension/elevation fence: the explicit toggle reaches the core through
-/// [`toggle_workspace_tiling`] regardless of foreground window state, and
-/// the post-core lanes fence whatever the host cannot carry out.
+/// 21): the shortcut arm of the existing tray checkbox path, but with no
+/// named scope. Neither output nor workspace is given, so core resolves
+/// its retained active output (cursor-crossing latch or confirmed
+/// keyboard-focus-move candidate, else the fresh cursor output) and
+/// the workspace it is showing at execution time through
+/// [`toggle_active_workspace_tiling`]; the adapter's cached
+/// `active_output` (last selectSwitch output, seeded to the first
+/// output) never preselects the target, and raw foreground alone
+/// never selects the active output. The chord-time origin rides only
+/// for mask/queue parity and is ignored, so no focus or window policy
+/// is added. Only the down dispatches; key-ups and repeats are
+/// trace-only. No suspension/elevation fence: the toggle reaches the
+/// core regardless of foreground window state, and the post-core
+/// lanes fence whatever the host cannot carry out.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_workspace_tiling_intent(
     state: &mut TileLoop,
@@ -358,16 +363,12 @@ pub(super) fn dispatch_workspace_tiling_intent(
         log_json_at(&log_path, line);
         return;
     }
-    // Same live scope the tray checkbox toggles: the active workspace of the
-    // active output. Without a readable scope the chord settles with no side
-    // effects (never a guessed fallback).
-    let output = state.active_output.clone();
-    if output.is_empty() {
-        let line = settle("no-scope");
-        log_json_at(&log_path, line);
-        return;
-    }
-    toggle_workspace_tiling(state, me, store, dir, fulls, areas, &output);
+    // No adapter-side scope resolution: core owns the active-output
+    // resolution (retained cursor latch / confirmed focus-move
+    // candidate, else fresh cursor), and an empty adapter cache is
+    // not a refusal - core resolves or refuses the neutral command
+    // itself.
+    toggle_active_workspace_tiling(state, me, store, dir, fulls, areas);
 }
 
 /// Win+Shift+G sticky toggle: the adapter fences (fresh observation and

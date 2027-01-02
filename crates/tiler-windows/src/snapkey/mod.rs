@@ -65,6 +65,7 @@ pub use intents::{
     WorkspaceHistoryIntent, WorkspaceHistoryOp, WorkspaceIntent, WorkspaceMigrateIntent,
     WorkspaceOp, WorkspaceOutputIntent, WorkspaceSendIntent, WorkspaceTilingIntent,
 };
+pub use push_command::workspace_tiling_command;
 pub use queue::{
     OriginVerdict, PressStamp, QueuedFloatIntent, QueuedFullscreenIntent, QueuedIntent,
     QueuedLaunchIntent, QueuedMask, QueuedMaximizeIntent, QueuedOrientationIntent,

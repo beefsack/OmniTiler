@@ -388,6 +388,12 @@ impl WorldOwner {
         self.seq.disposition_result(seq)
     }
 
+    /// Whether one delivered cut sequence executed (typed
+    /// `Executed(_)` disposition), exactly as the sequencer records.
+    pub(super) fn disposition_executed(&self, seq: u64) -> bool {
+        self.seq.disposition_executed(seq)
+    }
+
     /// Test-only: the desktop-exception authority the owner derives for one
     /// reply from the sequencer's actual latest accepted command state.
     /// Production arms the diff through the same sequencer call.

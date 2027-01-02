@@ -270,24 +270,27 @@ pub(super) fn run_world_command_impl(
     // apply-diagnostic tail below keeps reading the first entry's result
     // exactly as the single-command leg did.
     let cut_seqs: Vec<u64> = world.last_command_seqs().to_vec();
-    let cut_results: Vec<Option<tiler_core::world_report::CommandResult>> = cut_seqs
+    let cut_results: Vec<_> = cut_seqs
         .iter()
         .map(|seq| {
-            if Some(*seq) == report.command_seq {
+            let result = if Some(*seq) == report.command_seq {
                 world.last_command_result()
             } else {
                 world.disposition_result(*seq)
-            }
+            };
+            (result, world.disposition_executed(*seq))
         })
         .collect();
-    let result = cut_results.first().cloned().flatten();
-    let cut_outcomes = |reply: &tiler_core::world_report::WorldReplyV4| {
+    let result = cut_results.first().and_then(|(result, _)| result.clone());
+    // A cached duplicate or consumed replay never reports fresh execution.
+    let cut_outcomes = |reply: &tiler_core::world_report::WorldReplyV4, accepted: bool| {
         cut_results
             .iter()
-            .map(|entry| {
+            .map(|(entry, executed)| {
                 Some(WorldCommandOutcome {
                     reply: reply.clone(),
                     result: entry.clone(),
+                    executed: accepted && *executed,
                 })
             })
             .collect::<Vec<Option<WorldCommandOutcome>>>()
@@ -652,7 +655,7 @@ pub(super) fn run_world_command_impl(
                 );
                 world.note_trace_proof(proof_row);
             }
-            Some(cut_outcomes(&reply))
+            Some(cut_outcomes(&reply, delivery == "accepted"))
         }
         // Stale command deliveries keep the existing cached-reply contract
         // for the outcome projection below: the cut settles against the
@@ -670,7 +673,7 @@ pub(super) fn run_world_command_impl(
             world
                 .last_reply()
                 .cloned()
-                .map(|reply| cut_outcomes(&reply))
+                .map(|reply| cut_outcomes(&reply, delivery == "accepted"))
         }
         super::super::world_sequencer::AckOutcome::Ignored { .. } => None,
     }

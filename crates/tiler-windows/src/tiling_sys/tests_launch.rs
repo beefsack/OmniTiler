@@ -322,29 +322,6 @@ fn workspace_tiling_dispatch_refuses_without_takeover() {
 }
 
 #[test]
-fn workspace_tiling_dispatch_refuses_without_scope() {
-    // `test_state` ships with no active output: with takeover on the down
-    // still settles with no side effects (never a guessed fallback),
-    // before any observation or Engine work.
-    let mut state = test_state();
-    state.keyboard.takeover = true;
-    assert!(state.active_output.is_empty());
-    let tick = state.tick;
-    let (dir, store) = test_ledger("tiling-no-scope");
-    dispatch_workspace_tiling_intent(
-        &mut state,
-        &fake_me(),
-        &store,
-        &dir,
-        &[],
-        &[],
-        tiling_intent(),
-    );
-    assert_eq!(state.tick, tick + 1);
-    assert!(state.active_output.is_empty());
-}
-
-#[test]
 fn keyboard_tick_routes_workspace_tiling_without_toggling_for_settled_events() {
     // The `keyboard_tick` workspace-tiling arm routes through the
     // production dispatch; a settled (non-announced) event returns before

@@ -173,8 +173,8 @@ use self::visibility_diag::{
 };
 #[cfg(test)]
 use self::visibility_diag::{note_hide_diag, note_reveal_diag, omission_summary, reveal_log_line};
-use self::workspace_mode::toggle_workspace_tiling;
 use self::workspace_mode::workspace_mode_tiled;
+use self::workspace_mode::{toggle_active_workspace_tiling, toggle_workspace_tiling};
 use self::workspace_send_tick::workspace_output_send_one;
 use crate::active_border::{ActiveBorderOptions, scale_style, scale_to_physical};
 use crate::active_border_sys::{

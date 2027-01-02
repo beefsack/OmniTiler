@@ -917,6 +917,17 @@ impl WorldSequencer {
         }
     }
 
+    /// Whether one delivered command sequence executed: its typed
+    /// disposition is `Executed(_)`. A `NotRun`, refused, redundant,
+    /// or already-consumed disposition never qualifies.
+    #[must_use]
+    pub(super) fn disposition_executed(&self, seq: u64) -> bool {
+        self.last_dispositions
+            .iter()
+            .find(|row| row.seq == seq)
+            .is_some_and(|row| matches!(row.disposition, CommandDisposition::Executed(_)))
+    }
+
     /// Correlated result for the inline report command, normalized from
     /// its typed disposition at this consumer boundary: an executed
     /// payload passes through, an admission refusal settles as

@@ -26,6 +26,12 @@ tiler-core = { path = "../tiler-core" }
 tiler-log = { path = "../tiler-log" }
 tiler-protocol = { path = "../tiler-protocol" }
 
+[dev-dependencies]
+# Portable snapkey routing tests drive the production typed core ingress
+# (`handle_report_checked` / `new_test_bound`) directly, mirroring tiler-core's
+# own test-support dev-dependency; dev-only, never in shipping builds.
+tiler-core = { path = "../tiler-core", features = ["test-support"] }
+
 [target.'cfg(windows)'.dependencies]
 tiler-settings = { path = "../tiler-settings" }
 time = "0.3"

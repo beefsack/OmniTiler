@@ -57,10 +57,14 @@ mod apply_diag_tests;
 /// (`None` when the command did not execute: duplicate,
 /// already-consumed, or rejected). Thin local carrier over the core's
 /// `(WorldOutcome, dispositions)`; the reply carries no `command_result`
-/// and no effects in v4.
+/// and no effects in v4. `executed` is true only when the command's own
+/// disposition was `Executed(_)` under an accepted delivery, so a
+/// `NotRun` (pre-ready bootstrap) or a cached duplicate replay never
+/// reads as executed through the result-less `None` projection alone.
 pub(super) struct WorldCommandOutcome {
     pub(super) reply: WorldReplyV4,
     pub(super) result: Option<CommandResult>,
+    pub(super) executed: bool,
 }
 
 // Test-only native-planning proof for latest-only scheduling (offline,
