@@ -325,6 +325,7 @@ impl Runtime {
                 select_actuator: Default::default(),
                 selection_focus_pending: None,
                 discarded_focus_feedback: None,
+                engine_inbox: None,
                 arrival_captures: BTreeMap::new(),
                 selection_focus_floor_seq: 0,
                 close_focus_current: None,
@@ -399,6 +400,7 @@ impl Runtime {
             select_actuator: Default::default(),
             selection_focus_pending: None,
             discarded_focus_feedback: None,
+            engine_inbox: None,
             arrival_captures: BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
@@ -437,6 +439,7 @@ impl Runtime {
         }));
         emit(&shared, 0, 0, 0, "runtime", "starting", 0);
         let inbox = Arc::new(Inbox::new(config.engine_queue_depth));
+        lock_shared(&shared).engine_inbox = Some(Arc::clone(&inbox));
         let focus_queue = Arc::new(Mutex::new(Vec::<FocusRequest>::new()));
         let focus_capacity = config.focus_outbox_depth;
 
@@ -1045,7 +1048,7 @@ impl RuntimeHandle {
                 skipped,
             );
         }
-        let (purged, changed, reconcile) = {
+        let (purged, changed, reconcile, reconcile_discarded_focus) = {
             let mut guard = lock_shared(&self.shared);
             let changed = guard.topology_revision != revision;
             guard.topology = Some(snapshot);
@@ -1053,6 +1056,18 @@ impl RuntimeHandle {
             guard.native_context = context.clone();
             guard.native_publication = publication;
             guard.native_cell.store(context);
+            // A discarded-focus row seated while the previous context
+            // was lost (or domain-less) has no rescue path on a
+            // same-revision republication: unchanged snapshots dedup in
+            // the workers, and with no tracked apps nobody re-reports.
+            // Queue its reconcile from this publication instead,
+            // gated on a domain-bearing context so the job's dispatch
+            // never runs against a domain-less native context.
+            let reconcile_discarded_focus = guard.discarded_focus_feedback.is_some()
+                && guard
+                    .native_context
+                    .as_ref()
+                    .is_some_and(|ctx| !ctx.domains.is_empty());
             let mut queue = lock_focus(&self.focus_queue);
             let before = queue.len();
             queue.retain(|request| request.topology_revision == revision);
@@ -1060,6 +1075,7 @@ impl RuntimeHandle {
                 (before - queue.len()) as u64,
                 changed,
                 guard.creation_receipt_pending || guard.actuator_reconciliation_pending(),
+                reconcile_discarded_focus,
             )
         };
         if changed {
@@ -1088,6 +1104,14 @@ impl RuntimeHandle {
             let _ = self
                 .inbox
                 .send_control(crate::runtime_thread::EngineJob::CreationReceiptReconcile);
+        }
+        if reconcile_discarded_focus {
+            // The engine rechecks the seated row and the native
+            // capture once the job reaches the front of the queue; a
+            // row already drained by an earlier report no-ops there.
+            let _ = self
+                .inbox
+                .send_control(crate::runtime_thread::EngineJob::DiscardedFocusReconcile);
         }
         (revision, publication)
     }

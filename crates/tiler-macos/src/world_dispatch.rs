@@ -45,7 +45,9 @@ use crate::runtime::{
     FocusRequest, FrameCommand, Shared, emit, lock_focus, lock_shared, parse_window_id,
 };
 use crate::runtime_core::RetainedCore;
-use crate::runtime_thread::{CoherencePending, FocusSlot, FrameSlot, FrameWithdrawal, Inbox};
+use crate::runtime_thread::{
+    CoherencePending, EngineJob, FocusSlot, FrameSlot, FrameWithdrawal, Inbox,
+};
 use crate::runtime_types::{CloseFocusBinding, ProvenArrivalStamp, TopologyMode};
 use crate::world_runtime::{
     DispatchContext, StaleDetachedInjection, WorldSession, build_dispatch_report,
@@ -1515,6 +1517,10 @@ pub(crate) fn dispatch_ticket(
     let traced = crate::stage_timing::ensure_span(op);
     let span = traced.as_ref().map(|held| held.0);
     let clock = crate::stage_timing::PhaseClock::start();
+    let scoped_observation = match &dispatch {
+        DispatchContext::Native(ctx) => ctx.scoped_observation,
+        DispatchContext::Synthetic => None,
+    };
     let verdict = dispatch_ticket_inner(
         session,
         retained,
@@ -1533,6 +1539,7 @@ pub(crate) fn dispatch_ticket(
         generation,
         seq,
     );
+    mark_scoped_refusal(shared, scoped_observation, &verdict);
     if let Some(span) = span {
         let (outcome, bind) = match &verdict {
             DispatchVerdict::Applied {
@@ -2572,6 +2579,42 @@ fn dispatch_ticket_inner(
                 select_operation: None,
             }
         }
+    }
+}
+
+/// Mark one native scoped observation refused by this dispatch so its
+/// owner republishes on the next identical read instead of deduping
+/// against the refused read. Only transient refusals mark: the reply
+/// was refused stale (token `stale-observation`, sequencer or emission
+/// gate), or core rejected the report for an ordering reason an
+/// identical resend under a fresh ticket cures
+/// (`rejected-observation-stale`, `rejected-request-superseded`,
+/// `rejected-request-reused`). Marking other rejections can repeat the
+/// same refusal on every backstop read without new input. Only
+/// the exact scoped `(pid, generation, seq)` marks, and
+/// `reject_scoped_observation` fences generation and lifetime, so a
+/// successful or superseding scoped dispatch never loses its mark to
+/// an unrelated refusal. Applied verdicts never mark here (a recovered
+/// retry clears its own mark in `maybe_retry`).
+fn mark_scoped_refusal(
+    shared: &Arc<Mutex<Shared>>,
+    scoped_observation: Option<(u32, u64, u64)>,
+    verdict: &DispatchVerdict,
+) {
+    let DispatchVerdict::Refused { token, .. } = verdict else {
+        return;
+    };
+    if !matches!(
+        token.as_str(),
+        "stale-observation"
+            | "rejected-observation-stale"
+            | "rejected-request-superseded"
+            | "rejected-request-reused"
+    ) {
+        return;
+    }
+    if let Some((pid, generation, seq)) = scoped_observation {
+        lock_shared(shared).reject_scoped_observation(pid, generation, seq);
     }
 }
 
@@ -5668,11 +5711,12 @@ fn discarded_focus_order(pending: &DeferredSelectionFocus) -> (u64, u64) {
 /// The one discard path: under one lock, a predicate-matched pending
 /// intent is taken and its terminal row staged -- a newer ordered row
 /// replaces an older seated row, never the reverse, so a late older
-/// discard cannot overwrite a newer one -- and the drop counts. One
-/// reread after unlock per staged row: it only schedules an
-/// observation whose dispatch drains the row; staging needs a discard
-/// event a reread never creates, and bursts coalesce in the cell, so
-/// no staging loop.
+/// discard cannot overwrite a newer one -- and the drop counts. After
+/// unlock, one staged row queues one lightweight engine reconcile job
+/// (FIFO with reports and actions) whose observation-only dispatch over
+/// retained truth drains the row: a dropped switch changed no window
+/// state, so an app-worker reread would stage nothing and strand the
+/// row while idle.
 pub(crate) fn discard_selection_focus_if(
     shared: &Arc<Mutex<Shared>>,
     token: &'static str,
@@ -5709,7 +5753,13 @@ pub(crate) fn discard_selection_focus_if(
     };
     if staged {
         emit(shared, 0, 0, 0, "focus", token, 1);
-        lock_shared(shared).native_cell.request_reread();
+        let engine_inbox = lock_shared(shared).engine_inbox.clone();
+        if let Some(inbox) = engine_inbox {
+            // Control lane: never dropped for saturation, so the
+            // row cannot strand behind a full data queue; FIFO
+            // keeps it after every report/action already queued.
+            let _ = inbox.send_control(EngineJob::DiscardedFocusReconcile);
+        }
     }
     true
 }
@@ -8478,6 +8528,7 @@ mod tests {
             select_claim_pending: false,
             selection_focus_pending: None,
             discarded_focus_feedback: None,
+            engine_inbox: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
@@ -11621,6 +11672,7 @@ mod tests {
         inbox: &Arc<crate::runtime_thread::Inbox>,
         focus_queue: &Arc<Mutex<Vec<FocusRequest>>>,
     ) -> crate::runtime::RuntimeHandle {
+        lock_shared(shared).engine_inbox = Some(Arc::clone(inbox));
         crate::runtime::RuntimeHandle {
             shared: Arc::clone(shared),
             inbox: Arc::clone(inbox),
@@ -11648,8 +11700,8 @@ mod tests {
         );
         assert_eq!(
             cell.generation(),
-            rereads_before + 1,
-            "exactly one reread per staged row"
+            rereads_before,
+            "staged feedback does not wake workers"
         );
         let token = drain_discarded_selection_focus(&mut session, &shared).expect("drain");
         assert_eq!(token.0.focus_id, "focus-3");
@@ -11674,9 +11726,10 @@ mod tests {
         assert!(!handle.drop_selection_focus(Some("op-3")), "second discard");
         assert_eq!(
             cell.generation(),
-            rereads_before + 1,
+            rereads_before,
             "no reread for a discard that staged nothing"
         );
+        assert_eq!(inbox.close_and_drain(), (1, 0), "one reconcile job");
         assert!(
             lock_shared(&shared).discarded_focus_feedback.is_none(),
             "no duplicate terminal row"
@@ -20939,6 +20992,266 @@ mod tests {
                 "{expected}: the reveal spent the placement token"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_refusals_mark_only_transient_for_republish() {
+        // Real production path: worker staging (`stage_owner_scoped_observation`)
+        // -> `handle_scoped_observation` -> `dispatch_report` (retrying).
+        // A transient stale refusal marks the exact scoped read so the
+        // owner's next identical read republishes and then accepts. A
+        // persistent core rejection (`snapshot-invalid`) must NOT mark:
+        // an identical resend can never fix it, so marking would loop
+        // refuse-republish-refuse on every backstop reread.
+        use crate::runtime_types::{ObservedWindow, ScopedBackendSnapshot, ScopedWindowMeta};
+        use tiler_core::size_hints::WindowSizeHints;
+
+        fn observed(wid: u32) -> ObservedWindow {
+            ObservedWindow {
+                wid,
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 100,
+                floating: false,
+                fullscreen: false,
+                hints: WindowSizeHints::none(),
+            }
+        }
+        fn meta(wid: u32) -> ScopedWindowMeta {
+            ScopedWindowMeta {
+                wid,
+                spaces: vec![1],
+                fullscreen: false,
+                minimized: false,
+                hidden: false,
+                role: Some(crate::classifier::ROLE_WINDOW.to_owned()),
+                subrole: Some(crate::classifier::SUBROLE_STANDARD.to_owned()),
+                modal: Some(false),
+                resizable: Some(true),
+                layer: Some(0),
+                app_id: Some("com.example.app".to_owned()),
+                activation_policy: Some(tiler_core::world_report::ActivationPolicy::Regular),
+            }
+        }
+        fn snapshot(windows: Vec<ObservedWindow>) -> ScopedBackendSnapshot {
+            let mut snap = ScopedBackendSnapshot::from_unscoped(windows, None, 9);
+            snap.meta = vec![meta(7)];
+            snap
+        }
+        struct Fixture {
+            shared: Arc<Mutex<Shared>>,
+            session: WorldSession,
+            retained: RetainedCore,
+            inbox: Arc<Inbox>,
+            focus_queue: Arc<Mutex<Vec<FocusRequest>>>,
+        }
+        fn fixture() -> Fixture {
+            let shared = focus_shared();
+            live_focus_app(&shared, FF_PID, 1);
+            let ctx = ff_native_context();
+            lock_shared(&shared).native_context = Some(Arc::clone(&ctx));
+            let clock = Arc::clone(&lock_shared(&shared).clock);
+            Fixture {
+                session: WorldSession::new(true, crate::focus_route::FocusRoute::Slps, clock, &[]),
+                retained: RetainedCore::default(),
+                shared,
+                inbox: Arc::new(Inbox::new(16)),
+                focus_queue: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+        impl Fixture {
+            fn rejected_seq(&self) -> Option<u64> {
+                lock_shared(&self.shared)
+                    .apps
+                    .get(&FF_PID)
+                    .expect("live fixture app")
+                    .rejected_seq
+            }
+            fn publish(&mut self, seq: u64, snap: ScopedBackendSnapshot) {
+                crate::runtime_native::handle_scoped_observation(
+                    &mut self.session,
+                    &mut self.retained,
+                    &self.shared,
+                    &self.inbox,
+                    &self.focus_queue,
+                    16,
+                    FF_PID,
+                    1,
+                    seq,
+                    snap,
+                );
+            }
+            fn stage(
+                &self,
+                last: &Option<(u64, ScopedBackendSnapshot)>,
+                snap: ScopedBackendSnapshot,
+            ) -> Option<ScopedBackendSnapshot> {
+                let mut pending = None;
+                crate::runtime_worker::stage_owner_scoped_observation(
+                    &self.shared,
+                    FF_PID,
+                    1,
+                    last,
+                    &mut pending,
+                    snap,
+                    false,
+                );
+                pending
+            }
+        }
+
+        // Transient: a real core ordering rejection. Prime core's replay
+        // cache with request_seq 1 through a direct typed transact (the
+        // session sequencer never sees it, so its next ticket also mints
+        // request_seq 1); the standard scoped dispatch then collides as
+        // `request-reused` with a different digest. The mark must
+        // survive for the worker republish of the actual staged
+        // snapshot, which mints request_seq 2 and accepts.
+        let mut fx = fixture();
+        let mut prime = mf_report(
+            1,
+            vec![
+                mf_fact(FF_SIBLING, 0, false),
+                mf_fact(FF_SUBJECT, 100, false),
+            ],
+            FF_SIBLING,
+            None,
+            None,
+        );
+        prime.adapter_incarnation = fx.session.incarnation().to_owned();
+        prime.core_generation = fx.session.sequencer().bound_generation();
+        match typed_transact(&mut fx.session, &prime) {
+            tiler_core::world_engine::WorldOutcome::Accepted(_) => {}
+            other => panic!("priming report must accept, got {other:?}"),
+        }
+        lock_shared(&fx.shared).clock.invalidate();
+        let snap = snapshot(vec![observed(7)]);
+        fx.publish(1, snap.clone());
+        assert!(
+            matches!(
+                fx.session.last_incorporation,
+                Some(tiler_core::world_report::ReportIncorporation::NotAdmitted)
+            ),
+            "colliding request_seq must core-reject (request-reused rides not-admitted incorporation), got {:?}",
+            fx.session.last_incorporation
+        );
+        assert_eq!(
+            fx.rejected_seq(),
+            Some(1),
+            "transient request-reused must mark the scoped read for republish"
+        );
+        let staged = fx
+            .stage(&Some((1, snap.clone())), snap)
+            .expect("identical backstop read must bypass dedup after a transient refusal");
+        fx.publish(2, staged);
+        assert!(
+            matches!(
+                fx.session.last_incorporation,
+                Some(tiler_core::world_report::ReportIncorporation::Incorporated)
+            ),
+            "republished identical snapshot must accept, got {:?}",
+            fx.session.last_incorporation
+        );
+
+        // Persistent: a duplicate window row makes core reject every
+        // identical report as snapshot-invalid. No mark, and the worker
+        // dedup baseline stays intact so the backstop reread stages
+        // nothing (no refuse-republish loop).
+        let mut fx = fixture();
+        let bad = snapshot(vec![observed(7), observed(7)]);
+        fx.publish(1, bad.clone());
+        assert!(
+            matches!(
+                fx.session.last_incorporation,
+                Some(tiler_core::world_report::ReportIncorporation::NotAdmitted)
+            ),
+            "duplicate-window fixture must be core-rejected (snapshot-invalid, not admitted), got {:?}",
+            fx.session.last_incorporation
+        );
+        assert_eq!(
+            fx.rejected_seq(),
+            None,
+            "persistent snapshot-invalid must not mark for identical republish"
+        );
+        let last = Some((1, bad.clone()));
+        assert!(
+            fx.stage(&last, bad).is_none(),
+            "identical backstop read must stay deduped after a persistent rejection (no second publication)"
+        );
+    }
+
+    #[test]
+    fn scoped_stale_emission_marks_the_refused_read() {
+        let shared = focus_shared();
+        live_focus_app(&shared, FF_PID, 1);
+        let clock = Arc::clone(&lock_shared(&shared).clock);
+        let ctx = ff_native_context();
+        lock_shared(&shared).native_context = Some(Arc::clone(&ctx));
+        let mut session = WorldSession::new(
+            true,
+            crate::focus_route::FocusRoute::Slps,
+            Arc::clone(&clock),
+            &[],
+        );
+        let mut retained = ff_retained();
+        ff_home_windows(&mut retained, &ctx);
+        lock_shared(&shared)
+            .post_accept_hook
+            .lock()
+            .expect("post-accept hook lock")
+            .replace(Arc::new(move || {
+                clock.invalidate();
+            }));
+        let ticket = session
+            .sequencer()
+            .try_begin_request(None)
+            .expect("scoped flight opens");
+
+        // Disable the immediate retry to isolate the emission refusal's
+        // mark from the independent mark made by retry_worthwhile.
+        let verdict = dispatch_ticket(
+            &mut session,
+            &mut retained,
+            &shared,
+            &Arc::new(Inbox::new(16)),
+            &Arc::new(Mutex::new(Vec::new())),
+            16,
+            DispatchContext::for_scoped_observation(ctx, None, (FF_PID, 1, 3)),
+            Vec::new(),
+            ticket,
+            None,
+            false,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            FF_PID,
+            1,
+            3,
+        );
+        assert!(
+            matches!(&verdict, DispatchVerdict::Refused { token, .. } if token == "stale-observation"),
+            "mid-emission input must refuse stale, got {verdict:?}"
+        );
+        assert_eq!(lock_shared(&shared).apps[&FF_PID].rejected_seq, Some(3));
+    }
+
+    #[test]
+    fn scoped_refusal_from_dead_generation_preserves_live_mark() {
+        let shared = focus_shared();
+        live_focus_app(&shared, FF_PID, 1);
+        let refusal = DispatchVerdict::Refused {
+            token: "rejected-request-reused".to_owned(),
+            select_operation: None,
+        };
+
+        mark_scoped_refusal(&shared, Some((FF_PID, 99, 2)), &refusal);
+        assert_eq!(lock_shared(&shared).apps[&FF_PID].rejected_seq, None);
+
+        mark_scoped_refusal(&shared, Some((FF_PID, 1, 3)), &refusal);
+        assert_eq!(lock_shared(&shared).apps[&FF_PID].rejected_seq, Some(3));
+        mark_scoped_refusal(&shared, Some((FF_PID, 99, 4)), &refusal);
+        assert_eq!(lock_shared(&shared).apps[&FF_PID].rejected_seq, Some(3));
     }
 
     #[test]

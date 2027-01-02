@@ -343,6 +343,36 @@ fn stage_scoped(
     *pending = Some(snapshot);
 }
 
+/// Stage one owner-scoped snapshot for `pid`/`generation`: stamp focus
+/// evidence, then drop the dedup baseline only when the exact last
+/// publication's sequence is the one the engine marked refused
+/// (`rejected_seq`) under a live native context. Extracted from the
+/// worker loop so the refusal/republish contract is testable offline.
+pub(crate) fn stage_owner_scoped_observation(
+    shared: &Arc<Mutex<Shared>>,
+    pid: u32,
+    generation: u64,
+    last: &Option<(u64, ScopedBackendSnapshot)>,
+    pending: &mut Option<ScopedBackendSnapshot>,
+    mut snapshot: ScopedBackendSnapshot,
+    feedback_owed: bool,
+) {
+    let guard = lock_shared(shared);
+    stamp_owner_focus(&mut snapshot, guard.focus_evidence.clone());
+    // Only the exact last publication can lose its dedup baseline.
+    // Stage fresh facts, not the rejected snapshot.
+    let baseline = last.as_ref().and_then(|(seq, previous)| {
+        let rejected = guard.native_context.is_some()
+            && guard
+                .apps
+                .get(&pid)
+                .is_some_and(|app| app.generation == generation && app.rejected_seq == Some(*seq));
+        (!rejected).then_some(previous)
+    });
+    drop(guard);
+    stage_scoped(baseline, pending, snapshot, feedback_owed);
+}
+
 fn stage_worker_observation(
     last: &Option<BackendSnapshot>,
     pending: &mut PendingObservation,
@@ -1367,21 +1397,17 @@ pub(crate) fn app_worker_main(
     let mut last_scoped: Option<(u64, ScopedBackendSnapshot)> = None;
     let stage_owner_scoped = |last: &Option<(u64, ScopedBackendSnapshot)>,
                               pending: &mut Option<ScopedBackendSnapshot>,
-                              mut snapshot: ScopedBackendSnapshot,
+                              snapshot: ScopedBackendSnapshot,
                               feedback_owed| {
-        let guard = lock_shared(&shared);
-        stamp_owner_focus(&mut snapshot, guard.focus_evidence.clone());
-        // Only the exact last publication can lose its dedup baseline.
-        // Stage fresh facts, not the rejected snapshot.
-        let baseline = last.as_ref().and_then(|(seq, previous)| {
-            let rejected = guard.native_context.is_some()
-                && guard.apps.get(&pid).is_some_and(|app| {
-                    app.generation == generation && app.rejected_seq == Some(*seq)
-                });
-            (!rejected).then_some(previous)
-        });
-        drop(guard);
-        stage_scoped(baseline, pending, snapshot, feedback_owed);
+        stage_owner_scoped_observation(
+            &shared,
+            pid,
+            generation,
+            last,
+            pending,
+            snapshot,
+            feedback_owed,
+        );
     };
     let mut pending_scoped: Option<ScopedBackendSnapshot> = None;
     // Worker-to-engine inbox send attempts so far (observations plus frame
@@ -2763,6 +2789,7 @@ mod arrival_capture_dedupe_tests {
             select_actuator: Default::default(),
             selection_focus_pending: Some(pending),
             discarded_focus_feedback: None,
+            engine_inbox: None,
             arrival_captures: BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,

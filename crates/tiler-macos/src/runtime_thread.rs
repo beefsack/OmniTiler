@@ -375,6 +375,15 @@ pub(crate) enum EngineJob {
     /// engine holds creation receipts; never a speculative wake and never
     /// a substitute for a real observation.
     CreationReceiptReconcile,
+    /// One discarded deferred switch focus staged its terminal no-call
+    /// row while idle: dispatch one observation-only report over
+    /// retained truth so the build drains the row and core retires the
+    /// retained focus request. Control lane (never dropped, strict
+    /// FIFO with reports and actions, so causal order is preserved);
+    /// queued once per staged row by the discard path. A no-op when an
+    /// earlier queued report already drained the row. Never wakes app
+    /// workers or rereads AX/CG state.
+    DiscardedFocusReconcile,
     /// Owner arrival-capture readiness notification (evidence only, never a
     /// verdict): one owning per-app worker's ordered bracket reads for the
     /// frozen members it owns, sampled around one agreed watermark. The
@@ -4138,6 +4147,45 @@ pub(crate) fn process_job(
                 0,
             );
         }
+        EngineJob::DiscardedFocusReconcile => {
+            // Idle flush for a staged discarded-switch terminal row:
+            // one observation-only report over retained truth drains
+            // it at the build, so core retires the retained focus
+            // request with no worker reread and no new observation.
+            // FIFO placement preserves causal order against queued
+            // reports/actions; an earlier queued report may already
+            // have drained the row, making this job a no-op (bursts
+            // of discards coalesce onto the one seated slot).
+            if lock_shared(shared).discarded_focus_feedback.is_some() {
+                let dispatch = dispatch_context(shared, session);
+                // Topology invalidation clears the native context but
+                // neither the close epoch nor this row, so the drain
+                // gate would still read current and a synthetic report
+                // would carry the row against `space: 0` (the
+                // CreationReceiptReconcile hazard). Leave the row
+                // seated for the next genuine native report instead;
+                // never requeue here, so no retry loop can form.
+                if !(session.is_native() && !matches!(dispatch, DispatchContext::Native(_))) {
+                    dispatch_report(
+                        session,
+                        retained,
+                        shared,
+                        inbox,
+                        focus_queue,
+                        focus_capacity,
+                        dispatch,
+                        Vec::new(),
+                        None,
+                        None,
+                        false,
+                        OP_RECONCILE,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
         EngineJob::Barrier(tx) => {
             let _ = tx.send(());
         }
@@ -5515,6 +5563,7 @@ mod trailing_join_tests {
             select_actuator: Default::default(),
             selection_focus_pending: None,
             discarded_focus_feedback: None,
+            engine_inbox: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
@@ -8813,6 +8862,285 @@ mod trailing_join_tests {
             visible_after, visible_before,
             "shortcut changed the visible window (it acted somewhere)"
         );
+    }
+
+    #[test]
+    fn idle_discarded_switch_flushes_without_worker_reread_or_shortcut() {
+        // Idle variant: the dropped switch changes no window state, so
+        // a worker reread would stage nothing and core would never see
+        // the terminal row. The discard must instead queue exactly one
+        // engine reconcile (no native-cell reread wake); driving that
+        // job through the real engine path drains the row with no
+        // shortcut and no new observation, and the following shortcut
+        // then acts on the visible window (retained PendingFocus
+        // retired).
+        let (mut session, mut retained, shared, inbox, focus_queue, ctx, pending) =
+            discarded_switch_bound();
+        lock_shared(&shared).engine_inbox = Some(Arc::clone(&inbox));
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        let cell_gen_before = lock_shared(&shared).native_cell.generation();
+        assert!(handle.drop_selection_focus(Some(&pending.operation_id)));
+        assert_eq!(
+            lock_shared(&shared).native_cell.generation(),
+            cell_gen_before,
+            "discard queues no app-worker reread"
+        );
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_some(),
+            "terminal row staged for the engine drain"
+        );
+        // Exact-once, proven before any blocking receive: the discard
+        // queued precisely one reconcile behind whatever prefix the
+        // fixture already held, so the receives below are bounded by
+        // that queued prefix and can never park on an empty inbox.
+        {
+            let queue = inbox.state.lock().expect("inbox mutex");
+            let reconciles = queue
+                .queue
+                .iter()
+                .filter(|job| matches!(job, EngineJob::DiscardedFocusReconcile))
+                .count();
+            assert_eq!(reconciles, 1, "discard queued exactly one reconcile job");
+            assert!(
+                !queue.queue.is_empty(),
+                "queued prefix plus the reconcile is present to receive"
+            );
+        }
+        // Real engine path: pull jobs in FIFO order (asserting the
+        // queue is nonempty before each receive) and process each one
+        // until the single reconcile has run.
+        let stop = AtomicBool::new(false);
+        let mut reconciled = 0;
+        loop {
+            assert!(
+                !inbox.state.lock().expect("inbox mutex").queue.is_empty(),
+                "a queued job backs every receive (never park idle)"
+            );
+            let job = inbox
+                .recv(&stop)
+                .expect("nonempty queue yields its head job");
+            let is_reconcile = matches!(job, EngineJob::DiscardedFocusReconcile);
+            process_job(
+                job,
+                &mut session,
+                &mut retained,
+                &shared,
+                &inbox,
+                &focus_queue,
+                8,
+            );
+            if is_reconcile {
+                reconciled += 1;
+                break;
+            }
+        }
+        assert_eq!(reconciled, 1, "exactly the discard reconcile ran");
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_none(),
+            "idle reconcile drained the row with no shortcut or observation"
+        );
+        assert!(
+            session.peek_close_feedback().is_none(),
+            "reconcile report carried (not left staged) the terminal row"
+        );
+        // Core retired the retained focus request: an implicit shortcut
+        // now resolves against the visible window, not the destination.
+        match dispatch_report(
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+            crate::world_runtime::DispatchContext::native(Arc::clone(&ctx)),
+            Vec::new(),
+            Some(tiler_core::world_report::WorldCommand::ToggleMaximize {
+                window: tiler_core::directional::WindowSubject::CurrentFocus,
+            }),
+            None,
+            false,
+            crate::world_command_map::OP_RECONCILE,
+            0,
+            0,
+            0,
+        ) {
+            DispatchVerdict::Applied { .. } => {}
+            other => panic!("shortcut observation must apply, got {other:?}"),
+        }
+        let reply = session
+            .sequencer()
+            .last_reply()
+            .expect("applied reply retained");
+        assert_shortcut_maximized_visible(&reply);
+    }
+
+    #[test]
+    fn idle_discarded_switch_waits_for_native_context_after_invalidation() {
+        // Topology loss between the discard and its reconcile job:
+        // invalidation clears the native context but neither the
+        // close epoch nor the staged row, so without the guard the
+        // reconcile would dispatch a synthetic report carrying the
+        // row against `space: 0`. The job must instead leave the row
+        // seated (no dispatch, no requeue -> no retry loop) until a
+        // genuine native report can carry it.
+        let (mut session, mut retained, shared, inbox, focus_queue, ctx, pending) =
+            discarded_switch_bound();
+        lock_shared(&shared).engine_inbox = Some(Arc::clone(&inbox));
+        let handle = release_handle(&shared, &inbox, &focus_queue);
+        assert!(handle.drop_selection_focus(Some(&pending.operation_id)));
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_some(),
+            "terminal row staged for the engine drain"
+        );
+        {
+            let queue = inbox.state.lock().expect("inbox mutex");
+            assert_eq!(
+                queue
+                    .queue
+                    .iter()
+                    .filter(|job| matches!(job, EngineJob::DiscardedFocusReconcile))
+                    .count(),
+                1,
+                "discard queued exactly one reconcile job"
+            );
+        }
+        let request_before = session
+            .sequencer()
+            .last_reply()
+            .expect("bind reply retained")
+            .focus_request
+            .clone();
+        assert!(
+            request_before.is_some(),
+            "bind reply retains the focus request"
+        );
+        handle.invalidate_topology();
+        assert!(lock_shared(&shared).native_context.is_none());
+        let stop = AtomicBool::new(false);
+        assert!(
+            !inbox.state.lock().expect("inbox mutex").queue.is_empty(),
+            "queued reconcile backs the receive (never park idle)"
+        );
+        let job = inbox
+            .recv(&stop)
+            .expect("nonempty queue yields its head job");
+        assert!(matches!(job, EngineJob::DiscardedFocusReconcile));
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_some(),
+            "row stays seated while native context is lost"
+        );
+        assert!(
+            session.peek_close_feedback().is_none(),
+            "no synthetic report staged the terminal row"
+        );
+        assert_eq!(
+            session
+                .sequencer()
+                .last_reply()
+                .expect("bind reply retained")
+                .focus_request,
+            request_before,
+            "no synthetic dispatch consumed or retired the request"
+        );
+        assert!(
+            inbox.state.lock().expect("inbox mutex").queue.is_empty(),
+            "guarded job requeues nothing (no retry loop)"
+        );
+        // Recovery must come from the real topology publication, not a
+        // hand-queued job: no tracked app remains whose worker could
+        // rescue the row, so only `update_topology_with` queueing the
+        // reconcile (same revision, after invalidation) can drain it.
+        lock_shared(&shared).apps.clear();
+        assert!(
+            lock_shared(&shared).apps.is_empty(),
+            "no tracked apps remain to rescue the seated row"
+        );
+        // Fullscreen recovery at the same revision derives a context
+        // with no domains: it must queue nothing and leave the row
+        // seated for a later normal publication.
+        let revision = handle.update_topology_with(display_snapshot(false, ctx.revision), &|_| {
+            Some(crate::ffi::SlsSpaceType::Fullscreen)
+        });
+        assert_eq!(revision, ctx.revision, "same-revision fullscreen recovery");
+        assert!(
+            lock_shared(&shared)
+                .native_context
+                .as_ref()
+                .is_some_and(|recovered| recovered.domains.is_empty()),
+            "fullscreen publication derives no domains"
+        );
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_some(),
+            "row stays seated while the recovered context has no domains"
+        );
+        assert_eq!(
+            inbox
+                .state
+                .lock()
+                .expect("inbox mutex")
+                .queue
+                .iter()
+                .filter(|job| matches!(job, EngineJob::DiscardedFocusReconcile))
+                .count(),
+            0,
+            "domain-less recovery queues no discarded-focus reconcile"
+        );
+        // Normal same-revision recovery queues exactly one reconcile
+        // automatically; processing it drains the seated row.
+        let revision = handle.update_topology_with(display_snapshot(false, ctx.revision), &|_| {
+            Some(crate::ffi::SlsSpaceType::User)
+        });
+        assert_eq!(revision, ctx.revision, "same-revision normal recovery");
+        assert!(
+            lock_shared(&shared)
+                .native_context
+                .as_ref()
+                .is_some_and(|recovered| !recovered.domains.is_empty()),
+            "normal publication derives domains"
+        );
+        assert_eq!(
+            inbox
+                .state
+                .lock()
+                .expect("inbox mutex")
+                .queue
+                .iter()
+                .filter(|job| matches!(job, EngineJob::DiscardedFocusReconcile))
+                .count(),
+            1,
+            "recovery queued exactly one discarded-focus reconcile"
+        );
+        assert!(
+            !inbox.state.lock().expect("inbox mutex").queue.is_empty(),
+            "queued reconcile backs the receive (never park idle)"
+        );
+        let job = inbox
+            .recv(&stop)
+            .expect("nonempty queue yields its head job");
+        assert!(matches!(job, EngineJob::DiscardedFocusReconcile));
+        process_job(
+            job,
+            &mut session,
+            &mut retained,
+            &shared,
+            &inbox,
+            &focus_queue,
+            8,
+        );
+        assert!(
+            lock_shared(&shared).discarded_focus_feedback.is_none(),
+            "restored native context lets the reconcile drain the row"
+        );
+        assert!(session.peek_close_feedback().is_none());
     }
 
     #[test]
@@ -18850,6 +19178,7 @@ mod drag_gesture_handoff_tests {
             select_actuator: Default::default(),
             selection_focus_pending: None,
             discarded_focus_feedback: None,
+            engine_inbox: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,

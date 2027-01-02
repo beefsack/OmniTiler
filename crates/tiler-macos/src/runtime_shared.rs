@@ -756,6 +756,13 @@ pub(crate) struct Shared {
         DeferredSelectionFocus,
         tiler_core::world_report::FocusNoCallReason,
     )>,
+    /// Engine inbox handle published at runtime start so the discard
+    /// path can queue one lightweight reconcile job directly (FIFO with
+    /// reports and actions) instead of waking every app worker for a
+    /// reread whose unchanged snapshot would stage nothing. `None` in
+    /// engine-less tests and before start: the discard path then keeps
+    /// the legacy reread wake, and a stopped engine drains nothing.
+    pub(crate) engine_inbox: Option<Arc<crate::runtime_thread::Inbox>>,
     /// Retained owner-captured arrival brackets by runtime window id
     /// (`"<pid>_<wid>"`): written only by the engine from an owner
     /// [`EngineJob::ArrivalCaptureReady`] notification (never at observation

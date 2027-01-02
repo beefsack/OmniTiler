@@ -986,6 +986,7 @@ mod tests {
             select_actuator: Default::default(),
             selection_focus_pending: None,
             discarded_focus_feedback: None,
+            engine_inbox: None,
             arrival_captures: std::collections::BTreeMap::new(),
             selection_focus_floor_seq: 0,
             close_focus_current: None,
