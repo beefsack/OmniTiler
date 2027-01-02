@@ -13128,7 +13128,7 @@ fn staged_above_suspends_focused_fullscreen_scope() {
     let mut v4report = v4_report(1, vec![fact("win-a", "out-a", 0), full], Vec::new());
     v4report.inventory_complete = true;
     v4report.focused_global = String::new();
-    v4report.foreground_known = false;
+    v4report.foreground_known = true;
     stage_v4_ingested(&mut engine, &v4report);
     seed_readable_domain(&mut engine, "win-a");
     // Same homing seed as the suspended leg: identical staged
@@ -13234,6 +13234,10 @@ fn staged_above_health_fallback_holds_rows_over_contra() {
         let mut engine = engine_settle();
         let mut window_fact = fact("win-a", "out-a", 0);
         window_fact.managed = managed;
+        // A retained false target publishes Controlled only while
+        // the native fact still reads above=true (direction-symmetric
+        // stack gate); the seeded false binding is that release.
+        window_fact.above = Some(true);
         let mut v4report = v4_report(1, vec![window_fact], Vec::new());
         v4report.inventory_complete = complete;
         v4report.gesture_barrier = barrier;

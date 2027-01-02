@@ -891,10 +891,60 @@ impl WorldTransaction<'_> {
         self.world.focus.logical_focus_cursor = Some(survivor);
     }
 
+    /// Rule: `window`'s staged fact output differs from
+    /// `source_output` and is in the staged screens or held
+    /// screens. Anything else fails closed.
+    fn fullscreen_proven_other_live_output(
+        &self,
+        window: &WindowId,
+        source_output: &OutputId,
+    ) -> bool {
+        self.world
+            .staged
+            .facts
+            .get(window)
+            .and_then(|fact| fact.output.as_ref())
+            .is_some_and(|out| {
+                out != source_output
+                    && (self
+                        .world
+                        .staged
+                        .screens
+                        .iter()
+                        .any(|screen| &screen.output == out)
+                        || self
+                            .world
+                            .staged
+                            .held_screens
+                            .iter()
+                            .any(|held| &held.output == out))
+            })
+    }
+
+    /// Whether the focused window carries no staged fact this report
+    /// yet is held (a held row, or a raw fullscreen row grading kept
+    /// out of the facts): its fullscreen state and current output
+    /// are both unproven, so `cursor_game_paused` reads no pause and
+    /// the proven-other-output check cannot resolve. Retained
+    /// positive-close validation fails closed on this shape, exactly
+    /// as freeze does for a held fullscreen fallback.
+    fn focused_held_without_fact(&self, focused: &WindowId) -> bool {
+        !focused.0.is_empty()
+            && !self.world.staged.facts.contains_key(focused)
+            && (self.is_held_window(focused)
+                || self
+                    .world
+                    .staged
+                    .observation
+                    .raw_windows
+                    .iter()
+                    .any(|row| &row.window == focused && row.fullscreen == Some(true)))
+    }
+
     /// Whether a same-report fallback provably on another output than the
     /// close source still yields to the same-display survivor correction.
     /// The output comes from retained homing, else the freshly classified
-    /// fact; undeterminable output keeps the veto. Two same-report
+    /// fact, else the report row; undeterminable output keeps the veto. Two same-report
     /// user-intent evidences yield instead: the cursor entered the
     /// fallback this report - it moved and the previous accepted
     /// report's hit was not the fallback, so a resting cursor and
@@ -914,10 +964,20 @@ impl WorldTransaction<'_> {
         cohort: &std::collections::BTreeSet<WindowId>,
         predecessor: Option<u64>,
     ) -> bool {
+        // A fullscreen fallback corrects only from a provably live
+        // other display (see `fullscreen_proven_other_live_output`).
+        // Non-fullscreen fallbacks keep the existing resolution:
+        // core homing first, then the staged fact, then the report
+        // row, so a lagging fact output cannot override committed
+        // homing in either direction.
         let fact = self.world.staged.facts.get(fallback);
-        // Floats carry no tiled homing and may be absent from staged
-        // facts; the report row is the remaining window fact source.
         let report_fact = report.windows.iter().find(|row| &row.window == fallback);
+        let fullscreen_fallback = fact.is_some_and(|fact| fact.fullscreen == Some(true))
+            || report_fact.is_some_and(|row| row.fullscreen == Some(true));
+        if fullscreen_fallback {
+            return self.fullscreen_proven_other_live_output(fallback, &source.output)
+                && !self.same_report_intent_evidence(report, fallback, cohort, predecessor);
+        }
         let on_other_output = match self.core_homing(fallback) {
             Some(home) => home.output != source.output,
             None => fact
@@ -991,9 +1051,9 @@ impl WorldTransaction<'_> {
         if self.other_output_fallback_corrects(report, fallback, source, cohort, predecessor) {
             return true;
         }
-        // Same-output ordinary fallback only: determinable homing/fact
-        // output on the source display, not fullscreen, and no intent
-        // evidence.
+        // Same-output ordinary fallback only: determinable output on
+        // the source display under the same core-homing-first
+        // resolution, not fullscreen, and no intent evidence.
         let fact = self.world.staged.facts.get(fallback);
         let report_fact = report.windows.iter().find(|row| &row.window == fallback);
         let on_source_output = match self.core_homing(fallback) {
@@ -1878,6 +1938,27 @@ impl WorldTransaction<'_> {
         // and unheld with no non-minimised members. Publication also
         // requires a clear-capable host and a known foreground.
         if pending.is_clear() {
+            // A retained positive-close clear must never publish over a
+            // focused fullscreen game now on the request's output (an
+            // unplug can displace the game here after the clear minted
+            // over it on another display). It survives only while the
+            // focused game's explicit current fact output is a
+            // different output this report shows or holds. Retained
+            // homing/membership behind an unknown fact output is not
+            // proof of another display.
+            if pending.cause == FocusRequestCause::PositiveClose
+                && (crate::world_cursor::cursor_game_paused(self)
+                    || self.focused_held_without_fact(&WindowId(
+                        self.world.staged.observation.focused_global.clone(),
+                    )))
+            {
+                let focused = WindowId(self.world.staged.observation.focused_global.clone());
+                if !self.fullscreen_proven_other_live_output(&focused, &pending.output) {
+                    self.world.focus.pending_focus = None;
+                    self.world.focus.logical_focus_cursor = self.observed_focus_subject();
+                    return;
+                }
+            }
             let foreground_known = self.world.staged.observation.foreground_known;
             let still_empty = self
                 .world
@@ -2154,15 +2235,21 @@ impl WorldTransaction<'_> {
         // ordinary float recorded at freeze) keeps the fence even if
         // it later moves cross-display or turns fullscreen, as does a
         // cross-output fallback that has since moved to the request's
-        // display or no longer resolves. The float/sticky ownership
-        // exemption above is unchanged and still covers the
-        // same-display float case.
+        // display or no longer resolves to a proven live/held other
+        // output. The float/sticky ownership exemption above is
+        // unchanged and still covers the same-display float case.
         let focused_window = WindowId(self.world.staged.observation.focused_global.clone());
         let proven_other_output_recorded_fallback = pending.recorded_fallback_via_other_output
             && pending.recorded_fallback.as_ref() == Some(&focused_window)
-            && self
-                .focus_subject_output(&focused_window)
-                .is_some_and(|out| out != &pending.output);
+            && self.fullscreen_proven_other_live_output(&focused_window, &pending.output);
+        if pending.cause == FocusRequestCause::PositiveClose
+            && focused_window != target_window
+            && self.focused_held_without_fact(&focused_window)
+        {
+            self.world.focus.pending_focus = None;
+            self.world.focus.logical_focus_cursor = self.observed_focus_subject();
+            return;
+        }
         if !proven_other_output_recorded_fallback && crate::world_cursor::cursor_game_paused(self) {
             self.world.focus.pending_focus = None;
             self.world.focus.logical_focus_cursor = self.observed_focus_subject();

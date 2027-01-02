@@ -135,6 +135,8 @@ mod session_observation_convergence_tests;
 #[cfg(test)]
 mod size_hints_tests;
 #[cfg(test)]
+mod world_above_tests;
+#[cfg(test)]
 mod world_admission_close_stay_tests;
 #[cfg(test)]
 mod world_admit_v4_tests;

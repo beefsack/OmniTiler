@@ -12,10 +12,11 @@ use crate::size_hints::WindowSizeHints;
 use crate::world_close_focus::PendingFocus;
 use crate::world_engine::{WorldEngine, WorldOutcome};
 use crate::world_report::{
-    AfterShown, AfterShownMember, BatchDisposition, BatchedCommand, CommandDisposition,
-    FocusFeedback, FocusRequestCause, HeldWindowRow, OneShotEffect, PresentationIngressV4,
-    PresentationRowV4, RowDiagnosticKind, ScreenReport, StateProperty, TilingMode,
-    VisibilityReason, WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
+    AfterShown, AfterShownMember, AuthorityScope, BatchDisposition, BatchedCommand,
+    CommandDisposition, FocusFeedback, FocusRequestCause, HeldScreenRow, HeldWindowRow,
+    OneShotEffect, PresentationIngressV4, PresentationRowV4, RowDiagnostic, RowDiagnosticKind,
+    RowDiagnosticLane, ScreenReport, StateProperty, TilingMode, VisibilityReason,
+    WORLD_CONTRACT_VERSION, WindowFact, WorldCommand, WorldReportV4,
 };
 use crate::world_run_v4::V4RunOutcome;
 use crate::world_selection::{FrozenArrivalMember, RetainedSelection};
@@ -6803,6 +6804,737 @@ fn hover_loser_is_not_recorded_as_used() {
             .clone(),
         "win-a",
         "losing hover target never entered recency"
+    );
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
+fn retained_sole_close_clear_retires_when_focused_fullscreen_game_unplugs_onto_source() {
+    // A: R1 sole close on out-a legitimately mints Clear over the
+    // focused fullscreen fallback provably on out-b. R2 out-b unplugs
+    // before the clear settles and the game is displaced onto out-a
+    // (current fact output), still focused. The retained Clear must
+    // retire instead of publishing over the game.
+    let mut engine = clear_capable_engine();
+    let setup = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-g", "out-b", 800),
+    ];
+    accepted(
+        &mut engine,
+        &report(1, setup, vec![], "win-a", true, None, None),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fullscreen_fact("win-g", "out-b", 800)],
+            vec!["win-a"],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .clone()
+        .expect("setup: clear over other-output fullscreen fallback");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+
+    let mut unplugged = report(
+        3,
+        vec![fullscreen_fact("win-g", "out-a", 0)],
+        vec![],
+        "win-g",
+        true,
+        None,
+        None,
+    );
+    unplugged.screens = vec![screen("out-a", 0)];
+    let reply = accepted(&mut engine, &unplugged);
+    assert_eq!(
+        reply.focus_request, None,
+        "retained clear must not publish over the focused fullscreen game now on out-a"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-g".to_owned()))
+    );
+}
+
+#[test]
+fn same_report_unplug_sole_close_mints_no_clear_over_displaced_fullscreen_game() {
+    // B: unplug and sole close land in one report. The current report
+    // fact places the focused fullscreen fallback on out-a, while
+    // pre-convergence core homing still names out-b. Fact output must
+    // win: no Clear over the game.
+    same_report_game_fallback_mints_nothing(false, "out-a");
+}
+
+#[test]
+fn same_report_unplug_survivor_mints_no_window_focus_over_displaced_fullscreen_game() {
+    // B (window lane): same-report unplug with an eligible survivor on
+    // out-a. The fallback's current fact output is out-a, so the
+    // other-output correction must not mint its survivor either.
+    same_report_game_fallback_mints_nothing(true, "out-a");
+}
+
+#[test]
+fn sole_close_clear_preserved_over_fullscreen_game_still_on_other_output() {
+    // Control: focused fullscreen fallback provably on out-b (live
+    // screen, fact and homing all out-b) keeps the approved Clear,
+    // both at mint and on a retained re-report.
+    let mut engine = clear_capable_engine();
+    let setup = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-g", "out-b", 800),
+    ];
+    accepted(
+        &mut engine,
+        &report(1, setup, vec![], "win-a", true, None, None),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fullscreen_fact("win-g", "out-b", 800)],
+            vec!["win-a"],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed.focus_request.expect("clear over other-output game");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    let retained = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fullscreen_fact("win-g", "out-b", 800)],
+            vec![],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        retained.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "clear retained while game stays on out-b"
+    );
+}
+
+#[test]
+fn sole_close_clear_preserved_when_fullscreen_game_not_focused() {
+    // Control: a fullscreen window exists on out-b but the focused
+    // fallback is an ordinary window there, so there is no game
+    // pause and the Clear neither fences nor retires on account of
+    // the unfocused fullscreen window.
+    let mut engine = clear_capable_engine();
+    let setup = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-x", "out-b", 800),
+        fullscreen_fact("win-g", "out-b", 900),
+    ];
+    accepted(
+        &mut engine,
+        &report(1, setup.clone(), vec![], "win-a", true, None, None),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![
+                fact("win-x", "out-b", 800),
+                fullscreen_fact("win-g", "out-b", 900),
+            ],
+            vec!["win-a"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .expect("clear over ordinary fallback beside unfocused fullscreen window");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+    let retained = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                fact("win-x", "out-b", 800),
+                fullscreen_fact("win-g", "out-b", 900),
+            ],
+            vec![],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        retained.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(request.id.clone()),
+        "unfocused fullscreen window does not retire the clear"
+    );
+}
+
+#[test]
+fn retained_sole_close_clear_retires_when_focused_game_current_output_unknown() {
+    // Retained-clear fence, unknown-output arm: the clear minted over
+    // the game while its fact output was out-b. Next report the
+    // focused game's current fact output is unknown (None) even
+    // though retained membership/homing still names out-b and out-b
+    // is still listed. Stale home is not proof of another display:
+    // the clear must retire.
+    let mut engine = clear_capable_engine();
+    let setup = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-g", "out-b", 800),
+    ];
+    accepted(
+        &mut engine,
+        &report(1, setup, vec![], "win-a", true, None, None),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fullscreen_fact("win-g", "out-b", 800)],
+            vec!["win-a"],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed.focus_request.expect("setup clear");
+    assert_eq!(request.target, crate::world_report::FocusTarget::Clear);
+
+    let mut unknown = fullscreen_fact("win-g", "out-b", 800);
+    unknown.output = None;
+    let reply = accepted(
+        &mut engine,
+        &report(3, vec![unknown], vec![], "win-g", true, None, None),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "unknown current output is not proof the game is elsewhere"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-g".to_owned()))
+    );
+}
+
+fn held_game_row(ordinal: usize) -> HeldWindowRow {
+    HeldWindowRow {
+        window: WindowId("win-g".to_owned()),
+        ordinal,
+        output: Some(OutputId("out-b".to_owned())),
+        has_native_workspace: false,
+        diagnostic: None,
+        kind: RowDiagnosticKind::ConflictingFact,
+    }
+}
+
+#[test]
+fn retained_sole_close_clear_retires_when_focused_game_held_without_fact() {
+    // Retained-clear fence, held-game arm: the clear minted over the
+    // game while its fact output was out-b. Next report the focused
+    // game rides only a held row (no staged fact), so the game pause
+    // reads no fullscreen fact and no explicit current output proves
+    // another display. Fail closed, exactly as at freeze.
+    let mut engine = clear_capable_engine();
+    accepted(
+        &mut engine,
+        &report(
+            1,
+            vec![
+                fact("win-a", "out-a", 0),
+                fullscreen_fact("win-g", "out-b", 800),
+            ],
+            vec![],
+            "win-a",
+            true,
+            None,
+            None,
+        ),
+    );
+    let closed = accepted(
+        &mut engine,
+        &report(
+            2,
+            vec![fullscreen_fact("win-g", "out-b", 800)],
+            vec!["win-a"],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        closed.focus_request.expect("setup clear").target,
+        crate::world_report::FocusTarget::Clear
+    );
+    let mut held = report(3, vec![], vec![], "win-g", true, None, None);
+    held.held_windows = vec![held_game_row(0)];
+    let reply = accepted(&mut engine, &held);
+    assert_eq!(
+        reply.focus_request, None,
+        "held focused game without a staged fact is not proof of another display"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    // A held window has no observable focus subject this report.
+    assert_eq!(engine.world.focus.logical_focus_cursor, None);
+}
+
+#[test]
+fn retained_survivor_retires_when_focused_game_held_without_fact() {
+    // Retained-survivor fence, held-game arm: same sequence on the
+    // Window lane. The survivor minted over the game on out-b; the
+    // next report holds the focused game with no staged fact, so the
+    // recorded other-output exemption no longer resolves.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    mint_survivor_over_other_output_game(&mut engine);
+    let mut held = report(
+        4,
+        vec![fact("win-a", "out-a", 0)],
+        vec![],
+        "win-g",
+        true,
+        None,
+        None,
+    );
+    held.held_windows = vec![held_game_row(1)];
+    let reply = accepted(&mut engine, &held);
+    assert_eq!(
+        reply.focus_request, None,
+        "held focused game without a staged fact retires the retained survivor"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    // A held window has no observable focus subject this report.
+    assert_eq!(engine.world.focus.logical_focus_cursor, None);
+}
+
+/// Shared scaffolding for the four same-report dead/displaced-output
+/// freeze fences: the focused fullscreen fallback's current fact
+/// output is `game_output` while only `out-a` is shown, so neither
+/// the sole-close Clear nor the survivor Window correction mints.
+fn same_report_game_fallback_mints_nothing(survivor_lane: bool, game_output: &str) {
+    let game = fullscreen_fact(
+        "win-g",
+        game_output,
+        if game_output == "out-a" { 0 } else { 800 },
+    );
+    let mut engine = if survivor_lane {
+        WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation")
+    } else {
+        clear_capable_engine()
+    };
+    let (mut same_report, message) = if survivor_lane {
+        focus_sequence(
+            &mut engine,
+            1,
+            &[
+                fact("win-a", "out-a", 0),
+                fact("win-c", "out-a", 200),
+                fullscreen_fact("win-g", "out-b", 800),
+            ],
+            &["win-a", "win-c"],
+        );
+        (
+            report(
+                3,
+                vec![fact("win-a", "out-a", 0), game],
+                vec!["win-c"],
+                "win-g",
+                true,
+                None,
+                None,
+            ),
+            "same-report game fact output fences the survivor correction",
+        )
+    } else {
+        accepted(
+            &mut engine,
+            &report(
+                1,
+                vec![
+                    fact("win-a", "out-a", 0),
+                    fullscreen_fact("win-g", "out-b", 800),
+                ],
+                vec![],
+                "win-a",
+                true,
+                None,
+                None,
+            ),
+        );
+        (
+            report(2, vec![game], vec!["win-a"], "win-g", true, None, None),
+            "same-report game fact output fences the sole-close clear",
+        )
+    };
+    same_report.screens = vec![screen("out-a", 0)];
+    let reply = accepted(&mut engine, &same_report);
+    assert_eq!(reply.focus_request, None, "{message}");
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn same_report_sole_close_mints_no_clear_over_fullscreen_fallback_on_dead_output() {
+    // Freeze fence, proven-dead-output arm: the focused fullscreen
+    // fallback's current fact still names out-b, but out-b is absent
+    // from this complete report's screens and held screens (unplugged
+    // in the same report the sole window closes). A dead output is
+    // not a live other display, so no clear mints over the game.
+    same_report_game_fallback_mints_nothing(false, "out-b");
+}
+
+#[test]
+fn same_report_sole_close_mints_no_clear_over_fullscreen_fallback_with_unknown_output() {
+    // Freeze fence, unknown-current-output arm: the focused
+    // fullscreen fallback carries no current output, only stale
+    // retained homing on out-b. That is not proof of another live
+    // display, so no clear mints over the game.
+    let mut engine = clear_capable_engine();
+    let setup = vec![
+        fact("win-a", "out-a", 0),
+        fullscreen_fact("win-g", "out-b", 800),
+    ];
+    accepted(
+        &mut engine,
+        &report(1, setup, vec![], "win-a", true, None, None),
+    );
+    let mut unknown = fullscreen_fact("win-g", "out-b", 800);
+    unknown.output = None;
+    let reply = accepted(
+        &mut engine,
+        &report(2, vec![unknown], vec!["win-a"], "win-g", true, None, None),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "unknown current output fences the clear over a fullscreen fallback"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn same_report_survivor_mints_no_focus_over_fullscreen_fallback_on_dead_output() {
+    // Freeze fence, survivor lane: the focused fullscreen fallback's
+    // current fact names out-b, but out-b is absent from this
+    // complete report (unplugged same report). Its stale other-output
+    // home must not mint the survivor correction over the game.
+    same_report_game_fallback_mints_nothing(true, "out-b");
+}
+
+fn held_screen_row(output: &str) -> HeldScreenRow {
+    HeldScreenRow {
+        output: OutputId(output.to_owned()),
+        ordinal: 1,
+        diagnostic: RowDiagnostic {
+            scope: AuthorityScope::Output(OutputId(output.to_owned())),
+            row: RowDiagnosticLane::Screen,
+            id: Some(output.to_owned()),
+            kind: RowDiagnosticKind::Unreadable,
+        },
+    }
+}
+
+/// Mint a retained PositiveClose Window survivor (`win-a`) over the
+/// focused fullscreen fallback `win-g` on out-b, returning its id.
+fn mint_survivor_over_other_output_game(engine: &mut WorldEngine) -> String {
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fullscreen_fact("win-g", "out-b", 800),
+    ];
+    focus_sequence(engine, 1, &windows, &["win-a", "win-c"]);
+    let closed = accepted(
+        engine,
+        &report(
+            3,
+            vec![
+                fact("win-a", "out-a", 0),
+                fullscreen_fact("win-g", "out-b", 800),
+            ],
+            vec!["win-c"],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .expect("setup: survivor minted over other-output game");
+    assert_eq!(
+        request.target.window_id().expect("window target").0,
+        "win-a"
+    );
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+    request.id
+}
+
+#[test]
+fn retained_survivor_retires_when_focused_game_current_output_unknown() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    mint_survivor_over_other_output_game(&mut engine);
+    let mut unknown = fullscreen_fact("win-g", "out-b", 800);
+    unknown.output = None;
+    let reply = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![fact("win-a", "out-a", 0), unknown],
+            vec![],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        reply.focus_request, None,
+        "retained survivor must retire when the focused game's current output is unknown"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+    assert_eq!(
+        engine.world.focus.logical_focus_cursor,
+        Some(WindowId("win-g".to_owned()))
+    );
+}
+
+#[test]
+fn retained_survivor_retires_when_focused_game_output_dead() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    mint_survivor_over_other_output_game(&mut engine);
+    let mut unplugged = report(
+        4,
+        vec![
+            fact("win-a", "out-a", 0),
+            fullscreen_fact("win-g", "out-b", 800),
+        ],
+        vec![],
+        "win-g",
+        true,
+        None,
+        None,
+    );
+    unplugged.screens = vec![screen("out-a", 0)];
+    let reply = accepted(&mut engine, &unplugged);
+    assert_eq!(
+        reply.focus_request, None,
+        "retained survivor must retire when the focused game's output is proven dead"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn retained_survivor_retires_on_incomplete_report_omitting_game_output() {
+    // Incomplete inventory omitting out-b fails closed, exactly as
+    // the retained Clear lane does: omission is not proof of a live
+    // other display.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    mint_survivor_over_other_output_game(&mut engine);
+    let mut incomplete = report(
+        4,
+        vec![
+            fact("win-a", "out-a", 0),
+            fullscreen_fact("win-g", "out-b", 800),
+        ],
+        vec![],
+        "win-g",
+        true,
+        None,
+        None,
+    );
+    incomplete.screens = vec![screen("out-a", 0)];
+    incomplete.inventory_complete = false;
+    let reply = accepted(&mut engine, &incomplete);
+    assert_eq!(
+        reply.focus_request, None,
+        "incomplete report omitting the game output must fail closed"
+    );
+    assert!(engine.world.focus.pending_focus.is_none());
+}
+
+#[test]
+fn retained_survivor_preserved_when_focused_game_output_held() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let minted_id = mint_survivor_over_other_output_game(&mut engine);
+    let mut held = report(
+        4,
+        vec![
+            fact("win-a", "out-a", 0),
+            fullscreen_fact("win-g", "out-b", 800),
+        ],
+        vec![],
+        "win-g",
+        true,
+        None,
+        None,
+    );
+    held.screens = vec![screen("out-a", 0)];
+    held.held_screens = vec![held_screen_row("out-b")];
+    let reply = accepted(&mut engine, &held);
+    assert_eq!(
+        reply.focus_request.as_ref().map(|req| req.id.clone()),
+        Some(minted_id),
+        "held other output keeps the retained survivor"
+    );
+}
+
+#[test]
+fn same_report_survivor_mints_over_fullscreen_fallback_on_held_output() {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fullscreen_fact("win-g", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let mut held = report(
+        3,
+        vec![
+            fact("win-a", "out-a", 0),
+            fullscreen_fact("win-g", "out-b", 800),
+        ],
+        vec!["win-c"],
+        "win-g",
+        true,
+        None,
+        None,
+    );
+    held.screens = vec![screen("out-a", 0)];
+    held.held_screens = vec![held_screen_row("out-b")];
+    let reply = accepted(&mut engine, &held);
+    let request = reply
+        .focus_request
+        .expect("held other output mints survivor");
+    assert_eq!(
+        request.target.window_id().expect("window target").0,
+        "win-a"
+    );
+}
+
+#[test]
+fn nonfullscreen_modal_fallback_with_lagging_other_output_fact_keeps_veto() {
+    // Finding 4A: a same-display modal dialog homed on (out-a, ws-1)
+    // whose fact transiently reads out-b. f7695bab precedence
+    // (core_homing first) keeps it same-display, so no correction
+    // mints over the dialog.
+    let mut dialog = fact("win-d", "out-a", 100);
+    dialog.window_type = Some(crate::world_report::WindowType::Dialog);
+    dialog.modal = Some(true);
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        dialog.clone(),
+        fact("win-a", "out-a", 0),
+        fact("win-x", "out-a", 200),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-d", "win-a", "win-x"]);
+    let mut lagging = dialog.clone();
+    lagging.output = Some(OutputId("out-b".to_owned()));
+    lagging.rect = Some(rect(800, 0, 40, 90));
+    let closed = accepted(
+        &mut engine,
+        &report(
+            4,
+            vec![fact("win-a", "out-a", 0), lagging],
+            vec!["win-x"],
+            "win-d",
+            true,
+            None,
+            None,
+        ),
+    );
+    assert_eq!(
+        closed.focus_request, None,
+        "core_homing out-a fences the correction over the same-display modal"
+    );
+}
+
+#[test]
+fn nonfullscreen_cross_homed_fallback_with_lagging_source_fact_mints_survivor() {
+    // Finding 4B: an ordinary fallback homed on out-b whose fact
+    // lags on out-a. f7695bab precedence (core_homing first) keeps
+    // it other-output, so the same-display survivor correction mints.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fact("win-x", "out-b", 800),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let mut lagging = fact("win-x", "out-b", 800);
+    lagging.output = Some(OutputId("out-a".to_owned()));
+    lagging.rect = Some(rect(0, 0, 40, 90));
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![fact("win-a", "out-a", 0), lagging],
+            vec!["win-c"],
+            "win-x",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .expect("cross-homed fallback yields to same-display survivor");
+    assert_eq!(
+        request.target.window_id().expect("window target").0,
+        "win-a"
+    );
+    assert_eq!(request.cause, FocusRequestCause::PositiveClose);
+}
+
+#[test]
+fn fullscreen_fallback_homed_at_source_but_physically_other_output_mints_survivor() {
+    // Fullscreen branch: the game's core home is still the source
+    // output, but its current fact puts it on a live other output.
+    // The proven physical other output governs; the ordinary
+    // core-homing resolution must not veto the correction.
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let windows = vec![
+        fact("win-a", "out-a", 0),
+        fact("win-c", "out-a", 200),
+        fullscreen_fact("win-g", "out-a", 0),
+    ];
+    focus_sequence(&mut engine, 1, &windows, &["win-a", "win-c"]);
+    let closed = accepted(
+        &mut engine,
+        &report(
+            3,
+            vec![
+                fact("win-a", "out-a", 0),
+                fullscreen_fact("win-g", "out-b", 800),
+            ],
+            vec!["win-c"],
+            "win-g",
+            true,
+            None,
+            None,
+        ),
+    );
+    let request = closed
+        .focus_request
+        .expect("physically other-output fullscreen fallback yields to survivor");
+    assert_eq!(
+        request.target.window_id().expect("window target").0,
+        "win-a"
     );
     assert_eq!(request.cause, FocusRequestCause::PositiveClose);
 }
