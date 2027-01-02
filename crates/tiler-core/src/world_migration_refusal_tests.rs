@@ -4487,3 +4487,826 @@ fn host_owned_overlap_swap_successor_refusal_at_a_holds_target() {
         engine.world.settlement.retained
     );
 }
+
+// ---------------------------------------------------------------------------
+// G2: a migration member the host refused is dragged by the user to a
+// third display. The external move must release that member from the
+// migration and rehome it on the third display (tile back for tiled
+// members, frame preserved for floating/fullscreen members) so the
+// remaining migration settles (rollback for wholly-unarrived proven
+// remainders, observed settlement otherwise). A predecessor landing
+// on an intermediate display is not a drag, and a member that is
+// missing or in transit proves no readable unrelated home and holds.
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn g2_report(
+    seq: u64,
+    windows: Vec<WindowFact>,
+    focused: &str,
+    command_seq: Option<u64>,
+    command: Option<WorldCommand>,
+    member_attempts: Vec<MemberAttempt>,
+) -> WorldReportV4 {
+    let mut report = report_with_screens(
+        seq,
+        seq,
+        vec![
+            screen("out-a", 0),
+            screen("out-b", 800),
+            screen("out-c", 1600),
+        ],
+        windows,
+        focused,
+        command_seq,
+        command,
+        member_attempts,
+        vec![],
+        true,
+        vec![],
+    );
+    report.action_outputs = vec![
+        OutputId("out-a".to_owned()),
+        OutputId("out-b".to_owned()),
+        OutputId("out-c".to_owned()),
+    ];
+    report
+}
+
+fn g2_row<'a>(
+    reply: &'a crate::world_report::WorldReplyV4,
+    window: &str,
+) -> &'a crate::world_report::WindowDesire {
+    reply
+        .windows
+        .iter()
+        .find(|row| row.lifetime.0 == window)
+        .unwrap_or_else(|| panic!("no row for {window}: {:?}", reply.windows))
+}
+
+fn g2_home(reply: &crate::world_report::WorldReplyV4, window: &str, output: &str, workspace: &str) {
+    let row = g2_row(reply, window);
+    assert_eq!(
+        (row.output.0.as_str(), row.workspace.as_str()),
+        (output, workspace),
+        "{row:?}"
+    );
+}
+
+/// Seeds win-a/win-b on out-a, then commits migration of out-a's shown
+/// workspace to out-b. Returns engine, author workspace, out-c shown
+/// workspace, and the migration operation id.
+fn g2_scene(win_b: bool) -> (WorldEngine, String, String, String) {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let mut seed_windows = vec![fact("win-a", "out-a", 0)];
+    if win_b {
+        seed_windows.push(fact("win-b", "out-a", 100));
+    }
+    let seed = accepted(
+        &mut engine,
+        &g2_report(1, seed_windows.clone(), "win-a", None, None, vec![]),
+    );
+    let view_a = seed
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("view a");
+    let view_c = seed
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-c")
+        .and_then(|row| row.logical_view.clone())
+        .expect("view c");
+    let migrated = accepted(
+        &mut engine,
+        &g2_report(
+            2,
+            seed_windows,
+            "win-a",
+            Some(21),
+            Some(host_overlap_migrate("out-a", "out-b", &view_a)),
+            vec![],
+        ),
+    );
+    let op = host_overlap_op(&migrated, &view_a);
+    (engine, view_a, view_c, op)
+}
+
+fn g2_set_report_gap(report: &mut WorldReportV4, gap: &str) {
+    match gap {
+        "gesture" => report.gesture_barrier = true,
+        "inventory" => report.inventory_complete = false,
+        "screen" => report.screens[1].complete = false,
+        "held-screen" => {
+            use crate::world_report::{
+                AuthorityScope, HeldScreenRow, RowDiagnostic, RowDiagnosticKind, RowDiagnosticLane,
+            };
+            let output = report.screens.remove(1).output;
+            report.held_screens.push(HeldScreenRow {
+                diagnostic: RowDiagnostic {
+                    scope: AuthorityScope::Output(output.clone()),
+                    row: RowDiagnosticLane::Screen,
+                    id: Some(output.0.clone()),
+                    kind: RowDiagnosticKind::Unreadable,
+                },
+                output,
+                ordinal: 1,
+            });
+        }
+        "member" => report.windows[0].rect = None,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn g2_refused_third_display_release_waits_only_for_a_readable_report() {
+    for gap in ["gesture", "inventory", "screen", "member"] {
+        let (mut engine, workspace, view_c, op) = g2_scene(true);
+        let windows = || vec![fact("win-a", "out-c", 1600), fact("win-b", "out-b", 800)];
+        let mut partial = g2_report(
+            3,
+            windows(),
+            "win-b",
+            None,
+            None,
+            vec![member_refused(&op, "win-a", &workspace, 3)],
+        );
+        if gap == "member" {
+            partial.windows[1].rect = None;
+        } else {
+            g2_set_report_gap(&mut partial, gap);
+        }
+        accepted(&mut engine, &partial);
+        assert!(host_overlap_retained(&engine, &op), "gap={gap}");
+        let settled = accepted(
+            &mut engine,
+            &g2_report(4, windows(), "win-b", None, None, vec![]),
+        );
+        assert!(!host_overlap_retained(&engine, &op), "gap={gap}");
+        g2_home(&settled, "win-a", "out-c", &view_c);
+        g2_home(&settled, "win-b", "out-b", &workspace);
+    }
+}
+
+#[test]
+fn g2_stale_refusal_preserves_newer_send() {
+    assert_g2_stale_refusal_preserves_newer_move(false);
+}
+
+#[test]
+fn g2_stale_refusal_preserves_newer_drop() {
+    assert_g2_stale_refusal_preserves_newer_move(true);
+}
+
+fn assert_g2_stale_refusal_preserves_newer_move(drop: bool) {
+    use crate::gesture::{GestureIngress, GestureKind, GesturePhase};
+
+    let (mut engine, workspace, _, op) = g2_scene(true);
+    let input = |seq, output, x, command: Option<WorldCommand>| {
+        let mut report = g2_report(
+            seq,
+            vec![fact("win-a", output, x), fact("win-b", "out-b", 800)],
+            "win-a",
+            command.as_ref().map(|_| seq + 20),
+            command,
+            vec![],
+        );
+        report.screens[2] = screen("out-c", 2400);
+        report.screens.push(screen("out-d", 1600));
+        report.action_outputs.push(OutputId("out-d".into()));
+        report
+    };
+    let ingress = |phase, cursor| GestureIngress {
+        id: 1,
+        window: WindowId("win-a".into()),
+        kind: GestureKind::Move,
+        phase,
+        cursor: Some(cursor),
+        start_cursor: Some((820, 20)),
+        start_frame: fact("win-a", "out-b", 800).rect.unwrap(),
+        esc: false,
+        modal_move: true,
+    };
+    let mut refused = if drop {
+        input(3, "out-b", 800, None)
+    } else {
+        input(3, "out-c", 2400, None)
+    };
+    refused.gesture_barrier = true;
+    refused
+        .member_attempts
+        .push(member_refused(&op, "win-a", &workspace, 3));
+    if drop {
+        refused.gesture = Some(ingress(GesturePhase::Started, (820, 20)));
+    }
+    let held = accepted(&mut engine, &refused);
+    assert!(host_overlap_retained(&engine, &op));
+    let target = host_overlap_view(&held, "out-d").unwrap();
+    let via = host_overlap_view(&held, "out-c").unwrap();
+    let mut moved = if drop {
+        let mut released = input(4, "out-d", 1610, None);
+        released.gesture = Some(ingress(GesturePhase::Released, (1630, 20)));
+        released
+    } else {
+        input(
+            4,
+            "out-b",
+            800,
+            Some(WorldCommand::SendDirectional {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".into())),
+                direction: crate::directional::Direction::Right,
+                follow: false,
+            }),
+        )
+    };
+    moved.gesture_barrier = true;
+    let (committed, dispositions) =
+        crate::world_v4_support_tests::accepted_with_dispositions(&mut engine, &moved);
+    if drop {
+        assert_eq!(
+            committed.gesture_settled.as_ref().map(|row| row.committed),
+            Some(true)
+        );
+    } else {
+        assert!(
+            matches!(
+                dispositions[0].disposition,
+                crate::world_report::CommandDisposition::Executed(_)
+            ),
+            "{dispositions:?}"
+        );
+    }
+    let window = WindowId("win-a".into());
+    let home = &engine.world.workspace.members[&window].home;
+    assert_eq!(
+        (home.output.0.as_str(), home.workspace.0.as_str()),
+        ("out-d", target.as_str())
+    );
+    assert!(host_overlap_retained(&engine, &op));
+
+    let newer = committed
+        .transfers
+        .iter()
+        .find(|flight| matches!(&flight.kind, TransferKind::Window(window) if window.0 == "win-a"))
+        .unwrap();
+    let mut cleared = input(5, "out-c", 2400, None);
+    // The newer call's live preimage is C, although the send was planned
+    // from B. Its lagging observation is not an external interruption.
+    cleared.member_attempts.push(MemberAttempt {
+        operation_id: newer.operation_id.clone(),
+        window: window.clone(),
+        target_output: OutputId("out-d".into()),
+        target_workspace: target.clone(),
+        disposition: FrameSetter::Accepted.into(),
+        pre: Some(logical_ref("out-c", &via)),
+        post: None,
+        attempt_ms: 5,
+    });
+    let cleared = accepted(&mut engine, &cleared);
+    assert!(!host_overlap_retained(&engine, &op));
+    let home = &engine.world.workspace.members[&window].home;
+    assert_eq!(
+        (home.output.0.as_str(), home.workspace.0.as_str()),
+        ("out-d", target.as_str())
+    );
+    g2_home(&cleared, "win-a", "out-d", &target);
+    let mut transit = input(6, "out-c", 2400, None);
+    transit.windows[0].output = None;
+    let in_transit = accepted(&mut engine, &transit);
+    g2_home(&in_transit, "win-a", "out-d", &target);
+    let landed = accepted(&mut engine, &input(7, "out-d", 1600, None));
+    g2_home(&landed, "win-a", "out-d", &target);
+    assert!(g2_row(&landed, "win-a").allocation.is_some());
+    assert!(
+        !landed.transfers.iter().any(
+            |flight| matches!(&flight.kind, TransferKind::Window(window) if window.0 == "win-a")
+        )
+    );
+}
+
+#[test]
+fn g2_onward_migration_distinguishes_lagging_call_from_off_output_post() {
+    for landed_post in [false, true] {
+        assert_g2_onward_async_arrival(landed_post);
+    }
+}
+
+fn assert_g2_onward_async_arrival(landed_post: bool) {
+    let (mut engine, workspace, _, first) = g2_scene(false);
+    let mut first_attempt = member_refused(&first, "win-a", &workspace, 3);
+    first_attempt.disposition = FrameSetter::Accepted.into();
+    first_attempt.post = landed_post.then(|| WorkspaceRef::Logical {
+        output: OutputId("out-b".to_owned()),
+        workspace: WorkspaceId(workspace.clone()),
+    });
+    let onward = accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![fact("win-a", "out-a", 0)],
+            "win-a",
+            Some(22),
+            Some(host_overlap_migrate("out-b", "out-c", &workspace)),
+            vec![first_attempt],
+        ),
+    );
+    let second = host_overlap_op(&onward, &workspace);
+    let mut second_attempt = member_refused(&second, "win-a", &workspace, 4);
+    second_attempt.target_output = OutputId("out-c".to_owned());
+    second_attempt.disposition = FrameSetter::Accepted.into();
+    second_attempt.post = None;
+    accepted(
+        &mut engine,
+        &g2_report(
+            4,
+            vec![fact("win-a", "out-a", 0)],
+            "win-a",
+            None,
+            None,
+            vec![second_attempt],
+        ),
+    );
+    let landed = accepted(
+        &mut engine,
+        &g2_report(
+            5,
+            vec![fact("win-a", "out-c", 1600)],
+            "win-a",
+            None,
+            None,
+            vec![],
+        ),
+    );
+    g2_home(&landed, "win-a", "out-c", &workspace);
+    assert_eq!(host_overlap_retained(&engine, &second), landed_post);
+}
+
+#[test]
+fn g2_refused_member_dragged_after_refusal_rehomes_and_remaining_settles() {
+    let (mut engine, view_a, view_c, op) = g2_scene(true);
+    // Partial: win-b arrives at out-b, win-a is refused at out-a. Holds.
+    accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-b", 800)],
+            "win-a",
+            None,
+            None,
+            vec![
+                member_arrived(&op, "win-b", &view_a, 3),
+                member_refused(&op, "win-a", &view_a, 3),
+            ],
+        ),
+    );
+    assert!(
+        host_overlap_retained(&engine, &op),
+        "setup: partial must hold"
+    );
+    // User drags the refused win-a to the third display out-c.
+    let settled = accepted(
+        &mut engine,
+        &g2_report(
+            4,
+            vec![fact("win-a", "out-c", 1600), fact("win-b", "out-b", 800)],
+            "win-a",
+            None,
+            None,
+            vec![],
+        ),
+    );
+    assert!(
+        !host_overlap_retained(&engine, &op),
+        "remaining migration must settle once the dragged member releases: {:?}",
+        settled.transfers
+    );
+    assert!(
+        !settled.transfers.iter().any(|t| t.operation_id == op),
+        "settled migration must not republish: {:?}",
+        settled.transfers
+    );
+    let dragged = g2_row(&settled, "win-a");
+    assert_eq!(
+        (dragged.output.0.as_str(), dragged.workspace.as_str()),
+        ("out-c", view_c.as_str()),
+        "dragged member rehomed to third display: {dragged:?}"
+    );
+    assert!(
+        dragged.allocation.is_some(),
+        "tiled dragged member tiles again: {dragged:?}"
+    );
+    g2_home(&settled, "win-b", "out-b", &view_a);
+    // Send is eligible again once the flight has released the member:
+    // same-output send to out-c's other ringed workspace.
+    let other_c = settled
+        .workspaces
+        .iter()
+        .filter(|row| row.output.0 == "out-c" && row.id != view_c)
+        .map(|row| row.id.clone())
+        .next()
+        .expect("out-c spare workspace");
+    let (sent, settlements) = accepted_with_settlements(
+        &mut engine,
+        &g2_report(
+            5,
+            vec![fact("win-a", "out-c", 1600), fact("win-b", "out-b", 800)],
+            "win-a",
+            Some(25),
+            Some(WorldCommand::Send {
+                window: crate::directional::WindowSubject::Window(WindowId("win-a".to_owned())),
+                target_output: OutputId("out-c".to_owned()),
+                target_workspace: WorkspaceId(other_c.clone()),
+                follow: false,
+            }),
+            vec![],
+        ),
+    );
+    assert!(
+        sent.transfers.iter().any(
+            |t| matches!(&t.kind, TransferKind::Window(w) if w.0 == "win-a")
+                && t.target_output.0 == "out-c"
+                && t.target_workspace == other_c
+        ),
+        "Send must actuate the released member: transfers={:?} settlements={settlements:?} row={:?}",
+        sent.transfers,
+        g2_row(&sent, "win-a")
+    );
+}
+
+#[test]
+fn g2_refused_member_dragged_before_refusal_report_rolls_back_remainder() {
+    let (mut engine, view_a, view_c, op) = g2_scene(true);
+    // Ambiguous for win-b, refused win-a: held, nothing terminal yet.
+    accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![fact("win-a", "out-a", 0), fact("win-b", "out-a", 100)],
+            "win-a",
+            None,
+            None,
+            vec![
+                member_refused(&op, "win-a", &view_a, 3),
+                member_thrown(&op, "win-b", &view_a, 3),
+            ],
+        ),
+    );
+    assert!(
+        host_overlap_retained(&engine, &op),
+        "setup: ambiguous must hold"
+    );
+    // win-a is on out-c now (drag landed before this report) while
+    // win-b refuses at out-a: terminal refusal latches on the attempts,
+    // win-a is an external move, win-b proves at the source.
+    let settled = accepted(
+        &mut engine,
+        &g2_report(
+            4,
+            vec![fact("win-a", "out-c", 1600), fact("win-b", "out-a", 100)],
+            "win-a",
+            None,
+            None,
+            vec![member_refused(&op, "win-b", &view_a, 4)],
+        ),
+    );
+    assert!(
+        !host_overlap_retained(&engine, &op),
+        "terminal remainder must roll back and settle: {:?}",
+        settled.transfers
+    );
+    let dragged = g2_row(&settled, "win-a");
+    assert_eq!(
+        (dragged.output.0.as_str(), dragged.workspace.as_str()),
+        ("out-c", view_c.as_str()),
+        "dragged member rehomed, not rolled back: {dragged:?}"
+    );
+    assert!(
+        dragged.allocation.is_some(),
+        "tiled dragged member tiles again: {dragged:?}"
+    );
+    let remainder = g2_row(&settled, "win-b");
+    assert_eq!(
+        (remainder.output.0.as_str(), remainder.workspace.as_str()),
+        ("out-a", view_a.as_str()),
+        "proven remainder rolls back to source: {remainder:?}"
+    );
+    assert!(
+        remainder.allocation.is_some(),
+        "rolled-back remainder tiles: {remainder:?}"
+    );
+    assert!(
+        host_overlap_ring(&settled, "out-a").contains(&view_a),
+        "source ring restored: {:?}",
+        host_overlap_ring(&settled, "out-a")
+    );
+    assert!(
+        !host_overlap_ring(&settled, "out-b").contains(&view_a),
+        "target ring loses rolled-back workspace: {:?}",
+        host_overlap_ring(&settled, "out-b")
+    );
+}
+
+#[test]
+fn g2_dragged_last_member_settles_without_rollback() {
+    let (mut engine, view_a, view_c, op) = g2_scene(false);
+    let settled = accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![fact("win-a", "out-c", 1600)],
+            "win-a",
+            None,
+            None,
+            vec![member_refused(&op, "win-a", &view_a, 3)],
+        ),
+    );
+    assert!(
+        !host_overlap_retained(&engine, &op),
+        "last-member drag must settle the flight: {:?}",
+        settled.transfers
+    );
+    let dragged = g2_row(&settled, "win-a");
+    assert_eq!(
+        (dragged.output.0.as_str(), dragged.workspace.as_str()),
+        ("out-c", view_c.as_str()),
+        "last member rehomed to third display: {dragged:?}"
+    );
+    assert!(
+        dragged.allocation.is_some(),
+        "tiled last member tiles again: {dragged:?}"
+    );
+}
+
+#[test]
+fn g2_missing_member_holds_terminal_without_rehome() {
+    let (mut engine, view_a, _view_c, op) = g2_scene(true);
+    let held = accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![fact("win-b", "out-a", 100)],
+            "win-b",
+            None,
+            None,
+            vec![
+                member_refused(&op, "win-a", &view_a, 3),
+                member_refused(&op, "win-b", &view_a, 3),
+            ],
+        ),
+    );
+    assert!(
+        host_overlap_retained(&engine, &op),
+        "absent member proves no unrelated home: flight must hold: {:?}",
+        held.transfers
+    );
+    g2_home(&held, "win-a", "out-b", &view_a);
+}
+
+#[test]
+fn g2_in_transit_member_holds_terminal_without_rehome() {
+    let (mut engine, view_a, _view_c, op) = g2_scene(true);
+    let mut transit = fact("win-a", "out-c", 1600);
+    transit.output = None;
+    let held = accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![transit, fact("win-b", "out-a", 100)],
+            "win-a",
+            None,
+            None,
+            vec![
+                member_refused(&op, "win-a", &view_a, 3),
+                member_refused(&op, "win-b", &view_a, 3),
+            ],
+        ),
+    );
+    assert!(
+        host_overlap_retained(&engine, &op),
+        "output-less member proves no readable unrelated home: flight must hold: {:?}",
+        held.transfers
+    );
+    g2_home(&held, "win-a", "out-b", &view_a);
+}
+
+#[test]
+fn g2_overlap_third_display_release_waits_only_for_a_readable_report() {
+    for gap in ["gesture", "inventory", "screen", "held-screen", "member"] {
+        let (mut engine, _, _, _, _, op) = host_overlap_scene("migration", true);
+        let windows = || {
+            vec![
+                host_fact("win-a", "out-b", 800, "native-b-0"),
+                host_fact("win-b", "out-b", 900, "native-b-0"),
+                host_fact("win-c", "out-c", 1600, "native-c-0"),
+            ]
+        };
+        let mut partial =
+            host_overlap_report_ex(7, windows(), "win-a", None, None, vec![], vec![], true);
+        g2_set_report_gap(&mut partial, gap);
+        accepted(&mut engine, &partial);
+        assert!(host_overlap_retained(&engine, &op), "gap={gap}");
+        accepted(
+            &mut engine,
+            &host_overlap_report_ex(8, windows(), "win-a", None, None, vec![], vec![], true),
+        );
+        assert!(!host_overlap_retained(&engine, &op), "gap={gap}");
+    }
+}
+
+#[test]
+fn g2_overlap_refused_member_rehomes_on_third_display() {
+    let (mut engine, workspace, _, _, _, op) = host_overlap_scene("migration", true);
+    let settled = accepted(
+        &mut engine,
+        &host_overlap_report_ex(
+            7,
+            host_overlap_windows_at_a(),
+            "win-a",
+            None,
+            None,
+            vec![host_overlap_member(
+                &op,
+                "win-a",
+                "out-c",
+                &workspace,
+                "out-b",
+                "native-b-9",
+            )],
+            vec![],
+            true,
+        ),
+    );
+    assert!(!host_overlap_retained(&engine, &op));
+    let observed_workspace = engine
+        .world
+        .settlement
+        .native_map
+        .get(&("out-a".into(), "native-a-0".into()))
+        .unwrap();
+    assert_ne!(observed_workspace, &workspace);
+    host_overlap_home(&settled, "win-a", "out-a", observed_workspace);
+}
+
+fn g2_lane_fact(window: &str, output: &str, x: i32, fullscreen: bool) -> WindowFact {
+    let mut fact = fact(window, output, x);
+    if fullscreen {
+        fact.fullscreen = Some(true);
+    }
+    fact
+}
+
+/// kind 1: the migrated workspace floats (tiling toggled off before the
+/// migration). kind 2: win-a itself is fullscreen throughout.
+fn g2_lane_scene(kind: u8) -> (WorldEngine, String, String, String) {
+    let mut engine = WorldEngine::new_test_bound("gen-1", "adapter-1").expect("generation");
+    let fullscreen = kind == 2;
+    let seed_windows = vec![
+        g2_lane_fact("win-a", "out-a", 0, fullscreen),
+        fact("win-b", "out-a", 100),
+    ];
+    let seed = accepted(
+        &mut engine,
+        &g2_report(1, seed_windows.clone(), "win-a", None, None, vec![]),
+    );
+    let view_a = seed
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-a")
+        .and_then(|row| row.logical_view.clone())
+        .expect("view a");
+    let view_c = seed
+        .outputs
+        .iter()
+        .find(|row| row.output.0 == "out-c")
+        .and_then(|row| row.logical_view.clone())
+        .expect("view c");
+    let mut seq = 2;
+    if kind == 1 {
+        for (output, workspace, cmd_seq) in
+            [("out-a", view_a.clone(), 20), ("out-c", view_c.clone(), 21)]
+        {
+            accepted(
+                &mut engine,
+                &g2_report(
+                    seq,
+                    seed_windows.clone(),
+                    "win-a",
+                    Some(cmd_seq),
+                    Some(WorldCommand::SetWorkspaceTiling {
+                        output: OutputId(output.to_owned()),
+                        workspace: WorkspaceId(workspace),
+                        tiled: false,
+                    }),
+                    vec![],
+                ),
+            );
+            seq += 1;
+        }
+    }
+    let migrated = accepted(
+        &mut engine,
+        &g2_report(
+            seq,
+            seed_windows,
+            "win-a",
+            Some(22),
+            Some(host_overlap_migrate("out-a", "out-b", &view_a)),
+            vec![],
+        ),
+    );
+    let op = host_overlap_op(&migrated, &view_a);
+    (engine, view_a, view_c, op)
+}
+
+#[test]
+fn g2_floating_member_dragged_to_third_keeps_frame_and_rehomes() {
+    let (mut engine, view_a, view_c, op) = g2_lane_scene(1);
+    let settled = accepted(
+        &mut engine,
+        &g2_report(
+            5,
+            vec![fact("win-a", "out-c", 1600), fact("win-b", "out-a", 100)],
+            "win-a",
+            None,
+            None,
+            vec![
+                member_refused(&op, "win-a", &view_a, 5),
+                member_refused(&op, "win-b", &view_a, 5),
+            ],
+        ),
+    );
+    assert!(
+        !host_overlap_retained(&engine, &op),
+        "floating drag must settle the remaining migration: {:?}",
+        settled.transfers
+    );
+    let dragged = g2_row(&settled, "win-a");
+    assert_eq!(
+        (dragged.output.0.as_str(), dragged.workspace.as_str()),
+        ("out-c", view_c.as_str()),
+        "floating member rehomed to third display: {dragged:?}"
+    );
+    assert!(dragged.floating, "floating lane preserved: {dragged:?}");
+    assert_eq!(
+        dragged.allocation, None,
+        "floating member gets no tile: {dragged:?}"
+    );
+    assert_eq!(
+        dragged.effective_frame, None,
+        "floating member gets no core frame write (host keeps its frame): {dragged:?}"
+    );
+    assert_eq!(
+        dragged.frame_authority,
+        ScopeAuthority::Untouched,
+        "floating frame stays untouched: {dragged:?}"
+    );
+    g2_home(&settled, "win-b", "out-a", &view_a);
+}
+
+#[test]
+fn g2_fullscreen_member_dragged_to_third_keeps_frame_and_rehomes() {
+    let (mut engine, view_a, view_c, op) = g2_lane_scene(2);
+    let settled = accepted(
+        &mut engine,
+        &g2_report(
+            3,
+            vec![
+                g2_lane_fact("win-a", "out-c", 1600, true),
+                fact("win-b", "out-a", 100),
+            ],
+            "win-a",
+            None,
+            None,
+            vec![
+                member_refused(&op, "win-a", &view_a, 3),
+                member_refused(&op, "win-b", &view_a, 3),
+            ],
+        ),
+    );
+    assert!(
+        !host_overlap_retained(&engine, &op),
+        "fullscreen drag must settle the remaining migration: {:?}",
+        settled.transfers
+    );
+    let dragged = g2_row(&settled, "win-a");
+    assert_eq!(
+        (dragged.output.0.as_str(), dragged.workspace.as_str()),
+        ("out-c", view_c.as_str()),
+        "fullscreen member rehomed to third display: {dragged:?}"
+    );
+    assert_eq!(
+        dragged.allocation, None,
+        "fullscreen member gets no tile: {dragged:?}"
+    );
+    assert_eq!(
+        dragged.effective_frame, None,
+        "fullscreen member gets no core frame write: {dragged:?}"
+    );
+    assert_eq!(
+        dragged.frame_authority,
+        ScopeAuthority::Untouched,
+        "fullscreen frame stays host-owned: {dragged:?}"
+    );
+    g2_home(&settled, "win-b", "out-a", &view_a);
+}

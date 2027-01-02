@@ -157,6 +157,9 @@ impl WorldTransaction<'_> {
                     None => None,
                 };
             if let Some(predecessor) = predecessor {
+                // Per-destination bound overflow is intentionally ignored:
+                // eviction only loses that predecessor's late-receipt match
+                // (needs 9+ destinations with unfinished moves).
                 push_bounded_member_predecessor(
                     lineage.predecessors.entry(member.clone()).or_default(),
                     (op.clone(), old.target.target_output.clone(), predecessor),
@@ -209,6 +212,125 @@ impl WorldTransaction<'_> {
                     || key.workspace.0 != flight.source_workspace)
                 && self.known_workspace(&key.output, &key.workspace.0)
         })
+    }
+
+    fn refused_member_moved_externally(
+        &self,
+        flight: &RetainedTransfer,
+        member: &WindowId,
+    ) -> bool {
+        let Some(key) = self.staged_homing(member) else {
+            return false;
+        };
+        if key.output == flight.target.target_output
+            || key.output == *self.migration_physical_output(flight, member)
+            || (key.output == flight.source_output && key.workspace.0 == flight.source_workspace)
+        {
+            // The physical baseline and the exact logical source are
+            // still-relevant landing spots, never a third-display drag.
+            return false;
+        }
+        if let Some(lineage) = self
+            .world
+            .settlement
+            .migration_lineages
+            .get(&flight.target.operation_id)
+            && let Some(predecessors) = lineage.predecessors.get(member)
+            && predecessors.iter().any(|(_, destination, predecessor)| {
+                (!matches!(predecessor, MigrationPredecessor::Published)
+                    && *destination == key.output)
+                    || matches!(predecessor, MigrationPredecessor::Landed(output) if *output == key.output)
+            })
+        {
+            // A predecessor destination / intermediate accepted post
+            // that is still relevant (called or landed, not merely
+            // published) is a landing, not a user drag. A published-only
+            // predecessor whose refusal is already known does not shield
+            // a later genuine move onto that output.
+            return false;
+        }
+        self.known_workspace(&key.output, &key.workspace.0)
+    }
+
+    fn migration_member_refused(&self, flight: &RetainedTransfer, member: &WindowId) -> bool {
+        flight
+            .pending_members
+            .get(member)
+            .and_then(crate::world_attempts::PropertyAttempt::as_member)
+            .is_some_and(|attempt| {
+                self.member_refused(
+                    attempt,
+                    self.migration_physical_output(flight, member),
+                    &flight.target.target_output,
+                    &flight.target.target_workspace,
+                    self.connection.host_owned_workspace_domains(),
+                )
+            })
+    }
+
+    fn migration_endpoint_removed(&self, output: &OutputId) -> bool {
+        // Topology convergence uses the union of observed and held
+        // screens. An unreadable screen is still connected.
+        self.screen_complete(output).is_none()
+            && !self
+                .world
+                .staged
+                .held_screens
+                .iter()
+                .any(|screen| &screen.output == output)
+    }
+
+    fn migration_members_readable(&self, flight: &RetainedTransfer) -> bool {
+        self.world.staged.observation.inventory_complete
+            && self.screen_complete(&flight.source_output) == Some(true)
+            && self.screen_complete(&flight.target.target_output) == Some(true)
+            && !self.world.staged.gesture_barrier
+            && !flight.members.iter().any(|member| {
+                !self.world.staged.closes.contains(member)
+                    && self
+                        .world
+                        .staged
+                        .facts
+                        .get(member)
+                        .is_some_and(|fact| fact.rect.is_none() && fact.minimized != Some(true))
+            })
+    }
+
+    fn release_refused_migration_member(
+        &mut self,
+        flight: &RetainedTransfer,
+        member: &WindowId,
+    ) -> bool {
+        if (flight.migration_terminal == Some(AttemptOutcome::RefusedProven)
+            || self.migration_member_refused(flight, member))
+            && self.refused_member_moved_externally(flight, member)
+        {
+            self.rehome_external_member(flight, member);
+            true
+        } else {
+            false
+        }
+    }
+
+    // Release one externally moved member onto its staged third-display
+    // home so the same reply publishes it there (tile for tiled members,
+    // preserved frame for floating/fullscreen members) instead of the
+    // shielded migration target. Sticky lifetimes never follow.
+    fn rehome_external_member(&mut self, flight: &RetainedTransfer, member: &WindowId) {
+        if self.derived_for(member).sticky {
+            return;
+        }
+        let Some(key) = self.staged_homing(member) else {
+            return;
+        };
+        if let Some(state) = self.world.workspace.members.get_mut(member) {
+            if state.home.output != flight.target.target_output
+                || state.home.workspace.0 != flight.target.target_workspace
+            {
+                return;
+            }
+            state.home = key;
+        }
     }
 
     fn migration_predecessor_called(attempt: &MemberAttemptEvidence) -> bool {
@@ -367,9 +489,17 @@ impl WorldTransaction<'_> {
             .predecessors
             .get(member)
             .is_some_and(|predecessors| {
-                predecessors.iter().any(|(_, output, predecessor)| {
-                    output == &flight.target.target_output
-                        || !matches!(predecessor, MigrationPredecessor::Published)
+                predecessors.iter().any(|(_, destination, predecessor)| {
+                    destination == &flight.target.target_output
+                        || match predecessor {
+                            MigrationPredecessor::Published => false,
+                            MigrationPredecessor::Landed(_) => true,
+                            // Returning to the still-observed baseline is
+                            // not arrival while a prior call can take it away.
+                            MigrationPredecessor::Called => {
+                                lineage.baselines.get(member) == Some(&flight.target.target_output)
+                            }
+                        }
                 })
             })
             || flight
@@ -426,13 +556,18 @@ impl WorldTransaction<'_> {
         let target_out = retained.target.target_output.clone();
         let target_ws = retained.target.target_workspace.clone();
         let op = retained.target.operation_id.clone();
-        let attempts = &self.world.staged.observation.property_attempts;
         let overlapping = self.world.settlement.migration_lineages.contains_key(&op);
-        if overlapping {
-            // A genuine external move is not a refusal at the previous source.
-            // Drop it even if the successor is already held by an attempt.
+        let readable = self.migration_members_readable(&retained);
+        if overlapping
+            && (readable
+                || self.migration_endpoint_removed(&retained.source_output)
+                || self.migration_endpoint_removed(&target_out))
+        {
             let mut members = std::mem::take(&mut retained.members);
-            members.retain(|member| !self.migration_member_moved_externally(&retained, member));
+            members.retain(|member| {
+                !(readable && self.release_refused_migration_member(&retained, member)
+                    || self.migration_member_moved_externally(&retained, member))
+            });
             retained.members = members;
             if retained.members.is_empty() && !retained.migration_initial_empty {
                 self.release_migrated_source_backing(&retained.source_output, &target_ws);
@@ -440,6 +575,7 @@ impl WorldTransaction<'_> {
                 return;
             }
         }
+        let attempts = &self.world.staged.observation.property_attempts;
         let mut parent_slot = retained.pending_view.take();
         retain_matching_attempt(
             attempts,
@@ -620,14 +756,9 @@ impl WorldTransaction<'_> {
             .cloned()
             .collect();
         if !live_members.is_empty()
-            && live_members.iter().all(|member| {
-                retained.pending_members.get(member).and_then(
-                    crate::world_attempts::PropertyAttempt::as_member
-                ).is_some_and(|attempt| {
-                    let output = self.migration_physical_output(&retained, member);
-                    self.member_refused(attempt, output, &target_out, &target_ws, self.connection.host_owned_workspace_domains())
-                })
-            })
+            && live_members
+                .iter()
+                .all(|member| self.migration_member_refused(&retained, member))
         {
             retained.migration_terminal = Some(AttemptOutcome::RefusedProven);
         } else if retained.pending_view.as_ref().and_then(
@@ -688,7 +819,7 @@ impl WorldTransaction<'_> {
                 output: retained.source_output.clone(),
                 workspace: crate::directional::WorkspaceId(retained.source_workspace.clone()),
             };
-            let pruned: Vec<WindowId> = retained
+            let mut pruned: Vec<WindowId> = retained
                 .members
                 .iter()
                 .filter(|m| !self.world.staged.closes.contains(*m))
@@ -708,41 +839,29 @@ impl WorldTransaction<'_> {
             // or a held gesture never prove non-arrival. Hold narrowly
             // with identities preserved, marked held persistently so the
             // flight survives the refusal acknowledgement disappearing.
-            if !self.world.staged.observation.inventory_complete {
+            if !self.migration_members_readable(&retained) {
                 let mut held = retained;
                 held.members = pruned;
                 held.target.held = true;
                 keep.push(held);
                 return;
             }
-            if self.screen_complete(&retained.source_output) != Some(true)
-                || self.screen_complete(&retained.target.target_output) != Some(true)
-            {
-                let mut held = retained;
-                held.members = pruned;
-                held.target.held = true;
-                keep.push(held);
-                return;
-            }
-            if self.world.staged.gesture_barrier {
-                let mut held = retained;
-                held.members = pruned;
-                held.target.held = true;
-                keep.push(held);
-                return;
-            }
-            let unreadable_member = pruned.iter().any(|m| {
-                self.world.staged.facts.get(m).is_some_and(|f| {
-                    f.rect.is_none()
-                        && f.minimized != Some(true)
-                        && !self.world.staged.closes.contains(m)
-                })
-            });
-            if unreadable_member {
-                let mut held = retained;
-                held.members = pruned;
-                held.target.held = true;
-                keep.push(held);
+            // A member readable at an unrelated third display is a
+            // genuine external move, not a gap and not a refusal at the
+            // source: release and rehome it, then classify only the
+            // remainder. Missing/in-transit members prove no such home
+            // and stay in the gap/hold classification below.
+            let live_count = pruned.len();
+            pruned.retain(|member| !self.release_refused_migration_member(&retained, member));
+            if pruned.is_empty() && live_count != 0 && !retained.migration_initial_empty {
+                self.release_migrated_source_backing(
+                    &retained.source_output,
+                    &retained.target.target_workspace,
+                );
+                keep.retain(|r| {
+                    !(matches!(&r.target.kind, TransferKind::View)
+                        && r.migration_parent_op.as_deref() == Some(op.as_str()))
+                });
                 return;
             }
             // Classify only genuine evidence: arrived at the target,
@@ -1314,7 +1433,7 @@ impl WorldTransaction<'_> {
             });
             return;
         }
-        if !self.world.staged.observation.inventory_complete {
+        if !self.migration_members_readable(&retained) {
             let mut held = retained;
             held.members = pruned;
             hold(held);
@@ -1328,35 +1447,6 @@ impl WorldTransaction<'_> {
             output: retained.target.target_output.clone(),
             workspace: crate::directional::WorkspaceId(retained.target.target_workspace.clone()),
         };
-        if self.screen_complete(&retained.source_output) != Some(true)
-            || self.screen_complete(&retained.target.target_output) != Some(true)
-        {
-            let mut held = retained;
-            held.members = pruned;
-            hold(held);
-            return;
-        }
-        if self.world.staged.gesture_barrier {
-            let mut held = retained;
-            held.members = pruned;
-            hold(held);
-            return;
-        }
-        // Unreadable member frames hold narrowly: partial/unreadable arrival
-        // stays outstanding with arrived members preserved.
-        let unreadable_member = pruned.iter().any(|m| {
-            self.world.staged.facts.get(m).is_some_and(|f| {
-                f.rect.is_none()
-                    && f.minimized != Some(true)
-                    && !self.world.staged.closes.contains(m)
-            })
-        });
-        if unreadable_member {
-            let mut held = retained;
-            held.members = pruned;
-            hold(held);
-            return;
-        }
         let mut outstanding = Vec::new();
         let mut surviving = Vec::new();
         for member in &pruned {
@@ -1380,10 +1470,9 @@ impl WorldTransaction<'_> {
                     surviving.push(member.clone());
                 }
                 Some(key) => {
-                    // Contradictory receipts on either transfer screen hold
-                    // (never arrival proof); truly off-screen moves drop as
-                    // newer input without a fight.
-                    if key.output == target_key.output || key.output == source_key.output {
+                    if !self.release_refused_migration_member(&retained, member)
+                        && (key.output == target_key.output || key.output == source_key.output)
+                    {
                         outstanding.push(member.clone());
                         surviving.push(member.clone());
                     }
