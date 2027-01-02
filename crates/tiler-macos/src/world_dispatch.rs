@@ -21182,6 +21182,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn scoped_stale_emission_marks_the_refused_read() {
         let shared = focus_shared();
